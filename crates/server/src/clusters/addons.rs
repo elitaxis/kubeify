@@ -380,6 +380,19 @@ pub async fn install_metallb(client: &kube::Client, addresses: &[String]) -> Res
     }
 }
 
+/// Longhorn's chart values: replica counts, and the chart's own
+/// NetworkPolicies (`k3s` flavour) so its unauthenticated manager API
+/// (`longhorn-backend:9500`) answers only Longhorn's own components and
+/// the UI, never tenant pods (whose namespaces' egress policies refuse
+/// other namespaces' pods too).
+#[must_use]
+pub fn longhorn_values(replicas: usize) -> String {
+    format!(
+        "persistence:\n  defaultClass: false\n  defaultClassReplicaCount: {r}\ndefaultSettings:\n  defaultReplicaCount: {r}\nnetworkPolicies:\n  enabled: true\n  type: k3s\n",
+        r = replicas.clamp(1, 3)
+    )
+}
+
 /// Asks the Helm controller to install Longhorn.
 ///
 /// # Errors
@@ -388,10 +401,7 @@ pub async fn install_metallb(client: &kube::Client, addresses: &[String]) -> Res
 pub async fn install_longhorn(client: &kube::Client, replicas: usize) -> Result<(), OpError> {
     let charts: Api<DynamicObject> =
         Api::namespaced_with(client.clone(), "kube-system", &helm_chart_resource());
-    let values = format!(
-        "persistence:\n  defaultClass: false\n  defaultClassReplicaCount: {r}\ndefaultSettings:\n  defaultReplicaCount: {r}\n",
-        r = replicas.clamp(1, 3)
-    );
+    let values = longhorn_values(replicas);
     apply(
         &charts,
         "kubeify-longhorn",
@@ -418,7 +428,14 @@ pub async fn install(run: &Run) -> Result<(), OpError> {
         .ok_or_else(|| OpError("the cluster no longer exists".into()))?;
     let result = install_all(run, &cluster).await;
     match &result {
-        Ok(()) => db::set_addons_state(&run.state.pool, run.cluster, "installed", "").await?,
+        Ok(()) => {
+            db::set_addons_state(&run.state.pool, run.cluster, "installed", "").await?;
+            // Kubeify's Traefik serves the routes from now on (an import
+            // that first kept its own controller).
+            if cluster.ingress_namespace.is_some() || cluster.ingress_class.is_some() {
+                db::set_ingress(&run.state.pool, run.cluster, None, None).await?;
+            }
+        }
         Err(e) => db::set_addons_state(&run.state.pool, run.cluster, "failed", &e.0).await?,
     }
     result
@@ -502,6 +519,18 @@ pub fn open_sealed(
 
 #[cfg(test)]
 mod tests {
+
+    /// Sec B #2: Longhorn's API is closed by its own NetworkPolicies.
+    #[test]
+    fn longhorn_enables_its_network_policies() {
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&longhorn_values(5)).unwrap();
+        assert_eq!(v["networkPolicies"]["enabled"].as_bool(), Some(true));
+        assert_eq!(v["networkPolicies"]["type"].as_str(), Some("k3s"));
+        assert_eq!(
+            v["persistence"]["defaultClassReplicaCount"].as_u64(),
+            Some(3)
+        );
+    }
     use super::*;
 
     /// The agent seals, the control plane opens; anything else fails.

@@ -61,13 +61,26 @@ pub fn parse_counters(text: &str, service: &str) -> Option<RequestCounters> {
     found.then_some(c)
 }
 
-/// Reads the counters of a service from every Traefik pod: `None` when no
-/// pod's metrics could be read; zero counters when they were read but the
-/// service has no series yet (no request reached it).
+/// The Traefik services of a Kubernetes Service for every port its routes
+/// target (each port is its own Traefik service; sorted, no duplicates).
+#[must_use]
+pub fn traefik_services(namespace: &str, service: &str, ports: &[u16]) -> Vec<String> {
+    let mut ports = ports.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+        .into_iter()
+        .map(|p| traefik_service(namespace, service, p))
+        .collect()
+}
+
+/// Reads the counters of `services` (summed) from every Traefik pod:
+/// `None` when no pod's metrics could be read; zero counters when they
+/// were read but no service has a series yet (no request reached it).
 pub async fn read(
     client: &kube::Client,
     ingress_namespace: &str,
-    service: &str,
+    services: &[String],
 ) -> Option<RequestCounters> {
     let pods: Api<Pod> = Api::namespaced(client.clone(), ingress_namespace);
     let list = pods
@@ -92,9 +105,11 @@ pub async fn read(
             continue;
         }
         let t = total.get_or_insert_with(RequestCounters::default);
-        if let Some(c) = parse_counters(&text, service) {
-            t.total += c.total;
-            t.errors += c.errors;
+        for service in services {
+            if let Some(c) = parse_counters(&text, service) {
+                t.total += c.total;
+                t.errors += c.errors;
+            }
         }
     }
     total
@@ -126,5 +141,36 @@ mod tests {
         );
         assert_eq!(parse_counters(&text, "other@kubernetescrd"), None);
         assert_eq!(svc, "shop-prod-abc-web-canary-8080@kubernetescrd");
+    }
+
+    /// Routes on two ports of the canary: both Traefik services count.
+    #[test]
+    fn every_routed_port_counts() {
+        let names = traefik_services("ns", "web-canary", &[9090, 8080, 8080]);
+        assert_eq!(
+            names,
+            vec![
+                "ns-web-canary-8080@kubernetescrd",
+                "ns-web-canary-9090@kubernetescrd"
+            ]
+        );
+        let text = format!(
+            "traefik_service_requests_total{{code=\"500\",service=\"{}\"}} 4\n\
+             traefik_service_requests_total{{code=\"200\",service=\"{}\"}} 6\n",
+            names[0], names[1]
+        );
+        let mut sum = RequestCounters::default();
+        for n in &names {
+            let c = parse_counters(&text, n).unwrap();
+            sum.total += c.total;
+            sum.errors += c.errors;
+        }
+        assert_eq!(
+            sum,
+            RequestCounters {
+                total: 10,
+                errors: 4
+            }
+        );
     }
 }

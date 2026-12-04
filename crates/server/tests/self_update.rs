@@ -545,6 +545,108 @@ async fn releases_are_verified_and_planned() {
     teardown();
 }
 
+/// Council R1 (DS F3): `kubeify update` on a host and the dashboard's
+/// runs never replace control-plane hosts at the same time, and a
+/// multi-host control plane is never left without a healthy instance.
+#[tokio::test]
+async fn host_replacements_are_serialized_with_runs() {
+    use kubeify_server::selfupdate::admin::{acquire_lease, release_lease};
+    let _g = SERIAL.lock().await;
+    if kubeify_release::trust::embedded().kind == kubeify_release::trust::BuildKind::Release {
+        return;
+    }
+    let s = setup(HostBehaviour::Succeeds).await;
+    let pool = &s.db.pool;
+    let target = env!("CARGO_PKG_VERSION");
+    let (m, sig) = s.key.sign(&manifest(target));
+    expect(
+        &s.api
+            .post(
+                "/api/v1/instance/updates/releases",
+                json!({"manifest": m, "signature": sig}),
+            )
+            .await,
+        200,
+    );
+    add_server(&s.db, "cp-1", true, "0.0.1", s.fake.instance).await;
+
+    // A single host with one live instance: the CLI takes the lease.
+    let r = acquire_lease(pool, "cli:cp-1", false, None).await.unwrap();
+    assert_eq!(r["acquired"], true, "{r}");
+    // Another `kubeify update` is refused while it is held...
+    let r = acquire_lease(pool, "cli:cp-2", false, None).await.unwrap();
+    assert_eq!(r["acquired"], false, "{r}");
+    assert!(r["reason"].as_str().unwrap().contains("cli:cp-1"), "{r}");
+    // ...and so is a dashboard update run.
+    let (st, v) = s
+        .api
+        .post("/api/v1/instance/updates/runs", json!({"version": target}))
+        .await;
+    assert_eq!(st.as_u16(), 409, "{v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("kubeify update"),
+        "{v}"
+    );
+    assert!(
+        release_lease(pool, "cli:cp-1").await.unwrap()["released"]
+            .as_bool()
+            .unwrap()
+    );
+
+    // A second control-plane host but only this instance alive: replacing
+    // a host would leave the API without a healthy instance.
+    let cp2 = add_server(&s.db, "cp-2", true, "0.0.1", s.fake.instance).await;
+    let r = acquire_lease(pool, "cli:cp-1", false, None).await.unwrap();
+    assert_eq!(r["acquired"], false, "{r}");
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no other healthy instance"),
+        "{r}"
+    );
+    // --force needs a reason, and is audited.
+    assert!(acquire_lease(pool, "cli:cp-1", true, None).await.is_err());
+    let r = acquire_lease(pool, "cli:cp-1", true, Some("cp-2 is gone"))
+        .await
+        .unwrap();
+    assert_eq!(r["acquired"], true, "{r}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'self_update.cli_forced'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    release_lease(pool, "cli:cp-1").await.unwrap();
+    // Back to one control-plane host.
+    sqlx::query("UPDATE servers SET is_control_plane = false WHERE id = $1")
+        .bind(cp2.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // While a run is active the CLI is refused.
+    let run = expect(
+        &s.api
+            .post("/api/v1/instance/updates/runs", json!({"version": target}))
+            .await,
+        202,
+    );
+    let r = acquire_lease(pool, "cli:cp-1", false, None).await.unwrap();
+    assert_eq!(r["acquired"], false, "{r}");
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("update run is in progress"),
+        "{r}"
+    );
+    let _ = wait_run(&s.api, run["id"].as_str().unwrap()).await;
+    s.server.shutdown().await;
+    teardown();
+}
+
 #[tokio::test]
 async fn an_update_replaces_the_control_plane_then_rolls_agents_and_can_be_rolled_back() {
     let _g = SERIAL.lock().await;

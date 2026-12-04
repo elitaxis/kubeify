@@ -4,12 +4,21 @@
 //! → terminal state → WebSocket); `mail.send` delivers queued mail
 //! ([`crate::mail::SendMailJob`]).
 //! Every handler is wrapped in [`Instrumented`] for spans and metrics.
+//!
+//! [`CLASSES`] groups every job kind into a concurrency class (Phase 10, job
+//! fairness): each class has its own worker slots, so slow kinds (deploys to
+//! an unreachable server, certificate distribution, backups) can never take
+//! the slots short "control" kinds need (certificate renewals, mail,
+//! notifications). Tenant-scoped long kinds carry a fairness key
+//! ([`org_key`]) and their class caps how many jobs of one key run at once
+//! across the cluster. `jobs.classes` / `jobs.class_kinds` override the
+//! table (see `docs/architecture.md`, "Job concurrency classes").
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kubeify_db::DbError;
-use kubeify_db::queue::{Job, JobContext, JobError, JobHandler, JobRegistry};
+use kubeify_db::queue::{ClassSpec, Job, JobContext, JobError, JobHandler, JobRegistry};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
@@ -125,4 +134,157 @@ pub fn registry(metrics: &Arc<Metrics>, mail: &MailService) -> Result<JobRegistr
         metrics.clone(),
     ))?;
     Ok(registry)
+}
+
+/// A built-in concurrency class.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinClass {
+    /// Class name.
+    pub name: &'static str,
+    /// Kinds in the class.
+    pub kinds: &'static [&'static str],
+    /// Slots per instance.
+    pub concurrency: usize,
+    /// Cluster-wide cap per fairness key (`None`: no cap).
+    pub per_key: Option<u32>,
+}
+
+/// Every job kind's default class. Kinds missing here run in the general
+/// class (`jobs.concurrency` slots); a test keeps this table complete.
+pub const CLASSES: &[BuiltinClass] = &[
+    // Short, latency-sensitive work that must never wait behind deploys.
+    BuiltinClass {
+        name: "control",
+        kinds: &[
+            "mail.send",
+            "notify.deliver",
+            "backup.prune",
+            "github.webhook",
+            "github.deploy_later",
+            "dev.demo",
+        ],
+        concurrency: 4,
+        per_key: None,
+    },
+    // Tenant workloads: at most 2 jobs per organization at once.
+    BuiltinClass {
+        name: "workload",
+        kinds: &[
+            "deploy.run",
+            "resource.teardown",
+            "k8s.teardown",
+            "cron.run",
+        ],
+        concurrency: 4,
+        per_key: Some(2),
+    },
+    // Backups and restores: at most 2 per organization at once.
+    BuiltinClass {
+        name: "backup",
+        kinds: &[
+            "backup.run",
+            "backup.restore",
+            "backup.restore_test",
+            "self_backup.run",
+        ],
+        concurrency: 2,
+        per_key: Some(2),
+    },
+    // ACME orders: an order can wait minutes on DNS propagation (an org's
+    // own slow DNS provider), so they never share the control slots, and
+    // one runs per fairness key at once (`acme:<owner>` for new orders,
+    // `acme-renew:<owner>` for scheduled renewals, which come first).
+    BuiltinClass {
+        name: "acme",
+        kinds: &["cert.issue"],
+        concurrency: 3,
+        per_key: Some(1),
+    },
+    // Certificate delivery to servers: one job per server at once (a
+    // server that is down holds one slot, not all of them).
+    BuiltinClass {
+        name: "delivery",
+        kinds: &["cert.distribute"],
+        concurrency: 2,
+        per_key: Some(1),
+    },
+    // Host and cluster maintenance (their schedulers already limit how many
+    // run per server group or cluster).
+    BuiltinClass {
+        name: "maintenance",
+        kinds: &[
+            "host_update.run",
+            "self_update.run",
+            "cluster.operation",
+            "registry.gc",
+        ],
+        concurrency: 2,
+        per_key: None,
+    },
+];
+
+/// The fairness key of an organization's jobs.
+#[must_use]
+pub fn org_key(org: uuid::Uuid) -> String {
+    format!("org:{org}")
+}
+
+/// The default classes as worker class specs.
+#[must_use]
+pub fn default_classes() -> Vec<ClassSpec> {
+    CLASSES
+        .iter()
+        .map(|c| ClassSpec {
+            name: c.name.to_owned(),
+            kinds: c.kinds.iter().map(|k| (*k).to_owned()).collect(),
+            concurrency: c.concurrency,
+            per_key_limit: c.per_key,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every job kind this server registers has a class: a new kind must be
+    /// placed deliberately (a slow kind in "control" would bring the
+    /// starvation back).
+    #[test]
+    fn every_kind_has_a_class() {
+        let kinds = [
+            DemoJob::KIND,
+            crate::mail::SendMailJob::KIND,
+            crate::deploy::job::DeployJob::KIND,
+            crate::deploy::job::TeardownJob::KIND,
+            crate::k8s::TeardownJob::KIND,
+            crate::ops::cron::CronRunJob::KIND,
+            crate::backup::run::BackupJob::KIND,
+            crate::backup::restore::RestoreJob::KIND,
+            crate::backup::restore::RestoreTestJob::KIND,
+            crate::backup::schedule::PruneJob::KIND,
+            crate::certs::reconcile::DistributeJob::KIND,
+            crate::certs::issue::IssueJob::KIND,
+            crate::notify::dispatch::DeliverJob::KIND,
+            crate::github::webhook::WebhookJob::KIND,
+            crate::github::trigger::DeployLaterJob::KIND,
+            crate::hostmaint::run::HostUpdateJob::KIND,
+            crate::selfupdate::run::SelfUpdateJob::KIND,
+            crate::selfbackup::SelfBackupJob::KIND,
+            crate::clusters::OperationJob::KIND,
+            crate::deploy::registry::RegistryGcJob::KIND,
+        ];
+        let mut listed: Vec<&str> = CLASSES
+            .iter()
+            .flat_map(|c| c.kinds.iter().copied())
+            .collect();
+        for k in kinds {
+            assert!(listed.contains(&k), "job kind {k} has no class");
+        }
+        listed.sort_unstable();
+        let n = listed.len();
+        listed.dedup();
+        assert_eq!(n, listed.len(), "a kind is listed twice");
+        assert_eq!(n, kinds.len(), "CLASSES lists a kind that no longer exists");
+    }
 }

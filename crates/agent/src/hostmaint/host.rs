@@ -104,6 +104,11 @@ pub trait Host: Send + Sync + std::fmt::Debug {
     fn list(&self, dir: &Path) -> Vec<String>;
     /// Reboots the machine (`systemctl reboot`).
     async fn reboot(&self) -> Result<(), String>;
+    /// A fault injected into health checks (simulated hosts in tests only;
+    /// the real host never has one).
+    fn injected_health_fault(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The real host.

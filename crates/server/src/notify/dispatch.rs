@@ -51,7 +51,7 @@ async fn plan(conn: &mut PgConnection, ev: &StoredEvent) -> Result<Vec<PlannedTa
     let mut out = Vec::new();
     let orgs: Option<Vec<Uuid>> = match (ev.org_id, ev.subject_user_id) {
         (Some(o), _) => Some(vec![o]),
-        (None, Some(u)) => Some(db::orgs_of_user(&mut *conn, u).await?),
+        (None, Some(u)) => Some(subject_orgs(conn, u).await?),
         (None, None) => None,
     };
     if orgs.as_ref().is_none_or(|o| !o.is_empty()) {
@@ -68,9 +68,8 @@ async fn plan(conn: &mut PgConnection, ev: &StoredEvent) -> Result<Vec<PlannedTa
             });
         }
     }
-    let personal_ok = info(&ev.kind).is_some_and(|k| k.audience != Audience::Subject);
-    if personal_ok {
-        for c in db::personal_candidates(&mut *conn, ev.org_id).await? {
+    if let Some(reach) = personal_reach(ev) {
+        for c in db::personal_candidates(&mut *conn, reach).await? {
             let p = Personal::from_stored(c.email_events, c.min_severity, c.muted_projects);
             if !p.wants(ev) {
                 continue;
@@ -91,6 +90,49 @@ async fn plan(conn: &mut PgConnection, ev: &StoredEvent) -> Result<Vec<PlannedTa
         }
     }
     Ok(out)
+}
+
+/// Whose settings to load for an event's personal emails (`None`: nobody
+/// may get one). Instance-wide events only reach people who can hold the
+/// permission their audience needs, so they never load every user's grants.
+fn personal_reach(ev: &StoredEvent) -> Option<db::PersonalReach> {
+    let audience = info(&ev.kind)?.audience;
+    if audience == Audience::Subject {
+        return None;
+    }
+    match (ev.org_id, audience) {
+        (Some(o), _) => Some(db::PersonalReach::Members(o)),
+        (None, Audience::Org | Audience::InstanceUpdate) => Some(db::PersonalReach::InstanceAdmins),
+        (None, Audience::ServerPool) => Some(db::PersonalReach::PoolReaders),
+        // Resource, approver and notification-manager events always
+        // belong to an org.
+        (None, _) => None,
+    }
+}
+
+/// Orgs whose channels receive a user's own security events: only those
+/// the user administers (`member:manage` or `audit:read` at org scope).
+/// Being a member is not enough: an admin of another org could enrol
+/// someone and then read their sign-ins, tokens and 2FA changes.
+async fn subject_orgs(conn: &mut PgConnection, user: Uuid) -> Result<Vec<Uuid>, DbError> {
+    use kubeify_core::authz::{Permission, Target, authorize};
+    let id = UserId::from_uuid(user);
+    let Some(u) = kubeify_db::tenancy::get_user(&mut *conn, id).await? else {
+        return Ok(Vec::new());
+    };
+    let grants = kubeify_db::tenancy::load_grants(&mut *conn, id).await?;
+    let actor = Actor::new(Identity::User { user_id: id }, u.instance_admin, grants);
+    Ok(db::orgs_of_user(&mut *conn, user)
+        .await?
+        .into_iter()
+        .filter(|o| {
+            let target = Target::Org {
+                org_id: kubeify_core::OrgId::from_uuid(*o),
+            };
+            authorize(&actor, Permission::MemberManage, &target).is_ok()
+                || authorize(&actor, Permission::AuditRead, &target).is_ok()
+        })
+        .collect())
 }
 
 /// Plans and queues the deliveries of one event (no-op when it was already
@@ -293,7 +335,7 @@ impl JobHandler for DeliverHandler {
         let Some(ev) = db::get_event(&state.pool, d.event_id).await? else {
             return Ok(());
         };
-        let msg = Message::of(
+        let mut msg = Message::of(
             &ev,
             &d.id.to_string(),
             d.coalesced,
@@ -315,17 +357,25 @@ impl JobHandler for DeliverHandler {
                 .await?;
                 return Ok(());
             }
-            let since = OffsetDateTime::now_utc() - time::Duration::MINUTE;
-            // On the last attempt it is sent anyway rather than lost.
-            if !ctx.is_final_attempt()
-                && db::sent_since(&state.pool, ch.id, since).await?
-                    >= i64::from(ch.rate_limit_per_minute)
+            // A slot of the channel's per-minute limit is reserved under a
+            // lock, so concurrent workers never exceed it together. On the
+            // last attempt it is sent anyway rather than lost.
+            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+            if !db::reserve_channel_slot(
+                &mut conn,
+                ch.id,
+                d.id,
+                i64::from(ch.rate_limit_per_minute),
+                ctx.is_final_attempt(),
+            )
+            .await?
             {
                 return Err(JobError::retry_after(
                     "the channel's rate limit is reached; waiting",
                     Duration::from_secs(20),
                 ));
             }
+            drop(conn);
             let r = match channels::open(state, &ch).await {
                 Ok(creds) => channels::send(state, &ch, &creds, &ev, &msg).await,
                 Err(e) => Err(SendError::permanent(format!(
@@ -337,6 +387,37 @@ impl JobHandler for DeliverHandler {
         } else if let Some(uid) = d.user_id {
             match kubeify_db::tenancy::get_user(&state.pool, UserId::from_uuid(uid)).await? {
                 Some(u) if u.status == kubeify_db::tenancy::UserStatus::Active => {
+                    let cfg = &state.config.notifications;
+                    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+                    match db::reserve_email_slot(
+                        &mut conn,
+                        uid,
+                        d.id,
+                        cfg.email_per_minute,
+                        cfg.email_global_per_minute,
+                    )
+                    .await?
+                    {
+                        db::EmailSlot::Reserved => {}
+                        // The instance-wide limit protects the mail
+                        // provider: wait, and hold back rather than flood
+                        // when it never frees up.
+                        db::EmailSlot::GlobalLimited if !ctx.is_final_attempt() => {
+                            return Err(JobError::retry_after(
+                                "the instance's email rate limit is reached; waiting",
+                                Duration::from_secs(20),
+                            ));
+                        }
+                        // One person's burst: held back now; their next
+                        // email says how many were (a digest line).
+                        db::EmailSlot::RecipientLimited | db::EmailSlot::GlobalLimited => {
+                            db::hold_back_email(&mut *conn, d.id).await?;
+                            tracing::info!(delivery = %d.id, "notification email held back (rate limit)");
+                            return Ok(());
+                        }
+                    }
+                    msg.held_emails = db::emails_held_since_last(&mut *conn, uid).await?;
+                    drop(conn);
                     channels::send_email(state, &u.email, &msg).await
                 }
                 _ => {

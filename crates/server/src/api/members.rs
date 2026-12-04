@@ -489,7 +489,7 @@ pub async fn list_members(
     Ok(Json(MembershipList { items }))
 }
 
-/// Give an existing user a role.
+/// Invite an existing user to a role (they accept from their account).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddMemberRequest {
@@ -509,18 +509,21 @@ pub struct AddMemberRequest {
     pub environment_id: Option<Uuid>,
 }
 
-/// Grants a role to an existing user at org, project or environment scope
+/// Invites an existing user to a role at org, project or environment scope
 /// (`member:manage` there, holding every permission of the role; Owner
-/// also needs `owner:manage`). Use invites for people without an account.
+/// also needs `owner:manage`). Nobody is enrolled without consent: this
+/// creates a pending invite the person accepts from their account page
+/// (listed there; their email must be verified) or with the emailed link.
+/// By email, the answer is the same whether or not an account exists.
 #[utoipa::path(
     post, path = "/api/v1/orgs/{org_id}/members", tag = "members", operation_id = "addMember",
     params(("org_id" = Uuid, Path, description = "Org ID")),
     request_body = AddMemberRequest,
     responses(
-        (status = 201, description = "Added.", body = MembershipView),
+        (status = 202, description = "Invite sent; the person accepts it from their account.", body = CreatedInvite),
         (status = 403, description = "Not allowed to grant this role here.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "No such user.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The user already has a role at this scope.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such user (by `user_id`).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn add_member(
@@ -528,15 +531,22 @@ pub async fn add_member(
     caller: Caller,
     ApiPath(org_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<AddMemberRequest>,
-) -> Result<(StatusCode, Json<MembershipView>), ApiError> {
+) -> Result<(StatusCode, Json<CreatedInvite>), ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
     let scope = resolve_scope(&state, &caller, org.id, req.project_id, req.environment_id).await?;
     let role = load_role_for(&state, org.id, RoleId::from_uuid(req.role_id)).await?;
     authorize_role_assignment(&caller.actor, &scope, &role_ref(&role), role.permissions)
         .map_err(CoreError::from)?;
-    let user = match (req.user_id, req.email.as_deref()) {
-        (Some(id), None) => tenancy::get_user(&state.pool, UserId::from_uuid(id)).await?,
-        (None, Some(email)) => tenancy::find_user_by_email(&state.pool, email).await?,
+    let email = match (req.user_id, req.email.as_deref()) {
+        (Some(id), None) => {
+            tenancy::get_user(&state.pool, UserId::from_uuid(id))
+                .await?
+                .filter(|u| u.status == UserStatus::Active)
+                .ok_or_else(|| not_found("user", id))?
+                .email
+        }
+        (None, Some(email)) => parse_email(email)
+            .map_err(|e| ApiError::invalid_field("email", "invalid_email", e.to_string()))?,
         _ => {
             return Err(ApiError::invalid_field(
                 "user_id",
@@ -544,34 +554,9 @@ pub async fn add_member(
                 "give exactly one of user_id or email",
             ));
         }
-    }
-    .filter(|u| u.status == UserStatus::Active)
-    .ok_or_else(|| {
-        not_found(
-            "user",
-            req.user_id
-                .map_or_else(|| "email".to_owned(), |u| u.to_string()),
-        )
-    })?;
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
-    tenancy::lock_org(m.conn(), org.id).await?;
-    let id = tenancy::create_membership(m.conn(), user.id, &scope, role.id, caller.user_id())
-        .await
-        .map_err(|e| conflict_on_unique(e, "membership", &user.email))?;
-    let membership = tenancy::get_membership(&mut *m.conn(), id)
-        .await?
-        .ok_or_else(|| not_found("membership", id))?;
-    let roles = roles_by_id(&state, org.id).await?;
-    let view = membership_view(&membership, &roles);
-    m.commit(
-        AuditEntry::new(
-            "member.add",
-            scope_audit(org.id, &scope, "membership", id, &user.email),
-        )
-        .metadata(serde_json::json!({"user_id": user.id, "role_id": role.id, "role": role.key})),
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(view)))
+    };
+    let created = send_invite(&state, &caller, &org, &scope, &role, &email, 168, true).await?;
+    Ok((StatusCode::ACCEPTED, Json(created)))
 }
 
 async fn load_membership(
@@ -652,11 +637,19 @@ pub async fn change_member_role(
         ensure_owner_remains(usize::try_from(remaining).unwrap_or(0)).map_err(CoreError::from)?;
     }
     tenancy::update_membership_role(m.conn(), membership.id, new.id).await?;
+    // Their pending invites must not outlive their rights.
+    let revoked = crate::tenancy::revoke_invites_beyond_rights(
+        m.conn(),
+        org,
+        membership.user_id,
+        caller.user_id(),
+    )
+    .await?;
     let updated = tenancy::get_membership(&mut *m.conn(), membership.id)
         .await?
         .ok_or_else(|| not_found("membership", membership.id))?;
     let view = membership_view(&updated, &roles);
-    m.commit(
+    let mut entries = vec![
         AuditEntry::new(
             "member.role_change",
             scope_audit(
@@ -672,8 +665,9 @@ pub async fn change_member_role(
             Some(&serde_json::json!({"role": new.key})),
         )
         .metadata(serde_json::json!({"user_id": membership.user_id})),
-    )
-    .await?;
+    ];
+    entries.extend(crate::tenancy::revoked_invite_entries(&revoked));
+    m.commit_many(entries).await?;
     Ok(Json(view))
 }
 
@@ -731,7 +725,15 @@ pub async fn remove_member(
         ensure_owner_remains(usize::try_from(remaining).unwrap_or(0)).map_err(CoreError::from)?;
     }
     tenancy::delete_membership(&mut *m.conn(), membership.id).await?;
-    m.commit(
+    // Their pending invites must not outlive their rights.
+    let revoked = crate::tenancy::revoke_invites_beyond_rights(
+        m.conn(),
+        org,
+        membership.user_id,
+        caller.user_id(),
+    )
+    .await?;
+    let mut entries = vec![
         AuditEntry::new(
             if leaving {
                 "member.leave"
@@ -749,8 +751,9 @@ pub async fn remove_member(
         .metadata(
             serde_json::json!({"user_id": membership.user_id, "role_id": membership.role_id}),
         ),
-    )
-    .await?;
+    ];
+    entries.extend(crate::tenancy::revoked_invite_entries(&revoked));
+    m.commit_many(entries).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -952,7 +955,33 @@ pub async fn create_invite(
     let role = load_role_for(&state, org.id, RoleId::from_uuid(req.role_id)).await?;
     authorize_role_assignment(&caller.actor, &scope, &role_ref(&role), role.permissions)
         .map_err(CoreError::from)?;
+    let created = send_invite(
+        &state,
+        &caller,
+        &org,
+        &scope,
+        &role,
+        &email,
+        hours,
+        req.send_email,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
 
+/// Creates an invite (the caller was authorized to grant `role` at
+/// `scope`) and emails it when asked and possible.
+#[allow(clippy::too_many_arguments)]
+async fn send_invite(
+    state: &AppState,
+    caller: &Caller,
+    org: &tenancy::Org,
+    scope: &Scope,
+    role: &Role,
+    email: &str,
+    hours: u32,
+    send_email: bool,
+) -> Result<CreatedInvite, ApiError> {
     let (token, hash) = generate_invite_token()?;
     let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(i64::from(hours));
     let accept_url = state
@@ -962,18 +991,18 @@ pub async fn create_invite(
         .as_ref()
         .map(|base| format!("{base}/invite#token={}", token.expose()));
 
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let mut m = Mutation::begin(&state.pool, caller).await?;
     let invite = tenancy::create_invite(
         m.conn(),
-        &scope,
+        scope,
         role.id,
-        &email,
+        email,
         &hash,
         expires_at,
         caller.user_id(),
     )
     .await?;
-    let (email_queued, email_skipped_reason) = match (&accept_url, req.send_email) {
+    let (email_queued, email_skipped_reason) = match (&accept_url, send_email) {
         (_, false) => (false, Some("send_email was false".to_owned())),
         (None, true) => (
             false,
@@ -983,11 +1012,11 @@ pub async fn create_invite(
             let template = Template::Invite {
                 inviter: caller.label.clone(),
                 org_name: org.name.clone(),
-                role_description: describe_role(&role, &scope),
+                role_description: describe_role(role, scope),
                 accept_url: url.clone(),
                 expires_in: human_hours(hours),
             };
-            match state.mail.enqueue(m.conn(), &email, &template).await {
+            match state.mail.enqueue(m.conn(), email, &template).await {
                 Ok(_) => (true, None),
                 Err(MailError::NotConfigured) => (false, Some("mail is not configured".to_owned())),
                 Err(MailError::Crypto(crate::secrets::CryptoError::NotConfigured)) => (
@@ -1002,7 +1031,7 @@ pub async fn create_invite(
     m.commit(
         AuditEntry::new(
             "invite.create",
-            scope_audit(org.id, &scope, "invite", invite.id, &email),
+            scope_audit(org.id, scope, "invite", invite.id, email),
         )
         .metadata(serde_json::json!({
             "role_id": role.id,
@@ -1012,16 +1041,13 @@ pub async fn create_invite(
         })),
     )
     .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(CreatedInvite {
-            invite: view,
-            token: token.expose().to_owned(),
-            accept_url,
-            email_queued,
-            email_skipped_reason,
-        }),
-    ))
+    Ok(CreatedInvite {
+        invite: view,
+        token: token.expose().to_owned(),
+        accept_url,
+        email_queued,
+        email_skipped_reason,
+    })
 }
 
 fn describe_role(role: &Role, scope: &Scope) -> String {

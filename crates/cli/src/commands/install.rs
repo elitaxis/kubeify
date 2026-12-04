@@ -252,6 +252,8 @@ pub struct Settings {
     pub download_url: String,
     /// IPv4 CIDR of the internal Docker network.
     pub internal_subnet: String,
+    /// IPv4 CIDR of the edge Docker network.
+    pub edge_subnet: String,
     /// Panel domain stored for later (`--domain`).
     pub panel_domain: Option<String>,
     /// Host port of the agent join endpoint (0 = not published).
@@ -261,14 +263,16 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Resolves settings. `existing_subnet` is the subnet of an existing
-    /// internal network (so an install that predates recording it keeps it).
+    /// Resolves settings. `existing_subnet` and `existing_edge_subnet` are
+    /// the subnets of existing internal and edge networks (so an install
+    /// that predates recording them keeps them).
     pub fn resolve(
         args: &InstallArgs,
         target: &Target,
         previous: Option<&InstallState>,
         detected_host: Option<String>,
         existing_subnet: Option<String>,
+        existing_edge_subnet: Option<String>,
     ) -> Result<Self> {
         let host = args
             .host
@@ -304,10 +308,15 @@ impl Settings {
             .or_else(|| previous.and_then(|p| p.join_port))
             .unwrap_or(kubeify_core::join_token::DEFAULT_JOIN_PORT);
         let mesh = resolve_mesh(args, target, previous, &internal_subnet)?;
+        let edge_subnet = previous
+            .and_then(|p| p.edge_subnet.clone())
+            .or(existing_edge_subnet)
+            .unwrap_or_else(|| stack::default_edge_subnet(&internal_subnet));
         Ok(Self {
             mesh,
             join_port,
             internal_subnet,
+            edge_subnet,
             port: target.port,
             bind: args
                 .bind
@@ -346,6 +355,7 @@ impl Settings {
             public_url: self.dashboard_url(),
             version: version.to_string(),
             internal_subnet: self.internal_subnet.clone(),
+            edge_subnet: self.edge_subnet.clone(),
             database,
             join_port: self.join_port,
             join_address: self.join_address(),
@@ -619,7 +629,10 @@ pub fn probe_dashboard(
 /// Writes everything the containers read from the host: database secrets,
 /// the bootstrap certificate and Traefik configuration. Existing secrets are
 /// kept (the database was initialized with them); the certificate is reused
-/// unless names changed or it expires soon.
+/// unless names changed or it expires soon. `edge_subnet` is the stack's
+/// edge network, trusted for PROXY protocol on `websecure`
+/// ([`traefik::static_config_trusting`]).
+#[allow(clippy::too_many_arguments)] // each is an independent install input
 pub fn write_host_files(
     writer: &FileWriter,
     layout: &Layout,
@@ -628,6 +641,7 @@ pub fn write_host_files(
     now: OffsetDateTime,
     database: &DatabaseSetting,
     routing: traefik::AgentRouting,
+    edge_subnet: Option<&str>,
 ) -> Result<CertInfo> {
     let pg = Some((POSTGRES_UID, POSTGRES_UID));
     let nonroot = Some((NONROOT_UID, NONROOT_UID));
@@ -676,7 +690,7 @@ pub fn write_host_files(
     };
     writer.write(
         &tdir.join("traefik.yml"),
-        traefik::static_config().as_bytes(),
+        traefik::static_config_trusting(edge_subnet).as_bytes(),
         0o400,
         nonroot,
     )?;
@@ -796,6 +810,7 @@ fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
                 && p.extra_sans == settings.extra_sans
                 && p.registry == settings.registry
                 && p.internal_subnet.as_deref() == Some(settings.internal_subnet.as_str())
+                && p.edge_subnet.as_deref() == Some(settings.edge_subnet.as_str())
                 && p.download_url == settings.download_url
                 && p.dashboard_url == settings.dashboard_url()
                 && p.panel_domain == settings.panel_domain
@@ -1056,12 +1071,18 @@ async fn install(
         .await
         .map_err(|e| Error::from(e).in_step(s))?
         .and_then(|n| n.subnet);
+    let existing_edge_subnet = engine
+        .network(&stack::Names::new(&prefix).edge_network())
+        .await
+        .map_err(|e| Error::from(e).in_step(s))?
+        .and_then(|n| n.subnet);
     let settings = Settings::resolve(
         args,
         &target,
         previous.as_ref(),
         host::primary_ip().map(|ip| ip.to_string()),
         existing_subnet,
+        existing_edge_subnet,
     )
     .map_err(|e| e.in_step(s))?;
     let dev_key = match &args.dev_trust_key {
@@ -1330,6 +1351,7 @@ async fn install(
         extra_sans: settings.extra_sans.clone(),
         registry: settings.registry.clone(),
         internal_subnet: Some(settings.internal_subnet.clone()),
+        edge_subnet: Some(settings.edge_subnet.clone()),
         download_url: settings.download_url.clone(),
         dashboard_url: settings.dashboard_url(),
         tls: previous.as_ref().and_then(|p| p.tls.clone()),
@@ -1548,6 +1570,7 @@ async fn change_host(
             // Public until step 10 verified the mesh route live (F1: a
             // remembered mesh address may be down now).
             traefik::AgentRouting::Public,
+            Some(&c.settings.edge_subnet),
         )?;
         if let Some(key) = c.tailscale_auth_key {
             writer.write(
@@ -2634,6 +2657,7 @@ mod tests {
             extra_sans: vec!["a.example".into()],
             registry: Some("mirror.local".into()),
             internal_subnet: Some("10.213.37.0/24".into()),
+            edge_subnet: Some("10.213.38.0/24".into()),
             download_url: "https://mirror.local/releases".into(),
             dashboard_url: "https://kube.example:9443".into(),
             tls: None,
@@ -2670,7 +2694,7 @@ mod tests {
         detected: Option<String>,
         existing: Option<String>,
     ) -> Result<Settings> {
-        Settings::resolve(a, &target(a, prev), prev, detected, existing)
+        Settings::resolve(a, &target(a, prev), prev, detected, existing, None)
     }
 
     fn up_to_date(
@@ -2881,6 +2905,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            None,
         )
         .unwrap();
         let pw = std::fs::read(layout.postgres_secrets().join("password")).unwrap();
@@ -2899,6 +2924,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            None,
         )
         .unwrap();
         assert_eq!(again, info, "certificate reused");
@@ -2920,6 +2946,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            None,
         )
         .unwrap();
         assert_ne!(renamed.sha256_fingerprint, info.sha256_fingerprint);
@@ -3052,6 +3079,7 @@ mod tests {
             OffsetDateTime::now_utc(),
             &db,
             traefik::AgentRouting::Public,
+            None,
         )
         .unwrap();
         assert_eq!(

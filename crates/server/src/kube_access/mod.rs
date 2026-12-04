@@ -359,7 +359,12 @@ pub fn target_of(c: &db::Cluster) -> ClusterTarget {
     };
     ClusterTarget {
         cluster_id: c.id.as_uuid(),
-        ingress_namespace: core_cluster::SYSTEM_NAMESPACE.to_owned(),
+        // An imported cluster that keeps its own Traefik: its namespace
+        // and class (checked at import).
+        ingress_namespace: c
+            .ingress_namespace
+            .clone()
+            .unwrap_or_else(|| core_cluster::SYSTEM_NAMESPACE.to_owned()),
         web_entrypoint: core_cluster::WEB_ENTRYPOINT.to_owned(),
         websecure_entrypoint: core_cluster::WEBSECURE_ENTRYPOINT.to_owned(),
         default_storage_class: c.default_storage_class.clone(),
@@ -367,10 +372,32 @@ pub fn target_of(c: &db::Cluster) -> ClusterTarget {
         // Kubeify's Traefik serves only its class; an imported cluster that
         // kept its own controller (Kubeify's not installed) gets plain
         // routes.
-        ingress_class: (c.kind == "k3s" || c.addons_state == "installed")
-            .then(|| core_cluster::INGRESS_CLASS.to_owned()),
+        ingress_class: c.ingress_class.clone().or_else(|| {
+            (c.kind == "k3s" || c.addons_state == "installed")
+                .then(|| core_cluster::INGRESS_CLASS.to_owned())
+        }),
         provisioned: c.kind == "k3s",
+        egress_blocked: egress_blocked(c),
     }
+}
+
+/// The cluster's pod and Service networks (k3s defaults for provisioned
+/// clusters; imported clusters: the ones recorded, if any).
+fn egress_blocked(c: &db::Cluster) -> Vec<String> {
+    let k3s = c.kind == "k3s";
+    let mut out: Vec<String> = [
+        c.cluster_cidr
+            .clone()
+            .or_else(|| k3s.then(|| core_cluster::k3s::DEFAULT_CLUSTER_CIDR.to_owned())),
+        c.service_cidr
+            .clone()
+            .or_else(|| k3s.then(|| core_cluster::k3s::DEFAULT_SERVICE_CIDR.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    out.retain(|s| s.parse::<ipnet::IpNet>().is_ok());
+    out
 }
 
 /// Whether workloads may run on a cluster now.
@@ -430,10 +457,16 @@ impl ClusterAccess for ClusterAccessImpl {
                 kind: "cluster",
                 id: cluster.to_string(),
             })?;
-        Ok(Some(EnvironmentTarget {
-            cluster: target_of(&c),
-            namespace,
-        }))
+        let mut cluster = target_of(&c);
+        // Kubeify's mesh: pods never reach the nodes' API server, kubelets
+        // or agents there.
+        if let Some(m) = kubeify_db::mesh::settings(&self.pool).await? {
+            cluster.egress_blocked.extend(m.overlay_cidr);
+            if m.provider == "tailscale" {
+                cluster.egress_blocked.push("100.64.0.0/10".into());
+            }
+        }
+        Ok(Some(EnvironmentTarget { cluster, namespace }))
     }
 
     async fn client(&self, cluster: Uuid) -> Result<kube::Client, CoreError> {

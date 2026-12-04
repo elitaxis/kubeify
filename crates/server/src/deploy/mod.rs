@@ -225,7 +225,13 @@ pub async fn queue_teardown(
     };
     state
         .queue
-        .enqueue_in(conn, &job, EnqueueOptions::new().idempotency_key(key))
+        .enqueue_in(
+            conn,
+            &job,
+            EnqueueOptions::new()
+                .idempotency_key(key)
+                .fairness_key(crate::jobs::org_key(resource.org_id.as_uuid())),
+        )
         .await?;
     Ok(())
 }
@@ -399,7 +405,9 @@ pub async fn purge_due(state: &AppState) -> Result<usize, DbError> {
                 .enqueue_in(
                     &mut tx,
                     &job,
-                    EnqueueOptions::new().idempotency_key(format!("teardown:{}:volumes", p.id)),
+                    EnqueueOptions::new()
+                        .idempotency_key(format!("teardown:{}:volumes", p.id))
+                        .fairness_key(crate::jobs::org_key(p.org_id.as_uuid())),
                 )
                 .await?;
         }

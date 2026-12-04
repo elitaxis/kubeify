@@ -122,26 +122,56 @@ pub fn public_base_host(state: &AppState) -> Option<String> {
 
 /// HTTP-01 upstreams of non-control-plane edges: every control-plane host's
 /// working mesh address on the control-plane Traefik's `mesh` entrypoint.
+/// A host whose mesh status does not show a working address right now
+/// (a status report pending, a transient error) keeps its last address
+/// that worked: dropping the challenge route would fail every HTTP-01
+/// order from the other servers.
 pub async fn acme_mesh_urls(conn: &mut PgConnection) -> Result<Vec<String>, CoreError> {
     let mut urls = Vec::new();
     for cp in db::control_plane_servers(&mut *conn).await? {
-        let Some(status) = kubeify_db::mesh::network_status(&mut *conn, cp)
+        let working = kubeify_db::mesh::network_status(&mut *conn, cp)
             .await?
             .and_then(|s| s.mesh_status)
-        else {
-            continue;
-        };
-        let field = |k: &str| status[k].as_str().unwrap_or_default().to_owned();
-        if let Some(ip) =
-            crate::agents::mesh::working_address(&field("overlay_address"), &field("error"))
-        {
-            urls.push(format!(
-                "http://{ip}:{}",
-                kubeify_core::mesh::MESH_CONTROL_PORT
-            ));
+            .and_then(|status| {
+                let field = |k: &str| status[k].as_str().unwrap_or_default().to_owned();
+                crate::agents::mesh::working_address(&field("overlay_address"), &field("error"))
+            });
+        match working {
+            Some(ip) => {
+                let url = format!("http://{ip}:{}", kubeify_core::mesh::MESH_CONTROL_PORT);
+                db::set_mesh_last_good(&mut *conn, cp, &url).await?;
+                urls.push(url);
+            }
+            None => urls.extend(db::mesh_last_good(&mut *conn, cp).await?),
         }
     }
+    urls.sort();
+    urls.dedup();
     Ok(urls)
+}
+
+/// Why names routed only on `server` (not a control-plane host) cannot be
+/// validated over HTTP-01, if they cannot: no control-plane host has ever
+/// had a working mesh address, so the edge has no challenge route.
+pub async fn http01_blocked(
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<Option<String>, CoreError> {
+    let srv = kubeify_db::servers::get_server(&mut *conn, server).await?;
+    if srv.as_ref().is_none_or(|s| s.is_control_plane) {
+        return Ok(None);
+    }
+    // Without any control-plane host enrolled the topology is unknown
+    // (development setups): let the CA tell.
+    if db::control_plane_servers(&mut *conn).await?.is_empty()
+        || !acme_mesh_urls(conn).await?.is_empty()
+    {
+        return Ok(None);
+    }
+    let name = srv.map_or_else(|| server.to_string(), |s| s.name);
+    Ok(Some(format!(
+        "no HTTP-01 challenge path from server {name}: no control-plane host has a working mesh address yet, so the CA's validation requests cannot reach Kubeify (fix the mesh, or use DNS-01)"
+    )))
 }
 
 /// A server's routing document and the TLS names of each Traefik.
@@ -411,7 +441,9 @@ async fn push(
     };
     match hub.run(server, &cmd, &opts).await {
         Ok(o) if o.state == CommandState::Succeeded => {
-            if let Some(CommandOutput::EdgeRouting(s)) = &o.output {
+            if let Some(CommandOutput::EdgeRouting(s)) = &o.output
+                && records_status(revision, s.applied_revision)
+            {
                 db::record_applied(
                     &state.pool,
                     server,
@@ -436,6 +468,15 @@ async fn push(
             Ok(())
         }
     }
+}
+
+/// Whether the agent's answer to the push of `pushed` is recorded: not
+/// when it ignored that revision because it already applied a newer one
+/// (the push of the newer one records its own status, front door and
+/// warnings included).
+#[must_use]
+pub fn records_status(pushed: i64, applied: u64) -> bool {
+    i64::try_from(applied).is_ok_and(|a| a <= pushed)
 }
 
 /// Syncs a server in the background (after an API change).
@@ -534,7 +575,11 @@ pub async fn ensure_generated(state: &AppState) -> Result<Vec<ServerId>, CoreErr
         let mut label = names::label(&[&c.resource_slug, &c.environment_slug, &c.project_slug]);
         let mut host = names::hostname(&label, &base);
         db::lock_hostname(&mut tx, &host).await?;
-        if !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+        let instance = db::settings(&mut *tx).await?;
+        let public_host = public_base_host(state);
+        let reserved =
+            |h: &str| domains::instance_names(&instance, public_host.as_deref()).contains(&h);
+        if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
             let id = c.resource_id.to_string();
             label = names::label(&[
                 &c.resource_slug,
@@ -544,7 +589,7 @@ pub async fn ensure_generated(state: &AppState) -> Result<Vec<ServerId>, CoreErr
             ]);
             host = names::hostname(&label, &base);
             db::lock_hostname(&mut tx, &host).await?;
-            if !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+            if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
                 continue;
             }
         }
@@ -691,6 +736,14 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ignored_older_push_records_nothing() {
+        assert!(records_status(5, 5));
+        assert!(records_status(5, 3));
+        assert!(!records_status(5, 6), "the agent already has revision 6");
+        assert!(!records_status(5, u64::MAX));
+    }
 
     #[test]
     fn hash_ignores_the_revision() {

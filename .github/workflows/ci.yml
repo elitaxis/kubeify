@@ -58,6 +58,9 @@ jobs:
           # The installer's reconcile test must not silently skip in CI.
           KUBEIFY_REQUIRE_DOCKER: "1"
         run: cargo test --workspace --locked
+      - name: No Docker objects left behind by the tests
+        if: always()
+        run: deploy/test/docker-leaks.sh --min-age 0
 
   openapi:
     name: OpenAPI drift

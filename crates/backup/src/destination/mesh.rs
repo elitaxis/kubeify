@@ -43,7 +43,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use super::local::{Local, LocalConfig};
+use super::local::Local;
 use super::{
     Destination, DestinationError, ObjectInfo, ObjectReader, OpenContext, check_key, check_prefix,
 };
@@ -625,10 +625,15 @@ impl MeshStore {
         })
     }
 
+    /// The namespace's directory. The store root is program-chosen (the
+    /// agent's state directory, e.g. `/var/lib/kubeify-agent/backups`), so
+    /// the user-input root rules of [`Local::new`] (which refuse that very
+    /// directory) do not apply; only the namespace name is checked.
     fn local(&self, ns: &str) -> Result<Local, DestinationError> {
-        Local::new(&LocalConfig {
-            path: self.root.join(ns).to_string_lossy().into_owned(),
-        })
+        if !valid_namespace(ns) {
+            return Err(DestinationError::Config("invalid namespace".into()));
+        }
+        Ok(Local::at(self.root.join(ns)))
     }
 
     /// Serves connections until `stop` resolves.
@@ -809,6 +814,28 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Production layout: the store lives in the agent's state directory,
+    /// which the user-input destination rules refuse. The store must still
+    /// open its namespaces (no `test-local-roots` exemption involved: that
+    /// exemption covers only the temporary directory).
+    #[test]
+    fn store_opens_namespaces_under_the_agent_state_dir() {
+        let root = PathBuf::from("/var/lib/kubeify-agent/backups");
+        assert!(
+            crate::destination::local::check_write_root("/var/lib/kubeify-agent/backups/dest-1")
+                .is_err(),
+            "precondition: the user-input rules refuse the state directory"
+        );
+        let store = MeshStore::new(root.clone());
+        let local = store.local("dest-1").unwrap();
+        assert_eq!(
+            local.describe(),
+            format!("local {}", root.join("dest-1").display())
+        );
+        assert!(store.local("../etc").is_err());
+        assert!(store.local("").is_err());
     }
 
     #[tokio::test]

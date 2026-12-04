@@ -298,7 +298,7 @@ export function InviteDialog({
         if (!next) reset()
         onOpenChange(next)
       }}
-      title={created ? "Invite created" : pinned ? `Invite to ${pinned.name}` : "Invite member"}
+      title={created ? "Invite sent" : pinned ? `Invite to ${pinned.name}` : "Invite member"}
       submitLabel="Create invite"
       footer={created ? <DialogDone /> : undefined}
       onSubmit={async () => {
@@ -335,6 +335,9 @@ export function InviteDialog({
     >
       {created ? (
         <>
+        <p className={styles.muted}>
+          Nobody joins without accepting. If {created.invite.email} already has an account, the invite waits under Account → Invitations; otherwise the link signs them up.
+        </p>
         {created.email_queued ? (
           <Notice tone="success" title={`Emailed to ${created.invite.email}.`} />
         ) : (

@@ -135,6 +135,43 @@ pub async fn check(
     }
 }
 
+/// A first issuance failed [`super::issue::FIRST_ISSUE_ALERT_AFTER`] times
+/// or more: notify once (until the certificate is issued). Expiry alerts
+/// cannot cover it (there is no expiry yet), and the name has no working
+/// HTTPS meanwhile.
+pub async fn on_first_issue_failing(
+    state: &AppState,
+    c: &Certificate,
+    error: &str,
+    next_attempt_at: OffsetDateTime,
+) {
+    let mut tx = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot record a certificate alert");
+            return;
+        }
+    };
+    match db::mark_issue_failure_alerted(&mut *tx, c.id).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot record a certificate alert");
+            return;
+        }
+    }
+    let event = crate::notify::sources::certificate_issue_failed(c, error, next_attempt_at);
+    if let Err(e) = crate::notify::emit(&mut tx, event).await {
+        tracing::warn!(error = %e, "cannot record a certificate alert");
+        return;
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::warn!(error = %e, "cannot record a certificate alert");
+        return;
+    }
+    tracing::warn!(certificate = %c.id, domains = ?c.domains, "first issuance keeps failing");
+}
+
 /// A renewal failed: alert once per expiry if it is within 21 days.
 pub async fn on_renewal_failure(state: &AppState, c: &Certificate, _error: &str) {
     let now = OffsetDateTime::now_utc();

@@ -270,7 +270,8 @@ fn pod(d: &Value) -> &Value {
 
 #[test]
 fn environment_objects() {
-    let c = cluster();
+    let mut c = cluster();
+    c.egress_blocked.push("10.213.128.0/17".into());
     let objs = environment(&EnvironmentInput {
         org: ORG,
         project: PROJECT,
@@ -307,6 +308,51 @@ fn environment_objects() {
         ing["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
         "kube-system"
     );
+    // Sec B #2: egress to the namespace, DNS and anywhere but the cluster's
+    // networks, the mesh and cloud metadata.
+    let egress = find(&objs, Kind::NetworkPolicy, EGRESS_POLICY);
+    assert_eq!(egress["spec"]["policyTypes"], json!(["Egress"]));
+    let rules = &egress["spec"]["egress"];
+    assert_eq!(rules[0]["to"], json!([{"podSelector": {}}]));
+    assert_eq!(
+        rules[1]["to"][0]["podSelector"]["matchLabels"]["k8s-app"],
+        "kube-dns"
+    );
+    assert_eq!(
+        rules[1]["ports"],
+        json!([{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}])
+    );
+    let v4 = &rules[2]["to"][0]["ipBlock"];
+    assert_eq!(v4["cidr"], "0.0.0.0/0");
+    for blocked in [
+        "10.42.0.0/16",
+        "10.43.0.0/16",
+        "10.213.128.0/17",
+        "169.254.0.0/16",
+        "168.63.129.16/32",
+        "100.100.100.200/32",
+    ] {
+        assert!(
+            v4["except"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == blocked),
+            "{blocked}: {v4}"
+        );
+    }
+    let v6 = &rules[2]["to"][1]["ipBlock"];
+    assert_eq!(v6["cidr"], "::/0");
+    for blocked in ["fd00:ec2::254/128", "fd20:ce::/48", "fe80::/10"] {
+        assert!(
+            v6["except"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == blocked),
+            "{blocked}: {v6}"
+        );
+    }
     let quota = find(&objs, Kind::ResourceQuota, "kubeify-quota");
     assert_eq!(quota["spec"]["hard"]["limits.cpu"], "4000m");
     assert_eq!(quota["spec"]["hard"]["limits.memory"], "8192Mi");

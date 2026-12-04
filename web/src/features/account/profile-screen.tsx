@@ -17,6 +17,7 @@ import { setCached, useApi } from "@/lib/data"
 import { formatDate } from "@/lib/format"
 import { useSession } from "@/lib/session"
 import styles from "@/features/shared/screens.module.css"
+import { Invitations } from "./invitations"
 
 export function ProfileScreen() {
   const account = useApi<AccountView>("/me")
@@ -44,6 +45,7 @@ function Profile({ account }: { account: AccountView }) {
 
   return (
     <div>
+      <Invitations />
       <Section id="profile" title="Profile" description="How you appear to others in Kubeify." layout="aside">
         <form
           className={styles.form}

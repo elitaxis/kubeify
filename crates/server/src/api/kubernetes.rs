@@ -382,10 +382,13 @@ pub async fn set_overrides(
     ApiJson(body): ApiJson<OverridesInput>,
 ) -> Result<Json<OverridesView>, ApiError> {
     let r = load(&state, &caller, id, Permission::ResourceUpdate).await?;
-    validate(&state, &r, &body.patches).await?;
+    // A color's or the canary's workload is stored as the main workload:
+    // the patch follows every track and survives a change of strategy.
+    let patches = deploy::normalize_targets(&body.patches, &r.slug);
+    validate(&state, &r, &patches).await?;
     let before = kubeify_db::k8s::overrides(&state.pool, r.id).await?;
     let value =
-        serde_json::to_value(&body.patches).map_err(|e| ApiError::from(CoreError::internal(e)))?;
+        serde_json::to_value(&patches).map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let revision = kubeify_db::k8s::put_overrides(m.conn(), r.id, &value, caller.user_id()).await?;
     m.commit(
@@ -394,7 +397,7 @@ pub async fn set_overrides(
     )
     .await?;
     Ok(Json(OverridesView {
-        patches: body.patches,
+        patches,
         revision,
         updated_at: Some(time::OffsetDateTime::now_utc()),
     }))
@@ -630,7 +633,7 @@ pub async fn list_events(
     let r = load(&state, &caller, id, Permission::ResourceRead).await?;
     let (t, client) = cluster_of(&state, &r).await?;
     Ok(Json(EventList {
-        items: status::events(&client, &t.namespace, &r.slug, 100).await,
+        items: status::events(&client, &t.namespace, r.id.as_uuid(), 100).await,
     }))
 }
 

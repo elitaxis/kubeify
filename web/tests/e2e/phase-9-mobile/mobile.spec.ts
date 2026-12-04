@@ -209,3 +209,43 @@ test("servers, backups, approvals, settings and account", async ({ page }) => {
     await phone(page, file)
   }
 })
+
+// The notification pickers are checkboxes and radios: their label rows are the 44 px targets on phones.
+test("notification channel and rule dialogs, and personal notifications", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(owner)
+  const name = unique("pocket-hook")
+  const channel = await owner.send<{ channel: { id: string } }>("POST", `/orgs/${org.id}/notification-channels`, {
+    kind: "webhook",
+    name,
+    settings: { url: "https://192.0.2.10/kubeify" },
+  })
+  try {
+    await open(page, "/settings/notifications")
+    await page.getByRole("button", { name: "Add channel" }).first().tap()
+    const add = page.getByRole("dialog", { name: "Add channel" })
+    await expect(add).toBeVisible()
+    await phone(page, "notifications-channel-dialog", false)
+    await page.keyboard.press("Escape")
+    await expect(add).toBeHidden()
+
+    await page.getByRole("button", { name: new RegExp(`events for ${name}$`) }).tap()
+    const rule = page.getByRole("dialog", { name: `Events for ${name}` })
+    await expect(rule).toBeVisible()
+    // The label toggles its checkbox.
+    const deploys = rule.getByRole("checkbox", { name: "Deploy failed" })
+    const before = await deploys.getAttribute("aria-checked")
+    await rule.getByText("Deploy failed", { exact: true }).tap()
+    await expect(deploys).not.toHaveAttribute("aria-checked", before ?? "")
+    await phone(page, "notifications-rule-dialog", false)
+    await page.keyboard.press("Escape")
+    await expect(rule).toBeHidden()
+
+    await open(page, "/account/notifications")
+    await expect(page.getByRole("checkbox").first()).toBeVisible()
+    await phone(page, "account-notifications")
+  } finally {
+    await owner.send("DELETE", `/notification-channels/${channel.channel.id}`)
+    await owner.dispose()
+  }
+})

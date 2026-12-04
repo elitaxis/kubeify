@@ -71,13 +71,23 @@ impl TestCluster {
     ///
     /// Docker or k3s failures (the container is removed).
     pub async fn start() -> Result<Self, String> {
+        Self::start_with(&[]).await
+    }
+
+    /// [`TestCluster::start`] with extra `k3s server` arguments (e.g. the
+    /// admission plugins of provisioned clusters).
+    ///
+    /// # Errors
+    ///
+    /// Docker or k3s failures (the container is removed).
+    pub async fn start_with(extra: &[&str]) -> Result<Self, String> {
         let image = std::env::var("KUBEIFY_TEST_K3S_IMAGE").unwrap_or_else(|_| K3S_IMAGE.into());
         let name = format!(
             "kubeify-test-k3s-{}",
             &uuid::Uuid::now_v7().simple().to_string()[20..]
         );
         let pause = format!("--pause-image={PAUSE_IMAGE}");
-        docker(&[
+        let mut args: Vec<&str> = vec![
             "run",
             "-d",
             "--privileged",
@@ -97,8 +107,9 @@ impl TestCluster {
             "--tls-san=127.0.0.1",
             "--node-name=test-node",
             &pause,
-        ])
-        .await?;
+        ];
+        args.extend_from_slice(extra);
+        docker(&args).await?;
         let mut cluster = Self {
             container: name.clone(),
             kubeconfig: String::new(),

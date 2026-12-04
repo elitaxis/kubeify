@@ -70,8 +70,10 @@ use crate::state::AppState;
             permission check goes through one policy function and fails with \
             `403 permission_denied` naming the missing permission, or `404` when the caller \
             may not know the object exists. Every mutation is recorded in the audit log.\n\n\
-            Endpoints tagged `jobs` and `dev` are unauthenticated and only served when \
-            `server.dev_endpoints` is enabled.",
+            `GET /jobs/{id}` needs an authenticated caller allowed to read the object the \
+            job belongs to (a deployment, backup, restore, cron run, self-backup, update run \
+            or cluster operation). The other `jobs` routes and `dev` routes are served only \
+            when `server.dev_endpoints` is enabled, and need an instance admin.",
         license(name = "MIT", identifier = "MIT"),
     ),
     tags(
@@ -101,8 +103,8 @@ use crate::state::AppState;
         (name = "maintenance", description = "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."),
         (name = "updates", description = "Kubeify self-update (Phase 8, `instance:update`): the running release and live control-plane instances, channel (stable/beta) and the optional automatic-update window, available releases (discovered on the channel or uploaded for air-gapped installs; minisign-verified with the embedded release key), the plan preview (images by digest, expand/contract migrations, hosts, agent batches), rolling update runs with per-step progress and logs, cancel before the point of no return, rollback while the contract migrations have not run, and every server's agent version with \"update this agent\". Guide: `docs/api.md` (Settings → Updates)."),
         (name = "notifications", description = "Notifications (Phase 9): org channels (email, Slack, Discord, Telegram, generic webhooks with HMAC-signed payloads; credentials encrypted and write-only), test sends, routing rules (org defaults and per-project rules by event kind/group and minimum severity), personal email settings, the event catalogue and the delivery log (status, attempts, last error). Channels and org rules need `notification:manage`; project rules `notification:manage` or `project:update`. Guide and webhook verification: `docs/api.md` (Notifications)."),
-        (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
-        (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
+        (name = "jobs", description = "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."),
+        (name = "dev", description = "Development-only helpers. **Served only when `server.dev_endpoints` is enabled, to instance admins. Never enable in production.**"),
     ),
     components(schemas(
         Problem,
@@ -159,6 +161,7 @@ fn session_routes() -> OpenApiRouter<AppState> {
 
 fn authenticated_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .routes(routes!(jobs::get_job))
         .routes(routes!(account::get_account, account::update_account))
         .routes(routes!(account::send_my_verification))
         .routes(routes!(account::change_password))
@@ -177,6 +180,9 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(account::list_tokens, account::create_token))
         .routes(routes!(account::revoke_token))
         .routes(routes!(account::accept_invite))
+        .routes(routes!(account::list_my_invites))
+        .routes(routes!(account::accept_my_invite))
+        .routes(routes!(account::decline_my_invite))
         .routes(routes!(
             auth_admin::get_auth_settings,
             auth_admin::update_auth_settings
@@ -300,6 +306,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             servers::update_server,
             servers::remove_server
         ))
+        .routes(routes!(servers::set_server_dedication))
         .routes(routes!(servers::server_metrics))
         .routes(routes!(servers::server_events))
         .routes(routes!(servers::ping_server))
@@ -343,6 +350,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             clusters::delete_cluster
         ))
         .routes(routes!(clusters::replace_kubeconfig))
+        .routes(routes!(clusters::set_cluster_dedication))
         .routes(routes!(clusters::reinstall_addons))
         .routes(routes!(clusters::list_operations))
         .routes(routes!(clusters::get_operation))
@@ -558,6 +566,8 @@ fn backups_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(backups::list_backup_restores))
         .routes(routes!(backups::list_resource_restores))
         .routes(routes!(backups::get_restore))
+        .routes(routes!(backups::cancel_backup))
+        .routes(routes!(backups::cancel_restore))
 }
 
 /// GitHub App integration (Phase 4). Authenticated like
@@ -619,6 +629,7 @@ fn routing_routes() -> OpenApiRouter<AppState> {
 fn certs_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(certs::get_acme_settings, certs::put_acme_settings))
+        .routes(routes!(certs::forget_acme_account))
         .routes(routes!(
             certs::list_org_certificates,
             certs::create_org_certificate
@@ -691,7 +702,6 @@ fn github_webhook_routes() -> OpenApiRouter<AppState> {
 
 fn dev_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        .routes(routes!(jobs::get_job))
         .routes(routes!(jobs::cancel_job))
         .routes(routes!(jobs::job_events))
         .routes(routes!(jobs::enqueue_demo))
@@ -731,7 +741,7 @@ pub fn authenticated_router() -> Router<AppState> {
         .0
 }
 
-/// Routes served only with `server.dev_endpoints` (unauthenticated in Phase 0).
+/// Routes served only with `server.dev_endpoints` (instance admins only).
 pub fn dev_router() -> Router<AppState> {
     dev_routes().split_for_parts().0
 }

@@ -101,6 +101,8 @@ pub struct Executor {
     hostmaint: Option<crate::hostmaint::HostMaint>,
     /// Kubeify self-update (Phase 8).
     selfupdate: Option<crate::selfupdate::SelfUpdater>,
+    /// What `agent.toml` turns off (host shells, privileged workloads).
+    restrictions: crate::config::Restrictions,
 }
 
 /// How long a cooperative command (Docker rollouts) may keep running after
@@ -206,7 +208,16 @@ impl Executor {
             backup: None,
             hostmaint: None,
             selfupdate: None,
+            restrictions: crate::config::Restrictions::default(),
         }
+    }
+
+    /// What this agent refuses whatever the control plane asks
+    /// (`agent.toml`).
+    #[must_use]
+    pub fn with_restrictions(mut self, restrictions: crate::config::Restrictions) -> Self {
+        self.restrictions = restrictions;
+        self
     }
 
     /// Kubeify self-update (Phase 8): release files, control-plane host
@@ -443,6 +454,13 @@ impl Executor {
             error_code: String::new(),
             output: Some(output),
         };
+        if let Some(why) = command
+            .kind
+            .as_ref()
+            .and_then(|k| self.restrictions.refusal(k))
+        {
+            return result(Status::Failed, &why, "refused_by_agent");
+        }
         match command.kind {
             Some(Kind::Ping(_)) => ok(Output::Pong(pb::Pong {})),
             Some(Kind::GetHostFacts(_)) => {

@@ -233,6 +233,7 @@ impl Schedule {
 /// One scheduler pass: queues the due slot (or records it as missed) and
 /// moves `next_run_at` on. Returns the backup queued, if any.
 pub async fn tick(state: &AppState, now: OffsetDateTime) -> Result<Option<Uuid>, Error> {
+    reap_stuck(state).await?;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     let s = db::lock_settings(&mut tx).await?;
     if !s.enabled {
@@ -290,15 +291,76 @@ pub async fn tick(state: &AppState, now: OffsetDateTime) -> Result<Option<Uuid>,
         )
         .await?;
     }
-    let queued = match due
+    let slot = due
         .run
-        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
-    {
+        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+    // One at a time (DS F6): a slot while a backup still runs is missed,
+    // checked under the settings lock `run_now` takes too.
+    let queued = match slot {
+        Some(_) if db::active(&mut *tx).await?.is_some() => {
+            let id = Uuid::now_v7();
+            db::insert(
+                &mut *tx,
+                &db::NewSelfBackup {
+                    id,
+                    status: "missed",
+                    trigger: "schedule",
+                    scheduled_for: None,
+                    requested_by: None,
+                    missed_count: 1,
+                    error: "the previous self-backup was still running",
+                },
+            )
+            .await?;
+            crate::audit::record_system(
+                &mut tx,
+                AuditEntry::new("self_backup.missed", target(id)).metadata(serde_json::json!({
+                    "missed": 1,
+                    "reason": "the previous self-backup was still running",
+                })),
+            )
+            .await?;
+            None
+        }
         Some(slot) => queue(state, &mut tx, "schedule", Some(slot), None).await?,
         None => None,
     };
     tx.commit().await.map_err(DbError::from)?;
     Ok(queued)
+}
+
+/// Fails runs whose job ended without finishing them (DS F6): otherwise
+/// a run interrupted by a control-plane restart stays `running` and every
+/// later backup is refused as "still running".
+pub async fn reap_stuck(state: &AppState) -> Result<usize, Error> {
+    let mut n = 0;
+    for id in db::stuck(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let msg = "the self-backup was interrupted (the control plane stopped during the run)";
+        if db::finish(
+            &mut *tx,
+            id,
+            &db::Finished {
+                status: "failed",
+                plaintext_size: 0,
+                stored_size: 0,
+                destinations: &serde_json::json!([]),
+                error: msg,
+            },
+        )
+        .await?
+        {
+            crate::audit::record_system(
+                &mut tx,
+                AuditEntry::new("self_backup.failed", target(id))
+                    .metadata(serde_json::json!({ "error": msg })),
+            )
+            .await?;
+            n += 1;
+        }
+        tx.commit().await.map_err(DbError::from)?;
+    }
+    Ok(n)
 }
 
 fn target(id: Uuid) -> AuditTarget {
@@ -351,6 +413,7 @@ pub async fn run_now(
     requested_by: Option<Uuid>,
 ) -> Result<Uuid, Error> {
     preflight(state).await?;
+    reap_stuck(state).await?;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     db::lock_settings(&mut tx).await?;
     if let Some(active) = db::active(&mut *tx).await? {
@@ -391,7 +454,8 @@ pub struct Prepared {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct SelfBackupProblem {
     /// Stable code: `no_recovery_key`, `invalid_recovery_key`,
-    /// `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`.
+    /// `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`,
+    /// `agent_too_old` (cannot sign self-backups).
     pub code: String,
     /// What to do about it.
     pub message: String,
@@ -481,7 +545,12 @@ pub async fn problems(state: &AppState) -> Result<Vec<SelfBackupProblem>, Error>
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     if let Err(e) = pick_agent(state, &install).await {
-        out.push(problem("agent_offline", &e));
+        let code = if matches!(e, Error::PreconditionFailed(_)) {
+            "agent_too_old"
+        } else {
+            "agent_offline"
+        };
+        out.push(problem(code, &e));
     }
     Ok(out)
 }
@@ -548,15 +617,33 @@ async fn pick_agent(
         Some(id) => servers.iter().filter(online).find(|s| s.id.as_uuid() == id),
         None => servers.iter().find(online),
     };
-    match chosen {
-        Some(s) => Ok((s.id, s.hostname.clone())),
-        None if install.database == "external" => servers
-            .iter()
-            .find(online)
-            .map(|s| (s.id, s.hostname.clone()))
-            .ok_or_else(no_agent),
-        None => Err(no_agent()),
+    let chosen = match chosen {
+        Some(s) => s,
+        None if install.database == "external" => {
+            servers.iter().find(online).ok_or_else(no_agent)?
+        }
+        None => return Err(no_agent()),
+    };
+    check_signing_agent(&chosen.name, &chosen.agent_version)?;
+    Ok((chosen.id, chosen.hostname.clone()))
+}
+
+/// Refuses an agent known to be older than [`MIN_SIGNING_AGENT`] (an
+/// unknown version passes: the signature check after the run decides).
+fn check_signing_agent(name: &str, version: &str) -> Result<(), Error> {
+    let (Ok(v), Ok(min)) = (
+        semver::Version::parse(version),
+        semver::Version::parse(MIN_SIGNING_AGENT),
+    ) else {
+        return Ok(());
+    };
+    if v < min {
+        return Err(Error::PreconditionFailed(format!(
+            "the agent on control-plane host {name} runs {v}, which cannot sign self-backups \
+             (needs {min} or later): update that agent first"
+        )));
     }
+    Ok(())
 }
 
 fn no_agent() -> Error {
@@ -773,7 +860,9 @@ async fn execute(state: &AppState, pipeline: &dyn Pipeline, id: Uuid) -> Result<
         )
         .map_err(Error::internal)?,
     );
-    pipeline
+    let verify_key = p.signing_key.verify_key();
+    let server_id = p.server_id;
+    let outcome = pipeline
         .run(Plan {
             server_id: p.server_id,
             backup_id: id,
@@ -788,7 +877,56 @@ async fn execute(state: &AppState, pipeline: &dyn Pipeline, id: Uuid) -> Result<
             timeout: RUN_TIMEOUT,
             signing_key: p.signing_key,
         })
-        .await
+        .await?;
+    // A backup `kubeify restore` would refuse must not count (DS F1: an
+    // agent built before self-backups were signed ignores the signing key
+    // and writes an unsigned manifest). Its copies are removed.
+    if let Err(e) = check_signed(outcome.manifest.as_ref(), &verify_key, id) {
+        let written: Vec<Uuid> = outcome
+            .destinations
+            .iter()
+            .filter(|d| d.ok)
+            .map(|d| d.id)
+            .collect();
+        if !written.is_empty()
+            && let Err(d) = pipeline
+                .delete(server_id, &written, &core_sb::backup_dir(id))
+                .await
+        {
+            tracing::warn!(backup = %id, error = %d, "cannot remove an unsigned self-backup");
+        }
+        return Err(e);
+    }
+    Ok(outcome)
+}
+
+/// The first agent release that signs self-backup manifests. An older
+/// control-plane agent cannot produce a backup `kubeify restore` accepts.
+pub const MIN_SIGNING_AGENT: &str = "0.1.0";
+
+/// Checks a written self-backup's manifest: present, for this backup, and
+/// signed by the current manifest signing key.
+pub fn check_signed(
+    manifest: Option<&kubeify_backup::artifact::Manifest>,
+    verify_key: &recovery::ManifestVerifyKey,
+    id: Uuid,
+) -> Result<(), Error> {
+    let refuse = |why: &str| {
+        Error::PreconditionFailed(format!(
+            "the self-backup is not usable for disaster recovery ({why}); the control-plane \
+             host's agent may be too old to sign self-backups (it needs {MIN_SIGNING_AGENT} or \
+             later): update that agent and run the backup again"
+        ))
+    };
+    let m = manifest.ok_or_else(|| refuse("the agent returned no manifest"))?;
+    if m.meta.backup_id != id {
+        return Err(refuse("the manifest belongs to another backup"));
+    }
+    if m.signature.is_none() {
+        return Err(refuse("its manifest is not signed"));
+    }
+    m.verify_signature(verify_key)
+        .map_err(|_| refuse("its manifest signature does not match the signing key"))
 }
 
 /// Removes backups the retention policy no longer keeps (from every

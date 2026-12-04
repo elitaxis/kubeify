@@ -2090,8 +2090,9 @@ async fn sign_up_does_not_reveal_existing_accounts() {
         assert_eq!(a.body, b.body);
         assert!(a.set_cookies().is_empty() && b.set_cookies().is_empty());
     };
-    // Open, no mail: the account is usable at once, but sign-up never signs
-    // in, so an existing address looks the same.
+    // Open, no mail: refused for every address (an unverified account
+    // could squat someone else's address), before the address is looked
+    // up.
     set_registration(&owner, "open", &[]).await;
     let new = env
         .browser()
@@ -2101,12 +2102,13 @@ async fn sign_up_does_not_reveal_existing_accounts() {
         .browser()
         .post("/api/v1/auth/signup", signup(OWNER_EMAIL))
         .await;
-    assert_eq!(new.status, 202);
-    assert_eq!(new.body["status"], "sign_in");
-    compare(&new, &existing);
+    assert_eq!(new.status, 412);
+    assert_eq!(new.body["reason"], "mail_not_configured");
+    assert_eq!(existing.status, 412);
+    assert_eq!(existing.body["reason"], "mail_not_configured");
     login(&env.browser(), "fresh@example.com", "another fine password")
         .await
-        .expect(200);
+        .expect(401);
     // With mail: verification for both.
     let smtp = MockSmtp::start().await;
     configure_mail(&owner, &smtp).await;
@@ -2202,26 +2204,39 @@ async fn leaving_an_org_needs_a_browser_session() {
         .as_str()
         .unwrap()
         .to_owned();
-    set_registration(&owner, "open", &[]).await;
+    // The member joins with an invite (sign-up with its token).
+    let invite = owner
+        .post(
+            &format!("/api/v1/orgs/{org_id}/invites"),
+            json!({"email": "member@example.com", "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string(), "send_email": false}),
+        )
+        .await
+        .expect(201);
     let member = env.browser();
     member
         .post(
             "/api/v1/auth/signup",
-            json!({"email": "member@example.com", "password": "another fine password", "display_name": "M"}),
+            json!({"email": "member@example.com", "password": "another fine password", "display_name": "M",
+                   "invite_token": invite["token"]}),
         )
         .await
         .expect(202);
-    let me = login(&member, "member@example.com", "another fine password")
+    login(&member, "member@example.com", "another fine password")
         .await
         .expect(200);
-    let added = owner
-        .post(
-            &format!("/api/v1/orgs/{org_id}/members"),
-            json!({"user_id": me["user"]["id"], "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string()}),
-        )
+    let members = member
+        .get(&format!("/api/v1/orgs/{org_id}/members"))
         .await
-        .expect(201);
-    let membership = added["id"].as_str().unwrap().to_owned();
+        .expect(200);
+    let membership = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"]["email"] == "member@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let token = member
         .post(
             "/api/v1/me/tokens",
@@ -2238,5 +2253,352 @@ async fn leaving_an_org_needs_a_browser_session() {
         .delete(&format!("/api/v1/memberships/{membership}"), None)
         .await
         .expect(204);
+    env.server.shutdown().await;
+}
+
+/// Phase 10 security review A #1: adding an existing user by email no
+/// longer grants anything by itself. On an instance where someone holds an
+/// unverified account for `alice@acme.example`, an Owner adding that
+/// address as Admin only creates an invite; the account gets no role, and
+/// cannot accept it from the account page until the address is verified.
+/// Declining works; the verified owner of the address can accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_an_existing_user_needs_consent_and_a_verified_address() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let orgs = owner.get("/api/v1/orgs").await.expect(200);
+    let org_a = orgs["items"][0]["id"].as_str().unwrap().to_owned();
+    let admin_role = kubeify_core::authz::BuiltinRole::Admin.id().to_string();
+
+    // Open registration without mail can no longer mint usable,
+    // unverified accounts.
+    set_registration(&owner, "open", &[]).await;
+    let r = env
+        .browser()
+        .post(
+            "/api/v1/auth/signup",
+            json!({"email": "alice@acme.example", "password": "squatter password!", "display_name": "Alice"}),
+        )
+        .await;
+    assert_eq!(r.expect(412)["reason"], "mail_not_configured");
+
+    // An unverified account that can sign in (as earlier releases issued:
+    // here through an invite to another org, which does not verify the
+    // address).
+    let org_b = owner
+        .post("/api/v1/orgs", json!({"name": "Side Org"}))
+        .await
+        .expect(201)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side = owner
+        .post(
+            &format!("/api/v1/orgs/{org_b}/invites"),
+            json!({"email": "alice@acme.example", "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string(), "send_email": false}),
+        )
+        .await
+        .expect(201);
+    let squatter = env.browser();
+    squatter
+        .post(
+            "/api/v1/auth/signup",
+            json!({"email": "alice@acme.example", "password": "squatter password!", "display_name": "Alice",
+                   "invite_token": side["token"]}),
+        )
+        .await
+        .expect(202);
+    let me = login(&squatter, "alice@acme.example", "squatter password!")
+        .await
+        .expect(200);
+    assert_eq!(me["user"]["email_verified"], false, "{me}");
+
+    // The Owner adds "alice@acme.example" as Admin: only an invite.
+    let added = owner
+        .post(
+            &format!("/api/v1/orgs/{org_a}/members"),
+            json!({"email": "alice@acme.example", "role_id": admin_role}),
+        )
+        .await
+        .expect(202);
+    let invite_id = added["invite"]["id"].as_str().unwrap().to_owned();
+    // An unknown address gets the same answer (no account enumeration).
+    let unknown = owner
+        .post(
+            &format!("/api/v1/orgs/{org_a}/members"),
+            json!({"email": "nobody@acme.example", "role_id": admin_role}),
+        )
+        .await
+        .expect(202);
+    assert_eq!(unknown["invite"]["status"], "pending");
+    // No role, no org, no permissions.
+    squatter
+        .get(&format!("/api/v1/orgs/{org_a}"))
+        .await
+        .expect(404);
+    let perms = squatter.get("/api/v1/me/permissions").await.expect(200);
+    for p in ["member:manage", "env:read_secret", "host_shell:open"] {
+        assert!(!perms.to_string().contains(p), "{p} in {perms}");
+    }
+    // Listed under the account, but not acceptable while unverified.
+    let mine = squatter.get("/api/v1/me/invites").await.expect(200);
+    assert_eq!(mine["email_verified"], false);
+    assert!(
+        mine["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == invite_id.as_str() && i["role"]["key"] == "admin")
+    );
+    let r = squatter
+        .post(&format!("/api/v1/me/invites/{invite_id}/accept"), json!({}))
+        .await;
+    assert_eq!(r.expect(412)["reason"], "email_not_verified");
+    squatter
+        .get(&format!("/api/v1/orgs/{org_a}"))
+        .await
+        .expect(404);
+    // Someone else's invite is not visible.
+    let r = owner
+        .post(&format!("/api/v1/me/invites/{invite_id}/accept"), json!({}))
+        .await;
+    r.expect(404);
+
+    // With mail, the real owner of the address verifies, then accepts.
+    let smtp = MockSmtp::start().await;
+    configure_mail(&owner, &smtp).await;
+    let before = smtp.received().len();
+    squatter
+        .post("/api/v1/me/email/verification", json!({}))
+        .await
+        .expect(202);
+    let mails = smtp.wait_for(before + 1).await;
+    let verify = mails[before..]
+        .iter()
+        .find_map(|m| token_in_mail(&m.data, "kbv_"))
+        .unwrap();
+    squatter
+        .post("/api/v1/auth/email/verify", json!({"token": verify}))
+        .await
+        .expect(200);
+    // Declining one invite, accepting the other.
+    let second = owner
+        .post(
+            &format!("/api/v1/orgs/{org_b}/members"),
+            json!({"email": "alice@acme.example", "role_id": admin_role}),
+        )
+        .await
+        .expect(202);
+    let second_id = second["invite"]["id"].as_str().unwrap().to_owned();
+    squatter
+        .post(
+            &format!("/api/v1/me/invites/{second_id}/decline"),
+            json!({}),
+        )
+        .await
+        .expect(204);
+    let r = squatter
+        .post(&format!("/api/v1/me/invites/{second_id}/accept"), json!({}))
+        .await;
+    assert_eq!(r.expect(412)["reason"], "invite_invalid");
+    let accepted = squatter
+        .post(&format!("/api/v1/me/invites/{invite_id}/accept"), json!({}))
+        .await
+        .expect(200);
+    assert_eq!(accepted["org_id"], org_a.as_str());
+    squatter
+        .get(&format!("/api/v1/orgs/{org_a}"))
+        .await
+        .expect(200);
+    let mine = squatter.get("/api/v1/me/invites").await.expect(200);
+    assert!(mine["items"].as_array().unwrap().is_empty(), "{mine}");
+    let actions = audit_actions(&db).await;
+    for a in ["invite.accept", "invite.decline"] {
+        assert!(actions.iter().any(|(x, _)| x == a), "missing {a}");
+    }
+    env.server.shutdown().await;
+}
+
+/// Phase 10 security review A #3: an invite never outlives its inviter's
+/// rights. Removing or downgrading the inviter revokes their pending
+/// invites they could no longer grant; one sent by someone who lost the
+/// rights some other way (here: a custom role edited) is refused at
+/// acceptance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invites_do_not_outlive_the_inviters_rights() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let org = owner.get("/api/v1/orgs").await.expect(200)["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let role = |r: kubeify_core::authz::BuiltinRole| r.id().to_string();
+    use kubeify_core::authz::BuiltinRole::{Admin, Viewer};
+    let smtp = MockSmtp::start().await;
+    configure_mail(&owner, &smtp).await;
+    // Two admins join (invite → sign-up with the token).
+    let join = |email: &'static str, r: String| {
+        let owner = &owner;
+        let env = &env;
+        let org = org.clone();
+        async move {
+            let inv = owner
+                .post(
+                    &format!("/api/v1/orgs/{org}/invites"),
+                    json!({"email": email, "role_id": r, "send_email": false}),
+                )
+                .await
+                .expect(201);
+            let b = env.browser();
+            b.post(
+                "/api/v1/auth/signup",
+                json!({"email": email, "password": "another fine password", "display_name": "X",
+                       "invite_token": inv["token"]}),
+            )
+            .await
+            .expect(202);
+            login(&b, email, "another fine password").await.expect(200);
+            b
+        }
+    };
+    let eve = join("eve@example.com", role(Admin)).await;
+    let mallory = join("mallory@example.com", role(Admin)).await;
+    let eve_membership = |b: &Browser| {
+        let b = b.clone();
+        let org = org.clone();
+        async move {
+            b.get(&format!("/api/v1/orgs/{org}/members"))
+                .await
+                .expect(200)["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["user"]["email"] == "eve@example.com")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    // Eve invites two people as Admin, then is removed.
+    let pending: Vec<Value> = {
+        let mut v = Vec::new();
+        for email in ["friend1@example.com", "friend2@example.com"] {
+            v.push(
+                eve.post(
+                    &format!("/api/v1/orgs/{org}/invites"),
+                    json!({"email": email, "role_id": role(Admin), "send_email": false}),
+                )
+                .await
+                .expect(201),
+            );
+        }
+        v
+    };
+    let m = eve_membership(&owner).await;
+    owner
+        .delete(&format!("/api/v1/memberships/{m}"), None)
+        .await
+        .expect(204);
+    let listed = owner
+        .get(&format!("/api/v1/orgs/{org}/invites?all=true"))
+        .await
+        .expect(200);
+    for p in &pending {
+        let st = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == p["invite"]["id"])
+            .unwrap()["status"]
+            .clone();
+        assert_eq!(st, "revoked", "{listed}");
+    }
+    // The link no longer works either.
+    let b = env.browser();
+    let r = b
+        .post(
+            "/api/v1/auth/signup",
+            json!({"email": "friend1@example.com", "password": "another fine password", "display_name": "F",
+                   "invite_token": pending[0]["token"]}),
+        )
+        .await;
+    assert_eq!(r.expect(403)["reason"], "registration_closed");
+
+    // Mallory invites someone as Admin and is downgraded to Viewer: the
+    // invite goes.
+    let m_inv = mallory
+        .post(
+            &format!("/api/v1/orgs/{org}/invites"),
+            json!({"email": "friend3@example.com", "role_id": role(Admin), "send_email": false}),
+        )
+        .await
+        .expect(201);
+    let mm = owner
+        .get(&format!("/api/v1/orgs/{org}/members"))
+        .await
+        .expect(200)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"]["email"] == "mallory@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner
+        .patch(
+            &format!("/api/v1/memberships/{mm}"),
+            json!({"role_id": role(Viewer)}),
+        )
+        .await
+        .expect(200);
+    let listed = owner
+        .get(&format!("/api/v1/orgs/{org}/invites?all=true"))
+        .await
+        .expect(200);
+    let st = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == m_inv["invite"]["id"])
+        .unwrap()["status"]
+        .clone();
+    assert_eq!(st, "revoked");
+
+    // Acceptance re-checks the inviter: an invite whose inviter lost the
+    // rights without a membership change (row edited here, as a custom
+    // role edit or a disabled account would) is refused with a reason.
+    let o_inv = owner
+        .post(
+            &format!("/api/v1/orgs/{org}/invites"),
+            json!({"email": "friend4@example.com", "role_id": role(Admin), "send_email": false}),
+        )
+        .await
+        .expect(201);
+    let mallory_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'mallory@example.com'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE invites SET created_by = $1 WHERE id = $2")
+        .bind(mallory_id)
+        .bind(uuid::Uuid::parse_str(o_inv["invite"]["id"].as_str().unwrap()).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let b = env.browser();
+    let r = b
+        .post(
+            "/api/v1/auth/signup",
+            json!({"email": "friend4@example.com", "password": "another fine password", "display_name": "F",
+                   "invite_token": o_inv["token"]}),
+        )
+        .await;
+    assert_eq!(r.expect(412)["reason"], "inviter_lacks_rights");
+    let actions = audit_actions(&db).await;
+    assert!(actions.iter().filter(|(a, _)| a == "invite.revoke").count() >= 3);
     env.server.shutdown().await;
 }

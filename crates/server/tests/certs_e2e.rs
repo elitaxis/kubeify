@@ -82,7 +82,7 @@ impl Drop for Cleanup {
             let _ = docker(&["rm", "-f", "-v", c]);
         }
         if !self.1.is_empty() {
-            let _ = docker(&["network", "rm", &self.1]);
+            common::docker::remove_network(&self.1);
         }
     }
 }
@@ -303,6 +303,8 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     // it (test only).
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Declared before the server: drops after it, stops it, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let http_port = free_port();
     let tmp = tempfile::tempdir().unwrap();
@@ -433,6 +435,7 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     let org_id = OrgId::from_uuid(org);
 

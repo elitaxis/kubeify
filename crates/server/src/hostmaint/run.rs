@@ -134,6 +134,43 @@ struct Finish {
     message: Option<String>,
 }
 
+/// A package change recorded in a step's data (the original version).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecordedChange {
+    name: String,
+    from: String,
+    to: String,
+    #[serde(default)]
+    rollback_available: bool,
+}
+
+/// The changes of a resumed package step: the recorded (first-seen)
+/// originals win; changes of packages not recorded yet are added.
+fn merge_recorded(
+    recorded: &[RecordedChange],
+    changes: Vec<pb::PackageChange>,
+) -> Vec<pb::PackageChange> {
+    let mut out: Vec<pb::PackageChange> = recorded
+        .iter()
+        .map(|c| {
+            let now = changes.iter().find(|n| n.name == c.name);
+            pb::PackageChange {
+                name: c.name.clone(),
+                from_version: c.from.clone(),
+                to_version: now.map_or_else(|| c.to.clone(), |n| n.to_version.clone()),
+                rollback_available: now.is_some_and(|n| n.rollback_available)
+                    || c.rollback_available,
+            }
+        })
+        .collect();
+    out.extend(
+        changes
+            .into_iter()
+            .filter(|n| !recorded.iter().any(|c| c.name == n.name)),
+    );
+    out
+}
+
 /// A step's outcome.
 enum Outcome {
     Done(String),
@@ -259,6 +296,11 @@ impl JobHandler for HostUpdateHandler {
             Ok(f) => {
                 let name = exec.server.name.clone();
                 finish(&self.state, &exec.run, &name, &f, exec.reboot_required).await?;
+                // A failed or rolled-back run leaves the updates available:
+                // announce them again on the next detection (GLM R1 low 14).
+                if matches!(f.state, "failed" | "rolled_back") {
+                    let _ = db::set_announced(&self.state.pool, exec.server.id.as_uuid(), "").await;
+                }
                 // Refresh the Updates list in the background.
                 let (state, server) = (self.state.clone(), exec.server.clone());
                 tokio::spawn(async move {
@@ -460,14 +502,16 @@ impl Exec<'_> {
             .collect()
     }
 
-    /// The baseline step (taken once; reused after a resume).
-    async fn baseline(&mut self) -> Result<Baseline, JobError> {
+    /// The baseline step (taken once; reused after a resume). `Err`: no
+    /// baseline could be taken — the run must stop before changing
+    /// anything, because nothing could be verified against it.
+    async fn baseline(&mut self) -> Result<Result<Baseline, Finish>, JobError> {
         let i = self.steps.iter().position(|s| s.key == "baseline");
         if let Some(i) = i
             && self.steps[i].state == "succeeded"
             && let Ok(b) = serde_json::from_value::<Baseline>(self.steps[i].data.clone())
         {
-            return Ok(b);
+            return Ok(Ok(b));
         }
         // Every running resource on the server counts (also for items
         // that do not stop them: an OS update must not break them either).
@@ -480,11 +524,29 @@ impl Exec<'_> {
         let b = match self.health("baseline", &resources, Duration::ZERO).await {
             Ok(h) => Baseline::of(&h),
             Err(e) => {
-                self.log(&format!(
-                    "no baseline (the agent did not answer: {e}); verifying against an empty one"
-                ))
-                .await;
-                Baseline::default()
+                // Verifying against an empty baseline would detect no
+                // regression at all: refuse to change anything instead.
+                let msg = format!(
+                    "cannot verify: the agent did not answer the health check ({e}); nothing \
+                     was changed"
+                );
+                self.log(&msg).await;
+                for s in &mut self.steps {
+                    if s.key == "baseline" {
+                        s.state = "failed".into();
+                        s.detail.clone_from(&msg);
+                        s.finished_at = Some(now());
+                    } else if s.state == "pending" {
+                        s.state = "skipped".into();
+                        s.detail = "not run: no baseline to verify against".into();
+                    }
+                }
+                self.save_steps().await?;
+                return Ok(Err(Finish {
+                    state: "failed",
+                    code: Some("baseline_unavailable".into()),
+                    message: Some(msg),
+                }));
             }
         };
         if let Some(i) = i {
@@ -501,7 +563,7 @@ impl Exec<'_> {
             );
             self.set_step(i, "succeeded", &detail).await?;
         }
-        Ok(b)
+        Ok(Ok(b))
     }
 
     /// Server-side verification after a change.
@@ -526,7 +588,10 @@ impl Exec<'_> {
     }
 
     async fn update(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
-        let b = self.baseline().await?;
+        let b = match self.baseline().await? {
+            Ok(b) => b,
+            Err(f) => return Ok(f),
+        };
         let mut final_state = "succeeded";
         let mut error: Option<(String, String)> = None;
         let items = self.items.clone();
@@ -616,6 +681,49 @@ impl Exec<'_> {
         }
     }
 
+    /// Records the changes of a package step in its data on first sight
+    /// and returns them; later attempts (nothing left to change) get the
+    /// recorded originals back.
+    async fn remember_changes(
+        &mut self,
+        key: &str,
+        changes: Vec<pb::PackageChange>,
+    ) -> Vec<pb::PackageChange> {
+        let Some(i) = self.steps.iter().position(|s| s.key == key) else {
+            return changes;
+        };
+        let recorded: Vec<RecordedChange> = self.steps[i]
+            .data
+            .get("changes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if !recorded.is_empty() {
+            return merge_recorded(&recorded, changes);
+        }
+        if !changes.is_empty() {
+            let rec: Vec<RecordedChange> = changes
+                .iter()
+                .map(|c| RecordedChange {
+                    name: c.name.clone(),
+                    from: c.from_version.clone(),
+                    to: c.to_version.clone(),
+                    rollback_available: c.rollback_available,
+                })
+                .collect();
+            let mut data = match &self.steps[i].data {
+                Value::Object(m) => m.clone(),
+                _ => serde_json::Map::new(),
+            };
+            data.insert(
+                "changes".into(),
+                serde_json::to_value(&rec).unwrap_or(Value::Null),
+            );
+            self.steps[i].data = Value::Object(data);
+            let _ = self.save_steps().await;
+        }
+        changes
+    }
+
     /// A package item: apply (agent drains, verifies locally and rolls
     /// back by itself), then verify from here; roll back on regressions.
     async fn packages(&mut self, item: &RunItem, b: &Baseline) -> Outcome {
@@ -667,6 +775,10 @@ impl Exec<'_> {
             .as_ref()
             .map(|a| a.changes.clone())
             .unwrap_or_default();
+        // The original versions are kept in the step (DS F4): an apply
+        // resumed after a control-plane restart must still roll back to
+        // them, even if that attempt saw nothing left to change.
+        let changes = self.remember_changes(&item.component, changes).await;
         let summary = if changes.is_empty() {
             "nothing changed".to_owned()
         } else {
@@ -845,7 +957,10 @@ impl Exec<'_> {
     // ------------------------------------------------------------ reboot
 
     async fn reboot(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
-        let b = self.baseline().await?;
+        let b = match self.baseline().await? {
+            Ok(b) => b,
+            Err(f) => return Ok(f),
+        };
         let stop: Vec<String> = self.all_running();
         let start: Vec<String> = starts(&self.plan);
         let keys: Vec<String> = self.steps.iter().map(|s| s.key.clone()).collect();
@@ -1094,5 +1209,49 @@ impl Exec<'_> {
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(name: &str, from: &str, to: &str) -> pb::PackageChange {
+        pb::PackageChange {
+            name: name.into(),
+            from_version: from.into(),
+            to_version: to.into(),
+            rollback_available: false,
+        }
+    }
+
+    /// Council R1 (DS F4): a resumed package step rolls back to the
+    /// versions recorded by its first attempt, even when the agent sees
+    /// nothing left to change (or reports the new version as "before").
+    #[test]
+    fn resumed_steps_keep_the_recorded_originals() {
+        let recorded = vec![RecordedChange {
+            name: "docker-ce".into(),
+            from: "29.0".into(),
+            to: "29.1".into(),
+            rollback_available: true,
+        }];
+        let out = merge_recorded(&recorded, Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].from_version.as_str(), out[0].to_version.as_str()),
+            ("29.0", "29.1")
+        );
+        assert!(out[0].rollback_available);
+        let out = merge_recorded(
+            &recorded,
+            vec![
+                change("docker-ce", "29.1", "29.1"),
+                change("containerd.io", "2.1", "2.2"),
+            ],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].from_version, "29.0");
+        assert_eq!(out[1].name, "containerd.io");
     }
 }

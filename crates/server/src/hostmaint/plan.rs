@@ -263,6 +263,9 @@ pub async fn update(
             to: match component {
                 Component::K3s => item.target.clone(),
                 Component::Traefik => Some(state.config.deploy.edge_image.clone()),
+                // OS updates are many packages: their versions are in
+                // `packages`; `latest` is only a display summary.
+                Component::Os => None,
                 _ => item.latest.clone(),
             },
         });

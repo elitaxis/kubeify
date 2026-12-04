@@ -108,7 +108,7 @@ impl Drop for Cleanup {
             let _ = docker(&["rm", "-f", "-v", c]);
         }
         for n in &self.1 {
-            let _ = docker(&["network", "rm", n]);
+            common::docker::remove_network(n);
         }
     }
 }

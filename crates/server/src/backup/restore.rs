@@ -116,7 +116,9 @@ pub async fn queue_restore(
         .enqueue_in(
             &mut *conn,
             job,
-            EnqueueOptions::new().idempotency_key(format!("backup-restore:{}", r.id)),
+            EnqueueOptions::new()
+                .idempotency_key(format!("backup-restore:{}", r.id))
+                .fairness_key(crate::jobs::org_key(r.org_id)),
         )
         .await?;
     db::set_restore_job(&mut *conn, r.id, q.id().as_uuid()).await?;
@@ -290,6 +292,17 @@ async fn dispatch_restore(
     key: &str,
 ) -> Result<AgentCommandId, String> {
     let manifest = manifest_of(b)?;
+    // The agent binds the restore to the manifest recorded when the backup
+    // was made; never dispatch without it (GLM R1 low 8).
+    let expected_mac = b
+        .manifest_mac
+        .clone()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            "the backup has no recorded manifest MAC, so its copy cannot be checked; it cannot \
+             be restored"
+                .to_owned()
+        })?;
     let cek = run::unwrap_cek(state, Some(b.org_id), b.id, &manifest.key_wraps)
         .await
         .map_err(|e| e.to_string())?;
@@ -307,7 +320,7 @@ async fn dispatch_restore(
         cek: cek.as_bytes().to_vec(),
         source: Some(spec),
         artifacts,
-        expected_manifest_mac: b.manifest_mac.clone().unwrap_or_default(),
+        expected_manifest_mac: expected_mac,
         verify_only,
     }));
     let rec = super::hub(state)
@@ -333,11 +346,16 @@ async fn await_restore(
     ctx: &JobContext,
 ) -> Result<pb::BackupRestoreResult, String> {
     let hub = super::hub(state).map_err(|e| e.to_string())?;
+    let wait = hub.wait(command, super::RUN_TIMEOUT + Duration::from_secs(600));
+    tokio::pin!(wait);
     let o = tokio::select! {
-        o = hub.wait(command, super::RUN_TIMEOUT + Duration::from_secs(600)) => o.map_err(|e| e.to_string())?,
+        o = &mut wait => o.map_err(|e| e.to_string())?,
         () = ctx.cancelled() => {
+            // The agent stops only before it writes to the target (then
+            // the command ends cancelled); a write that started finishes.
+            // Wait for what really happened.
             let _ = hub.cancel(command, "the restore was cancelled").await;
-            return Err("cancelled".into());
+            wait.await.map_err(|e| e.to_string())?
         }
     };
     match (o.state, o.output) {

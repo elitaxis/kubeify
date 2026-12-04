@@ -248,6 +248,11 @@ tagging:
    release must be able to *install* itself over the next one's
    containers while the next one's contract migrations have not run.
 
+6. **Self-backups**: the control plane refuses self-backups whose manifest
+   it cannot verify; the control-plane host's agent must be at least
+   `MIN_SIGNING_AGENT` (`crates/server/src/selfbackup/mod.rs`), so raise it
+   (and `min_compatible_version`) if a release changes how agents sign.
+
 Rehearse on a disposable server with `deploy/test/remote-selfupdate.sh`
 (three locally built releases, a throwaway key, a file:// mirror: an
 update, then a broken release that rolls back on its own).

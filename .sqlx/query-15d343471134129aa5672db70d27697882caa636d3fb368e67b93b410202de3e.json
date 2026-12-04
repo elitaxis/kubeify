@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT holder, forced, reason, acquired_at, expires_at\n         FROM control_plane_replacement_lease WHERE expires_at > now()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "holder",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "control_plane_replacement_lease",
+            "name": "holder"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "forced",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "control_plane_replacement_lease",
+            "name": "forced"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "control_plane_replacement_lease",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "acquired_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "control_plane_replacement_lease",
+            "name": "acquired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "control_plane_replacement_lease",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "15d343471134129aa5672db70d27697882caa636d3fb368e67b93b410202de3e"
+}

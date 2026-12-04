@@ -15,6 +15,9 @@
 #     the server (offline);
 #   - a local-disk destination on the server (/srv/kubeify-dr-backups) and a
 #     self-backup with `kubeify backup create`;
+#   - a postgres database backed up to a mesh destination on the same host
+#     (the agent's store under /var/lib/kubeify-agent/backups) and
+#     restore-tested from it;
 #   - the machine is "lost": `kubeify uninstall --yes --purge
 #     --delete-workload-volumes` (only the backup directory survives);
 #   - `install.sh restore --from /srv/kubeify-dr-backups` with the recovery
@@ -230,6 +233,23 @@ if on "grep -rqs '$SECRET' $BK"; then fail "a secret is readable in the backup";
 if on "grep -rqs \"\$(cat /etc/kubeify/secrets/master-key)\" $BK"; then fail "the master key is readable in the backup"; fi
 on "kubeify restore --from $BK --list" | tee "$WORK/list.out"
 grep -q "$BACKUP" "$WORK/list.out" || fail "restore --list does not show the backup"
+
+say "mesh destination on the host (store under the agent's state dir): backup + restore test"
+# Council R1 (GLM H1): the store must accept its own root in a release
+# build (/var/lib/kubeify-agent/backups/<namespace>).
+DB=$(api POST "/environments/$ENV_ID/databases" "{\"name\":\"drdb\",\"slug\":\"drdb\",\"engine\":\"postgres\",\"placement\":{\"server_id\":\"$OLD_SERVER\"}}" | py "print(d['id'])")
+wait_deployment "$(api GET "/resources/$DB/deployments" | py "print(d['items'][0]['id'])")"
+MESH=$(api POST "/orgs/$ORG/backup-destinations" "{\"name\":\"mesh store\",\"server_id\":\"$OLD_SERVER\",\"config\":{\"kind\":\"mesh\"}}" | py "print(d['id'])") || fail "cannot create a mesh destination"
+api POST "/backup-destinations/$MESH/test" '{}' | py "print('  test:', d['ok'], d['message']); sys.exit(0 if d['ok'] else 1)" || fail "the mesh store refuses its own root"
+MB=$(api POST "/resources/$DB/backups" "{\"destination_ids\":[\"$MESH\"]}" | py "print(d['id'])")
+backup_done() { st=$(api GET "/backups/$MB" | py "print(d['status'])"); [ "$st" != queued ] && [ "$st" != running ]; }
+wait_for "the backup to the mesh store" 300 backup_done
+api GET "/backups/$MB" | py "print('  backup', d['status'], [c['status'] for c in d['copies']]); sys.exit(0 if d['status'] == 'succeeded' else 1)" || fail "the backup to the mesh store failed"
+on "find /var/lib/kubeify-agent/backups -name manifest.json | grep -q ." || fail "nothing in the mesh store"
+api POST "/backups/$MB/restore-test" '{}' >/dev/null
+test_done() { st=$(api GET "/backups/$MB" | py "print(d.get('restore_test_status') or '')"); [ "$st" = passed ] || [ "$st" = failed ]; }
+wait_for "the restore test from the mesh store" 600 test_done
+api GET "/backups/$MB" | py "print('  restore test', d['restore_test_status'], d.get('restore_test_message') or ''); sys.exit(0 if d['restore_test_status'] == 'passed' else 1)" || fail "the restore test from the mesh store failed"
 
 say "the machine is lost: uninstall --purge (only $BK survives)"
 on "kubeify uninstall --yes --purge --delete-workload-volumes" >"$WORK/uninstall.out" 2>&1 || { tail -n 20 "$WORK/uninstall.out"; fail "uninstall"; }

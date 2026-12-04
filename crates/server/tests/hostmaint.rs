@@ -426,7 +426,60 @@ async fn host_maintenance_end_to_end() {
     assert_eq!(run["state"], "rolled_back", "{run}");
     assert_eq!(sim(dir.path()).installed["base-files"], "13.8");
     assert_eq!(audit_actions(&api, "update.failed", &server).await, 1);
+    // The updates are still available: announced again (GLM R1 low 14).
+    wait_for(
+        "update.available again",
+        Duration::from_secs(60),
+        || async { audit_actions(&api, "update.available", &server).await >= 2 },
+    )
+    .await;
+    assert_eq!(
+        run["items"][0]["to"],
+        Value::Null,
+        "OS items carry versions per package"
+    );
     sim_edit(dir.path(), |s| s.fail_install = None);
+
+    // ------------- no baseline (agent does not answer): nothing changes
+    sim_edit(dir.path(), |s| {
+        s.fail_health = Some("simulated: no answer".into());
+    });
+    let calls_before = sim(dir.path()).calls.len();
+    let run = expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/updates/runs"),
+            json!({"items": ["os"]}),
+        )
+        .await,
+        201,
+    );
+    let run = wait_run(&api, &server, run["id"].as_str().unwrap()).await;
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["error_code"], "baseline_unavailable", "{run}");
+    assert!(
+        run["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was changed"),
+        "{run}"
+    );
+    let steps: Vec<&str> = run["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(steps, ["failed", "skipped"], "{run}");
+    let after = sim(dir.path());
+    assert_eq!(after.installed["base-files"], "13.8", "nothing installed");
+    assert!(
+        after.calls[calls_before..]
+            .iter()
+            .all(|c| !c.contains("install -y")),
+        "no package command ran: {:?}",
+        &after.calls[calls_before..]
+    );
+    sim_edit(dir.path(), |s| s.fail_health = None);
 
     // ------------------------------- the kernel is staged, no reboot
     let run = expect(

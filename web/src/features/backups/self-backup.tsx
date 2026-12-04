@@ -271,21 +271,23 @@ function RecoveryKeySection({ settings }: { settings: SelfBackupSettings }) {
           <p className={styles.note}>Store it offline, away from the backups.</p>
         </div>
       )}
-      {elsewhere ? <RecoveryKeyDialog onClose={() => setElsewhere(false)} /> : null}
+      {elsewhere ? <RecoveryKeyDialog replacing={key.set ? (key.key_id ?? "the current key") : null} onClose={() => setElsewhere(false)} /> : null}
     </Section>
   )
 }
 
-function RecoveryKeyDialog({ onClose }: { onClose: () => void }) {
+function RecoveryKeyDialog({ replacing, onClose }: { replacing: string | null; onClose: () => void }) {
   const [value, setValue] = useState("")
   const [error, setError] = useState<string | undefined>()
+  const [rotate, setRotate] = useState(false)
   return (
     <TaskDialog
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       title="Use a key generated elsewhere"
       description="Paste the public half (kubeify-rk1-…). Never paste the private key here. Kubeify then shows a verify key; a restore needs it next to the private key."
-      submitLabel="Set recovery key"
+      submitLabel={replacing ? "Replace recovery key" : "Set recovery key"}
+      submitDisabled={Boolean(replacing) && !rotate}
       onSubmit={async () => {
         const trimmed = value.trim()
         if (!trimmed.startsWith("kubeify-rk1-")) {
@@ -293,7 +295,7 @@ function RecoveryKeyDialog({ onClose }: { onClose: () => void }) {
           return false
         }
         try {
-          await api.put("/instance/self-backup/recovery-key", { public_key: trimmed })
+          await api.put("/instance/self-backup/recovery-key", { public_key: trimmed, rotate: Boolean(replacing) && rotate })
           notify.success("Recovery key set", { description: "Copy its verify key into the file that holds the private key." })
           await invalidate(SETTINGS_KEY)
         } catch (caught) {
@@ -309,6 +311,14 @@ function RecoveryKeyDialog({ onClose }: { onClose: () => void }) {
       <FormField label="Public key" error={error}>
         <TextInput mono value={value} onValueChange={(next: string) => setValue(next)} name="recovery-public-key" placeholder="kubeify-rk1-…" spellCheck={false} />
       </FormField>
+      {replacing ? (
+        <CheckboxField
+          label={`Replace ${replacing}`}
+          description="New backups are sealed to the new key. Backups taken before still need the old key: keep it until they have expired."
+          checked={rotate}
+          onCheckedChange={setRotate}
+        />
+      ) : null}
     </TaskDialog>
   )
 }

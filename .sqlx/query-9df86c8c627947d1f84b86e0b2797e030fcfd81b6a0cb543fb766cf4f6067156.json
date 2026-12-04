@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO certificate_forced_renewals (certificate_id) VALUES ($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9df86c8c627947d1f84b86e0b2797e030fcfd81b6a0cb543fb766cf4f6067156"
+}

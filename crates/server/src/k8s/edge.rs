@@ -287,6 +287,29 @@ pub fn published_of(spec: &kubeify_core::deploy::spec::ResourceSpec) -> Vec<(u16
         .collect()
 }
 
+/// Why one published port cannot be used on a cluster: a reserved or
+/// privileged port, or a port outside the node port range on a cluster
+/// without load balancer.
+///
+/// # Errors
+///
+/// The sentence shown to the user.
+pub fn port_problem(port: u16, proto: &str, load_balancer: bool) -> Result<(), String> {
+    if port < 1024 || kubeify_core::deploy::ports::RESERVED_HOST_PORTS.contains(&port) {
+        return Err(format!(
+            "port {port}/{proto} is reserved or privileged and cannot be published"
+        ));
+    }
+    if !load_balancer && !NODE_PORT_RANGE.contains(&port) {
+        return Err(format!(
+            "the cluster has no load balancer: published ports must be node ports ({}-{}), not {port}/{proto}",
+            NODE_PORT_RANGE.start(),
+            NODE_PORT_RANGE.end()
+        ));
+    }
+    Ok(())
+}
+
 /// Why a resource's published ports cannot run on a cluster: a reserved
 /// or privileged port, a port outside the node port range on a cluster
 /// without load balancer, or a port another resource of the cluster
@@ -301,18 +324,7 @@ pub fn check_published(
     taken: &BTreeMap<(u16, String), String>,
 ) -> Result<(), String> {
     for (port, proto) in published_of(spec) {
-        if port < 1024 || kubeify_core::deploy::ports::RESERVED_HOST_PORTS.contains(&port) {
-            return Err(format!(
-                "port {port}/{proto} is reserved or privileged and cannot be published"
-            ));
-        }
-        if !load_balancer && !NODE_PORT_RANGE.contains(&port) {
-            return Err(format!(
-                "the cluster has no load balancer: published ports must be node ports ({}-{}), not {port}/{proto}",
-                NODE_PORT_RANGE.start(),
-                NODE_PORT_RANGE.end()
-            ));
-        }
+        port_problem(port, &proto, load_balancer)?;
         if let Some(who) = taken.get(&(port, proto.clone())) {
             return Err(format!(
                 "port {port}/{proto} is already published on this cluster by {who}"
@@ -322,9 +334,67 @@ pub fn check_published(
     Ok(())
 }
 
+/// Field errors of a spec saved in a Kubernetes environment: published
+/// ports the cluster would refuse (checked again at deploy against the
+/// other resources' ports).
+#[must_use]
+pub fn spec_problems(
+    spec: &kubeify_core::deploy::spec::ResourceSpec,
+    load_balancer: bool,
+) -> Vec<kubeify_core::FieldError> {
+    let mut out = Vec::new();
+    for (i, p) in spec.ports.iter().enumerate() {
+        let Some(pb) = &p.publish else { continue };
+        let port = pb.host_port.unwrap_or(p.container_port);
+        let proto = if p.protocol == "udp" { "udp" } else { "tcp" };
+        if let Err(m) = port_problem(port, proto, load_balancer) {
+            out.push(kubeify_core::FieldError {
+                field: format!("spec/ports/{i}/publish"),
+                code: "publish_refused".into(),
+                message: m,
+            });
+        }
+    }
+    out
+}
+
+/// The ports a resource's **deployed** release publishes on a cluster
+/// (`None`: nothing deployed): what its `-public` Service holds, whatever
+/// the saved (undeployed) spec says. Ports the cluster would refuse are
+/// left out (they never reach the nodes' firewalls).
+async fn deployed_ports(
+    state: &AppState,
+    w: &kubeify_db::k8s::Workload,
+    load_balancer: bool,
+) -> Result<Vec<(u16, String)>, CoreError> {
+    let Some(release) = w.release_id else {
+        return Ok(Vec::new());
+    };
+    let Some(d) = kubeify_db::deploy::get_deployment(&state.pool, release).await? else {
+        return Ok(Vec::new());
+    };
+    let Ok(spec) = crate::deploy::snapshot::spec_of(&d.config) else {
+        return Ok(Vec::new());
+    };
+    Ok(published_of(&spec)
+        .into_iter()
+        .filter(
+            |(port, proto)| match port_problem(*port, proto, load_balancer) {
+                Ok(()) => true,
+                Err(m) => {
+                    tracing::warn!(resource = %w.resource_id, "published port left closed: {m}");
+                    false
+                }
+            },
+        )
+        .collect())
+}
+
 /// The ports resources deployed on a cluster publish (port → `resource
-/// <id>`), `except` one. The nodes' firewalls open them and two resources
-/// never publish the same one (every node serves every published port).
+/// <id>`), `except` one, from each resource's deployed release. The nodes'
+/// firewalls open them and two resources never publish the same one
+/// (every node serves every published port). A stopped resource keeps its
+/// `-public` Service (and so its node port), so its ports stay taken.
 ///
 /// # Errors
 ///
@@ -334,9 +404,18 @@ pub async fn published_ports(
     cluster: Uuid,
     except: Option<kubeify_core::ResourceId>,
 ) -> Result<BTreeMap<(u16, String), String>, CoreError> {
+    let load_balancer = match kubeify_db::clusters::get_cluster(
+        &state.pool,
+        kubeify_core::cluster::ClusterId::from_uuid(cluster),
+    )
+    .await?
+    {
+        Some(c) => crate::kube_access::target_of(&c).load_balancer,
+        None => return Ok(BTreeMap::new()),
+    };
     let mut out = BTreeMap::new();
     for w in kubeify_db::k8s::list_for_cluster(&state.pool, cluster).await? {
-        if Some(w.resource_id) == except || w.stopped {
+        if Some(w.resource_id) == except {
             continue;
         }
         let Some(r) = kubeify_db::deploy::get_resource(&state.pool, w.resource_id).await? else {
@@ -345,12 +424,7 @@ pub async fn published_ports(
         if r.deleted_at.is_some() {
             continue;
         }
-        let Ok(spec) =
-            serde_json::from_value::<kubeify_core::deploy::spec::ResourceSpec>(r.spec.clone())
-        else {
-            continue;
-        };
-        for p in published_of(&spec) {
+        for p in deployed_ports(state, &w, load_balancer).await? {
             out.entry(p).or_insert_with(|| format!("resource {}", r.id));
         }
     }

@@ -324,15 +324,12 @@ async fn database_create_with_deploy_needs_deploy_create_and_reports_refusals() 
         201,
     );
     let creator = common::user(&c.db, "creator@example.com").await;
-    expect(
-        &c.api
-            .post(
-                &format!("/api/v1/orgs/{}/members", c.org),
-                json!({"user_id": creator.id, "role_id": role["id"]}),
-            )
-            .await,
-        201,
-    );
+    common::add_member(
+        &c.api,
+        &format!("/api/v1/orgs/{}/members", c.org),
+        json!({"user_id": creator.id, "role_id": role["id"]}),
+    )
+    .await;
     let creator = Api::new(&c.s, Some(&creator));
     let refused = expect(
         &creator
@@ -394,15 +391,12 @@ async fn approved_rollbacks_recheck_retention_and_finished_requests_are_pruned()
         .await
         .unwrap();
     let approver_u = common::user(&c.db, "approver@example.com").await;
-    expect(
-        &c.api
-            .post(
-                &format!("/api/v1/orgs/{}/members", c.org),
-                json!({"user_id": approver_u.id, "role_id": BuiltinRole::Maintainer.id().to_string()}),
-            )
-            .await,
-        201,
-    );
+    common::add_member(
+        &c.api,
+        &format!("/api/v1/orgs/{}/members", c.org),
+        json!({"user_id": approver_u.id, "role_id": BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
     let approver = Api::new(&c.s, Some(&approver_u));
     expect(
         &c.api

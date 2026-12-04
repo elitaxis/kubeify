@@ -1195,6 +1195,42 @@ pub async fn claim_preview_comment<'e>(
     .await?)
 }
 
+/// When the current comment claim of a preview ends (`None`: unclaimed).
+/// The value identifies the claim for [`refresh_preview_comment_claim`].
+pub async fn preview_comment_claim<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<OffsetDateTime>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT comment_claimed_until FROM github_previews
+           WHERE id = $1 AND comment_claimed_until > now()"#,
+        id,
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
+}
+
+/// Extends a comment claim for another two minutes, only while it is
+/// still the claim that ended at `held` (not lapsed and taken by another
+/// worker). Returns the new end (`None`: the claim was lost; do not call
+/// GitHub).
+pub async fn refresh_preview_comment_claim<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    held: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"UPDATE github_previews SET comment_claimed_until = now() + interval '2 minutes'
+           WHERE id = $1 AND comment_claimed_until = $2 AND comment_claimed_until > now()
+           RETURNING comment_claimed_until AS "until!""#,
+        id,
+        held,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// Ends a comment claim without posting (nothing changed).
 pub async fn release_preview_comment<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
     sqlx::query!(

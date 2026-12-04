@@ -122,6 +122,80 @@ pub struct AgentConfig {
     /// after the admin agreed).
     #[serde(default)]
     pub firewall: crate::firewall::Settings,
+    /// Whether instance admins may open a root shell on this host from the
+    /// dashboard (default `true`). Set `false` on servers that run
+    /// untrusted tenants' work (`docs/security.md`, agent hardening).
+    #[serde(default = "yes")]
+    pub allow_host_shell: bool,
+    /// Whether workloads may run `privileged`, mount host paths or use the
+    /// host's network (default `true`, when org policy allows them). Set
+    /// `false` on servers shared by orgs that must not get root on the
+    /// host: the agent then refuses such workloads whatever the control
+    /// plane sends.
+    #[serde(default = "yes")]
+    pub allow_privileged_workloads: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// What this agent refuses to do, whatever the control plane asks
+/// (defence in depth: `agent.toml`'s `allow_host_shell` and
+/// `allow_privileged_workloads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restrictions {
+    /// Host shells allowed.
+    pub allow_host_shell: bool,
+    /// Privileged workloads, host path mounts and host networking allowed.
+    pub allow_privileged_workloads: bool,
+}
+
+impl Default for Restrictions {
+    fn default() -> Self {
+        Self {
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
+        }
+    }
+}
+
+impl Restrictions {
+    /// Why this agent refuses `kind` (`None`: allowed).
+    #[must_use]
+    pub fn refusal(&self, kind: &kubeify_proto::agent::v1::command::Kind) -> Option<String> {
+        use kubeify_proto::agent::v1 as pb;
+        use pb::command::Kind;
+        match kind {
+            Kind::OpenChannel(o)
+                if !self.allow_host_shell
+                    && o.kind == pb::open_channel::Kind::HostShell as i32 =>
+            {
+                Some("host shells are turned off on this server (agent.toml: allow_host_shell = false)".to_owned())
+            }
+            Kind::DockerRollout(r) => r.workload.as_ref().and_then(|w| self.workload_refusal(w)),
+            Kind::DockerRunJob(j) => j.workload.as_ref().and_then(|w| self.workload_refusal(w)),
+            _ => None,
+        }
+    }
+
+    fn workload_refusal(&self, w: &kubeify_proto::agent::v1::Workload) -> Option<String> {
+        if self.allow_privileged_workloads {
+            return None;
+        }
+        let what = if w.privileged {
+            "privileged containers"
+        } else if !w.host_mounts.is_empty() {
+            "host path mounts"
+        } else if w.host_network {
+            "the host's network"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{what} are turned off on this server (agent.toml: allow_privileged_workloads = false)"
+        ))
+    }
 }
 
 fn default_control_name() -> String {
@@ -172,6 +246,15 @@ impl AgentConfig {
         Ok(with_port)
     }
 
+    /// The restrictions `agent.toml` sets.
+    #[must_use]
+    pub fn restrictions(&self) -> Restrictions {
+        Restrictions {
+            allow_host_shell: self.allow_host_shell,
+            allow_privileged_workloads: self.allow_privileged_workloads,
+        }
+    }
+
     /// Loads `agent.toml`.
     pub fn load(paths: &Paths) -> Result<Self, AgentError> {
         let path = paths.config_file();
@@ -186,7 +269,11 @@ impl AgentConfig {
         ensure_private_dir(&paths.config_dir)?;
         write_private(
             &paths.config_file(),
-            format!("# Written by kubeify-agent. Do not edit.\n{text}").as_bytes(),
+            format!(
+                "# Written by kubeify-agent. Change only the keys docs/install.md describes\n\
+                 # (allow_host_shell, allow_privileged_workloads, mesh_endpoint), then restart it.\n{text}"
+            )
+            .as_bytes(),
         )
     }
 }
@@ -232,6 +319,93 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), AgentError> {
 mod tests {
     use super::*;
 
+    /// Sec review B #6: the agent's own switches refuse host shells and
+    /// privileged workloads whatever the control plane sends.
+    #[test]
+    fn restrictions_refuse_host_shells_and_privileged_workloads() {
+        use kubeify_proto::agent::v1 as pb;
+        use pb::command::Kind;
+        let shell = Kind::OpenChannel(pb::OpenChannel {
+            kind: pb::open_channel::Kind::HostShell.into(),
+            ..Default::default()
+        });
+        let exec = Kind::OpenChannel(pb::OpenChannel {
+            kind: pb::open_channel::Kind::Exec.into(),
+            ..Default::default()
+        });
+        let rollout = |w: pb::Workload| {
+            Kind::DockerRollout(pb::DockerRollout {
+                workload: Some(w),
+                ..Default::default()
+            })
+        };
+        let job = |w: pb::Workload| {
+            Kind::DockerRunJob(pb::DockerRunJob {
+                workload: Some(w),
+                ..Default::default()
+            })
+        };
+        let privileged = pb::Workload {
+            privileged: true,
+            ..Default::default()
+        };
+        let host_path = pb::Workload {
+            host_mounts: vec![pb::HostMountSpec {
+                host_path: "/proc/1/root".into(),
+                path: "/host".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let host_net = pb::Workload {
+            host_network: true,
+            ..Default::default()
+        };
+        let plain = pb::Workload::default();
+        let open = Restrictions::default();
+        for k in [
+            &shell,
+            &rollout(privileged.clone()),
+            &job(host_path.clone()),
+            &rollout(host_net.clone()),
+        ] {
+            assert!(open.refusal(k).is_none(), "defaults keep today's behaviour");
+        }
+        let hardened = Restrictions {
+            allow_host_shell: false,
+            allow_privileged_workloads: false,
+        };
+        assert!(
+            hardened
+                .refusal(&shell)
+                .unwrap()
+                .contains("allow_host_shell")
+        );
+        assert!(hardened.refusal(&exec).is_none());
+        for k in [
+            rollout(privileged.clone()),
+            rollout(host_path.clone()),
+            rollout(host_net.clone()),
+            job(privileged),
+            job(host_path),
+            job(host_net),
+        ] {
+            assert!(
+                hardened
+                    .refusal(&k)
+                    .unwrap()
+                    .contains("allow_privileged_workloads"),
+                "{k:?}"
+            );
+        }
+        assert!(hardened.refusal(&rollout(plain.clone())).is_none());
+        assert!(hardened.refusal(&job(plain)).is_none());
+        // Older agent.toml files (no switches): today's behaviour.
+        let old: AgentConfig =
+            toml::from_str("server_id = \"s\"\njoin_address = \"cp:443\"\n").unwrap();
+        assert_eq!(old.restrictions(), Restrictions::default());
+    }
+
     #[test]
     fn config_roundtrip_with_private_modes() {
         let dir = tempfile::tempdir().unwrap();
@@ -255,6 +429,8 @@ mod tests {
                 public_tcp: vec![80, 443],
                 ..crate::firewall::Settings::default()
             },
+            allow_host_shell: false,
+            allow_privileged_workloads: true,
         };
         cfg.save(&paths).unwrap();
         assert_eq!(AgentConfig::load(&paths).unwrap(), cfg);

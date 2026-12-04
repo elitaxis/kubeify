@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 /// The path prefix of HTTP-01 challenges.
@@ -47,7 +46,17 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(2);
 /// Connections served at once.
 const MAX_CONNECTIONS: usize = 64;
 /// Connections served at once per source address.
-const MAX_PER_SOURCE: usize = 8;
+const MAX_PER_SOURCE: usize = 6;
+/// Connections served at once per source network (an IPv4 /24 — one
+/// node's pod range under flannel — or an IPv6 /64): the pods of one node
+/// cannot take every slot.
+const MAX_PER_NETWORK: usize = 24;
+/// Slots kept for sources with fewer than [`RESERVE_HOLDING`] connections
+/// once the relay is this close to full: a new source (e.g. the Traefik pod
+/// of another node) is still served while others hold many.
+const RESERVE: usize = 16;
+/// See [`RESERVE`].
+const RESERVE_HOLDING: usize = 2;
 /// How often the relay re-reads `k3s.json`.
 const REFRESH: Duration = Duration::from_secs(15);
 
@@ -221,31 +230,73 @@ async fn serve(mut client: TcpStream, upstreams: Arc<Vec<SocketAddr>>) {
     let _ = client.shutdown().await;
 }
 
-/// Connections in flight per source address.
+/// Connections in flight: in total, per source address and per source
+/// network, with a reserve for sources that hold few (fair share: one
+/// tenant's pods cannot hold every slot and stall other tenants'
+/// certificate renewals).
 #[derive(Debug, Default)]
-struct PerSource(std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>);
+struct Slots(std::sync::Mutex<SlotState>);
 
-impl PerSource {
-    /// Takes a slot for `ip` (`false`: it holds [`MAX_PER_SOURCE`]).
+#[derive(Debug, Default)]
+struct SlotState {
+    total: usize,
+    per_source: std::collections::HashMap<IpAddr, usize>,
+    per_network: std::collections::HashMap<IpAddr, usize>,
+}
+
+/// The network a source counts against (IPv4 /24, IPv6 /64).
+fn network_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            IpAddr::from([a, b, c, 0])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
+        }
+    }
+}
+
+impl Slots {
+    /// Takes a slot for `ip` (`false`: the relay is full, `ip` or its
+    /// network holds its share, or only the reserve is left and `ip`
+    /// already holds [`RESERVE_HOLDING`]).
     fn take(&self, ip: IpAddr) -> bool {
-        let Ok(mut m) = self.0.lock() else {
+        let Ok(mut st) = self.0.lock() else {
             return false;
         };
-        let n = m.entry(ip).or_insert(0);
-        if *n >= MAX_PER_SOURCE {
+        let net = network_of(ip);
+        let mine = st.per_source.get(&ip).copied().unwrap_or(0);
+        let ours = st.per_network.get(&net).copied().unwrap_or(0);
+        if st.total >= MAX_CONNECTIONS
+            || mine >= MAX_PER_SOURCE
+            || ours >= MAX_PER_NETWORK
+            || (st.total >= MAX_CONNECTIONS - RESERVE && mine >= RESERVE_HOLDING)
+        {
             return false;
         }
-        *n += 1;
+        st.total += 1;
+        *st.per_source.entry(ip).or_insert(0) += 1;
+        *st.per_network.entry(net).or_insert(0) += 1;
         true
     }
 
     fn give_back(&self, ip: IpAddr) {
-        if let Ok(mut m) = self.0.lock()
-            && let Some(n) = m.get_mut(&ip)
-        {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                m.remove(&ip);
+        let Ok(mut guard) = self.0.lock() else {
+            return;
+        };
+        let st = &mut *guard;
+        st.total = st.total.saturating_sub(1);
+        for (map, key) in [
+            (&mut st.per_source, ip),
+            (&mut st.per_network, network_of(ip)),
+        ] {
+            if let Some(n) = map.get_mut(&key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&key);
+                }
             }
         }
     }
@@ -253,8 +304,7 @@ impl PerSource {
 
 /// Serves `settings` until `stop`.
 async fn listen(listener: TcpListener, settings: Settings, stop: CancellationToken) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let per_source = Arc::new(PerSource::default());
+    let slots = Arc::new(Slots::default());
     let upstreams = Arc::new(settings.upstreams);
     loop {
         let (conn, peer) = tokio::select! {
@@ -269,19 +319,14 @@ async fn listen(listener: TcpListener, settings: Settings, stop: CancellationTok
             },
         };
         let ip = peer.ip();
-        if !per_source.take(ip) {
+        if !slots.take(ip) {
             continue;
         }
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            per_source.give_back(ip);
-            continue;
-        };
         let up = upstreams.clone();
-        let ps = per_source.clone();
+        let held = slots.clone();
         tokio::spawn(async move {
             serve(conn, up).await;
-            drop(permit);
-            ps.give_back(ip);
+            held.give_back(ip);
         });
     }
 }
@@ -473,7 +518,7 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
         drop(idle);
         stop.cancel();
-        let ps = PerSource::default();
+        let ps = Slots::default();
         let ip: IpAddr = "10.42.0.9".parse().unwrap();
         for _ in 0..MAX_PER_SOURCE {
             assert!(ps.take(ip));
@@ -482,6 +527,43 @@ mod tests {
         assert!(ps.take("10.42.0.10".parse().unwrap()));
         ps.give_back(ip);
         assert!(ps.take(ip));
+    }
+
+    /// DS F10: many pods (of one tenant, on one or several nodes) cannot
+    /// take every slot: a node's network holds at most its share, and once
+    /// only the reserve is left a new source (another node's Traefik pod)
+    /// still gets in while busy sources are refused.
+    #[test]
+    fn slots_are_shared_fairly() {
+        let s = Slots::default();
+        // One node's pods: the network share runs out first.
+        let mut taken = 0;
+        for i in 1..=50u8 {
+            if s.take(IpAddr::from([10, 42, 0, i])) {
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, MAX_PER_NETWORK);
+        // Pods on other nodes, each taking as many as it can.
+        let mut nodes = 1u8;
+        while s.0.lock().unwrap().total < MAX_CONNECTIONS - RESERVE {
+            let ip = IpAddr::from([10, 42, nodes, 7]);
+            for _ in 0..MAX_PER_SOURCE {
+                s.take(ip);
+            }
+            nodes += 1;
+        }
+        // In the reserve: a busy source is refused, a fresh one is served.
+        let busy = IpAddr::from([10, 42, 1, 7]);
+        assert!(!s.take(busy));
+        let traefik = IpAddr::from([10, 42, 200, 3]);
+        assert!(s.take(traefik));
+        assert!(s.take(traefik));
+        assert!(!s.take(traefik), "only the reserve's share");
+        assert_eq!(
+            network_of("fd00:1:2:3:4::9".parse().unwrap()),
+            "fd00:1:2:3::".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]

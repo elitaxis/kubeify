@@ -58,12 +58,19 @@ pub fn fixed_reason(ip: IpAddr) -> Option<&'static str> {
 }
 
 /// The IPv4 address an IPv6 address carries: IPv4-mapped
-/// (`::ffff:a.b.c.d`) or IPv4-compatible (`::a.b.c.d`, deprecated but still
-/// routed to the IPv4 address by some stacks). `::` and `::1` are not.
+/// (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`, deprecated but still
+/// routed to the IPv4 address by some stacks) or NAT64 with the well-known
+/// prefix (`64:ff9b::a.b.c.d`, RFC 6052: a NAT64 gateway on the path
+/// connects to the IPv4 address). `::` and `::1` are not.
 #[must_use]
 pub fn embedded_ipv4(a: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = a.to_ipv4_mapped() {
         return Some(v4);
+    }
+    let seg = a.segments();
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let [.., a1, a2, a3, a4] = a.octets();
+        return Some(Ipv4Addr::new(a1, a2, a3, a4));
     }
     if a.is_unspecified() || a.is_loopback() {
         return None;
@@ -136,6 +143,37 @@ pub fn refused_reason(ip: IpAddr, internal: &[String]) -> Option<&'static str> {
     })
 }
 
+/// Why `ip` (reached as `host:port`) is refused for a user-supplied
+/// destination (`None`: allowed): the fixed ranges always; Kubeify's
+/// `internal` networks unless `host:port` (or `ip:port`) is on the
+/// allowlist (`deploy.allowed_internal_hosts`, entries `host` or
+/// `host:port`; a `host:port` entry allows that port only).
+#[must_use]
+pub fn guarded_reason(
+    host: &str,
+    port: u16,
+    ip: IpAddr,
+    internal: &[String],
+    allowlist: &[String],
+) -> Option<&'static str> {
+    if let Some(r) = fixed_reason(ip) {
+        return Some(r);
+    }
+    if host_allowed(host, port, allowlist) || host_allowed(&ip.to_string(), port, allowlist) {
+        return None;
+    }
+    refused_reason(ip, internal)
+}
+
+/// The CIDR (`/32` or `/128`) of one address, for an internal-network list.
+#[must_use]
+pub fn host_cidr(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(a) => format!("{a}/32"),
+        IpAddr::V6(a) => format!("{a}/128"),
+    }
+}
+
 /// Whether `host` (and `port`) is on the allowlist: entries are `host` or
 /// `host:port`, compared case-insensitively.
 #[must_use]
@@ -153,6 +191,59 @@ pub fn host_allowed(host: &str, port: u16, allowlist: &[String]) -> bool {
             _ => false,
         }
     })
+}
+
+/// Local IPv4 addresses in `/proc/net/fib_trie` (entries marked
+/// `/32 host LOCAL`), loopback excluded, sorted and deduplicated.
+#[must_use]
+pub fn parse_fib_trie_local(text: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut last: Option<Ipv4Addr> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("|-- ") {
+            last = rest.trim().parse().ok();
+        } else if t.starts_with("/32 host LOCAL")
+            && let Some(ip) = last
+            && !ip.is_loopback()
+        {
+            out.push(ip);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// IPv6 addresses in `/proc/net/if_inet6`, loopback and link-local
+/// excluded.
+#[must_use]
+pub fn parse_if_inet6(text: &str) -> Vec<std::net::Ipv6Addr> {
+    let mut out: Vec<std::net::Ipv6Addr> = text
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|h| h.len() == 32)
+        .filter_map(|h| u128::from_str_radix(h, 16).ok())
+        .map(std::net::Ipv6Addr::from)
+        .filter(|a| !a.is_loopback() && (a.segments()[0] & 0xffc0) != 0xfe80)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// This machine's own interface addresses (IPv4 and IPv6, loopback and
+/// IPv6 link-local excluded): every public and LAN address and every
+/// Docker bridge gateway. Empty where `/proc` cannot be read.
+#[must_use]
+pub fn local_addresses() -> Vec<IpAddr> {
+    let v4 = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
+    let v6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    parse_fib_trie_local(&v4)
+        .into_iter()
+        .map(IpAddr::V4)
+        .chain(parse_if_inet6(&v6).into_iter().map(IpAddr::V6))
+        .collect()
 }
 
 /// A short, single-line summary of remote output for users: the last
@@ -206,6 +297,11 @@ mod tests {
             "::127.0.0.1",
             "::a9fe:a9fe",
             "::ffff:169.254.169.254",
+            // NAT64 (well-known prefix) forms of refused IPv4 addresses.
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::168.63.129.16",
         ] {
             assert!(fixed_reason(ip(bad)).is_some(), "{bad}");
         }
@@ -231,6 +327,8 @@ mod tests {
             "fd20:cf::254",
             "fd20:ce:1::254",
             "::8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::a9fe:a9fe",
         ] {
             assert!(fixed_reason(ip(ok)).is_none(), "{ok}");
         }
@@ -244,6 +342,10 @@ mod tests {
         assert!(refused_reason(ip("::ffff:10.213.130.1"), &internal).is_some());
         assert!(refused_reason(ip("::10.213.130.1"), &internal).is_some());
         assert!(refused_reason(ip("10.213.0.9"), &internal).is_none(), "LAN");
+        assert!(
+            refused_reason(ip("64:ff9b::10.213.128.9"), &internal).is_some(),
+            "NAT64 form of an internal address"
+        );
         assert!(!in_cidr(ip("10.0.0.1"), "garbage"));
         assert!(in_cidr(ip("fd7a:115c:a1e0::5"), "fd7a:115c:a1e0::/48"));
     }
@@ -278,6 +380,74 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn guarded_reason_honours_allowlisted_ports_only() {
+        let internal = vec!["10.213.37.0/24".to_owned()];
+        let allow = vec![
+            "registry.internal:9000".to_owned(),
+            "10.213.37.7".to_owned(),
+        ];
+        let a = ip("10.213.37.5");
+        assert!(guarded_reason("registry.internal", 9000, a, &internal, &allow).is_none());
+        for port in [2375, 6379, 80, 443] {
+            assert!(
+                guarded_reason("registry.internal", port, a, &internal, &allow).is_some(),
+                "{port}"
+            );
+        }
+        // A bare host entry allows every port; never the fixed ranges.
+        assert!(guarded_reason("x", 1, ip("10.213.37.7"), &internal, &allow).is_none());
+        assert!(
+            guarded_reason(
+                "registry.internal",
+                9000,
+                ip("169.254.169.254"),
+                &internal,
+                &allow
+            )
+            .is_some()
+        );
+        assert_eq!(host_cidr(ip("10.0.0.1")), "10.0.0.1/32");
+        assert_eq!(host_cidr(ip("fd00::1")), "fd00::1/128");
+        assert!(in_cidr(ip("10.0.0.1"), &host_cidr(ip("10.0.0.1"))));
+    }
+
+    #[test]
+    fn local_address_parsing() {
+        let trie = "Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 127.0.0.0/8 2 0 2
+        +-- 127.0.0.0/31 1 0 0
+           |-- 127.0.0.1
+              /32 host LOCAL
+     +-- 172.17.0.0/16 2 0 2
+        |-- 172.17.0.1
+           /32 host LOCAL
+        |-- 172.17.255.255
+           /32 link BROADCAST
+     |-- 203.0.113.7
+        /32 host LOCAL
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 203.0.113.7
+        /32 host LOCAL
+";
+        assert_eq!(
+            parse_fib_trie_local(trie),
+            vec![Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(203, 0, 113, 7)]
+        );
+        let inet6 = "00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000000000000000001 02 40 20 80     eth0
+20010db8000000000000000000000005 02 40 00 80     eth0
+";
+        assert_eq!(
+            parse_if_inet6(inet6),
+            vec!["2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap()]
+        );
     }
 
     #[test]

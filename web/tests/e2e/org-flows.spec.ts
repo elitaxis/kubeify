@@ -82,7 +82,7 @@ test("invite someone while mail isn't set up", async ({ page }) => {
   await review(page, "members-invite")
   await dialog(page).getByRole("button", { name: "Create invite" }).click()
 
-  await expect(dialog(page).getByRole("heading", { name: "Invite created" })).toBeVisible()
+  await expect(dialog(page).getByRole("heading", { name: "Invite sent" })).toBeVisible()
   await expect(dialog(page).getByText("Not emailed")).toBeVisible()
   await expect(dialog(page).getByText("Mail isn’t set up on this instance, so the invite wasn’t emailed.")).toBeVisible()
   await expect(dialog(page).getByRole("button", { name: "Copy invite link" })).toBeVisible()

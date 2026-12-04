@@ -61,6 +61,16 @@ pub struct HostStatus {
     /// The contract migrations of the running release ran (through the
     /// control plane's update run): no rollback.
     pub contract_applied: bool,
+    /// Why the running release's contract migrations must wait — the same
+    /// rule (and rows) as the control plane's contract step
+    /// ([`super::run::contract_blockers`]); empty: they may run.
+    pub contract_blockers: Vec<String>,
+    /// Control-plane hosts (not removed).
+    pub control_plane_hosts: usize,
+    /// The active update run, if any (`from → to, state`).
+    pub active_run: Option<String>,
+    /// Who holds the control-plane replacement lease, if anyone.
+    pub replacement_lease: Option<String>,
 }
 
 /// `kubeify-server update status`.
@@ -75,16 +85,30 @@ pub async fn status(pool: &PgPool) -> Result<HostStatus, Error> {
             hostname: i.hostname,
         })
         .collect();
-    let agents = servers_db::list_servers(pool, false)
-        .await?
-        .into_iter()
+    let servers = servers_db::list_servers(pool, false).await?;
+    let agents = servers
+        .iter()
         .filter(|s| s.is_control_plane)
         .map(|s| AgentRow {
             id: s.id.to_string(),
-            version: s.agent_version,
+            version: s.agent_version.clone(),
             online: s.status == ServerStatus::Online,
         })
         .collect();
+    let control_plane_hosts = servers
+        .iter()
+        .filter(|s| s.is_control_plane && s.removed_at.is_none())
+        .count();
+    let contract_blockers = super::run::contract_blockers(
+        &super::run::contract_instances(pool).await?,
+        &servers,
+        &[],
+        &current_version().to_string(),
+    );
+    let active_run = db::active_run(pool)
+        .await?
+        .map(|r| format!("{} → {}, {}", r.from_version, r.to_version, r.state));
+    let replacement_lease = db::replacement_lease(pool).await?.map(|l| l.holder);
     let last = kubeify_db::self_backup::last_outcome(pool).await?;
     let contract_applied = db::last_run_to(pool, &current_version().to_string())
         .await?
@@ -102,7 +126,95 @@ pub async fn status(pool: &PgPool) -> Result<HostStatus, Error> {
         backup_max_age_hours: i64::from(settings.backup_max_age_hours),
         channel: settings.channel,
         contract_applied,
+        contract_blockers,
+        control_plane_hosts,
+        active_run,
+        replacement_lease,
     })
+}
+
+/// How long a `kubeify update` lease lasts unless given back.
+pub const LEASE_TTL_SECS: i64 = 3 * 3600;
+
+/// `kubeify-server update lease acquire`: before `kubeify update` replaces
+/// its host. Refused while an update run is active, while another
+/// `kubeify update` holds the lease, and — in a multi-host control plane —
+/// when no other healthy instance would keep serving
+/// ([`kubeify_release::update::may_replace`]). `force` (with a reason)
+/// skips the guards and is audited.
+pub async fn acquire_lease(
+    pool: &PgPool,
+    holder: &str,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<serde_json::Value, Error> {
+    let refuse = |why: String| Ok(serde_json::json!({ "acquired": false, "reason": why }));
+    let holder = holder.trim();
+    if holder.is_empty() || holder.len() > 200 {
+        return Err(Error::PreconditionFailed("invalid lease holder".into()));
+    }
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    if force && reason.is_none() {
+        return Err(Error::PreconditionFailed(
+            "forcing needs a reason (it is audited)".into(),
+        ));
+    }
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
+    db::lock_replacement(&mut tx).await?;
+    if !force {
+        if let Some(r) = db::active_run(&mut *tx).await? {
+            return refuse(format!(
+                "an update run is in progress ({} → {}, {}); the control plane replaces the \
+                 hosts itself",
+                r.from_version, r.to_version, r.state
+            ));
+        }
+        let hosts = servers_db::list_servers(&mut *tx, false)
+            .await?
+            .iter()
+            .filter(|s| s.is_control_plane && s.removed_at.is_none())
+            .count();
+        let since = OffsetDateTime::now_utc() - time::Duration::seconds(30);
+        let live = db::live_instances(&mut *tx, since).await?.len();
+        let elsewhere = u32::try_from(live.saturating_sub(1)).unwrap_or(0);
+        let hosts32 = u32::try_from(hosts).unwrap_or(u32::MAX);
+        if !kubeify_release::update::may_replace(elsewhere, hosts32) {
+            return refuse(format!(
+                "{hosts} control-plane hosts but no other healthy instance ({live} live): \
+                 replacing this host would leave the API without a healthy instance; update \
+                 from the dashboard, or wait until another host is healthy"
+            ));
+        }
+    }
+    if !db::take_replacement_lease(&mut tx, holder, LEASE_TTL_SECS, force, reason).await? {
+        let other = db::replacement_lease(&mut *tx).await?;
+        return refuse(match other {
+            Some(l) => format!(
+                "`kubeify update` on {} is replacing its host (lease until {})",
+                l.holder, l.expires_at
+            ),
+            None => "another host replacement is in progress".into(),
+        });
+    }
+    if force {
+        crate::audit::record_system(
+            &mut tx,
+            crate::audit::AuditEntry::new(
+                "self_update.cli_forced",
+                crate::audit::AuditTarget::instance("control_plane", None, holder.to_owned()),
+            )
+            .metadata(serde_json::json!({ "holder": holder, "reason": reason })),
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(serde_json::json!({ "acquired": true }))
+}
+
+/// `kubeify-server update lease release`.
+pub async fn release_lease(pool: &PgPool, holder: &str) -> Result<serde_json::Value, Error> {
+    let released = db::release_replacement_lease(pool, holder.trim()).await?;
+    Ok(serde_json::json!({ "released": released }))
 }
 
 /// `kubeify-server update agents`: verify and store the release this binary

@@ -139,10 +139,7 @@ async fn member(api: &Api, org: &str, user: uuid::Uuid, role: BuiltinRole, proje
     if let Some(p) = project {
         body["project_id"] = json!(p);
     }
-    expect(
-        &api.post(&format!("/api/v1/orgs/{org}/members"), body).await,
-        201,
-    );
+    common::add_member(api, &format!("/api/v1/orgs/{org}/members"), body).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -158,6 +155,8 @@ async fn deploy_controls_end_to_end() {
         .collect();
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Declared before the server: drops after it, stops it, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let org = org.to_string();
     let (enroll, ctl) = (free_port(), free_port());
     let s = common::start_with_key(
@@ -181,6 +180,7 @@ async fn deploy_controls_end_to_end() {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let o = Api::new(&s, Some(&owner));
 
     // People: a deployer (deploy:create, no approval rights), an approver
@@ -436,6 +436,31 @@ async fn deploy_controls_end_to_end() {
     );
     assert_ne!(fresh["id"], r2_id.as_str());
     assert_eq!(fresh["state"], "pending");
+    // Concurrent replays of a dead request's key: one makes the new
+    // request, the others answer with it (never a 409 or 5xx from the
+    // key's unique index).
+    let fresh_id = fresh["id"].as_str().unwrap().to_owned();
+    expect(
+        &approver
+            .post(
+                &format!("/api/v1/deployment-requests/{fresh_id}/reject"),
+                json!({"comment": "again"}),
+            )
+            .await,
+        200,
+    );
+    let replays = futures::future::join_all(
+        (0..4).map(|_| deployer.post(&deploy, json!({"idempotency_key": "k2"}))),
+    )
+    .await;
+    let mut ids = std::collections::HashSet::new();
+    for (st, body) in &replays {
+        assert!(st.is_success(), "{st} {body}");
+        assert_eq!(body["state"], "pending", "{body}");
+        ids.insert(body["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids.len(), 1, "{replays:?}");
+    assert!(!ids.contains(&fresh_id));
 
     // --- Supersede and cancel ----------------------------------------------------
     let a = expect(&deployer.post(&deploy, json!({})).await, 201);

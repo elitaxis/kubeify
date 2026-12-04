@@ -5,7 +5,9 @@
 //! The cryptography and the gRPC session live in `kubeify-server`
 //! (`ca`, `agents`); this module only persists rows.
 
-use kubeify_core::{AgentCommandId, CaCertificateId, InstanceId, JoinTokenId, ServerId, UserId};
+use kubeify_core::{
+    AgentCommandId, CaCertificateId, InstanceId, JoinTokenId, OrgId, ServerId, UserId,
+};
 use serde_json::Value;
 use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
@@ -326,6 +328,8 @@ pub struct Server {
     pub removed_at: Option<OffsetDateTime>,
     /// Who removed it.
     pub removed_by: Option<UserId>,
+    /// Org the server is dedicated to (`None`: the shared pool).
+    pub dedicated_org_id: Option<OrgId>,
 }
 
 struct ServerRow {
@@ -357,6 +361,7 @@ struct ServerRow {
     updated_at: OffsetDateTime,
     removed_at: Option<OffsetDateTime>,
     removed_by: Option<UserId>,
+    dedicated_org_id: Option<OrgId>,
 }
 
 impl TryFrom<ServerRow> for Server {
@@ -391,6 +396,7 @@ impl TryFrom<ServerRow> for Server {
             updated_at: r.updated_at,
             removed_at: r.removed_at,
             removed_by: r.removed_by,
+            dedicated_org_id: r.dedicated_org_id,
         })
     }
 }
@@ -479,7 +485,8 @@ pub async fn get_server<'e>(
            cert_serial, cert_not_after, session_instance AS "session_instance: InstanceId",
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
-           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId" FROM servers WHERE id = $1"#,
+           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
+           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE id = $1"#,
         id as ServerId,
     )
     .fetch_optional(e)
@@ -497,7 +504,8 @@ pub async fn lock_server(conn: &mut PgConnection, id: ServerId) -> Result<Option
            cert_serial, cert_not_after, session_instance AS "session_instance: InstanceId",
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
-           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId" FROM servers WHERE id = $1 FOR UPDATE"#,
+           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
+           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE id = $1 FOR UPDATE"#,
         id as ServerId,
     )
     .fetch_optional(conn)
@@ -519,7 +527,8 @@ pub async fn list_servers<'e>(
            cert_serial, cert_not_after, session_instance AS "session_instance: InstanceId",
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
-           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId" FROM servers WHERE ($1 OR removed_at IS NULL)
+           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
+           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE ($1 OR removed_at IS NULL)
          ORDER BY is_control_plane DESC, lower(name), id"#,
         include_removed,
     )
@@ -816,6 +825,30 @@ pub async fn set_facts<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// The interface addresses the control-plane host reported with its facts
+/// (`facts.host_addresses`; empty until its agent reports them).
+pub async fn control_plane_host_addresses<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<String>, DbError> {
+    let v: Option<Value> = sqlx::query_scalar!(
+        r#"SELECT facts -> 'host_addresses' AS "a" FROM servers
+           WHERE is_control_plane AND removed_at IS NULL
+           ORDER BY created_at LIMIT 1"#
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten();
+    Ok(v.as_ref()
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// Servers in the pool whose current certificate expires before `before`.
@@ -1801,12 +1834,21 @@ pub async fn metrics_since<'e>(
 pub async fn latest_metrics<'e>(e: impl PgExecutor<'e>) -> Result<Vec<MetricsSample>, DbError> {
     Ok(sqlx::query_as!(
         MetricsSample,
-        r#"SELECT DISTINCT ON (server_id)
-                  server_id AS "server_id: ServerId", at, cpu_percent, load_1,
-                  memory_total_bytes, memory_available_bytes, disk_total_bytes,
-                  disk_available_bytes, docker_disk_bytes, docker_reclaimable_bytes
-           FROM server_metrics WHERE at > now() - interval '1 day'
-           ORDER BY server_id, at DESC"#,
+        // One index probe per server (primary key `(server_id, at)`), not a
+        // sort of every sample of the last day: with 100 servers and the
+        // default 60 s interval that was ~144k rows per `GET /servers`
+        // (93 ms vs 2 ms measured, Phase 10 load test).
+        r#"SELECT m.server_id AS "server_id: ServerId", m.at, m.cpu_percent, m.load_1,
+                  m.memory_total_bytes, m.memory_available_bytes, m.disk_total_bytes,
+                  m.disk_available_bytes, m.docker_disk_bytes, m.docker_reclaimable_bytes
+           FROM servers s
+           CROSS JOIN LATERAL (
+               SELECT * FROM server_metrics sm
+               WHERE sm.server_id = s.id AND sm.at > now() - interval '1 day'
+               ORDER BY sm.at DESC
+               LIMIT 1
+           ) m
+           ORDER BY m.server_id"#,
     )
     .fetch_all(e)
     .await?)
@@ -2068,4 +2110,48 @@ pub async fn stale_pending_servers<'e>(
     .fetch_all(e)
     .await?;
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// Dedicates a server to an org (`None`: back to the shared pool).
+pub async fn set_dedicated_org<'e>(
+    e: impl PgExecutor<'e>,
+    id: ServerId,
+    org: Option<OrgId>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE servers SET dedicated_org_id = $2, updated_at = now() WHERE id = $1",
+        id as ServerId,
+        org.map(|o| o.as_uuid())
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The org a server is dedicated to (`None`: shared, or no such server).
+pub async fn dedicated_org<'e>(
+    e: impl PgExecutor<'e>,
+    id: ServerId,
+) -> Result<Option<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT dedicated_org_id AS "org: OrgId" FROM servers WHERE id = $1"#,
+        id as ServerId
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
+}
+
+/// Orgs with live resources placed on a server.
+pub async fn orgs_on_server<'e>(
+    e: impl PgExecutor<'e>,
+    id: ServerId,
+) -> Result<Vec<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM resources
+           WHERE server_id = $1 AND deleted_at IS NULL"#,
+        id as ServerId
+    )
+    .fetch_all(e)
+    .await?)
 }

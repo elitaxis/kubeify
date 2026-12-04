@@ -359,6 +359,19 @@ impl S3 {
         };
         let addrs: Vec<SocketAddr> =
             crate::net::resolve_checked(&host_name, port, ctx.allow_private_endpoints).await?;
+        // Plain HTTP carries the SigV4 `Authorization` header (access key ID
+        // and signature) in the clear: only to private addresses (a LAN or
+        // mesh MinIO) the instance allows, never across the internet.
+        if scheme == "http"
+            && !(ctx.allow_private_endpoints
+                && addrs.iter().all(|a| crate::net::is_private(a.ip())))
+        {
+            return Err(DestinationError::Config(
+                "endpoint: plain http:// is only allowed for private endpoints (with private \
+                 backup endpoints allowed in the instance settings); use https://"
+                    .into(),
+            ));
+        }
         let host = if default_port {
             host_name.clone()
         } else {
@@ -474,7 +487,7 @@ impl S3 {
         if status.is_success() {
             return Ok(resp);
         }
-        let body = resp.text().await.unwrap_or_default();
+        let body = text_capped(resp, ERROR_BODY_MAX).await.unwrap_or_default();
         let code = tag(&body, "Code").unwrap_or_default();
         let message = tag(&body, "Message").unwrap_or_default();
         let detail = if code.is_empty() {
@@ -508,10 +521,7 @@ impl S3 {
             )
             .await?;
         let resp = self.check(resp, "create multipart upload").await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DestinationError::Remote(e.to_string()))?;
+        let text = text_capped(resp, ERROR_BODY_MAX).await?;
         let upload_id = tag(&text, "UploadId")
             .ok_or_else(|| DestinationError::Remote("no UploadId in the response".into()))?;
         let res = self.upload_parts(&path, &upload_id, first, body).await;
@@ -536,7 +546,7 @@ impl S3 {
                     .await?;
                 let resp = self.check(resp, "complete multipart upload").await?;
                 // S3 may report an error inside a 200 response.
-                let text = resp.text().await.unwrap_or_default();
+                let text = text_capped(resp, ERROR_BODY_MAX).await.unwrap_or_default();
                 if text.contains("<Error>") {
                     let _ = self.abort(&path, &upload_id).await;
                     return Err(DestinationError::Remote(format!(
@@ -737,10 +747,7 @@ impl Destination for S3 {
             }
             let resp = self.send(reqwest::Method::GET, &path, &q, None).await?;
             let resp = self.check(resp, "list objects").await?;
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| DestinationError::Remote(e.to_string()))?;
+            let text = text_capped(resp, LIST_BODY_MAX).await?;
             for c in blocks(&text, "Contents") {
                 let Some(k) = tag(c, "Key") else { continue };
                 let Some(rel) = k.strip_prefix(&strip) else {
@@ -777,6 +784,30 @@ impl Destination for S3 {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Most bytes of an S3 error or control answer read.
+const ERROR_BODY_MAX: usize = 64 * 1024;
+/// Most bytes of one listing page read (1000 keys).
+const LIST_BODY_MAX: usize = 16 * 1024 * 1024;
+
+/// Reads an answer as text, refusing it past `cap` bytes (a misbehaving
+/// endpoint cannot make Kubeify buffer without bound).
+async fn text_capped(mut resp: reqwest::Response, cap: usize) -> Result<String, DestinationError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| DestinationError::Remote(e.without_url().to_string()))?
+    {
+        if out.len() + chunk.len() > cap {
+            return Err(DestinationError::Remote(format!(
+                "the endpoint's answer is larger than {cap} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
@@ -1000,5 +1031,27 @@ mod tests {
             "/backups/kubeify/prod/a%20b"
         );
         assert_eq!(ok.host, "127.0.0.1:9000");
+    }
+
+    /// DS R1 F12: credentials never cross the internet over plain HTTP.
+    #[tokio::test]
+    async fn plain_http_only_to_private_endpoints() {
+        let mut c = cfg();
+        c.path_style = true;
+        c.endpoint = "http://93.184.216.34".into();
+        let allow = OpenContext {
+            allow_private_endpoints: true,
+            mesh_tls: None,
+            read_only: false,
+        };
+        let e = S3::connect(&c, &allow).await.unwrap_err();
+        assert!(
+            matches!(&e, DestinationError::Config(m) if m.contains("https")),
+            "{e}"
+        );
+        c.endpoint = "https://93.184.216.34".into();
+        assert!(S3::connect(&c, &allow).await.is_ok());
+        c.endpoint = "http://10.1.2.3:9000".into();
+        assert!(S3::connect(&c, &allow).await.is_ok());
     }
 }

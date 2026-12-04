@@ -742,6 +742,8 @@ mod tests {
             mesh_endpoint: None,
             mesh_listen_port: None,
             firewall: firewall::Settings::default(),
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
         }
         .save(&paths)
         .unwrap();

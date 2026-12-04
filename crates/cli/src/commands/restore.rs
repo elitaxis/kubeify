@@ -107,7 +107,7 @@ pub async fn run(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode> {
             dr::describe_candidates(&c)
         });
         for (d, why) in skipped {
-            ui::warn(&format!("skipped {d}: {why}"));
+            ui::warn(&format!("skipped {}: {}", dr::shown(&d), dr::shown(&why)));
         }
         return Ok(ExitCode::SUCCESS);
     }

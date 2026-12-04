@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id AS user_id, s.email_events AS \"email_events?\",\n                  s.min_severity AS \"min_severity?\", s.muted_projects AS \"muted_projects?\"\n           FROM users u\n           LEFT JOIN notification_user_settings s ON s.user_id = u.id\n           WHERE u.status = 'active' AND u.deleted_at IS NULL\n             AND CASE $2::text\n                 WHEN 'members' THEN EXISTS (\n                     SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.org_id = $1)\n                 WHEN 'admins' THEN u.instance_admin\n                 WHEN 'pool' THEN u.instance_admin OR EXISTS (\n                     SELECT 1 FROM memberships m\n                     WHERE m.user_id = u.id AND m.project_id IS NULL AND m.environment_id IS NULL)\n                 ELSE FALSE END\n           ORDER BY u.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "email_events?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "notification_user_settings",
+            "name": "email_events"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "min_severity?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "notification_user_settings",
+            "name": "min_severity"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "muted_projects?",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "notification_user_settings",
+            "name": "muted_projects"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f497e2c649df9f26ad694ecc46a339fbcb130d39e62edba4a8af877c7b88afc0"
+}

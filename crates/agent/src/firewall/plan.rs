@@ -345,6 +345,32 @@ impl Policy {
         }
     }
 
+    /// Drops that keep containers and pods (every bridge, Docker and k3s
+    /// alike) away from cloud instance metadata: link-local IPv4 (AWS, GCP,
+    /// Azure IMDS, OpenStack, DigitalOcean, Hetzner…), Alibaba Cloud's
+    /// `100.100.100.200`, Azure's WireServer `168.63.129.16` (except DNS on
+    /// port 53, which Azure hosts resolve through), and AWS/GCP's IPv6
+    /// metadata addresses. Forwarded traffic only: none of them is a host
+    /// address.
+    fn metadata_guard(&self, out: &mut String) {
+        let set = self.bridge_set();
+        for (fam, dst) in [
+            ("ip", "169.254.0.0/16"),
+            ("ip", "100.100.100.200"),
+            ("ip6", "fd00:ec2::254"),
+            ("ip6", "fd20:ce::/48"),
+        ] {
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} {fam} daddr {dst} drop comment \"kubeify: no cloud metadata from containers\""
+            );
+        }
+        let _ = writeln!(
+            out,
+            "\t\tiifname {set} ip daddr 168.63.129.16 meta l4proto {{ tcp, udp }} th dport != 53 drop comment \"kubeify: no cloud metadata from containers\""
+        );
+    }
+
     /// `{ "docker0", "br-..." }` for nft.
     fn bridge_set(&self) -> String {
         let names: Vec<String> = self.bridges.iter().map(|b| format!("\"{b}\"")).collect();
@@ -368,6 +394,7 @@ impl Policy {
             let _ = writeln!(out, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
         }
         self.mesh_guard(out, true);
+        self.metadata_guard(out);
         let _ = writeln!(
             out,
             "\t\tiifname {} accept comment \"kubeify: from containers\"",
@@ -888,6 +915,33 @@ mod tests {
         );
         assert_eq!(network_of("fd00::5/64").as_deref(), Some("fd00::/64"));
         assert_eq!(network_of("10.0.0.1"), None);
+    }
+
+    /// DS F8: containers and pods never reach cloud metadata (forward
+    /// chain, every backend), before the bridges are trusted.
+    #[test]
+    fn containers_and_pods_never_reach_metadata() {
+        let mut p = policy();
+        p.cluster_bridges = ["cni0".to_owned(), "flannel.1".to_owned()].into();
+        let p = p.normalized();
+        for table in [p.nft_table(), p.nft_forward_table()] {
+            let forward = &table[table.find("chain forward").unwrap()..];
+            let set = "{ \"br-0123456789ab\", \"cni0\", \"docker0\", \"flannel.1\" }";
+            let imds = forward
+                .find(&format!("iifname {set} ip daddr 169.254.0.0/16 drop"))
+                .unwrap_or_else(|| panic!("{forward}"));
+            for rule in [
+                format!("iifname {set} ip daddr 100.100.100.200 drop"),
+                format!("iifname {set} ip6 daddr fd00:ec2::254 drop"),
+                format!("iifname {set} ip6 daddr fd20:ce::/48 drop"),
+                format!(
+                    "iifname {set} ip daddr 168.63.129.16 meta l4proto {{ tcp, udp }} th dport != 53 drop"
+                ),
+            ] {
+                assert!(forward.contains(&rule), "{rule}\n{forward}");
+            }
+            assert!(imds < forward.find(&format!("iifname {set} accept")).unwrap());
+        }
     }
 
     #[test]

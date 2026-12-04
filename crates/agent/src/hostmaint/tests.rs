@@ -157,6 +157,60 @@ async fn apply_upgrades_only_named_packages_and_saves_rollback_files() {
     );
 }
 
+/// Council R1 (DS F4): an apply resumed after a control-plane restart
+/// (the packages are already at the new version) keeps the original saved
+/// version and file, reports the change against the original, and a
+/// rollback still restores the original.
+#[tokio::test]
+async fn a_resumed_apply_keeps_the_rollback_originals() {
+    let host = FakeHost::apt().with("docker-ce", "5:29.0.0-1", Some(("5:29.1.0-1", "trixie")));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let cmd = pb::HostUpdateApply {
+        packages: vec![target("docker-ce", "5:29.1.0-1")],
+        rollback_on_failure: true,
+        run_id: "run-resume".into(),
+        ..Default::default()
+    };
+    let first = hm
+        .apply(None, &cmd, &Sink::default(), &CancellationToken::new())
+        .await;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(host.version("docker-ce"), "5:29.1.0-1");
+    // The same step again (resumed): nothing to install, but the change
+    // against the original is still reported, with its rollback file.
+    let again = hm
+        .apply(None, &cmd, &Sink::default(), &CancellationToken::new())
+        .await;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert_eq!(again.result.changes.len(), 1, "{:?}", again.result.changes);
+    let c = &again.result.changes[0];
+    assert_eq!(
+        (c.from_version.as_str(), c.to_version.as_str()),
+        ("5:29.0.0-1", "5:29.1.0-1")
+    );
+    assert!(c.rollback_available);
+    let saved = hm.load_saved("run-resume");
+    assert_eq!(saved.packages["docker-ce"].0, "5:29.0.0-1");
+    assert_eq!(saved.originals["docker-ce"], "5:29.0.0-1");
+    // The control plane's rollback restores the original.
+    let back = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("docker-ce", &c.from_version)],
+                allow_downgrade: true,
+                run_id: "run-resume".into(),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(back.error.is_none(), "{:?}", back.error);
+    assert_eq!(host.version("docker-ce"), "5:29.0.0-1");
+}
+
 #[tokio::test]
 async fn failed_install_rolls_back_to_the_saved_version() {
     let host = FakeHost::apt().with("docker-ce", "5:29.0.0-1", Some(("5:29.1.0-1", "trixie")));

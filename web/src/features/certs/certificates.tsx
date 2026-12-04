@@ -657,9 +657,41 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
           Save
         </Button>
       </div>
-      {settings.account_url ? <p className={styles.note}>Account registered: <span className="mono">{settings.account_url}</span></p> : null}
+      {settings.account_url ? (
+        <div className={styles.account}>
+          <p className={styles.note}>
+            Account registered: <span className="mono">{settings.account_url}</span>
+          </p>
+          <DestructiveConfirm
+            triggerSize="sm"
+            resourceName={directoryHost(settings.directory_url)}
+            resourceKind="ACME account"
+            actionLabel="Forget account"
+            confirmLabel="Type the directory’s host name to confirm"
+            description="For a leaked account key or a contact problem. Kubeify keeps no copy:"
+            consequences={[
+              "The next order registers a new account with a new key and the current contact email.",
+              "The old account stays registered at the CA, unused.",
+              "Issued certificates keep working and renew under the new account.",
+            ]}
+            onConfirm={async () => {
+              await api.post("/instance/acme/account/forget", { confirm: directoryHost(settings.directory_url) })
+              await invalidate("/instance/acme")
+              notify.success("ACME account forgotten", { description: "The next order registers a new one." })
+            }}
+          />
+        </div>
+      ) : null}
     </form>
   )
+}
+
+function directoryHost(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return url
+  }
 }
 
 export function InstanceCertificatesScreen() {

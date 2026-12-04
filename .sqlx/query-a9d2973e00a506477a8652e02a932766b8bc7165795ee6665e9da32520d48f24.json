@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO jobs (id, kind, payload, priority, run_at, max_attempts, idempotency_key,\n                                             fairness_key)\n                           VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7, $8)\n                           ON CONFLICT (kind, idempotency_key) WHERE idempotency_key IS NOT NULL\n                           DO NOTHING\n                           RETURNING id AS \"id: JobId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: JobId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Int2",
+        "Timestamptz",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a9d2973e00a506477a8652e02a932766b8bc7165795ee6665e9da32520d48f24"
+}

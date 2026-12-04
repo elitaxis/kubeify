@@ -144,9 +144,19 @@ pub async fn helper(
                         read_only: Some(true),
                         ..VolumeMount::default()
                     }]),
+                    // The documented exception to the workload checks
+                    // (`check_object`): it runs as root with only
+                    // DAC_OVERRIDE so it can read files of any owner on
+                    // the claim, which it mounts read-only; Kubeify's own
+                    // pinned image, a fixed command, no token, no
+                    // privilege escalation, the runtime's seccomp profile.
                     security_context: Some(SecurityContext {
                         allow_privilege_escalation: Some(false),
                         read_only_root_filesystem: Some(true),
+                        seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
+                            type_: "RuntimeDefault".into(),
+                            localhost_profile: None,
+                        }),
                         capabilities: Some(Capabilities {
                             drop: Some(vec!["ALL".into()]),
                             add: Some(vec!["DAC_OVERRIDE".into()]),

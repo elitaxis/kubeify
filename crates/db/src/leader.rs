@@ -147,6 +147,24 @@ pub struct LeaderElection {
     config: LeaderConfig,
 }
 
+/// Postgres keeps at most 63 bytes of `application_name` and logs a notice
+/// on every connect when it has to cut it (seen in the Phase 10 load test:
+/// role names like `host_maintenance` plus a UUID holder are longer).
+const MAX_APPLICATION_NAME: usize = 63;
+
+/// `kubeify-leader:<name>:<holder>`, cut to what Postgres keeps.
+fn application_name(name: &str, holder: &str) -> String {
+    let mut s = format!("kubeify-leader:{name}:{holder}");
+    if s.len() > MAX_APPLICATION_NAME {
+        let mut end = MAX_APPLICATION_NAME;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 impl LeaderElection {
     /// Elects a leader for `name` (e.g. `"scheduler"`). `holder` identifies
     /// this instance in `leader_terms` and `pg_stat_activity`. Connection
@@ -158,7 +176,7 @@ impl LeaderElection {
         let key = LockKey::named(&format!("kubeify.leader.{name}"));
         let options = (*pool.connect_options())
             .clone()
-            .application_name(&format!("kubeify-leader:{name}:{holder}"));
+            .application_name(&application_name(&name, &holder));
         Self {
             name,
             holder,
@@ -396,6 +414,14 @@ pub async fn run_singleton<F, Fut>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_name_fits_postgres() {
+        let n = application_name("host_maintenance", "01a23f70-c7f5-71a8-987d-0591ac434998");
+        assert_eq!(n.len(), MAX_APPLICATION_NAME);
+        assert!(n.starts_with("kubeify-leader:host_maintenance:01a23f70"));
+        assert_eq!(application_name("agents", "x"), "kubeify-leader:agents:x");
+    }
 
     #[test]
     fn session_limits_track_the_ping_interval() {

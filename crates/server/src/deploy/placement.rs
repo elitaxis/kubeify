@@ -21,12 +21,20 @@ fn conflict(msg: impl Into<String>) -> ApiError {
 /// be removed), or the best online one.
 pub async fn pick(
     conn: &mut PgConnection,
+    org: kubeify_core::OrgId,
     placement: &Placement,
     spec: &ResourceSpec,
 ) -> Result<ServerId, ApiError> {
     if let Some(id) = placement.server_id {
         let id = ServerId::from_uuid(id);
         return match servers_db::get_server(&mut *conn, id).await? {
+            Some(s) if s.removed_at.is_none() && s.dedicated_org_id.is_some_and(|o| o != org) => {
+                Err(ApiError::invalid_field(
+                    "placement/server_id",
+                    "server_dedicated",
+                    "this server is dedicated to another org",
+                ))
+            }
             Some(s) if s.removed_at.is_none() => Ok(s.id),
             _ => Err(ApiError::invalid_field(
                 "placement/server_id",
@@ -46,8 +54,10 @@ pub async fn pick(
         e.0 += mem;
         e.1 += 1;
     }
+    // Servers dedicated to another org never take this org's resources.
     let candidates: Vec<Candidate> = servers
         .iter()
+        .filter(|s| s.dedicated_org_id.is_none_or(|o| o == org))
         .map(|s| {
             let facts = s.facts.clone().unwrap_or_default();
             let labels: BTreeMap<String, String> =

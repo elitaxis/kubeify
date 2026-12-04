@@ -33,6 +33,12 @@
 #     port 30080 in an environment bound to the cluster answers from this
 #     machine (the node's firewall opens the cluster's published ports),
 #     and a second resource publishing the same port is refused;
+#   - Phase 6 council R1: no service-account-token Secret in kubeify-system
+#     (Kubeify's kubeconfig holds a TokenRequest token, shown with its
+#     expiry; the scoped role may request tokens), the host firewall drops
+#     pods' and containers' traffic to cloud metadata, and an environment
+#     namespace's egress policy lets a pod resolve names and reach the
+#     internet but not the mesh (6443) or metadata;
 #   - delete the cluster: k3s is uninstalled (no binary, listeners, CNI
 #     interfaces, KUBE-/CNI-/FLANNEL iptables rules, data directories);
 # and finally uninstall --purge and removal of everything it created. Other
@@ -250,6 +256,15 @@ on "$KC auth can-i '*' '*' --as=system:serviceaccount:kubeify-system:kubeify-con
   || fail "Kubeify's service account can do everything"
 echo "service account bound to the scoped ClusterRole"
 
+say "Phase 6 council R1: short-lived credential, no token Secret, metadata dropped"
+on "$KC -n kubeify-system get secrets --field-selector type=kubernetes.io/service-account-token --no-headers 2>/dev/null" | grep -q . \
+  && fail "a service-account-token Secret exists in kubeify-system"
+api GET "/clusters/$CID" | py "c = d['cluster']; print('   access', c['credential_scope'], 'token expires', c['credential_expires_at']); assert c['credential_expires_at'], 'no token expiry recorded'"
+on "$KC auth can-i create serviceaccounts/token --as=system:serviceaccount:kubeify-system:kubeify-control-plane -n kubeify-system" | grep -qx yes \
+  || fail "Kubeify's service account cannot renew its token"
+on "nft list table inet kubeify" | grep "no cloud metadata" | grep -q "169.254.0.0/16" || fail "the firewall does not drop metadata from pod bridges"
+echo "TokenRequest credential, no token Secret, metadata dropped for pods and containers"
+
 say "node credential, token endpoint (mesh only), HTTP-01 relay"
 REGADDR=$(api GET /instance/registry | py "print(d['address'])")
 on "stat -c '%a' /etc/rancher/k3s/registries.yaml" | grep -qx 600 || fail "registries.yaml is not 0600"
@@ -324,6 +339,7 @@ api GET "/clusters/$CID" | py "c = d['cluster']; print('cluster', c['status'], c
 say "an environment bound to the cluster"
 ENV_ID=$(api POST "/orgs/$ORG/projects" '{"name":"Shop"}' | py "print(d['environments'][0]['id'])")
 api PUT "/environments/$ENV_ID/runtime" "{\"cluster_id\":\"$CID\"}" | py "print('   ', d['mode'], d['cluster_name'], d['namespace'])"
+ENV_NS=$(api GET "/environments/$ENV_ID/runtime" | py "print(d['namespace'])")
 
 say "Phase 6 review: a published port answers from outside; a second publisher is refused"
 BUSYBOX=mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
@@ -349,6 +365,22 @@ on "nft list table inet kubeify" | grep -q 30080 || fail "the firewall does not 
 on "python3 -c 'import json; print(\"    node state public_ports:\", json.load(open(\"/var/lib/kubeify-agent/k3s.json\")).get(\"public_ports\"))'" || true
 deploy_app pub2 | tee "$WORK/pub2.txt"
 grep -q '^failed port_conflict' "$WORK/pub2.txt" || fail "a second resource publishing 30080 was not refused"
+say "Phase 6 council R1 / Sec B #2: the namespace's egress policy"
+on "$KC -n $ENV_NS get networkpolicy kubeify-egress -o jsonpath='{.spec.policyTypes}'" | grep -q Egress || fail "no egress policy in $ENV_NS"
+on "$KC -n $ENV_NS get networkpolicy kubeify-egress -o jsonpath='{.spec.egress[2].to[0].ipBlock.except}'" | tee "$WORK/egress-except.txt"
+echo
+grep -q "$(printf '%s' "$MESH" | cut -d. -f1-2)" "$WORK/egress-except.txt" || fail "the egress policy does not except the mesh"
+# The probe waits first: kube-router programs a new pod's chains a few
+# seconds after it starts.
+on "$KC -n $ENV_NS run p6c-egress --image=$BUSYBOX --restart=Never --command -- sh -c 'sleep 20; nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 && echo dns=ok; nc -w 3 1.1.1.1 443 </dev/null && echo internet=open; nc -w 3 $MESH 6443 </dev/null && echo mesh=open || echo mesh=closed; wget -q -T 3 -O /dev/null http://169.254.169.254/ && echo metadata=open || echo metadata=closed'"
+egress_done() { on "$KC -n $ENV_NS get pod p6c-egress -o jsonpath='{.status.phase}'" | grep -qE 'Succeeded|Failed'; }
+wait_for "the egress probe pod" 180 egress_done
+on "$KC -n $ENV_NS logs p6c-egress" | tee "$WORK/egress.txt"
+grep -q 'dns=ok' "$WORK/egress.txt" || fail "a pod of the environment cannot resolve names"
+grep -q 'internet=open' "$WORK/egress.txt" || fail "a pod of the environment cannot reach the internet"
+grep -q 'mesh=closed' "$WORK/egress.txt" || fail "a pod of the environment reaches the mesh (API server)"
+grep -q 'metadata=closed' "$WORK/egress.txt" || fail "a pod of the environment reaches cloud metadata"
+on "$KC -n $ENV_NS delete pod p6c-egress --wait=false" >/dev/null
 for slug in pub2 pub; do
   api DELETE "/resources/$(cat "$WORK/rid-$slug")" "{\"confirm\":\"$slug\"}" >/dev/null || true
 done

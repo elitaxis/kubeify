@@ -782,7 +782,8 @@ pub async fn validate_compose(
     .await?;
     caller.authorize(Permission::ResourceCreate, &environment_target(&env))?;
     let policy =
-        crate::deploy::policy::effective(&state.pool, env.org_id, env.project_id, env.id).await?;
+        crate::deploy::policy::effective(&state.pool, env.org_id, env.project_id, env.id, None)
+            .await?;
     let path = req.path.unwrap_or_default();
     let base = path
         .rsplit_once('/')

@@ -122,6 +122,18 @@ async fn enqueue(
 ) -> Result<Uuid, Error> {
     let queue = kubeify_db::queue::JobQueue::new(pool.clone());
     let mut tx = pool.begin().await.map_err(DbError::from)?;
+    // Runs that replace control-plane hosts never overlap a `kubeify
+    // update` on a host (same advisory lock as its lease).
+    if run.kind != "agents" {
+        db::lock_replacement(&mut tx).await?;
+        if let Some(l) = db::replacement_lease(&mut *tx).await? {
+            return Err(Error::Conflict(format!(
+                "`kubeify update` on {} is replacing its host (until {}); start the update \
+                 after it finished",
+                l.holder, l.expires_at
+            )));
+        }
+    }
     if !db::insert_run(&mut tx, run).await? {
         let active = db::active_run(&mut *tx).await?;
         return Err(Error::Conflict(format!(
@@ -616,11 +628,20 @@ async fn control_plane(
     .unwrap_or(1);
     // Never take the last healthy instance away in a multi-host control
     // plane (a single host swaps readiness-gated and rolls back itself).
+    // The target host's own instance does not count — but only while that
+    // host is up: a host that is down has no live instance to subtract
+    // (instances do not record their host; its agent's state stands in).
     let healthy_elsewhere = {
         let since = OffsetDateTime::now_utc() - time::Duration::seconds(30);
-        u32::try_from(db::live_instances(&state.pool, since).await?.len())
-            .unwrap_or(0)
-            .saturating_sub(1)
+        let live = u32::try_from(db::live_instances(&state.pool, since).await?.len()).unwrap_or(0);
+        let target_up = servers_db::get_server(&state.pool, server)
+            .await?
+            .is_some_and(|s| s.status == ServerStatus::Online);
+        if target_up {
+            live.saturating_sub(1)
+        } else {
+            live
+        }
     };
     if step.started_at.is_none() {
         if !update::may_replace(healthy_elsewhere, hosts) {
@@ -912,6 +933,22 @@ async fn rollback_host(
 /// the new release before it leaves the contract migrations for later.
 const CONTRACT_WAIT: Duration = Duration::from_secs(30 * 60);
 
+/// Instance rows whose heartbeat is older than this are ignored by the
+/// contract gate: such an instance stopped long ago (a live one heartbeats
+/// every few seconds) and only lingers because no leader purged its row.
+/// Shorter than this, a stale row still blocks contract migrations.
+pub const CONTRACT_INSTANCE_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// The instance rows the contract gate looks at (heartbeat within
+/// [`CONTRACT_INSTANCE_GRACE`]); shared by the control plane's contract
+/// step and `kubeify update`/`install` on a host (`update status`).
+pub async fn contract_instances(
+    pool: &kubeify_db::PgPool,
+) -> Result<Vec<db::LiveInstance>, DbError> {
+    let grace = time::Duration::try_from(CONTRACT_INSTANCE_GRACE).unwrap_or(time::Duration::ZERO);
+    db::live_instances(pool, OffsetDateTime::now_utc() - grace).await
+}
+
 /// A control-plane host an admin declared permanently gone for a run's
 /// contract step.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -933,7 +970,8 @@ pub fn ignored_hosts(run: &db::Run) -> Vec<IgnoredHost> {
 }
 
 /// What keeps the contract migrations of `to` from running: any instance
-/// row (stale heartbeats included, until purged) on another release, and
+/// row (stale heartbeats within [`CONTRACT_INSTANCE_GRACE`] included:
+/// see [`contract_instances`]) on another release, and
 /// any control-plane host whose agent (replaced with the control plane by
 /// a host update) reports another release, unless an admin declared it
 /// gone (`ignored`).
@@ -997,7 +1035,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
             .iter()
             .map(|h| h.server_id)
             .collect();
-        let instances = db::live_instances(&state.pool, OffsetDateTime::UNIX_EPOCH).await?;
+        let instances = contract_instances(&state.pool).await?;
         let servers = servers_db::list_servers(&state.pool, false).await?;
         let blockers = contract_blockers(&instances, &servers, &ignored, &run.to_version);
         if blockers.is_empty() {
@@ -1277,7 +1315,7 @@ pub async fn update_agent(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "server not found".to_owned())?;
-    db::start_agent_update(
+    let claimed = db::start_agent_update(
         &state.pool,
         server.as_uuid(),
         run,
@@ -1287,6 +1325,25 @@ pub async fn update_agent(
     )
     .await
     .map_err(|e| e.to_string())?;
+    if !claimed {
+        return Err(format!(
+            "another update of the agent on {} is running; it was not updated twice",
+            s.name
+        ));
+    }
+    update_claimed_agent(state, &s, run, release, download_url).await
+}
+
+/// [`update_agent`] after the server's agent record was claimed
+/// ([`db::start_agent_update`] returned true).
+pub async fn update_claimed_agent(
+    state: &AppState,
+    s: &servers_db::Server,
+    run: Option<Uuid>,
+    release: &db::Release,
+    download_url: &str,
+) -> Result<(), String> {
+    let server = s.id;
     let result = update_agent_inner(state, server, release, download_url).await;
     let (st, err) = match &result {
         Ok(()) => ("succeeded", None),

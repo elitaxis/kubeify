@@ -1400,6 +1400,132 @@ pub async fn lock_invite_by_token_hash(
     })
 }
 
+/// Locks an invite by ID (for acceptance or declining from the account).
+pub async fn lock_invite(conn: &mut PgConnection, id: InviteId) -> Result<Option<Invite>, DbError> {
+    let r = sqlx::query!(
+        r#"SELECT id AS "id: InviteId", org_id AS "org_id: OrgId",
+                  project_id AS "project_id: ProjectId",
+                  environment_id AS "environment_id: EnvironmentId",
+                  role_id AS "role_id: RoleId", email, expires_at,
+                  created_by AS "created_by: UserId", created_at, accepted_at,
+                  accepted_by AS "accepted_by: UserId", revoked_at
+           FROM invites WHERE id = $1 FOR UPDATE"#,
+        id as InviteId,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(match r {
+        Some(r) => Some(invite_from_row!(r)),
+        None => None,
+    })
+}
+
+/// A pending invite addressed to someone, with what the account page
+/// shows about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInvite {
+    /// The invite.
+    pub invite: Invite,
+    /// Org name.
+    pub org_name: String,
+    /// Org slug.
+    pub org_slug: String,
+    /// Project name (project and environment scopes).
+    pub project_name: Option<String>,
+    /// Environment name (environment scope).
+    pub environment_name: Option<String>,
+    /// Role key.
+    pub role_key: String,
+    /// Role name.
+    pub role_name: String,
+    /// The inviter's email (if the account still exists).
+    pub inviter_email: Option<String>,
+}
+
+/// Pending, unexpired invites addressed to `email` (case-insensitive) in
+/// live orgs, newest first.
+pub async fn pending_invites_for_email<'e>(
+    e: impl PgExecutor<'e>,
+    email: &str,
+) -> Result<Vec<PendingInvite>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT i.id AS "id: InviteId", i.org_id AS "org_id: OrgId",
+                  i.project_id AS "project_id: ProjectId",
+                  i.environment_id AS "environment_id: EnvironmentId",
+                  i.role_id AS "role_id: RoleId", i.email, i.expires_at,
+                  i.created_by AS "created_by: UserId", i.created_at, i.accepted_at,
+                  i.accepted_by AS "accepted_by: UserId", i.revoked_at,
+                  o.name AS org_name, o.slug AS org_slug,
+                  p.name AS "project_name?", env.name AS "environment_name?",
+                  r.key AS role_key, r.name AS role_name, u.email AS "inviter_email?"
+           FROM invites i
+           JOIN orgs o ON o.id = i.org_id
+           JOIN roles r ON r.id = i.role_id
+           LEFT JOIN projects p ON p.id = i.project_id
+           LEFT JOIN environments env ON env.id = i.environment_id
+           LEFT JOIN users u ON u.id = i.created_by
+           WHERE lower(i.email) = lower($1)
+             AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()
+           ORDER BY i.created_at DESC, i.id DESC
+           LIMIT 100"#,
+        email.trim(),
+    )
+    .fetch_all(e)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let org_name = r.org_name.clone();
+        let org_slug = r.org_slug.clone();
+        let project_name = r.project_name.clone();
+        let environment_name = r.environment_name.clone();
+        let role_key = r.role_key.clone();
+        let role_name = r.role_name.clone();
+        let inviter_email = r.inviter_email.clone();
+        out.push(PendingInvite {
+            invite: invite_from_row!(r),
+            org_name,
+            org_slug,
+            project_name,
+            environment_name,
+            role_key,
+            role_name,
+            inviter_email,
+        });
+    }
+    Ok(out)
+}
+
+/// Pending invites an org member created there (to re-check when their
+/// own role changes).
+pub async fn pending_invites_created_by<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+    user: UserId,
+) -> Result<Vec<Invite>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT id AS "id: InviteId", org_id AS "org_id: OrgId",
+                  project_id AS "project_id: ProjectId",
+                  environment_id AS "environment_id: EnvironmentId",
+                  role_id AS "role_id: RoleId", email, expires_at,
+                  created_by AS "created_by: UserId", created_at, accepted_at,
+                  accepted_by AS "accepted_by: UserId", revoked_at
+           FROM invites
+           WHERE org_id = $1 AND created_by = $2
+             AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+           ORDER BY created_at, id
+           FOR UPDATE"#,
+        org as OrgId,
+        user as UserId,
+    )
+    .fetch_all(e)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(invite_from_row!(r));
+    }
+    Ok(out)
+}
+
 /// Revokes a pending invite.
 pub async fn revoke_invite<'e>(
     e: impl PgExecutor<'e>,

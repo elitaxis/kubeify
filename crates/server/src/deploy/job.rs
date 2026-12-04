@@ -273,7 +273,7 @@ async fn retire_images(state: &AppState, d: &Deployment) {
     let old: std::collections::BTreeSet<String> =
         plan.iter().flat_map(|(_, i)| i.iter().cloned()).collect();
     let cmd = AgentCommand::DockerRemoveImages(Box::new(pb::DockerRemoveImages {
-        images: old.into_iter().collect(),
+        images: old.iter().cloned().collect(),
     }));
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(300),
@@ -293,8 +293,10 @@ async fn retire_images(state: &AppState, d: &Deployment) {
         };
         let removed = match hub.run(server, &cmd, &opts).await {
             Ok(o) if o.state == CommandState::Succeeded => match o.output {
-                Some(CommandOutput::DockerRemoved(r)) => r.removed_images,
-                _ => Vec::new(),
+                Some(CommandOutput::DockerRemoved(r)) => {
+                    super::retention::reported_removed(&old, r.removed_images, r.images)
+                }
+                _ => std::collections::BTreeSet::new(),
             },
             Ok(o) => {
                 tracing::warn!(deployment = %id, state = ?o.state, "image cleanup did not finish");
@@ -305,7 +307,6 @@ async fn retire_images(state: &AppState, d: &Deployment) {
                 return;
             }
         };
-        let removed: std::collections::BTreeSet<String> = removed.into_iter().collect();
         let retired = super::retention::fully_removed(&plan, &removed);
         if let Err(e) = db::mark_images_retired(&state.pool, &retired).await {
             tracing::warn!(deployment = %id, error = %e, "cannot record retired releases");
@@ -693,6 +694,7 @@ impl DeployHandler {
             resource.org_id,
             resource.project_id,
             resource.environment_id,
+            resource.server_id,
             &spec,
         )
         .await

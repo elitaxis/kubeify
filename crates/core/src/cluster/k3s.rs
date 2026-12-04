@@ -56,23 +56,55 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
 pub const ADMISSION_PLUGINS: &str = "NodeRestriction,DenyServiceExternalIPs";
 
 /// `config.yaml` of a server installed before the admission plugins were
-/// configured, with them added (`None`: already there, or the file sets
-/// API server arguments of its own and is left alone).
+/// configured, with them added (`None`: the file already sets
+/// `enable-admission-plugins`, which is left alone). API server arguments
+/// of the file's own are kept: the flag joins their list.
 #[must_use]
 pub fn with_admission_plugins(config_yaml: &str) -> Option<String> {
-    if config_yaml.contains("DenyServiceExternalIPs") || config_yaml.contains("kube-apiserver-arg")
-    {
+    if config_yaml.contains("enable-admission-plugins=") {
         return None;
     }
-    let mut o = config_yaml.to_owned();
-    if !o.ends_with('\n') {
-        o.push('\n');
+    let arg = format!("enable-admission-plugins={ADMISSION_PLUGINS}");
+    let lines: Vec<&str> = config_yaml.lines().collect();
+    let key = "kube-apiserver-arg:";
+    let Some(at) = lines.iter().position(|l| l.starts_with(key)) else {
+        let mut o = config_yaml.to_owned();
+        if !o.is_empty() && !o.ends_with('\n') {
+            o.push('\n');
+        }
+        yaml_list(&mut o, "kube-apiserver-arg", &[arg]);
+        return Some(o);
+    };
+    let rest = lines[at][key.len()..].trim();
+    let mut out: Vec<String> = lines[..at].iter().map(|l| (*l).to_owned()).collect();
+    if rest.is_empty() || rest.starts_with('#') {
+        // A block list: the flag becomes its first item, indented like the
+        // items that follow.
+        let indent = lines
+            .get(at + 1)
+            .filter(|l| l.trim_start().starts_with('-'))
+            .map_or("  ", |l| &l[..l.len() - l.trim_start().len()]);
+        out.push(lines[at].to_owned());
+        out.push(format!("{indent}- {}", yaml_str(&arg)));
+    } else {
+        // A scalar or a flow list on the key's line: rewritten as a block
+        // list with the flag added.
+        let existing: Vec<String> = match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(rest) {
+            Ok(serde_yaml_ng::Value::Sequence(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            Ok(serde_yaml_ng::Value::String(s)) => vec![s],
+            _ => return None,
+        };
+        out.push(key.to_owned());
+        for item in std::iter::once(&arg).chain(existing.iter()) {
+            out.push(format!("  - {}", yaml_str(item)));
+        }
     }
-    yaml_list(
-        &mut o,
-        "kube-apiserver-arg",
-        &[format!("enable-admission-plugins={ADMISSION_PLUGINS}")],
-    );
+    out.extend(lines[at + 1..].iter().map(|l| (*l).to_owned()));
+    let mut o = out.join("\n");
+    o.push('\n');
     Some(o)
 }
 
@@ -776,10 +808,44 @@ mod tests {
         assert_eq!(v["disable"][0].as_str(), Some("traefik"));
         assert_eq!(with_admission_plugins(&new), None);
         assert_eq!(with_admission_plugins(&server().render()), None);
+        // Arguments of the file's own: the flag joins them (block list,
+        // flow list, scalar); a file that sets the plugins itself is kept.
+        let plugins = "enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs";
+        for (input, others) in [
+            (
+                "kube-apiserver-arg:\n  - \"x=y\"\nnode-name: n\n",
+                vec!["x=y"],
+            ),
+            ("kube-apiserver-arg:\n- x=y\n- a=b\n", vec!["x=y", "a=b"]),
+            (
+                "kube-apiserver-arg: [\"x=y\", \"a=b\"]\n",
+                vec!["x=y", "a=b"],
+            ),
+            ("kube-apiserver-arg: \"x=y\"\n", vec!["x=y"]),
+        ] {
+            let out = with_admission_plugins(input).unwrap();
+            let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+            let args: Vec<&str> = v["kube-apiserver-arg"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect();
+            assert!(args.contains(&plugins), "{input}: {out}");
+            for o in others {
+                assert!(args.contains(&o), "{input}: {out}");
+            }
+            assert_eq!(args.len(), others_len(input), "{input}");
+            assert_eq!(with_admission_plugins(&out), None);
+        }
         assert_eq!(
-            with_admission_plugins("kube-apiserver-arg:\n  - \"x=y\"\n"),
+            with_admission_plugins("kube-apiserver-arg:\n  - \"enable-admission-plugins=X\"\n"),
             None
         );
+    }
+
+    fn others_len(input: &str) -> usize {
+        1 + input.matches("=").count()
     }
 
     #[test]

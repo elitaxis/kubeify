@@ -110,6 +110,21 @@ pub fn exposes_runtime_socket(host_path: &str) -> bool {
         .any(|s| *s == p || s.starts_with(&format!("{}/", p.trim_end_matches('/'))) || p == "/")
 }
 
+/// Host directories never mounted, whatever the policy: the kernel's view
+/// of every process (`/proc/1/root` is the host's whole filesystem, as
+/// root), sysfs and devices.
+const FORBIDDEN_HOST_DIRS: [&str; 3] = ["/proc", "/sys", "/dev"];
+
+/// Whether `host_path` is (or is inside) `/proc`, `/sys` or `/dev`.
+/// Refused even when the policy allows host paths.
+#[must_use]
+pub fn forbidden_host_path(host_path: &str) -> bool {
+    let p = normalize(host_path);
+    FORBIDDEN_HOST_DIRS
+        .iter()
+        .any(|d| p == *d || p.starts_with(&format!("{d}/")))
+}
+
 fn is_root_user(user: &str) -> bool {
     let u = user.split(':').next().unwrap_or(user);
     u == "0" || u == "root"
@@ -136,7 +151,16 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
     }
     for (i, m) in spec.host_mounts.iter().enumerate() {
         let field = format!("spec/host_mounts/{i}/host_path");
-        if policy.block_docker_socket_mounts && exposes_runtime_socket(&m.host_path) {
+        if forbidden_host_path(&m.host_path) {
+            out.push(Violation::new(
+                "host_path_forbidden",
+                &field,
+                &format!(
+                    "{} cannot be mounted: /proc, /sys and /dev expose the host itself, whatever the runtime policy",
+                    m.host_path
+                ),
+            ));
+        } else if policy.block_docker_socket_mounts && exposes_runtime_socket(&m.host_path) {
             out.push(Violation::new(
                 "block_docker_socket_mounts",
                 &field,
@@ -309,5 +333,38 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Sec B #5: `/proc/1/root` and friends are refused even with host
+    /// paths allowed and the socket rule off.
+    #[test]
+    fn proc_sys_dev_are_never_mounted() {
+        let open = RuntimePolicy {
+            block_privileged: false,
+            block_host_network: false,
+            block_host_path_mounts: false,
+            block_docker_socket_mounts: false,
+            block_root_user: false,
+            require_pinned_digest: false,
+        };
+        for path in [
+            "/proc/1/root",
+            "/proc",
+            "/proc/1/cwd",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/sda",
+            "/srv/../proc/1/root",
+            "//proc//self",
+        ] {
+            let s =
+                spec(serde_json::json!({"host_mounts": [{"host_path": path, "path": "/host"}]}));
+            let v = check(&open, &s);
+            assert_eq!(v.len(), 1, "{path}");
+            assert_eq!(v[0].rule, "host_path_forbidden", "{path}");
+        }
+        for ok in ["/srv/data", "/process", "/devices", "/var/lib/app"] {
+            assert!(!forbidden_host_path(ok), "{ok}");
+        }
     }
 }

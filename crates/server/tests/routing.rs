@@ -306,6 +306,8 @@ async fn domains_route_through_the_edge() {
     }
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Declared before the server: drops after it, stops it, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let (web, websecure) = (high_port(), high_port());
     let s = common::start_with_key(
@@ -335,6 +337,7 @@ async fn domains_route_through_the_edge() {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     expect(
         &api.put(
@@ -456,14 +459,12 @@ async fn domains_route_through_the_edge() {
         assert!(fields.contains(&f), "{f} in {bad}");
     }
     let viewer = common::user(&db, "viewer@example.com").await;
-    expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
     let vapi = Api::new(&s, Some(&viewer));
     expect(
         &vapi
@@ -678,6 +679,132 @@ async fn domains_route_through_the_edge() {
     assert_eq!(failed, 0, "{errors:?}");
     assert!(ok > 20);
     assert_eq!(edge_identity(), before, "the edge was not restarted");
+
+    // ---- A domain on a resource placed here but never deployed (its
+    // environment network does not exist yet) must not hold back the rest
+    // of the server's routing, other tenants' domains included (council
+    // P5 R1 H1): the route waits (503) and says why.
+    let idle_project = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Idle", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let idle_env = idle_project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let idle = expect(
+        &api.post(
+            &format!("/api/v1/environments/{idle_env}/resources"),
+            json!({"name": "Idle", "slug": format!("idle{sfx}"), "kind": "app",
+                   "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "image", "image": WHOAMI},
+                            "ports": [{"container_port": 80}]}}),
+        )
+        .await,
+        201,
+    );
+    add(
+        idle["id"].as_str().unwrap().to_owned(),
+        json!({"hostname": "idle.routing-test.net", "https_redirect": false}),
+    )
+    .await;
+    add(
+        who_id.clone(),
+        json!({"hostname": "after-idle.routing-test.net", "https_redirect": false}),
+    )
+    .await;
+    let idle_net = format!("kubeify-env-{}", idle_env.replace('-', ""));
+    wait_for(
+        "the waiting route reported, the rest applied",
+        Duration::from_secs(60),
+        || async {
+            let v = expect(
+                &api.get(&format!("/api/v1/servers/{server_id}/routing"))
+                    .await,
+                200,
+            );
+            v["in_sync"] == true
+                && v["last_error"].is_null()
+                && v["warnings"].to_string().contains(&idle_net)
+        },
+    )
+    .await;
+    wait_for("after-idle routed", Duration::from_secs(30), || async {
+        get(&c, web, "after-idle.routing-test.net", "/", None)
+            .await
+            .0
+            == 200
+    })
+    .await;
+    assert_eq!(get(&c, web, "who.routing-test.net", "/", None).await.0, 200);
+    let (status, body, _) = get(&c, web, "idle.routing-test.net", "/", None).await;
+    assert_eq!(status, 503, "{body}");
+
+    // ---- A control-plane routing section that cannot be applied (no
+    // installer Traefik on this host) is an error the server retries, not
+    // "applied" (council P5 R1 H2). Only where no installer Traefik runs.
+    let installer = docker(&[
+        "ps",
+        "-aq",
+        "--filter",
+        "label=dev.kubeify.component=traefik",
+        "--filter",
+        "label=dev.kubeify.managed=true",
+    ]);
+    if installer.is_empty() {
+        sqlx::query("UPDATE servers SET is_control_plane = TRUE WHERE id = $1::uuid")
+            .bind(&server_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        expect(
+            &api.put(
+                "/api/v1/instance/routing",
+                json!({"panel_domain": "cp-panel.routing-test.net"}),
+            )
+            .await,
+            200,
+        );
+        wait_for(
+            "control-plane failure recorded",
+            Duration::from_secs(60),
+            || async {
+                let v = expect(
+                    &api.get(&format!("/api/v1/servers/{server_id}/routing"))
+                        .await,
+                    200,
+                );
+                v["in_sync"] == false
+                    && v["last_error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("installer's Traefik was not found"))
+            },
+        )
+        .await;
+        expect(
+            &api.put("/api/v1/instance/routing", json!({"panel_domain": ""}))
+                .await,
+            200,
+        );
+        sqlx::query("UPDATE servers SET is_control_plane = FALSE WHERE id = $1::uuid")
+            .bind(&server_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // Kick a sync (a routing change) and get back in sync.
+        add(
+            who_id.clone(),
+            json!({"hostname": "after-cp.routing-test.net", "https_redirect": false}),
+        )
+        .await;
+        wait_routing(&api, &server_id).await;
+    } else {
+        eprintln!("an installer Traefik runs on this Docker host; skipping the control-plane part");
+    }
 
     // ---- Rolling deploy through a domain: zero failed requests.
     expect(

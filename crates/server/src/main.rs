@@ -132,6 +132,27 @@ enum UpdateCommand {
         #[arg(long)]
         json: bool,
     },
+    /// The control-plane host replacement lease `kubeify update` takes
+    /// before it replaces its host (one replacement at a time, never during
+    /// an update run).
+    Lease {
+        /// `acquire` or `release`.
+        #[arg(value_parser = ["acquire", "release"])]
+        action: String,
+        /// Who takes it (`cli:<host>`).
+        #[arg(long)]
+        holder: String,
+        /// Skip the guards (active run, another healthy instance); needs
+        /// `--reason`, audited.
+        #[arg(long)]
+        force: bool,
+        /// Why the guards are skipped.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Accepted for symmetry (the output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -797,6 +818,19 @@ async fn update(config: &Config, cmd: UpdateCommand) -> ExitCode {
             signature,
             ..
         } => admin::record_cli_update(&pool, config, &from, &manifest, &signature).await,
+        UpdateCommand::Lease {
+            action,
+            holder,
+            force,
+            reason,
+            ..
+        } => {
+            if action == "release" {
+                admin::release_lease(&pool, &holder).await
+            } else {
+                admin::acquire_lease(&pool, &holder, force, reason.as_deref()).await
+            }
+        }
     };
     pool.close().await;
     match result {

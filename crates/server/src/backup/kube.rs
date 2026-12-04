@@ -1076,6 +1076,7 @@ pub async fn start_scratch(
 ) -> Result<pb::BackupKubeScratchTarget, String> {
     let ns = scratch_namespace_name(backup);
     let (namespace, policy, secret, pod, target) = scratch_objects(&ns, t, backup);
+    sweep_restore_tests(client).await;
     let nss: Api<Namespace> = Api::all(client.clone());
     // A previous attempt's namespace goes first.
     if nss
@@ -1119,6 +1120,31 @@ pub async fn start_scratch(
         return Err(e);
     }
     Ok(target)
+}
+
+/// Deletes restore-test namespaces whose `kubeify.dev/expires-at` passed
+/// (the control plane died during the test). Best effort; runs before
+/// every restore test on the cluster.
+pub async fn sweep_restore_tests(client: &kube::Client) {
+    let now = now_unix();
+    let sel = format!("{}=kubeify,{}={ROLE_RESTORE_TEST}", l::MANAGED_BY, l::ROLE);
+    let nss: Api<Namespace> = Api::all(client.clone());
+    let Ok(list) = nss.list(&ListParams::default().labels(&sel)).await else {
+        return;
+    };
+    for n in &list.items {
+        let expired = n
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(EXPIRES))
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|t| t < now);
+        if expired && let Some(name) = &n.metadata.name {
+            tracing::info!(namespace = %name, "removing an expired restore-test namespace");
+            let _ = nss.delete(name, &DeleteParams::background()).await;
+        }
+    }
 }
 
 /// Deletes a namespace (restore tests). Best effort.

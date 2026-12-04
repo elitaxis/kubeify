@@ -528,9 +528,24 @@ pub async fn after_install(
         }
     }
     // Contract migrations of a plain upgrade (install.sh / `kubeify
-    // install` with a newer CLI) run once the new release is up.
+    // install` with a newer CLI) run once the new release is up — only on a
+    // single-host control plane whose contract gate is clear (council R1,
+    // DS F2). Otherwise they stay pending for the control plane or the
+    // next `kubeify update`, like a managed update with blockers.
     let mut contract_pending = managed && upgrade && !rollback;
-    if upgrade && !managed {
+    let gate = if upgrade && !managed {
+        unmanaged_gate(engine, prefix).await
+    } else {
+        Ok(())
+    };
+    if let Err(why) = &gate {
+        contract_pending = true;
+        crate::ui::detail(&format!(
+            "contract migrations wait ({why}); the control plane or the next `kubeify update` \
+             applies them"
+        ));
+    }
+    if upgrade && !managed && gate.is_ok() {
         let argv = [
             "/usr/local/bin/kubeify-server",
             "migrate",
@@ -575,6 +590,34 @@ pub async fn after_install(
         }
         Ok(_) => {}
         Err(e) => crate::ui::warn(&format!("could not record the release for updates: {e}")),
+    }
+}
+
+/// Asks the new release's control plane whether a plain upgrade may apply
+/// its contract migrations; waits up to two minutes for this host's
+/// replaced instance and agent to show up on the new release.
+async fn unmanaged_gate(
+    engine: &dyn crate::docker::DockerApi,
+    prefix: &str,
+) -> std::result::Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let (r, final_answer) = match crate::commands::update::server_status(engine, prefix).await {
+            // More hosts: waiting does not help.
+            Ok(s) => (
+                crate::commands::update::unmanaged_contract_gate(&s),
+                s.hosts() > 1,
+            ),
+            Err(e) => (
+                Err(format!("the control plane cannot be asked: {e}")),
+                false,
+            ),
+        };
+        match r {
+            Ok(()) => return Ok(()),
+            Err(why) if final_answer || std::time::Instant::now() >= deadline => return Err(why),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+        }
     }
 }
 

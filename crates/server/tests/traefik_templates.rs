@@ -283,12 +283,25 @@ async fn webhook_limits_key_on_the_real_client_address() {
     struct Net(String);
     impl Drop for Net {
         fn drop(&mut self) {
+            // Force-disconnect anything still attached, then remove.
+            let (ok, attached) = docker(&[
+                "network",
+                "inspect",
+                "-f",
+                "{{range $id, $c := .Containers}}{{$id}} {{end}}",
+                &self.0,
+            ]);
+            for c in attached.split_whitespace().filter(|_| ok) {
+                let _ = docker(&["network", "disconnect", "-f", &self.0, c]);
+            }
             let _ = docker(&["network", "rm", &self.0]);
         }
     }
+    // Locals drop in reverse order: the network guard comes first so it
+    // drops last, after the containers attached to it are gone.
+    let _net = Net(net.clone());
     let _who = Cleanup(who.clone());
     let _traefik = Cleanup(traefik.clone());
-    let _net = Net(net.clone());
     let (ok, out) = docker(&[
         "run",
         "-d",

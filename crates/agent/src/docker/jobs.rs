@@ -79,6 +79,7 @@ pub async fn run_job(
     // A leftover of an interrupted attempt with the same name.
     let _ = super::stop_and_remove(&docker, &cmd.name, 1).await;
     remove_files(&rt.files_dir(), &cmd.name);
+    super::rollout::check_host_mounts(w)?;
     let mounts = write_files(&rt.files_dir(), &cmd.name, w)?;
     let hook = pb::HookSpec {
         command: cmd.command.clone(),

@@ -138,6 +138,10 @@ pub struct ServerView {
     /// Removal time.
     #[serde(with = "time::serde::rfc3339::option")]
     pub removed_at: Option<OffsetDateTime>,
+    /// Org the server is dedicated to (`None`: shared by every org). Only
+    /// that org places resources and builds on it, and only its workloads
+    /// may loosen host-escape rules (privileged, host paths, host network).
+    pub dedicated_org_id: Option<Uuid>,
 }
 
 fn labels_of(v: &serde_json::Value) -> BTreeMap<String, String> {
@@ -156,6 +160,7 @@ impl ServerView {
             name: s.name,
             status: s.status.into(),
             is_control_plane: s.is_control_plane,
+            dedicated_org_id: s.dedicated_org_id.map(|o| o.as_uuid()),
             hostname: s.hostname,
             agent_version: s.agent_version,
             os_id: s.os_id,
@@ -362,6 +367,100 @@ pub async fn update_server(
             AuditTarget::instance("server", Some(current.id.to_string()), new_name.clone()),
         )
         .diff(Some(&before), Some(&after)),
+    )
+    .await?;
+    let s = load(&state, server_id).await?;
+    Ok(Json(ServerView::new(s, None)))
+}
+
+/// Dedicates a server or cluster to an org, or returns it to the shared
+/// pool.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DedicationRequest {
+    /// The org (`null`: shared by every org).
+    pub org_id: Option<Uuid>,
+}
+
+/// Checks a dedication target org (live).
+pub(crate) async fn dedication_org(
+    state: &AppState,
+    org: Option<Uuid>,
+) -> Result<Option<kubeify_core::OrgId>, ApiError> {
+    let Some(id) = org.map(kubeify_core::OrgId::from_uuid) else {
+        return Ok(None);
+    };
+    match kubeify_db::tenancy::get_org(&state.pool, id).await? {
+        Some(_) => Ok(Some(id)),
+        None => Err(ApiError::invalid_field(
+            "org_id",
+            "org_unknown",
+            "no such org",
+        )),
+    }
+}
+
+/// Dedicates a server to one org, or returns it to the shared pool
+/// (`instance:servers`). On a dedicated server only that org's resources
+/// are placed and built, and its runtime policy may loosen the host-escape
+/// rules (privileged, host paths, host network, runtime sockets); on a
+/// shared server those rules always apply. Refused (409, `reason:
+/// other_orgs_present`) while resources of another org are placed on it.
+/// Dedicating a control-plane host gives that org's admins the means to
+/// take over the instance (they could run privileged containers next to
+/// the control plane): do it only for an org whose admins are instance
+/// admins.
+#[utoipa::path(
+    put, path = "/api/v1/servers/{server_id}/dedication", tag = "servers", operation_id = "setServerDedication",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    request_body = DedicationRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ServerView),
+        (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another org has resources on the server.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Unknown org.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_server_dedication(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    ApiJson(req): ApiJson<DedicationRequest>,
+) -> Result<Json<ServerView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let org = dedication_org(&state, req.org_id).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let current = db::lock_server(m.conn(), ServerId::from_uuid(server_id))
+        .await?
+        .filter(|s| s.removed_at.is_none())
+        .ok_or_else(|| not_found(server_id))?;
+    if let Some(o) = org {
+        let others = db::orgs_on_server(&mut *m.conn(), current.id)
+            .await?
+            .into_iter()
+            .filter(|x| *x != o)
+            .count();
+        if others > 0 {
+            return Err(ApiError::new(
+                kubeify_core::ErrorCode::Conflict,
+                format!(
+                    "resources of {others} other org(s) are placed on {}; move or delete them first",
+                    current.name
+                ),
+            )
+            .with_extension("reason", serde_json::Value::String("other_orgs_present".into())));
+        }
+    }
+    db::set_dedicated_org(&mut *m.conn(), current.id, org).await?;
+    m.commit(
+        AuditEntry::new(
+            "server.dedicate",
+            AuditTarget::instance("server", Some(current.id.to_string()), current.name.clone()),
+        )
+        .diff(
+            Some(&serde_json::json!({"dedicated_org_id": current.dedicated_org_id})),
+            Some(&serde_json::json!({"dedicated_org_id": org})),
+        ),
     )
     .await?;
     let s = load(&state, server_id).await?;

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET issue_state = CASE WHEN failures > 0 THEN 'failed' ELSE 'idle' END,\n               issue_started_at = NULL, last_error = $2, last_error_at = now(),\n               next_attempt_at = $3, updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de5b78bee7c581e2a4e16eca87a2d18b9301cf59e615914700913ece0efd6e0b"
+}

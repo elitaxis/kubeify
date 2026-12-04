@@ -153,6 +153,42 @@ fn text(meta: &Value, key: &str) -> Option<String> {
     meta.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// What a backup or restore failure was, without its raw text: the
+/// agent's or destination's message can name hosts, buckets, paths and
+/// dump output, and a channel may reach people without `backup:read`.
+/// Uses the Activity feed's codes; the full text stays on the backup's
+/// page and in the audit log.
+fn failure_summary(raw: &str) -> (&'static str, &'static str) {
+    let code = crate::api::activity::error_category(raw);
+    let summary = match code {
+        "cancelled" => "It was cancelled.",
+        "timeout" => "It did not finish in time.",
+        "interrupted" => "It was interrupted.",
+        "resource_deleted" => "The resource was deleted.",
+        "integrity_failed" => "An integrity check failed (checksum or encryption).",
+        "destination_refused" => "A destination's address is not allowed.",
+        "destination_auth" => "A destination refused the credentials.",
+        "destination_unreachable" => "A destination could not be reached.",
+        "destination_failed" => "A destination failed.",
+        "source_failed" => "Reading the data from the resource failed.",
+        _ => "It failed.",
+    };
+    (code, summary)
+}
+
+/// The notification detail of a failure (`None`: nothing failed).
+fn failure_detail(meta: &Value, keys: &[&str]) -> Option<(&'static str, String)> {
+    let raw = keys.iter().find_map(|k| text(meta, k))?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let (code, summary) = failure_summary(&raw);
+    Some((
+        code,
+        format!("{summary} The backup's page has the full error ({code})."),
+    ))
+}
+
 /// The event of a backup audit action (`backup.succeeded`, ...); `None`
 /// for actions that are not notified (`backup.pruned`, passed restore
 /// tests).
@@ -176,10 +212,13 @@ pub fn backup(action: &str, b: &Backup, target: &AuditTarget, meta: &Value) -> O
         ),
         _ => return None,
     };
-    let detail = text(meta, "error")
-        .or_else(|| text(meta, "message"))
-        .or_else(|| text(meta, "reason"))
-        .unwrap_or_default();
+    // A missed slot's reason is Kubeify's own text; failures are reduced
+    // to a code.
+    let failure = failure_detail(meta, &["error", "message"]);
+    let detail = match &failure {
+        Some((_, d)) => d.clone(),
+        None => text(meta, "reason").unwrap_or_default(),
+    };
     Some(
         Event::new(kind, title)
             .scope_of(target)
@@ -189,6 +228,7 @@ pub fn backup(action: &str, b: &Backup, target: &AuditTarget, meta: &Value) -> O
                 "backup_id": b.id,
                 "policy_id": b.policy_id,
                 "trigger": meta.get("trigger"),
+                "error_code": failure.map(|(c, _)| c),
             })),
     )
 }
@@ -209,13 +249,54 @@ pub fn restore(
         "restore.failed" => ("restore.failed", format!("{name}: restore failed")),
         _ => return None,
     };
+    let failure = failure_detail(meta, &["error"]);
     Some(
         Event::new(kind, title)
             .scope_of(target)
-            .detail(text(meta, "error").unwrap_or_default())
+            .detail(failure.as_ref().map(|(_, d)| d.clone()).unwrap_or_default())
             .link(format!("/backups/{}", b.id))
-            .meta(json!({"restore_id": r.id, "backup_id": b.id, "mode": r.mode})),
+            .meta(json!({
+                "restore_id": r.id,
+                "backup_id": b.id,
+                "mode": r.mode,
+                "error_code": failure.map(|(c, _)| c),
+            })),
     )
+}
+
+/// `certificate.issue_failed`: a first issuance keeps failing.
+#[must_use]
+pub fn certificate_issue_failed(
+    c: &kubeify_db::certs::Certificate,
+    error: &str,
+    next_attempt_at: time::OffsetDateTime,
+) -> Event {
+    let names = c.domains.join(", ");
+    let link = match c.org_id {
+        Some(_) => format!("/settings/certificates/{}", c.id),
+        None => "/settings/instance/certificates".to_owned(),
+    };
+    let mut e = Event::new(
+        "certificate.issue_failed",
+        format!("No certificate for {names} yet"),
+    )
+    .severity(Severity::Error)
+    .detail(format!(
+        "The order failed {} times; HTTPS uses a default certificate until it succeeds. Last error: {error}",
+        c.failures + 1
+    ))
+    .link(link)
+    .coalesce(format!("certificate.issue_failed:{}", c.id))
+    .meta(json!({
+        "certificate_id": c.id,
+        "domains": c.domains,
+        "failures": c.failures + 1,
+        "next_attempt_at": next_attempt_at.unix_timestamp(),
+    }));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
 }
 
 /// `certificate.expiring`.
@@ -446,6 +527,27 @@ mod tests {
         assert_eq!(e.coalesce_key, Some(format!("server.offline:{s}")));
         assert_eq!(e.server_id, Some(s));
         assert_eq!(e.org_id, None);
+    }
+
+    /// Raw backup/restore errors become the Activity feed's codes.
+    #[test]
+    fn backup_failures_are_summarised() {
+        let (code, d) = failure_detail(
+            &json!({"error": "destination 7f3c: unreachable: s3.internal.corp:9000/x connect failed"}),
+            &["error"],
+        )
+        .unwrap();
+        assert_eq!(code, "destination_unreachable");
+        assert!(d.contains("could not be reached") && !d.contains("internal.corp"));
+        let (code, d) = failure_detail(
+            &json!({"message": "pg_dump: connection to /var/run/postgresql failed"}),
+            &["error", "message"],
+        )
+        .unwrap();
+        assert_eq!(code, "source_failed");
+        assert!(!d.contains("/var/run"));
+        assert!(failure_detail(&json!({"reason": "slot skipped"}), &["error"]).is_none());
+        assert!(failure_detail(&json!({"error": "  "}), &["error"]).is_none());
     }
 
     #[test]

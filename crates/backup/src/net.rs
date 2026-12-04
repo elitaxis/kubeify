@@ -89,8 +89,13 @@ pub async fn resolve_checked(
             "{host} has no addresses"
         )));
     }
+    let own = if allow_private {
+        Vec::new()
+    } else {
+        kubeify_core::validate::net::local_addresses()
+    };
     for a in &addrs {
-        if let Some(reason) = refused(a.ip(), allow_private) {
+        if let Some(reason) = refused_here(a.ip(), allow_private, &own) {
             return Err(DestinationError::Refused(format!(
                 "{host} resolves to {}, {reason}",
                 a.ip()
@@ -100,12 +105,45 @@ pub async fn resolve_checked(
     Ok(addrs)
 }
 
+/// [`refused`], plus this machine's own addresses (`own`: its public and
+/// LAN addresses, Docker bridge gateways) unless private endpoints are
+/// allowed: connecting there reaches the host's own services, which its
+/// firewall hides from the internet.
+fn refused_here(ip: IpAddr, allow_private: bool, own: &[IpAddr]) -> Option<&'static str> {
+    refused(ip, allow_private).or_else(|| {
+        let v4 = match ip {
+            IpAddr::V6(a) => kubeify_core::validate::net::embedded_ipv4(a).map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        (!allow_private && (own.contains(&ip) || v4.is_some_and(|v| own.contains(&v)))).then_some(
+            "this server's own address (allow private backup endpoints in the instance settings to use it)",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn own_addresses_need_private_endpoints() {
+        let own = [ip("203.0.113.7"), ip("2001:db8::5")];
+        for a in [
+            "203.0.113.7",
+            "2001:db8::5",
+            "::ffff:203.0.113.7",
+            "64:ff9b::203.0.113.7",
+        ] {
+            assert!(refused_here(ip(a), false, &own).is_some(), "{a}");
+            assert!(refused_here(ip(a), true, &own).is_none(), "{a}");
+        }
+        assert!(refused_here(ip("203.0.113.8"), false, &own).is_none());
+        // NAT64 forms of private addresses are private.
+        assert!(refused(ip("64:ff9b::10.0.0.1"), false).is_some());
     }
 
     #[test]

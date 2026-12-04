@@ -200,7 +200,7 @@ systemctl enable --now docker
 | `--host NAME` | primary IP | Host name or IP used in the dashboard URL and certificate. |
 | `--san NAME` | | Extra certificate name or IP. Repeatable. |
 | `--download-url URL` | GitHub Releases | Mirror of the release files (see below). |
-| `--internal-subnet CIDR` | `10.213.37.0/24` | Private IPv4 subnet (/16–/28) of the `kubeify-internal` network. The server trusts `X-Forwarded-For` only from this subnet (i.e. from Traefik). Change it only if it clashes with a network on the host; an existing network keeps its subnet. |
+| `--internal-subnet CIDR` | `10.213.37.0/24` | Private IPv4 subnet (/16–/28) of the `kubeify-internal` network. The server trusts `X-Forwarded-For` only from this subnet (i.e. from Traefik). Change it only if it clashes with a network on the host; an existing network keeps its subnet. The `kubeify-edge` network gets a fixed subnet too (`10.213.38.0/24`, or the next of `10.213.39.0/24`, `10.213.36.0/24`, `10.214.38.0/24` that does not overlap; an existing edge network keeps its subnet): the server's SSRF guard refuses both. |
 | `-v`, `--verbose` | | Show debug output on the terminal. |
 
 The bundled database cannot be switched to an external one (or back) by
@@ -348,10 +348,31 @@ could not use it (e.g. Tailscale was not installed yet) needs a re-key:
 tailnet address (a changed address is refused otherwise). A compromised
 server can use a reusable key to add machines to your tailnet with the
 key's tags until you revoke the key in the Tailscale/Headscale admin —
-keep the tags' ACLs narrow. Each agent runs `tailscale up` with the key and
+keep the tags' ACLs narrow. The host firewall trusts the whole
+`tailscale0` interface, so any tailnet device the ACLs let through reaches
+every node's mesh services (agent control endpoint with mTLS, registry,
+backup store): restrict `tag:kubeify` to `tag:kubeify`. Each agent runs `tailscale up` with the key and
 reports its tailnet address; the control endpoint moves to the control
 plane's tailnet address. *Tailscale was tested with a fake `tailscale`
 binary only (no tailnet credentials available); treat it as preview.*
+
+**Hardening servers shared between orgs.** Two switches in
+`/etc/kubeify-agent/agent.toml` make the agent refuse work whatever the
+control plane sends (defence in depth if an org admin loosens their
+policy, or the control plane is misconfigured):
+
+```toml
+allow_host_shell = false           # no root shells on this host from the dashboard
+allow_privileged_workloads = false # no privileged containers, host path mounts or host network
+```
+
+Both default to `true` (today's behaviour). Set them on servers that run
+other tenants' work, then `systemctl restart kubeify-agent`; a re-join
+keeps them. Refused commands fail with `refused_by_agent`. Docker's
+default `insecure-registries` list includes `127.0.0.0/8`; adding
+`"insecure-registries": []` to `/etc/docker/daemon.json` stops a registry
+name that resolves to loopback from getting a plain-HTTP request to the
+host's own services.
 
 **Until the mesh is up** the agent control endpoint (SNI
 `control.kubeify.internal`) is passed through on the public join port, so
@@ -469,7 +490,12 @@ serves it on 443 with Let's Encrypt.
 Every server's edge router (`kubeify-edge`) serves the domains of the apps
 placed on it on ports **80 and 443**; the installer's host firewall already
 lists both. On the control-plane host the edge takes 80 and the installer's
-Traefik keeps 443, passing app names through to the edge.
+Traefik keeps 443, passing app names through to the edge. Installed with
+`--join-port 0` or another join port (the installer's Traefik does not
+publish 443), the edge publishes 443 itself and passes the panel domain
+through to the installer's Traefik, so the panel domain still works on 443.
+Re-run `kubeify install` (repair) on hosts installed before this release so
+the installer's Traefik keeps the panel's client addresses in that setup.
 
 **DNS.** For each domain create an `A` (and `AAAA`) record pointing at the
 public address of the server the app runs on (or a `CNAME` to a name that
@@ -490,7 +516,10 @@ name with a trusted certificate:
 2. *Settings → Domains → Panel domain*: enter the name and save. Within
    seconds the control-plane Traefik routes it on 443 (redirecting 80); the
    certificate follows once DNS resolves.
-3. *Check panel domain*: DNS, certificate and HTTPS must all pass.
+3. *Check panel domain*: DNS, certificate and HTTPS must all pass, and the
+   HTTPS answer must come from this installation (a one-time probe only it
+   can answer: a CDN or load balancer in front is fine, another server
+   behind the name or a stale DNS record is not).
 4. Optionally *Disable bootstrap port* (type the panel domain to confirm).
    The port then answers 403 for the dashboard; it keeps carrying the
    agents' join endpoint, and `/api/v1/ready` for `kubeify status`.
@@ -518,6 +547,11 @@ docker exec kubeify-server /usr/local/bin/kubeify-server admin open-bootstrap
 The control plane applies it within seconds (audited as
 `instance.routing.open_bootstrap`).
 
+Names the instance takes cannot belong to an organization: saving a panel
+domain or wildcard base that an organization already routes, covers with a
+wildcard domain or uses as its own base is refused with the conflicting
+name; remove (or rename) it there first.
+
 **Generated names.** *Settings → Domains → Generated names*: a wildcard base
 (`apps.example.com`) gives apps of environments with *Generated domains* on
 (environment settings) and pull request previews names like
@@ -536,6 +570,14 @@ wildcard base also add an **instance DNS provider** holding the base's zone
 base with it. Without one, each name gets its own HTTP-01 certificate,
 which busy repositories can run into the limits with. sslip.io-style names
 share `sslip.io`'s limits with everyone and often get no certificate.
+
+**Order budget.** All organizations share the instance's ACME account. Each
+organization may start `certs.org_orders_burst` (30) new orders at once,
+then `certs.org_orders_per_hour` (20) per hour (first issuances and
+"Renew now"; renewals of issued certificates are not counted); further
+orders wait and the certificate's status says so. "Renew now" works once a
+minute and three times a day per certificate. A name whose first order
+fails three times sends a *Certificate not issued* notification.
 
 **Who may use which names.** Organizations cannot route a name another
 organization uses, a wildcard covering one, the panel domain, or names
@@ -950,8 +992,21 @@ procedure underneath:
   ```
 
 - **Re-running the installer** of a newer release (`curl … | sh -s --
-  --version X.Y.Z`) still works; it applies the contract migrations at the
-  end.
+  --version X.Y.Z`) still works. On a single control-plane host it applies
+  the contract migrations at the end (once the control plane reports
+  nothing still on the old release); with more control-plane hosts it
+  leaves them to the control plane or the next `kubeify update`.
+
+With several control-plane hosts, `kubeify update` on one of them asks the
+control plane first: it refuses while a dashboard update run is active,
+while `kubeify update` on another host is replacing it, or when no other
+healthy instance would keep serving (update from the dashboard then, which
+replaces the hosts one at a time). `--force --reason "…"` overrides this
+and is recorded in the audit log.
+
+Agents are restarted by systemd after an agent update (and for a
+rollback). On a host without systemd, run `kubeify-agent` under a
+supervisor that restarts it when it exits.
 
 What an update does, on each control-plane host in turn:
 
@@ -1171,6 +1226,25 @@ instance stays manual; **updates** roll across the instances one host at a
 time (Settings → Updates): a host is replaced only while another instance
 serves, and the contract migrations wait until every instance runs the new
 release.
+
+## Tuning background jobs
+
+Deploys, backups, certificate work, mail and notifications run as jobs on
+every control-plane instance, grouped into concurrency classes with their
+own slots (`docs/architecture.md`, "Job concurrency classes"): short
+`control` jobs keep running while every deploy slot is busy, and one
+organization runs at most 2 deploys and 2 backups at a time across the
+whole installation. The defaults suit a few dozen servers; the load test
+in `docs/testing/load.md` ran 50+ apps on 6 servers with them.
+
+The sizes are server settings (`kubeify-server config-reference` lists
+them): `jobs.classes` (`<class>=<slots>[/<per-key cap>]`, e.g.
+`workload=8/3`; `/0` removes the cap), `jobs.class_kinds`
+(`<kind>=<class>`) and `jobs.concurrency` (kinds without a class), as
+`KUBEIFY_JOBS_CLASSES` / `KUBEIFY_JOBS_CLASS_KINDS` (comma-separated) in the
+environment of `kubeify-server` or in its `server.toml`. The installer does
+not expose them yet: an installed control plane runs the defaults. Raise
+`database.max_connections` along with large slot counts.
 
 ## Mirrors and air-gapped installs
 

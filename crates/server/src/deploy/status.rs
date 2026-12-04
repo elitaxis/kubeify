@@ -85,6 +85,17 @@ pub fn summarize(desired: u32, desired_state: &str, containers: &[pb::ContainerS
 
 /// Asks one server for the status of its resources and stores it.
 pub async fn collect(state: &AppState, server: kubeify_core::ServerId) -> Result<(), String> {
+    collect_only(state, server, None).await
+}
+
+/// [`collect`], limited to one resource when `only` is set (what a page
+/// asking for one resource's containers needs: the agent then inspects and
+/// samples that resource's containers only, not the whole server's).
+pub async fn collect_only(
+    state: &AppState,
+    server: kubeify_core::ServerId,
+    only: Option<ResourceId>,
+) -> Result<(), String> {
     let Some(hub) = state.agents.as_ref() else {
         return Ok(());
     };
@@ -93,6 +104,7 @@ pub async fn collect(state: &AppState, server: kubeify_core::ServerId) -> Result
         .map_err(|e| e.to_string())?;
     let resources: Vec<_> = resources
         .into_iter()
+        .filter(|r| only.is_none_or(|id| r.id == id))
         .filter(|r| {
             r.kind()
                 .is_ok_and(kubeify_core::deploy::ResourceKind::runs_containers)
@@ -169,7 +181,7 @@ pub async fn refresh(state: &AppState, resource: ResourceId) {
             .ok()
             .flatten()
             .is_some_and(|s| s.status == kubeify_db::servers::ServerStatus::Online)
-        && let Err(e) = collect(state, server).await
+        && let Err(e) = collect_only(state, server, Some(resource)).await
     {
         tracing::debug!(resource = %resource, error = %e, "status refresh failed");
     }

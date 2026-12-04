@@ -194,7 +194,8 @@ pub async fn create_domain(
     let id = Uuid::now_v7();
     let w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    domains::check_conflicts(m.conn(), r.org_id, id, &w).await?;
+    let public_host = crate::routing::public_base_host(&state);
+    domains::check_conflicts(m.conn(), r.org_id, id, &w, public_host.as_deref()).await?;
     db::insert(
         m.conn(),
         id,
@@ -278,8 +279,23 @@ pub async fn update_domain(
 ) -> Result<Json<DomainView>, ApiError> {
     let (before, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
+    // Generated and preview names belong to Kubeify (the preview URL, the
+    // label under the wildcard base): their routing options can change,
+    // their name cannot. Add a custom domain for another name.
+    if before.kind != "custom" && w.hostname != before.hostname {
+        return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: "hostname".into(),
+            code: "generated_hostname".into(),
+            message: format!(
+                "the name of a {} domain cannot change; add a custom domain instead",
+                before.kind
+            ),
+        }])
+        .into());
+    }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    domains::check_conflicts(m.conn(), r.org_id, before.id, &w).await?;
+    let public_host = crate::routing::public_base_host(&state);
+    domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     db::update(m.conn(), before.id, &w)
         .await
         .map_err(unique_conflict)?;
@@ -427,6 +443,11 @@ pub struct RoutingSettingsView {
     pub sslip_enabled: bool,
     /// DNS suffix of sslip.io-style names.
     pub sslip_suffix: String,
+    /// Things to know about the saved settings (for example custom domains
+    /// of organizations already one label under a new wildcard base: they
+    /// keep their names, and generated names avoid them).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl From<db::RoutingSettings> for RoutingSettingsView {
@@ -438,6 +459,7 @@ impl From<db::RoutingSettings> for RoutingSettingsView {
             preview_base_domain: s.preview_base_domain,
             sslip_enabled: s.sslip_enabled,
             sslip_suffix: s.sslip_suffix,
+            warnings: Vec::new(),
         }
     }
 }
@@ -611,6 +633,8 @@ pub async fn update_routing_settings(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // The same instance-name checks (and hostname locks) as domain writes:
+    // no org may already own or serve a name the instance takes.
     for p in [
         next.panel_domain
             .as_ref()
@@ -622,18 +646,18 @@ pub async fn update_routing_settings(
     .into_iter()
     .flatten()
     {
-        db::lock_hostname(m.conn(), p).await?;
-        if !db::by_hostname(&mut *m.conn(), p).await?.is_empty()
-            || !db::alias_owners(&mut *m.conn(), p).await?.is_empty()
-        {
-            return Err(CoreError::Conflict(format!(
-                "'{p}' is already routed to an app; remove that domain first"
-            ))
-            .into());
-        }
+        domains::check_instance_name(m.conn(), p).await?;
+    }
+    let mut warnings = Vec::new();
+    if let Some(b) = next
+        .preview_base_domain
+        .as_ref()
+        .filter(|_| next.preview_base_domain != before.preview_base_domain)
+    {
+        warnings = domains::check_instance_base(m.conn(), b).await?;
     }
     db::put_settings(m.conn(), &next, caller.user_id()).await?;
-    let (old, new) = (
+    let (old, mut new) = (
         RoutingSettingsView::from(before.clone()),
         RoutingSettingsView::from(next.clone()),
     );
@@ -645,6 +669,7 @@ pub async fn update_routing_settings(
         .diff(Some(&old), Some(&new)),
     )
     .await?;
+    new.warnings = warnings;
     crate::routing::kick_control_plane(&state);
     if let Some(msg) = not_ready {
         return Err(CoreError::PreconditionFailed(msg).into());
@@ -678,10 +703,20 @@ pub struct PanelCheck {
     /// `GET https://<panel>/api/v1/ready` succeeded with a trusted
     /// certificate.
     pub https_ok: bool,
+    /// That answer came from this installation (a one-time probe only its
+    /// database can answer), not from another server the name reaches.
+    pub instance_ok: bool,
     /// Ready to disable the bootstrap port.
     pub ready: bool,
     /// What is missing, in plain words.
     pub message: String,
+}
+
+/// 32 random hex characters (`None` without a random source).
+fn probe_token() -> Option<String> {
+    let mut b = [0_u8; 16];
+    getrandom::fill(&mut b).ok()?;
+    Some(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
@@ -715,25 +750,53 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
             ),
             Err(_) => ("unknown".to_owned(), false),
         };
-    let https = async {
+    // The panel is served on the public HTTPS port: the installer's
+    // Traefik on 443, or the edge (`deploy.edge_websecure_port`) passing it
+    // through when the installer's Traefik does not publish 443.
+    let port = state.config.deploy.edge_websecure_port;
+    let base = if port == 443 {
+        format!("https://{panel}")
+    } else {
+        format!("https://{panel}:{port}")
+    };
+    // A one-time probe only this installation's database answers: a valid
+    // certificate and a 200 from `/api/v1/ready` alone could come from any
+    // server the name (or a stale DNS record) points to.
+    let (nonce, answer) = probe_token().zip(probe_token()).unwrap_or_default();
+    let stored = !nonce.is_empty()
+        && db::put_panel_probe(&state.pool, &nonce, &answer, 120)
+            .await
+            .is_ok();
+    let (https, instance) = async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
         let r = client
-            .get(format!("https://{panel}/api/v1/ready"))
+            .get(format!("{base}/api/v1/ready?probe={nonce}"))
             .send()
             .await
             .ok()?;
-        Some(r.status().is_success())
+        let ok = r.status().is_success();
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        Some((
+            ok,
+            stored && body["probe"].as_str() == Some(answer.as_str()),
+        ))
     }
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, false));
+    let _ = db::delete_panel_probe(&state.pool, &nonce).await;
     let cert_ok = matches!(certificate.as_str(), "valid" | "expiring") && delivered;
-    let ready = cert_ok && https;
+    let ready = cert_ok && https && instance;
     let message = if ready {
         "The panel domain answers over HTTPS with a trusted certificate.".to_owned()
+    } else if cert_ok && https {
+        format!(
+            "{base} answers, but not from this Kubeify installation: the name (or a cached DNS record) points elsewhere. {}",
+            dns.message
+        )
     } else if !cert_ok {
         format!(
             "No valid certificate for {panel} in place on the control plane yet (state: {certificate}{}). {}",
@@ -742,7 +805,7 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
         )
     } else {
         format!(
-            "https://{panel}/api/v1/ready did not answer from the control plane. {}",
+            "{base}/api/v1/ready did not answer from the control plane. {}",
             dns.message
         )
     };
@@ -751,6 +814,7 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
         dns,
         certificate,
         https_ok: https,
+        instance_ok: instance,
         ready,
         message,
     }
@@ -839,31 +903,46 @@ pub async fn update_org_routing(
     if let Some(b) = base.as_deref()
         && before.preview_base_domain.as_deref() != Some(b)
     {
-        // The org's generated names live under `*.b`: it must not cover
-        // names other orgs (or the instance) use.
+        // The org's generated names live under `*.b`: the shared
+        // instance-name check of both the wildcard and its apex (no other
+        // org's names or wildcard, not the instance's base, panel domain or
+        // public address), under the same hostname locks as domain writes.
         let wildcard = format!("*.{b}");
-        db::lock_hostname(m.conn(), &wildcard).await?;
+        let mut locks: Vec<String> = vec![wildcard.clone(), b.to_owned()];
+        locks.extend(domains::covering_wildcard(b));
+        locks.sort_unstable();
+        locks.dedup();
+        for n in &locks {
+            db::lock_hostname(m.conn(), n).await?;
+        }
         let settings = db::settings(&mut *m.conn()).await?;
-        let instance = settings
-            .panel_domain
+        let public_host = crate::routing::public_base_host(&state);
+        let taken = |e: CoreError| match e {
+            CoreError::Conflict(msg) => CoreError::Conflict(format!(
+                "names under '{b}' are already used by another organization or this Kubeify instance ({msg})"
+            )),
+            other => other,
+        };
+        domains::check_ownership(
+            m.conn(),
+            org.id,
+            &wildcard,
+            &settings,
+            public_host.as_deref(),
+        )
+        .await
+        .map_err(taken)?;
+        domains::check_ownership(m.conn(), org.id, b, &settings, public_host.as_deref())
+            .await
+            .map_err(taken)?;
+        if db::by_hostname(&mut *m.conn(), &wildcard)
+            .await?
             .iter()
-            .chain(settings.panel_domain_pending.iter())
-            .any(|p| domains::wildcard_covers(&wildcard, p) || p == b);
-        if instance
-            || db::other_org_with_base(&mut *m.conn(), b, org.id)
-                .await?
-                .is_some()
-            || db::by_hostname(&mut *m.conn(), &wildcard)
-                .await?
-                .iter()
-                .any(|d| d.org_id != org.id)
-            || db::other_org_name_under(&mut *m.conn(), b, org.id)
-                .await?
-                .is_some()
+            .any(|d| d.org_id != org.id)
         {
-            return Err(CoreError::Conflict(format!(
-                "names under '{b}' are already used by another organization or this Kubeify instance"
-            ))
+            return Err(taken(CoreError::Conflict(format!(
+                "another organization has the wildcard domain '{wildcard}'"
+            )))
             .into());
         }
     }

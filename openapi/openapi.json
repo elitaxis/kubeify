@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Kubeify API",
-    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\n`GET /jobs/{id}` needs an authenticated caller allowed to read the object the job belongs to (a deployment, backup, restore, cron run, self-backup, update run or cluster operation). The other `jobs` routes and `dev` routes are served only when `server.dev_endpoints` is enabled, and need an instance admin.",
     "contact": {
       "name": "The Kubeify Authors"
     },
@@ -617,7 +617,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Self sign-up, subject to the registration policy (public sign-up is\ndisabled by default; a valid invite addressed to the email always\nworks). Never signs in and never reveals whether the email is already\nregistered: the answer is `202` with `status: verification_required`\n(a link was mailed; without an invite, when mail is configured) or\n`status: sign_in` (the account can be used now: sign in with\n`POST /auth/login`), identical for new and existing addresses.",
+        "summary": "Self sign-up, subject to the registration policy (public sign-up is\ndisabled by default; a valid invite addressed to the email always\nworks). Without an invite the address must be verified, so sign-up\nneeds a mail provider in every mode (`412 mail_not_configured`). Never signs in and never reveals whether the email is already\nregistered: the answer is `202` with `status: verification_required`\n(a link was mailed; without an invite, when mail is configured) or\n`status: sign_in` (the account can be used now: sign in with\n`POST /auth/login`), identical for new and existing addresses.",
         "operationId": "signup",
         "requestBody": {
           "content": {
@@ -1027,6 +1027,49 @@
         }
       }
     },
+    "/api/v1/backup-restores/{restore_id}/cancel": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Cancels a restore (`backup:restore` on the target; audited). A queued\nrestore ends at once; a running one stops on the agent only while it\ndownloads and verifies — once it writes to the target it finishes (a\nhalf-written target is worse), and its result says which happened.",
+        "operationId": "cancelBackupRestore",
+        "parameters": [
+          {
+            "name": "restore_id",
+            "in": "path",
+            "description": "Restore ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Cancelled, or cancellation requested from the running restore.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The restore already finished.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/backups/{backup_id}": {
       "get": {
         "tags": [
@@ -1108,7 +1151,50 @@
             }
           },
           "409": {
-            "description": "The backup is still running.",
+            "description": "The backup is still running, in use by a restore, or being deleted.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backups/{backup_id}/cancel": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Cancels a queued or running backup (`backup:create`; audited). A\nrunning backup stops on the agent and ends `cancelled`.",
+        "operationId": "cancelBackup",
+        "parameters": [
+          {
+            "name": "backup_id",
+            "in": "path",
+            "description": "Backup ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Cancelled, or cancellation requested from the running backup.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The backup already finished.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1422,7 +1508,7 @@
         "tags": [
           "certificates"
         ],
-        "summary": "Renews an ACME certificate now (or retries a failed order), ignoring\nthe backoff. At most once a minute per certificate.",
+        "summary": "Renews an ACME certificate now (or retries a failed order), ignoring\nthe backoff. At most once a minute and three times a day per\ncertificate; new orders also count against the organization's order\nbudget.",
         "operationId": "renewCertificate",
         "parameters": [
           {
@@ -1468,7 +1554,7 @@
             }
           },
           "429": {
-            "description": "Renewed less than a minute ago.",
+            "description": "Ordered less than a minute ago, or renewed three times in 24 hours.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1574,7 +1660,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ImportRequest"
+                "$ref": "#/components/schemas/ImportClusterRequest"
               }
             }
           },
@@ -1814,6 +1900,79 @@
           },
           "409": {
             "description": "Busy.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster_id}/dedication": {
+      "put": {
+        "tags": [
+          "clusters"
+        ],
+        "summary": "Dedicates a cluster to one org, or returns it to the shared pool\n(`instance:servers`). Only the dedicated org's environments bind to\nit, and only there may its runtime policy loosen the host-escape rules\n(privileged, host paths, host network): on a shared cluster any such\npod could take over the nodes and every org's namespaces. Refused (409,\n`reason: other_orgs_present`) while environments of another org are\nbound to it.",
+        "operationId": "setClusterDedication",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "description": "Cluster ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DedicationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown cluster.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another org's environments are bound to it.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown org.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6900,6 +7059,67 @@
         }
       }
     },
+    "/api/v1/instance/acme/account/forget": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Forgets the instance's ACME account at the directory in force: the\nnext order registers a new account (new key, current contact address).\nFor a suspected key leak or a contact or terms problem. The old account\nstays registered at the CA (Kubeify no longer holds its key). Typed\nconfirmation: the directory's host name.",
+        "operationId": "forgetAcmeAccount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Forgotten; the next order registers a new account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcmeSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No account is registered at this directory.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Wrong confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/audit": {
       "get": {
         "tags": [
@@ -8673,7 +8893,7 @@
         "tags": [
           "backups"
         ],
-        "summary": "Sets the recovery key (`instance:keys`). Backups taken before keep\nneeding the key they were sealed to (their `recovery_key_id`).",
+        "summary": "Sets the recovery key (`instance:keys`). Replacing one that is set\nneeds `rotate: true` (audited with the previous key ID and how many\nstored backups stay sealed to it). Backups taken before keep needing\nthe key they were sealed to (their `recovery_key_id`).",
         "operationId": "setSelfBackupRecoveryKey",
         "requestBody": {
           "content": {
@@ -8698,6 +8918,16 @@
           },
           "403": {
             "description": "Not allowed (`instance:keys`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A recovery key is already set and `rotate` is not true.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9803,7 +10033,7 @@
         "tags": [
           "jobs"
         ],
-        "summary": "Fetches a job.",
+        "summary": "Fetches a job (progress of a deployment, backup, restore, restore test,\ncron run, self-backup, update run, cluster operation or registry\ngarbage collection), for callers allowed to read that object.",
         "operationId": "getJob",
         "parameters": [
           {
@@ -9828,8 +10058,18 @@
               }
             }
           },
+          "401": {
+            "description": "Not signed in.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "No such job.",
+            "description": "No such job (or no access to what it belongs to).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10400,6 +10640,27 @@
         }
       }
     },
+    "/api/v1/me/invites": {
+      "get": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Lists pending invites addressed to the caller's primary email (an org\nadmin adding an existing user creates one; nobody joins an org without\naccepting).",
+        "operationId": "listMyInvites",
+        "responses": {
+          "200": {
+            "description": "Pending invites.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyInviteList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me/invites/accept": {
       "post": {
         "tags": [
@@ -10461,6 +10722,135 @@
         }
       }
     },
+    "/api/v1/me/invites/{invite_id}/accept": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Accepts a pending invite addressed to the caller (needs a verified\nemail; the inviter must still be allowed to grant the role; a browser\nsession, not an API token).",
+        "operationId": "acceptMyInvite",
+        "parameters": [
+          {
+            "name": "invite_id",
+            "in": "path",
+            "description": "Invite ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedMyInvite"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An API token (`reason: session_required`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such invite for you.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "You already have a role there.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "`reason`: `email_not_verified`, `invite_invalid` (expired, revoked or used) or `inviter_lacks_rights`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/invites/{invite_id}/decline": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Declines a pending invite addressed to the caller (its link stops\nworking too).",
+        "operationId": "declineMyInvite",
+        "parameters": [
+          {
+            "name": "invite_id",
+            "in": "path",
+            "description": "Invite ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Declined."
+          },
+          "403": {
+            "description": "An API token (`reason: session_required`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such invite for you.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Already accepted, revoked or expired (`reason: invite_invalid`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me/notification-deliveries": {
       "get": {
         "tags": [
@@ -10482,7 +10872,7 @@
           {
             "name": "before",
             "in": "query",
-            "description": "`next_before` of the previous page.",
+            "description": "`next_before` of the previous page (an RFC 3339 time is accepted\ntoo: deliveries created strictly before it).",
             "required": false,
             "schema": {
               "type": "string"
@@ -11783,7 +12173,7 @@
           {
             "name": "before",
             "in": "query",
-            "description": "`next_before` of the previous page.",
+            "description": "`next_before` of the previous page (an RFC 3339 time is accepted\ntoo: deliveries created strictly before it).",
             "required": false,
             "schema": {
               "type": "string"
@@ -13622,7 +14012,7 @@
         "tags": [
           "members"
         ],
-        "summary": "Grants a role to an existing user at org, project or environment scope\n(`member:manage` there, holding every permission of the role; Owner\nalso needs `owner:manage`). Use invites for people without an account.",
+        "summary": "Invites an existing user to a role at org, project or environment scope\n(`member:manage` there, holding every permission of the role; Owner\nalso needs `owner:manage`). Nobody is enrolled without consent: this\ncreates a pending invite the person accepts from their account page\n(listed there; their email must be verified) or with the emailed link.\nBy email, the answer is the same whether or not an account exists.",
         "operationId": "addMember",
         "parameters": [
           {
@@ -13647,12 +14037,12 @@
           "required": true
         },
         "responses": {
-          "201": {
-            "description": "Added.",
+          "202": {
+            "description": "Invite sent; the person accepts it from their account.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Membership"
+                  "$ref": "#/components/schemas/CreatedInvite"
                 }
               }
             }
@@ -13668,7 +14058,7 @@
             }
           },
           "404": {
-            "description": "No such user.",
+            "description": "No such user (by `user_id`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13677,8 +14067,8 @@
               }
             }
           },
-          "409": {
-            "description": "The user already has a role at this scope.",
+          "422": {
+            "description": "Invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13835,7 +14225,7 @@
           {
             "name": "before",
             "in": "query",
-            "description": "`next_before` of the previous page.",
+            "description": "`next_before` of the previous page (an RFC 3339 time is accepted\ntoo: deliveries created strictly before it).",
             "required": false,
             "schema": {
               "type": "string"
@@ -15529,6 +15919,20 @@
         ],
         "summary": "Readiness: the database is reachable and migrated (every expand\nmigration of this release; contract migrations may still be pending\nduring a rolling update), and the\ninstance is not shutting down. Use for load-balancer health checks.",
         "operationId": "ready",
+        "parameters": [
+          {
+            "name": "probe",
+            "in": "query",
+            "description": "A panel-check nonce (hex) issued by this installation.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Ready to serve traffic.",
@@ -15952,7 +16356,7 @@
             }
           },
           "409": {
-            "description": "A backup is already running.",
+            "description": "A backup of the resource, or a restore into it, is already running.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20392,6 +20796,79 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/dedication": {
+      "put": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Dedicates a server to one org, or returns it to the shared pool\n(`instance:servers`). On a dedicated server only that org's resources\nare placed and built, and its runtime policy may loosen the host-escape\nrules (privileged, host paths, host network, runtime sockets); on a\nshared server those rules always apply. Refused (409, `reason:\nother_orgs_present`) while resources of another org are placed on it.\nDedicating a control-plane host gives that org's admins the means to\ntake over the instance (they could run privileged containers next to\nthe control plane): do it only for an org whose admins are instance\nadmins.",
+        "operationId": "setServerDedication",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DedicationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another org has resources on the server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/servers/{server_id}/disk": {
       "get": {
         "tags": [
@@ -21328,7 +21805,7 @@
         "tags": [
           "maintenance"
         ],
-        "summary": "What a reboot would do (`instance:servers`).",
+        "summary": "What a reboot would do (read: `server:read` in any organization, like\nevery other read of the shared server pool).",
         "operationId": "planServerReboot",
         "parameters": [
           {
@@ -22720,6 +23197,31 @@
           }
         }
       },
+      "AcceptedMyInvite": {
+        "type": "object",
+        "description": "What accepting an invite granted.",
+        "required": [
+          "status",
+          "membership_id",
+          "org_id"
+        ],
+        "properties": {
+          "membership_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The new membership."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Its org."
+          },
+          "status": {
+            "type": "string",
+            "description": "`accepted`."
+          }
+        }
+      },
       "AccountView": {
         "type": "object",
         "description": "The caller's account.",
@@ -22978,7 +23480,7 @@
       },
       "AddMemberRequest": {
         "type": "object",
-        "description": "Give an existing user a role.",
+        "description": "Invite an existing user to a role (they accept from their account).",
         "required": [
           "role_id"
         ],
@@ -23144,7 +23646,7 @@
           },
           "can_update": {
             "type": "boolean",
-            "description": "\"Update this agent\" is possible now (online, behind, the release's\nsigned manifest is known, no update running), else why not."
+            "description": "\"Update this agent\" is possible now (online, behind, the release's\nsigned manifest is known, no update of it and no update run in\nprogress), else why not."
           },
           "current_version": {
             "type": "string",
@@ -24727,6 +25229,7 @@
           "node_count",
           "ready_nodes",
           "environment_count",
+          "credential_scope",
           "created_at"
         ],
         "properties": {
@@ -24764,6 +25267,26 @@
             "format": "date-time",
             "description": "Created."
           },
+          "credential_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When Kubeify's short-lived credential expires (provisioned\nclusters; rotated before then). `None`: imported, or a cluster that\nstill holds the long-lived token (replaced on its next reconfigure)."
+          },
+          "credential_scope": {
+            "type": "string",
+            "description": "What Kubeify's credential may do: `full` (cluster-admin: clusters\nprovisioned before the scoped role, or an admin kubeconfig given at\nimport), `scoped` or `unknown` (not checked yet)."
+          },
+          "dedicated_org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Org the cluster is dedicated to (`None`: shared by every org).\nOnly that org's environments bind to it, and only its workloads may\nloosen host-escape rules (privileged, host paths, host network)."
+          },
           "default_storage_class": {
             "type": [
               "string",
@@ -24787,6 +25310,20 @@
               "null"
             ],
             "description": "Where the cluster's Traefik answers (its load balancer address)."
+          },
+          "ingress_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Imported clusters that keep their own ingress controller: its\ningress class."
+          },
+          "ingress_namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Imported clusters that keep their own ingress controller: its\nnamespace (`None`: Kubeify's Traefik in `kubeify-system`)."
           },
           "k3s_version": {
             "type": [
@@ -27013,6 +27550,21 @@
           "comment": {
             "type": "string",
             "description": "Comment (required to reject; at most 1000 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DedicationRequest": {
+        "type": "object",
+        "description": "Dedicates a server or cluster to an org, or returns it to the shared\npool.",
+        "properties": {
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The org (`null`: shared by every org)."
           }
         },
         "additionalProperties": false
@@ -31512,6 +32064,60 @@
         },
         "additionalProperties": false
       },
+      "ImportClusterRequest": {
+        "type": "object",
+        "description": "Import an existing cluster.",
+        "required": [
+          "name",
+          "kubeconfig"
+        ],
+        "properties": {
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Context to use (default: `current-context`)."
+          },
+          "default_storage_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "StorageClass for volumes that name none."
+          },
+          "ingress_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ingress class the cluster's own Traefik serves (with\n`install_ingress: false`): Kubeify's routes carry it as\n`kubernetes.io/ingress.class`."
+          },
+          "ingress_namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Namespace of the cluster's own Traefik (with `install_ingress:\nfalse`): tenant NetworkPolicies admit its pods."
+          },
+          "install_ingress": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Install Kubeify's Traefik as the ingress controller (default true).\n`false` keeps the cluster's own Traefik: then `ingress_namespace`\nand `ingress_class` are required, and the import is refused unless\na Traefik with Kubeify-compatible CRDs (`traefik.io/v1alpha1`\nIngressRoutes and Middlewares) runs in that namespace."
+          },
+          "kubeconfig": {
+            "type": "string",
+            "description": "Kubeconfig (YAML). Inline credentials only: a token or a client\ncertificate and key; no exec plugins, local files, proxies or\ndisabled TLS verification. Encrypted at rest, never returned."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (lowercase letters, digits, `-`; at most 40)."
+          }
+        },
+        "additionalProperties": false
+      },
       "ImportRequest": {
         "type": "object",
         "description": "Import a `.env` document.",
@@ -33874,6 +34480,137 @@
         },
         "additionalProperties": false
       },
+      "MyInvite": {
+        "type": "object",
+        "description": "A pending invite addressed to the signed-in user.",
+        "required": [
+          "id",
+          "org",
+          "scope",
+          "role",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Sent."
+          },
+          "environment_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Environment name (environment scope)."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Expiry."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Invite ID."
+          },
+          "invited_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who sent it (their email; null when that account is gone)."
+          },
+          "org": {
+            "$ref": "#/components/schemas/MyInviteOrg",
+            "description": "The org."
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Project name (project and environment scopes)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/MyInviteRole",
+            "description": "The role."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeView",
+            "description": "Where the role is granted."
+          }
+        }
+      },
+      "MyInviteList": {
+        "type": "object",
+        "description": "Pending invites addressed to the signed-in user.",
+        "required": [
+          "items",
+          "email_verified"
+        ],
+        "properties": {
+          "email_verified": {
+            "type": "boolean",
+            "description": "Whether the user's email is verified (accepting here needs it)."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MyInvite"
+            },
+            "description": "Newest first."
+          }
+        }
+      },
+      "MyInviteOrg": {
+        "type": "object",
+        "description": "The org of a pending invite.",
+        "required": [
+          "id",
+          "name",
+          "slug"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Slug."
+          }
+        }
+      },
+      "MyInviteRole": {
+        "type": "object",
+        "description": "The role a pending invite grants.",
+        "required": [
+          "id",
+          "key",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Role ID."
+          },
+          "key": {
+            "type": "string",
+            "description": "Key (`admin`, ...)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          }
+        }
+      },
       "MyPermissions": {
         "type": "object",
         "description": "The caller's effective permissions.",
@@ -34104,7 +34841,7 @@
       },
       "NotificationChannel": {
         "type": "object",
-        "description": "A notification channel. Where it sends (address, chat, host) and its\nlast error are shown only to people with `notification:manage`;\ncredentials never.",
+        "description": "A notification channel. Where it sends (address, chat, host) and its\ndelivery health (failures, why it was turned off, last error) are shown\nonly to people with `notification:manage`; credentials never.",
         "required": [
           "id",
           "org_id",
@@ -34113,7 +34850,6 @@
           "enabled",
           "credentials_set",
           "rate_limit_per_minute",
-          "consecutive_failures",
           "created_at",
           "updated_at"
         ],
@@ -34133,9 +34869,12 @@
             "description": "Telegram: the chat ID."
           },
           "consecutive_failures": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
-            "description": "Failed deliveries in a row."
+            "description": "Failed deliveries in a row (`notification:manage` only)."
           },
           "created_at": {
             "type": "string",
@@ -34150,7 +34889,7 @@
               "string",
               "null"
             ],
-            "description": "Why Kubeify turned it off."
+            "description": "Why Kubeify turned it off (`notification:manage` only)."
           },
           "enabled": {
             "type": "boolean",
@@ -34184,7 +34923,7 @@
               "string",
               "null"
             ],
-            "description": "Last failed delivery (RFC 3339)."
+            "description": "Last failed delivery (RFC 3339; `notification:manage` only)."
           },
           "last_success_at": {
             "type": [
@@ -34431,7 +35170,7 @@
               "string",
               "null"
             ],
-            "description": "Pass as `before` for the next page."
+            "description": "Pass as `before` for the next page (an opaque cursor)."
           }
         }
       },
@@ -34956,6 +35695,7 @@
           "dns",
           "certificate",
           "https_ok",
+          "instance_ok",
           "ready",
           "message"
         ],
@@ -34971,6 +35711,10 @@
           "https_ok": {
             "type": "boolean",
             "description": "`GET https://<panel>/api/v1/ready` succeeded with a trusted\ncertificate."
+          },
+          "instance_ok": {
+            "type": "boolean",
+            "description": "That answer came from this installation (a one-time probe only its\ndatabase can answer), not from another server the name reaches."
           },
           "message": {
             "type": "string",
@@ -37132,6 +37876,13 @@
             "$ref": "#/components/schemas/ReadyChecks",
             "description": "Individual checks."
           },
+          "probe": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The answer to `probe` when this instance issued it (the panel domain\ncheck proves the name reaches this installation, not merely some\nserver with a valid certificate)."
+          },
           "status": {
             "type": "string",
             "description": "Always `ready` on success.",
@@ -38256,6 +39007,13 @@
             ],
             "description": "`same`/`other`: the target resource's name (slug), typed by the user."
           },
+          "confirm_no_safety_backup": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Without a safety backup, volume and Redis targets lose their current\ndata for good: type [`NO_SAFETY_BACKUP_PHRASE`] here to confirm."
+          },
           "destination_id": {
             "type": [
               "string",
@@ -39007,6 +39765,13 @@
           "sslip_suffix": {
             "type": "string",
             "description": "DNS suffix of sslip.io-style names."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Things to know about the saved settings (for example custom domains\nof organizations already one label under a new wildcard base: they\nkeep their names, and generated names avoid them)."
           }
         }
       },
@@ -39235,7 +40000,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code: `no_recovery_key`, `invalid_recovery_key`,\n`no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`."
+            "description": "Stable code: `no_recovery_key`, `invalid_recovery_key`,\n`no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`,\n`agent_too_old` (cannot sign self-backups)."
           },
           "message": {
             "type": "string",
@@ -39551,6 +40316,14 @@
             ],
             "format": "uuid",
             "description": "Control-plane instance holding the connection."
+          },
+          "dedicated_org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Org the server is dedicated to (`None`: shared by every org). Only\nthat org places resources and builds on it, and only its workloads\nmay loosen host-escape rules (privileged, host paths, host network)."
           },
           "enrolled_at": {
             "type": "string",
@@ -40473,6 +41246,10 @@
           "public_key": {
             "type": "string",
             "description": "`kubeify-rk1-…` (from `kubeify backup recovery-key export`, which\nsets it itself; this endpoint is for keys generated elsewhere)."
+          },
+          "rotate": {
+            "type": "boolean",
+            "description": "Replace a recovery key that is already set (like `--rotate` of the\nCLI). Backups taken before keep needing the old key; without it the\nrequest is refused (`409`)."
           }
         },
         "additionalProperties": false
@@ -43635,11 +44412,11 @@
     },
     {
       "name": "jobs",
-      "description": "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"
+      "description": "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."
     },
     {
       "name": "dev",
-      "description": "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"
+      "description": "Development-only helpers. **Served only when `server.dev_endpoints` is enabled, to instance admins. Never enable in production.**"
     }
   ]
 }

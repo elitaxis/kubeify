@@ -130,15 +130,7 @@ impl BackupAgent {
     }
 
     async fn apply_store(&self, cfg: &StoreConfig) -> Result<pb::BackupStoreStatus, RuntimeError> {
-        let addr = if cfg.bind_address.is_empty() {
-            String::new()
-        } else {
-            let ip: std::net::IpAddr = cfg
-                .bind_address
-                .parse()
-                .map_err(|_| RuntimeError::new("invalid_command", "bind address"))?;
-            std::net::SocketAddr::new(ip, cfg.port).to_string()
-        };
+        let addr = store_listen_address(cfg)?;
         // Same listener: only the namespaces change.
         {
             let cur = self
@@ -537,18 +529,20 @@ impl BackupAgent {
                 }
                 return Ok(out);
             }
+            // Cancellation takes effect until the target is touched. Once a
+            // write started it finishes: dropping it half-way would leave
+            // the target half-written, its helper behind and its containers
+            // stopped.
+            if cancel.is_cancelled() {
+                return Err(RuntimeError::new("cancelled", "the restore was cancelled"));
+            }
             for (i, (target, entry)) in wanted.iter().enumerate() {
                 let pct = 50 + u32::try_from(i * 45 / wanted.len().max(1)).unwrap_or(0);
                 stage(report, pct, "restore", &entry.name);
                 let reader = artifact::open_artifact(&spool, &cmd.dir, entry, backup_id, &cek)
                     .await
                     .map_err(|e| RuntimeError::new("restore_failed", e.to_string()))?;
-                let outcome = tokio::select! {
-                    r = restore_into(docker, target, reader) => r?,
-                    () = cancel.cancelled() => {
-                        return Err(RuntimeError::new("cancelled", "the restore was cancelled"));
-                    }
-                };
+                let outcome = restore_into(docker, target, reader).await?;
                 out.artifacts.push(pb::BackupRestoreOutcome {
                     name: entry.name.clone(),
                     ..outcome
@@ -1080,4 +1074,46 @@ pub async fn read_small(mut r: ObjectReader, max: u64) -> std::io::Result<Vec<u8
 #[must_use]
 pub fn store_dir(state_dir: &std::path::Path) -> PathBuf {
     state_dir.join(STORE_DIR)
+}
+
+/// Where the backup store listens: the mesh address the control plane
+/// sends, never every address (`0.0.0.0`/`::`), like the registry.
+/// Empty: no store.
+fn store_listen_address(cfg: &StoreConfig) -> Result<String, RuntimeError> {
+    if cfg.bind_address.is_empty() {
+        return Ok(String::new());
+    }
+    let ip: std::net::IpAddr = cfg
+        .bind_address
+        .parse()
+        .map_err(|_| RuntimeError::new("invalid_command", "bind address"))?;
+    if ip.is_unspecified() {
+        return Err(RuntimeError::new(
+            "invalid_command",
+            "the backup store is never published on every address",
+        ));
+    }
+    Ok(std::net::SocketAddr::new(ip, cfg.port).to_string())
+}
+
+#[cfg(test)]
+mod store_bind_tests {
+    use super::*;
+
+    /// Sec review B #6: never on every address.
+    #[test]
+    fn store_never_binds_every_address() {
+        let cfg = |bind: &str| StoreConfig {
+            bind_address: bind.into(),
+            port: 8447,
+            ..Default::default()
+        };
+        assert!(store_listen_address(&cfg("0.0.0.0")).is_err());
+        assert!(store_listen_address(&cfg("::")).is_err());
+        assert_eq!(
+            store_listen_address(&cfg("10.213.128.4")).unwrap(),
+            "10.213.128.4:8447"
+        );
+        assert_eq!(store_listen_address(&cfg("")).unwrap(), "");
+    }
 }

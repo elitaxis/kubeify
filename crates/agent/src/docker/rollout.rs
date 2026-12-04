@@ -172,6 +172,44 @@ async fn existing(
         .collect())
 }
 
+/// The agent's own check of host path mounts, after resolving symbolic
+/// links on this host: `/proc`, `/sys` and `/dev` (where `/proc/1/root` is
+/// the host's whole filesystem) and container runtime sockets are never
+/// mounted, whatever the control plane sent. A path that does not exist
+/// yet is checked as written (Docker refuses missing bind sources).
+pub(crate) fn check_host_mounts(w: &pb::Workload) -> Result<(), RuntimeError> {
+    for m in &w.host_mounts {
+        let resolved = std::fs::canonicalize(&m.host_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| m.host_path.clone());
+        for p in [m.host_path.as_str(), resolved.as_str()] {
+            if kubeify_core::deploy::policy::forbidden_host_path(p) {
+                return Err(RuntimeError::new(
+                    "host_path_forbidden",
+                    format!(
+                        "{} ({p}) is under /proc, /sys or /dev and is never mounted",
+                        m.host_path
+                    ),
+                ));
+            }
+        }
+        // The socket rule is the control plane's to waive, except through a
+        // link: a path that only resolves to a runtime socket is refused.
+        if !kubeify_core::deploy::policy::exposes_runtime_socket(&m.host_path)
+            && kubeify_core::deploy::policy::exposes_runtime_socket(&resolved)
+        {
+            return Err(RuntimeError::new(
+                "host_path_forbidden",
+                format!(
+                    "{} resolves to {resolved}, which exposes a container runtime socket",
+                    m.host_path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Writes file mounts for a container under the agent's state directory
 /// (directory 0700, files with their own mode and owner) and returns the
 /// bind mounts.
@@ -406,6 +444,7 @@ async fn create_and_start(
     gen_id: &str,
     hook: Option<&pb::HookSpec>,
 ) -> Result<(), RuntimeError> {
+    check_host_mounts(w)?;
     let mounts = write_files(&rt.files_dir(), name, w)?;
     let body = container_body(w, name, replica, gen_id, mounts, hook);
     docker
@@ -1025,5 +1064,31 @@ mod tests {
         assert_eq!(r.ports.len(), 1);
         assert_eq!(r.ports[0].host_port, 20000);
         assert_eq!(generation().len(), 8);
+    }
+
+    /// Sec B #5: the agent refuses `/proc`, `/sys`, `/dev` and links into
+    /// them on its own.
+    #[test]
+    fn agent_refuses_forbidden_host_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("root-link");
+        std::os::unix::fs::symlink("/proc/1", &link).unwrap();
+        for path in ["/proc/1/root", "/sys", link.to_str().unwrap()] {
+            let mut w = workload();
+            w.host_mounts.push(pb::HostMountSpec {
+                host_path: path.to_owned(),
+                path: "/host".into(),
+                read_only: true,
+            });
+            let e = check_host_mounts(&w).unwrap_err();
+            assert_eq!(e.code, "host_path_forbidden", "{path}");
+        }
+        let mut ok = workload();
+        ok.host_mounts.push(pb::HostMountSpec {
+            host_path: dir.path().to_string_lossy().into_owned(),
+            path: "/data".into(),
+            read_only: false,
+        });
+        assert!(check_host_mounts(&ok).is_ok());
     }
 }

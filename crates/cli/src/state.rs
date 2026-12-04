@@ -83,6 +83,10 @@ pub struct InstallState {
     /// before it was recorded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_subnet: Option<String>,
+    /// Subnet of the edge Docker network (absent in states written before
+    /// it was fixed; the existing network's subnet is kept then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_subnet: Option<String>,
     /// Release download base.
     pub download_url: String,
     /// Dashboard URL.
@@ -222,6 +226,7 @@ mod tests {
             extra_sans: vec![],
             registry: None,
             internal_subnet: Some("10.213.37.0/24".into()),
+            edge_subnet: Some("10.213.38.0/24".into()),
             download_url: "https://example".into(),
             dashboard_url: "https://203.0.113.7:8443".into(),
             tls: None,

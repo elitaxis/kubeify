@@ -20,6 +20,8 @@ import { engineLabel, restoreStatus, running, sourceWords, type Backup, type Res
 import styles from "./backups.module.css"
 
 const REDIS = new Set(["redis", "valkey"])
+// Typed to restore a volume or Redis backup over live data without a safety backup (the server checks it).
+const NO_SAFETY_PHRASE = "no safety backup"
 
 // What replacing the data does to the running resource, in the order it happens.
 export function downtimeLines(backup: Pick<Backup, "source" | "engine" | "method" | "kubernetes">, kubernetes: boolean): string[] {
@@ -59,6 +61,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
   const [mode, setMode] = useState<RestoreMode | null>(null)
   const [typed, setTyped] = useState("")
   const [safety, setSafety] = useState(true)
+  const [noSafetyTyped, setNoSafetyTyped] = useState("")
   const [place, setPlace] = useState<Place>({ projectId: null, environmentId: null })
   const [name, setName] = useState(`${backup.resource_name}-restored`)
   const [serverId, setServerId] = useState<string | null>(null)
@@ -96,7 +99,13 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
   }, [live, isVolume, snapshot, backup.engine])
 
   const confirmTarget: RestoreTargetResource | null = mode === "same" ? live : mode === "other" ? target : null
-  const armed = mode === "new" ? Boolean((snapshot ? live?.environment_id : place.environmentId) && name.trim()) : Boolean(confirmTarget && typed.trim() === confirmTarget.slug && (!isVolume || mode === "same" || targetVolume))
+  // Replaced in place: without a safety backup the current data is gone for good.
+  const unrecoverable = !snapshot && (isVolume || REDIS.has(backup.engine ?? ""))
+  const needsNoSafetyPhrase = Boolean(confirmTarget) && unrecoverable && !safety
+  const armed =
+    mode === "new"
+      ? Boolean((snapshot ? live?.environment_id : place.environmentId) && name.trim())
+      : Boolean(confirmTarget && typed.trim() === confirmTarget.slug && (!isVolume || mode === "same" || targetVolume) && (!needsNoSafetyPhrase || noSafetyTyped.trim() === NO_SAFETY_PHRASE))
 
   if (started) return <RestoreProgress restore={started} onClose={onClose} />
 
@@ -115,6 +124,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
         if (mode === "same" || mode === "other") {
           body.confirm = typed.trim()
           body.safety_backup = safety
+          if (needsNoSafetyPhrase) body.confirm_no_safety_backup = noSafetyTyped.trim()
         }
         if (mode === "other") {
           body.target_resource_id = target?.id ?? null
@@ -222,6 +232,15 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
             checked={safety}
             onCheckedChange={setSafety}
           />
+          {needsNoSafetyPhrase ? (
+            <FormField
+              label={`Type ${NO_SAFETY_PHRASE} to restore without a safety backup`}
+              error={errors.confirm_no_safety_backup}
+              description={`The current data of ${confirmTarget?.name ?? "the target"} is rewritten in place; without a safety backup nothing can bring it back.`}
+            >
+              <TextInput mono value={noSafetyTyped} onValueChange={(value: string) => setNoSafetyTyped(value)} name="restore-no-safety" spellCheck={false} autoCapitalize="off" />
+            </FormField>
+          ) : null}
           <FormField
             label={`Type ${confirmTarget.slug} to confirm`}
             error={errors.confirm}

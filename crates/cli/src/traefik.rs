@@ -80,9 +80,62 @@ pub struct Upstreams {
     pub web: String,
 }
 
-/// Static configuration.
+/// The addresses of `subnet` (IPv4) that containers get: everything but
+/// the network address and the gateway (its first host). Connections Docker
+/// forwards with its userland proxy (published ports reached over IPv6 or
+/// from the host) arrive from the gateway, so it must never be trusted to
+/// send PROXY headers. Empty for anything that is not an IPv4 CIDR.
+#[must_use]
+pub fn proxy_sources(subnet: &str) -> Vec<String> {
+    let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() else {
+        return Vec::new();
+    };
+    let net = net.trunc();
+    let first = u32::from(net.network());
+    let last = u32::from(net.broadcast());
+    if last.saturating_sub(first) < 3 {
+        return Vec::new();
+    }
+    // [first + 2, last]: greedy aligned blocks.
+    let mut out = Vec::new();
+    let mut cur = u64::from(first) + 2;
+    let end = u64::from(last);
+    while cur <= end {
+        let mut size: u64 = 1;
+        while cur % (size * 2) == 0 && cur + size * 2 - 1 <= end {
+            size *= 2;
+        }
+        let prefix = 32 - size.trailing_zeros();
+        let addr = std::net::Ipv4Addr::from(u32::try_from(cur).unwrap_or(0));
+        out.push(format!("{addr}/{prefix}"));
+        cur += size;
+    }
+    out
+}
+
+/// Static configuration (no PROXY protocol trusted on `websecure`).
 #[must_use]
 pub fn static_config() -> String {
+    static_config_trusting(None)
+}
+
+/// Static configuration. `edge_subnet`: the stack's edge network, whose
+/// members may send PROXY protocol v2 on `websecure` — `kubeify-edge` on a
+/// host where this Traefik does not publish 443 (`--join-port 0` or another
+/// join port) passes the panel domain through to it and keeps the client
+/// address that way. Only Kubeify's containers join that network.
+#[must_use]
+pub fn static_config_trusting(edge_subnet: Option<&str>) -> String {
+    let trusted = edge_subnet.map(proxy_sources).unwrap_or_default();
+    let proxy = if trusted.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = trusted.iter().map(|c| format!("\"{c}\"")).collect();
+        format!(
+            "\n    proxyProtocol:\n      trustedIPs: [{}]",
+            list.join(", ")
+        )
+    };
     format!(
         "# Written by `kubeify install`. Manual edits are overwritten on repair/upgrade.
 global:
@@ -94,7 +147,7 @@ entryPoints:
     http:
       tls: {{}}
   websecure:
-    address: \":{WEBSECURE_PORT}\"
+    address: \":{WEBSECURE_PORT}\"{proxy}
   ping:
     address: \":{PING_PORT}\"
   mesh:
@@ -398,6 +451,36 @@ mod tests {
         let t = agent_routes("server", AgentRouting::Mesh { relay: false });
         assert!(!t.contains("relay"));
         assert!(static_config().contains("address: \":8441\""));
+    }
+
+    #[test]
+    fn websecure_trusts_proxy_protocol_only_from_edge_containers() {
+        assert_eq!(
+            proxy_sources("10.213.39.0/24"),
+            [
+                "10.213.39.2/31",
+                "10.213.39.4/30",
+                "10.213.39.8/29",
+                "10.213.39.16/28",
+                "10.213.39.32/27",
+                "10.213.39.64/26",
+                "10.213.39.128/25"
+            ]
+        );
+        assert!(proxy_sources("fd00::/64").is_empty());
+        assert!(proxy_sources("nonsense").is_empty());
+        let s = static_config_trusting(Some("10.213.39.0/24"));
+        let ws = s
+            .split("websecure:")
+            .nth(1)
+            .unwrap()
+            .split("ping:")
+            .next()
+            .unwrap();
+        assert!(ws.contains("proxyProtocol:"), "{s}");
+        assert!(ws.contains("\"10.213.39.2/31\""), "{s}");
+        assert!(!ws.contains("10.213.39.0/24"), "never the gateway: {s}");
+        assert!(!static_config().contains("proxyProtocol"));
     }
 
     #[test]

@@ -129,9 +129,12 @@ fn cleanup(env_id: &str, resources: &[String]) {
     docker(&["network", "rm", &net]);
 }
 
+/// Fields drop in order: the janitor (stops the server, sweeps the org's
+/// Docker objects) runs before the serial lock is released.
 struct Cleanup(
     String,
     Arc<std::sync::Mutex<Vec<String>>>,
+    #[allow(dead_code)] common::docker::Janitor,
     #[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>,
 );
 impl Drop for Cleanup {
@@ -263,6 +266,8 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
     let serial = SERIAL.lock().await;
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Handed to the test in `Cleanup`: stops the server, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let s = common::start_with_key(
         &db,
@@ -285,6 +290,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     let user = owner.id.to_string();
 
@@ -334,7 +340,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         .unwrap()
         .to_owned();
     let created = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let guard = Cleanup(env_id.clone(), created.clone(), serial);
+    let guard = Cleanup(env_id.clone(), created.clone(), janitor, serial);
     Some((
         Ctx {
             _db: db,
@@ -914,14 +920,12 @@ async fn operations_end_to_end() {
         201,
     );
     let reader = common::user(&ctx._db, "server-reader@example.com").await;
-    expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": reader.id, "role_id": role["id"]}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": reader.id, "role_id": role["id"]}),
+    )
+    .await;
     let seen = expect(
         &Api::new(&ctx.s, Some(&reader))
             .get(&format!("/api/v1/servers/{server_id}/containers"))

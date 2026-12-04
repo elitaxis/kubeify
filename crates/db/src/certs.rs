@@ -1094,3 +1094,200 @@ pub async fn record_expiry_alert<'e>(
     .rows_affected()
         > 0)
 }
+
+/// Marks that a first issuance keeps failing was notified; false if it
+/// was already (or the certificate has material by now).
+pub async fn mark_issue_failure_alerted<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET issue_failure_alerted_at = now()
+           WHERE id = $1 AND chain_pem IS NULL AND issue_failure_alerted_at IS NULL"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+// ------------------------------------------------------- order budgets
+
+/// Takes one token from `bucket` (a token bucket of `burst` tokens refilled
+/// at `per_hour`) under a transaction-scoped advisory lock. `None`: taken;
+/// `Some(wait)`: empty, a token is back after `wait`.
+pub async fn take_order_token(
+    conn: &mut PgConnection,
+    bucket: &str,
+    per_hour: f64,
+    burst: f64,
+) -> Result<Option<std::time::Duration>, DbError> {
+    let burst = burst.max(1.0);
+    let per_hour = per_hour.max(0.001);
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtext('kubeify.acme.budget'), hashtext($1))",
+        bucket
+    )
+    .execute(&mut *tx)
+    .await?;
+    let row = sqlx::query!(
+        r#"SELECT tokens, EXTRACT(EPOCH FROM (now() - updated_at))::float8 AS "elapsed!"
+           FROM acme_order_budget WHERE bucket = $1"#,
+        bucket
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let tokens = row.map_or(burst, |r| {
+        (r.tokens + r.elapsed.max(0.0) / 3600.0 * per_hour).min(burst)
+    });
+    let (left, wait) = if tokens >= 1.0 {
+        (tokens - 1.0, None)
+    } else {
+        let secs = ((1.0 - tokens) / per_hour * 3600.0).ceil().max(1.0);
+        (tokens, Some(std::time::Duration::from_secs_f64(secs)))
+    };
+    sqlx::query!(
+        r#"INSERT INTO acme_order_budget (bucket, tokens, updated_at) VALUES ($1, $2, now())
+           ON CONFLICT (bucket) DO UPDATE SET tokens = $2, updated_at = now()"#,
+        bucket,
+        left
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(wait)
+}
+
+/// Records a "renew now" / "retry now" request.
+pub async fn record_forced_renewal<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO certificate_forced_renewals (certificate_id) VALUES ($1)",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Forced renewals of a certificate since `since`, and the latest one.
+pub async fn forced_renewals_since<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    since: OffsetDateTime,
+) -> Result<(i64, Option<OffsetDateTime>), DbError> {
+    let r = sqlx::query!(
+        r#"SELECT count(*) AS "n!", max(requested_at) AS last
+           FROM certificate_forced_renewals WHERE certificate_id = $1 AND requested_at > $2"#,
+        id,
+        since
+    )
+    .fetch_one(exec)
+    .await?;
+    Ok((r.n, r.last))
+}
+
+/// Puts an issuance back without counting a failure: it waits (order
+/// budget, no challenge path) until `next_attempt_at`, with `reason` shown.
+pub async fn defer_issuance<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    reason: &str,
+    next_attempt_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE certificates SET issue_state = CASE WHEN failures > 0 THEN 'failed' ELSE 'idle' END,
+               issue_started_at = NULL, last_error = $2, last_error_at = now(),
+               next_attempt_at = $3, updated_at = now()
+           WHERE id = $1"#,
+        id,
+        reason,
+        next_attempt_at
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+// ------------------------------------------------------- DNS-01 records
+
+/// A DNS-01 record an order put in place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DnsRecordRow {
+    /// ID.
+    pub id: Uuid,
+    /// Certificate (None once deleted).
+    pub certificate_id: Option<Uuid>,
+    /// Provider that holds it.
+    pub provider_id: Uuid,
+    /// The provider's record (fqdn, value, zone, provider reference).
+    pub record: Value,
+    /// When it was created.
+    pub created_at: OffsetDateTime,
+}
+
+/// Remembers a record an order just put in place.
+pub async fn insert_dns_record<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    certificate_id: Uuid,
+    provider_id: Uuid,
+    record: &Value,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO acme_dns_records (id, certificate_id, provider_id, record)
+           VALUES ($1, $2, $3, $4)"#,
+        id,
+        certificate_id,
+        provider_id,
+        record
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Forgets a removed record.
+pub async fn delete_dns_record<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM acme_dns_records WHERE id = $1", id)
+        .execute(exec)
+        .await?;
+    Ok(())
+}
+
+/// Claims records older than `before` whose certificate has no order
+/// running (left behind by a process that died mid-order): at most 100,
+/// each claimed by one sweep at a time (another skips it for 10 minutes).
+pub async fn claim_stale_dns_records<'e>(
+    exec: impl PgExecutor<'e>,
+    before: OffsetDateTime,
+) -> Result<Vec<DnsRecordRow>, DbError> {
+    Ok(sqlx::query_as!(
+        DnsRecordRow,
+        r#"UPDATE acme_dns_records r SET claimed_at = now()
+           WHERE r.id IN (
+               SELECT s.id FROM acme_dns_records s
+               LEFT JOIN certificates c ON c.id = s.certificate_id
+               WHERE s.created_at < $1
+                 AND (s.claimed_at IS NULL OR s.claimed_at < now() - interval '10 minutes')
+                 AND (c.id IS NULL OR c.issue_state <> 'issuing'
+                      OR c.issue_started_at IS NULL OR c.issue_started_at > s.created_at)
+               ORDER BY s.created_at LIMIT 100
+               FOR UPDATE OF s SKIP LOCKED)
+           RETURNING r.id, r.certificate_id, r.provider_id, r.record, r.created_at"#,
+        before
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Locks a certificate row for the transaction; false if it is gone.
+pub async fn lock_certificate(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT id FROM certificates WHERE id = $1 FOR UPDATE", id)
+            .fetch_optional(conn)
+            .await?
+            .is_some(),
+    )
+}

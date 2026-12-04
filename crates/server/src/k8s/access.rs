@@ -40,6 +40,13 @@ pub struct ClusterTarget {
     /// certificates automatically. `false` for imported clusters.
     #[serde(default)]
     pub provisioned: bool,
+    /// Networks tenant pods may not open connections to (besides other
+    /// namespaces' pods and cloud metadata, always refused): the cluster's
+    /// pod and Service networks and Kubeify's mesh (node API server,
+    /// kubelet, agents). The namespace's egress NetworkPolicy excepts them
+    /// from "anywhere".
+    #[serde(default)]
+    pub egress_blocked: Vec<String>,
 }
 
 impl ClusterTarget {
@@ -56,6 +63,10 @@ impl ClusterTarget {
             load_balancer: true,
             ingress_class: None,
             provisioned: false,
+            egress_blocked: vec![
+                kubeify_core::cluster::k3s::DEFAULT_CLUSTER_CIDR.into(),
+                kubeify_core::cluster::k3s::DEFAULT_SERVICE_CIDR.into(),
+            ],
         }
     }
 }

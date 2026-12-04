@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agent_updates (server_id, run_id, from_version, to_version, state,\n                                      requested_by)\n           VALUES ($1, $2, $3, $4, 'updating', $5)\n           ON CONFLICT (server_id) DO UPDATE\n               SET run_id = EXCLUDED.run_id, from_version = EXCLUDED.from_version,\n                   to_version = EXCLUDED.to_version, state = 'updating', error = NULL,\n                   requested_by = EXCLUDED.requested_by, started_at = now(), finished_at = NULL\n               WHERE agent_updates.state <> 'updating'\n                  OR ($2::uuid IS NOT NULL AND agent_updates.run_id = $2)\n                  OR agent_updates.started_at < now() - make_interval(secs => $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "adc38a8417664db3f529461569076804a69e84fd74e5fe726a3d90993698afeb"
+}

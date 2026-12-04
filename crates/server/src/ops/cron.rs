@@ -159,7 +159,9 @@ pub async fn queue_run(
         .enqueue_in(
             conn,
             &CronRunJob { run_id: id },
-            EnqueueOptions::new().idempotency_key(format!("cron-run:{id}")),
+            EnqueueOptions::new()
+                .idempotency_key(format!("cron-run:{id}"))
+                .fairness_key(crate::jobs::org_key(job.org_id)),
         )
         .await?;
     db::set_cron_run_job(&mut *conn, id, queued.id().as_uuid()).await?;

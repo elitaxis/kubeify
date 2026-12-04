@@ -448,6 +448,7 @@ pub fn environment(i: &EnvironmentInput<'_>) -> Vec<Object> {
             ports: None,
         }]),
     ));
+    out.push(egress_policy(&labels, ns, i.cluster));
     let mut hard = BTreeMap::new();
     if let Some(c) = i.quota.cpu_millicores {
         hard.insert(
@@ -546,6 +547,70 @@ pub fn environment(i: &EnvironmentInput<'_>) -> Vec<Object> {
         },
     ));
     out
+}
+
+/// Name of the namespace's egress NetworkPolicy.
+pub const EGRESS_POLICY: &str = "kubeify-egress";
+
+/// Destinations no tenant pod may reach, whatever the cluster: cloud
+/// instance metadata and link-local addresses.
+pub const EGRESS_ALWAYS_BLOCKED: [&str; 6] = [
+    "169.254.0.0/16",
+    "100.100.100.200/32",
+    "168.63.129.16/32",
+    "fe80::/10",
+    "fd00:ec2::254/128",
+    "fd20:ce::/48",
+];
+
+/// The namespace's egress policy: pods may open connections to pods of
+/// their own namespace, to the cluster DNS (`kube-system`, `k8s-app:
+/// kube-dns`, port 53) and to anywhere else **except** the cluster's pod and
+/// Service networks (so other namespaces — other tenants, Longhorn's API,
+/// the ingress controller's pods), Kubeify's mesh (the nodes' API server,
+/// kubelets and agents) and cloud metadata ([`EGRESS_ALWAYS_BLOCKED`]).
+fn egress_policy(labels: &BTreeMap<String, String>, ns: Option<&str>, c: &ClusterTarget) -> Object {
+    let (mut v4, mut v6): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for cidr in EGRESS_ALWAYS_BLOCKED
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(c.egress_blocked.iter().cloned())
+    {
+        match cidr.parse::<ipnet::IpNet>() {
+            Ok(ipnet::IpNet::V4(n)) if n.prefix_len() > 0 => v4.push(n.trunc().to_string()),
+            Ok(ipnet::IpNet::V6(n)) if n.prefix_len() > 0 => v6.push(n.trunc().to_string()),
+            _ => {}
+        }
+    }
+    v4.sort();
+    v4.dedup();
+    v6.sort();
+    v6.dedup();
+    let body = json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+        "metadata": {"name": EGRESS_POLICY, "namespace": ns, "labels": labels},
+        "spec": {
+            "podSelector": {},
+            "policyTypes": ["Egress"],
+            "egress": [
+                {"to": [{"podSelector": {}}]},
+                {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                         "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                 "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+                {"to": [
+                    {"ipBlock": {"cidr": "0.0.0.0/0", "except": v4}},
+                    {"ipBlock": {"cidr": "::/0", "except": v6}},
+                ]},
+            ],
+        },
+    });
+    Object {
+        kind: Kind::NetworkPolicy,
+        name: EGRESS_POLICY.to_owned(),
+        namespace: ns.map(str::to_owned),
+        body,
+        sensitive: false,
+    }
 }
 
 /// One release's configuration (from its sealed snapshot).

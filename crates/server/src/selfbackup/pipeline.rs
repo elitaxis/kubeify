@@ -107,6 +107,9 @@ pub struct Outcome {
     pub plaintext_size: u64,
     /// Bytes stored (one copy).
     pub stored_size: u64,
+    /// The manifest the writer produced (the control plane checks its
+    /// signature before the backup counts).
+    pub manifest: Option<kubeify_backup::artifact::Manifest>,
 }
 
 /// Produces and removes self-backups.
@@ -199,6 +202,7 @@ impl Pipeline for AgentPipeline {
                 .collect(),
             plaintext_size: out.plaintext_size,
             stored_size: out.stored_size,
+            manifest: Some(out.manifest),
         })
     }
 

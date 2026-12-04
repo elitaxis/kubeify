@@ -138,14 +138,65 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
   WebSocket clients (`GET /api/v1/jobs/{id}/events`). NOTIFY is
   best-effort, so streams start with a snapshot and re-read the row after lag
   and every few seconds.
-- **Phase 0 job routes** (`GET /jobs/{id}`, `POST /jobs/{id}/cancel`, the
-  event stream, `POST /dev/jobs/demo`) are unauthenticated and therefore only
-  mounted with `server.dev_endpoints=true`. Jobs carry no owner yet, so
-  they stay dev-only until job rows are scoped to an org/resource.
+- **Job routes**: `GET /jobs/{id}` is authenticated and authorized through
+  the object that recorded the job's ID (`kubeify_db::job_owner`: a
+  deployment, backup, restore, cron run, self-backup, update run, cluster
+  operation); cancel, the event stream and `POST /dev/jobs/demo` are
+  mounted only with `server.dev_endpoints=true`, for instance admins.
 - **Mail** is queued in the caller's transaction (`mail.send`, retried with
   backoff, 8 attempts); the payload is encrypted with the instance data
   key so single-use links never sit in `jobs` in plaintext.
 - **Agents (Phase 2)**: see [Servers and agents](#servers-and-agents-phase-2).
+
+### Job concurrency classes (Phase 10)
+
+Every instance's worker splits job kinds into **concurrency classes**, each
+with its own slots (Tokio semaphore) and its own claim query. A class can
+never use another class's slots, so slow work cannot starve short work —
+before Phase 10 all kinds shared 4 slots, and a handful of deploys to an
+unreachable server (≈2 min each) or certificate distributions blocked
+certificate renewals, mail and notifications behind them.
+
+| Class | Kinds | Slots per instance | Per-key cap (cluster-wide) |
+|---|---|---|---|
+| `control` | `mail.send`, `notify.deliver`, `backup.prune`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
+| `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
+| `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
+| `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
+| `delivery` | `cert.distribute` | 2 | 1 per server |
+| `maintenance` | `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
+| `general` | any kind no class lists (none today; a unit test keeps the table complete) | `jobs.concurrency` (4) | — |
+
+- **Fairness keys.** Enqueuers of tenant work set `jobs.fairness_key`
+  (`org:<uuid>` for deploys, teardowns, cron runs, backups and restores;
+  `server:<uuid>` for certificate delivery). A class with a per-key cap
+  claims with `claim_fair`: it counts the class's running jobs per key
+  (index `jobs_running_fairness_idx`), skips due jobs whose key is at the
+  cap, and orders the rest by priority, then by *running + rank within the
+  key*, then due time — so with equal priority the key with the fewest
+  running jobs goes first (round robin). One organization with 100 queued
+  deploys holds at most 2 workload slots; another organization's deploy
+  starts with the next free slot instead of after the backlog. Jobs without
+  a key are never held back.
+- **Cluster-wide cap.** `claim_fair` takes a transaction advisory lock per
+  class (`LockKey::named("kubeify.jobs.claim.<class>")`) around its single
+  claim statement, so two instances never both see "1 running" and both
+  start a second job of the same key. The lock is held for one statement;
+  unkeyed classes keep the plain `FOR UPDATE SKIP LOCKED` claim with no
+  lock. Rows are still claimed with `SKIP LOCKED`, leases and heartbeats are
+  unchanged, and recovery after a crash is the same reaper path.
+- **Wake-ups.** A finishing job with a fairness key notifies
+  `kubeify_jobs_available`, so a job held back by the cap is claimed by any
+  instance right away instead of at the next 5 s poll.
+- **Configuration** (`server.toml` / env, validated at start):
+  `jobs.classes = ["workload=8/3", "control=6"]` sets
+  `<class>=<slots>[/<per-key>]` (`/0` removes the cap; a new name defines a
+  class), `jobs.class_kinds = ["cron.run=maintenance"]` moves kinds between
+  classes, `jobs.concurrency` sizes the general class. Worst-case
+  concurrency per instance is the sum of the slots (18 by default); keep
+  `database.max_connections` comfortably above it (handlers hold a pool
+  connection only per query, and heartbeats use their own one-connection
+  pool).
 
 ## Tenancy and authorization (Phase 1)
 
@@ -578,7 +629,12 @@ Limits (documented, for later phases to lift):
 
 Each instance asks the agents it holds for container status (state,
 health, restarts, CPU/memory) every `deploy.status_interval` and stores a
-summary per resource (`running`, `degraded`, `failed`, `stopped`). The
+summary per resource (`running`, `degraded`, `failed`, `stopped`).
+`GET /resources/{id}/containers` refreshes only that resource first (the
+agent inspects and samples its containers alone), and agents sample
+`docker stats` for up to 16 containers at once — one non-streaming sample
+waits about a second for a second CPU reading, so sampling a busy server one
+container after another took ~20 s (Phase 10 load test). The
 maintenance leader queues `resource.teardown` for resources of deleted
 projects/environments (stop; remove volumes once the scope is purged) and
 for resources past their recovery window (containers, volumes by label,
@@ -1142,7 +1198,24 @@ as HTTPS when the redirect is off), alias routers for the www name, and the
 middleware chain **IP allowlist → rate limit → basic auth → strip prefix →
 headers** (denied clients spend no rate budget and cannot guess passwords).
 Services `h-<key>-<port>` list the current replicas; without replicas the
-list is empty and Traefik answers 503.
+list is empty and Traefik answers 503. A compose service's key
+(`<resource>_<service>`) also carries a short hash of the full key
+(`h-<compact key>-<hash>-<port>`), since service names may differ only in
+`-`, `_` or `.`, which the compact form drops.
+
+**A route never blocks the document.** The edge joins every route's
+environment network. A resource placed on a server but never deployed has
+no network yet: the agent skips it (checked before connecting, since Docker
+accepts connecting a created container to a missing network and fails at
+start), the route answers 503 until the environment deploys, and the
+status carries a warning per such route; every other route (other
+tenants' included) applies. The installer Traefik's routing file is part
+of the revision: when it cannot be written (or a stale one removed), or a
+control-plane section arrives where no installer Traefik is found, the
+agent fails the command after the edge converged, the server records the
+error (`in_sync` false) and the leader pushes again. An agent that ignores
+an older revision reports its current front-door state, and the server
+does not record such answers (the newer push records its own).
 
 **Router priorities** (explicit on every router):
 
@@ -1196,19 +1269,42 @@ rate limits see the real client). The agent finds the installer's Traefik
 by its labels and writes `dynamic/kubeify-routing.yml` itself: the panel
 routers, the bootstrap gate, the HTTP-01 route on the `mesh` entrypoint and
 the passthrough. When the installer's Traefik does not publish 443
-(`--join-port`), the edge publishes 443 itself.
+(`--join-port 0`, or another join port such as 8443), the edge publishes
+443 itself and passes the control plane's TLS names (panel domain, pending
+panel domain, public base URL host) through to the installer Traefik's
+`websecure` entrypoint (`<cpt>:8440`, read from its `traefik.yml`) with a
+TCP router `kubeify-control-plane-tls`; with PROXY v2 when that entrypoint
+trusts it (installs from this release: `proxyProtocol.trustedIPs` = the
+edge network's container addresses, gateway excluded). The panel check
+tests `https://<panel>` on `deploy.edge_websecure_port` (443).
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
 host routes it on 443 (`/api` → `kubeify-server`, the rest → `kubeify-web`,
 the bootstrap certificate until the certificate side delivers one) and
 redirects it from 80. Disabling the bootstrap port needs the typed panel
 domain and a passing check (DNS hint, a valid certificate delivered to every
-control-plane Traefik, and `GET https://<panel>/api/v1/ready` from the
-control plane with normal certificate verification); it adds a router that
+control-plane Traefik, and `GET https://<panel>/api/v1/ready?probe=<nonce>`
+from the control plane with normal certificate verification, answered with
+the probe's answer only this installation stores in `panel_probes` — the
+name reaches *this* instance, not just some server with a valid
+certificate; DNS itself may go through a CDN or load balancer); it adds a router that
 answers 403 for everything on the bootstrap entrypoint except
 `/api/v1/ready` (the installer's health check). The port itself stays open
 for the agents' join endpoint. Recovery: `kubeify-server admin
 open-bootstrap` inside the server container.
+
+**Instance names.** One check (`routing::domains::check_ownership`, under
+the per-name locks) covers domain writes and an org's wildcard base (apex
+and wildcard): not the panel domain (or pending one), the public base URL's
+host, a wildcard base itself (the instance's or another org's), a name one
+label under the instance's or another org's base or under another org's
+wildcard, and no wildcard covering any of those or another org's names. The
+instance's own writes check the other way (`check_instance_name`,
+`check_instance_base`): a new panel domain must not be routed, covered by a
+wildcard, or sit at or under an org's base; a new instance base must not be
+an org's domain, wildcard (`*.base`) or base; org names already one label
+under it come back as `warnings`. Generated names skip the instance's
+names, and generated/preview domains keep their host name.
 
 **Generated and preview names** (`kubeify_core::routing::names`). Under the
 org's or instance's wildcard base (`<resource>-<environment>-<project>.<base>`,
@@ -1227,7 +1323,12 @@ working through the upgrade.
 **HTTP-01.** `kubeify-acme-http01` on every edge: on a control-plane host to
 `http://<prefix>-server:8080` over the stack network; elsewhere to every
 control-plane host's `http://<overlay>:8445` (the installer Traefik's `mesh`
-entrypoint, plain HTTP router to `kubeify-server`). The edge's default
+entrypoint, plain HTTP router to `kubeify-server`). A control-plane host
+whose mesh status shows no working address right now keeps its last one
+that worked (`acme_mesh_last_good`). With none ever, the `cert.issue` job
+does not contact the CA for names routed only on such servers: the order
+waits 10 minutes with the reason "no HTTP-01 challenge path from server
+<name>" (shown on the name's status), without counting a failure. The edge's default
 network is Docker's `bridge`, not a workload network, so the host firewall's
 workload→mesh drop does not apply to it.
 
@@ -1445,11 +1546,21 @@ an automatic ACME certificate for every routed name that has neither a
 usable certificate nor an order (exact names → HTTP-01, `*.` names →
 DNS-01) and queues the job; users order certificates (any names, HTTP-01 or
 DNS-01, optional DNS provider, key type) through the API. The job claims
-the row (`issuing`; a claim older than 30 minutes is taken over), then:
+the row (`issuing`; a claim older than 30 minutes is taken over), then two
+checks that may defer the order without contacting the CA (the row goes
+back with the reason in `last_error` and a next attempt, no failure
+counted): names routed only on servers without an HTTP-01 path (above),
+and, for a first issuance or a forced order of an org's certificate, a
+token from the org's budget (`acme_order_budget`, a token bucket of
+`certs.org_orders_burst` refilled at `certs.org_orders_per_hour`, taken
+under an advisory lock; scheduled renewals of issued certificates never
+take one). Then:
 new order → per pending authorization: HTTP-01 stores the token in
 Postgres and marks the challenge ready; DNS-01 picks the DNS provider (the
 certificate's, else the owner's — then the instance's — provider whose
-zones hold `_acme-challenge.<name>`, longest match), adds the TXT record,
+zones hold `_acme-challenge.<name>`, longest match), adds the TXT record
+(remembered in `acme_dns_records` until it is removed, so a record a
+crashed process left behind is removed by the leader after 30 minutes),
 waits until every authoritative name server of the zone answers it
 (`certs.propagation_timeout`, default 3 min; name servers found through
 `certs.dns_resolvers` or `/etc/resolv.conf`), then marks it ready → polls
@@ -1459,7 +1570,15 @@ removed whatever happened. The chain is parsed (leaf first), checked
 against the key, the key encrypted, and the row updated in place (stable
 ID). Failures are recorded on the row with the CA's message and a next
 attempt: 10 min, doubling to a day; at least an hour after `rateLimited`.
-"Renew now" / "Retry now" bypass the backoff (at most once a minute).
+A first issuance failing for the third time raises one
+`certificate.issue_failed` notification (`issue_failure_alerted_at`).
+"Renew now" / "Retry now" bypass the backoff: at most once a minute and
+three times a day per certificate (`certificate_forced_renewals`), failed
+first orders included. Jobs run in the `acme` class (3 slots, one job per
+fairness key: `acme:<owner>` for new and forced orders, `acme-renew:<owner>`
+at priority 10 for scheduled renewals). Instance admins can forget the ACME
+account (`POST /instance/acme/account/forget`, under the registration
+lock); the next order registers a new one.
 
 **Renewal.** `renew_after` = `renew_before_days` (default 30) before
 expiry, but never before half the lifetime (short-lived certificates),
@@ -1503,8 +1622,9 @@ default certificate for the bootstrap port.
 **Configuration**: `certs.acme_directory_url` (until an admin saves the
 ACME settings), `certs.acme_ca_file`, `certs.dns_resolvers`,
 `certs.propagation_timeout`, `certs.reconcile_interval`,
-`certs.cloudflare_api_url` and `certs.route53_endpoint` (tests and other
-partitions).
+`certs.org_orders_per_hour` and `certs.org_orders_burst` (the per-org order
+budget), `certs.cloudflare_api_url` and `certs.route53_endpoint` (tests and
+other partitions).
 
 **Tests.** Unit: CSR and key generation, PEM validation (mismatched key,
 expired, not yet valid, uncovered names, broken and reordered chains,
@@ -1676,8 +1796,22 @@ A periodic full apply instead of watches repairs deleted objects too.
 
 **Override patches** (`k8s/overrides.rs`): see `docs/security.md`. Saved
 patches enter the next deploy's snapshot; the YAML view and the reconciler
-use the serving release's patches. A patch on `Deployment/<slug>` applies
-to every track (blue, green, canary).
+use the serving release's patches. `deploy::release_patches` applies each
+release's patches to the tracks that run it: a patch on `Deployment/<slug>`
+follows every track of that release (blue, green, canary; color- and
+canary-targeted patches are stored as `Deployment/<slug>`), other patches
+come from the primary track's release. A blue-green switch waits for the
+new workload once more after it becomes the primary track.
+
+**Names, leftovers, purges.** Every apply first checks that no rendered
+object already belongs to another resource of the namespace
+(`apply::foreign`, one metadata list per rendered kind). A first release
+that fails removes what it applied. Hard deletes of resources and
+environments write `k8s_purges` rows (database triggers); each reconciler
+pass works them off per cluster (`reconcile::purge_pass`: the resource's
+objects and claims, or the environment's namespace when it is labelled as
+that environment's). Environment objects (namespace, policies, quotas) are
+re-applied once per environment and pass.
 
 **Operations in Kubernetes mode.** Pods (`/resources/{id}/kubernetes/pods`,
 restart = delete the pod), events and node pressure; pod logs from the
@@ -1702,8 +1836,11 @@ always restart; cron and hook pods never), per-file owners of file mounts.
 
 Clusters belong to the server pool (like servers): reads need
 `instance:servers` or an org-level `server:read`, changes need
-`instance:servers`. Any org's environment may be bound to any cluster
-(as any org may place resources on any server in Docker mode).
+`instance:servers`. Any org's environment may be bound to a shared
+cluster; a cluster (like a server) may be **dedicated** to one org
+(`dedicated_org_id`), which then alone binds environments there and alone
+may loosen host-escape rules there (`deploy::policy::effective_detail`
+caps them on shared targets; `docs/security.md`).
 
 ```text
  API ──▶ clusters / cluster_nodes / cluster_operations (one queued or running per cluster)
@@ -1854,6 +1991,17 @@ rewritten; k3s restarts on a node whose files changed and the operation
 waits for it to be Ready), then the previous credential expires within 10
 minutes (at the latest 7 days after the rotation). A failed run is retried
 after 10 minutes; deleting the cluster revokes every credential.
+
+**Kubeify's own credential** (`clusters::provision`). Provisioning
+creates the service account and its RBAC (`install_identity`) and stores
+a kubeconfig for a TokenRequest token (`mint_token`, 90 days asked;
+`clusters.credential_expires_at`). Each clusters-leader round renews it
+with itself when less than 30 days are left (`rotate_credential`, a
+self-only Role); a cluster without an expiry (the legacy Secret token)
+gets a `reconfigure` whose first server runs `K3sInstall{reconfigure,
+want_kubeconfig}`: its admin kubeconfig comes back sealed as at install,
+Kubeify mints a token with it and deletes the Secret
+(`migrate_credentials`).
 
 **Certificates for names routed in a cluster** (`k8s::edge`). For
 provisioned clusters the reconciler keeps, in the ingress namespace, an
@@ -2625,30 +2773,53 @@ webhooks carry a stable `X-Kubeify-Delivery`.
   `instance:update` for Kubeify releases, `notification:manage` for
   channels turned off. Security alerts about one's own account are mailed
   by the sign-in flows themselves (always on), never as personal
-  deliveries.
+  deliveries. Candidates are narrowed in SQL before the per-person check:
+  an org event loads that org's members; an instance-wide one only
+  instance admins (`org:read` on instance certificates, `instance:update`)
+  or instance admins plus members with an org-level grant (server pool
+  events), so it never loads every account's grants.
 
 ### Delivery
 
 - `notify.deliver` (10 attempts): transient failures (network, timeouts,
   408/429/5xx) retry after `notifications.retry_base × 2^(attempt−1)`
   (capped at an hour) or the receiver's `Retry-After`; anything else fails
-  at once. Each attempt is recorded on the delivery (status, attempts,
-  last error — never credentials).
+  at once. With the default 15 s base the retries span about **two
+  hours** (15 s, 30 s, … 32 min, 1 h); a receiver that stays down longer
+  gets the delivery marked `failed`. Each attempt is recorded on the
+  delivery (status, attempts, last error — never credentials).
 - **Rate limit**: a channel sends at most `rate_limit_per_minute`
-  messages per minute (counted from the delivery log, so across
-  instances); the rest wait (a delivery on its last attempt is sent
-  anyway rather than lost). A delivery whose job died on an unexpected
-  error is marked failed after a day, so the log never shows "sending"
-  forever.
+  messages per minute. Before sending, a delivery reserves a slot
+  (`reserved_at`) under a per-channel transaction lock that counts the
+  slots reserved in the last minute, so concurrent workers and instances
+  never exceed the limit together; the rest wait 20 s and try again
+  (a delivery on its last attempt is sent anyway rather than lost, and
+  still counts). A delivery whose job died on an unexpected error is
+  marked failed after a day, so the log never shows "sending" forever.
+- **Personal email limits**: one person gets at most
+  `notifications.email_per_minute` (6) notification emails a minute;
+  over it, emails are held back (`suppressed`, listed in their own
+  delivery log) and the next email they get says how many were. The
+  whole instance sends at most `notifications.email_global_per_minute`
+  (120) a minute (protecting the mail provider's limits); over it,
+  emails wait and retry, and are held back the same way on their last
+  attempt. Both are counted under one lock like the channel limit.
 - **Coalescing**: events with a `coalesce_key` (`server.offline:<id>`,
   `disk.low:<id>`, `certificate.expiring:<id>`) that reach a target again
   within `notifications.coalesce_window` (15 min) are recorded as
-  `suppressed`; the next message to that target says how many were held
-  back.
+  `suppressed`; the next message to that target says how many similar
+  ones were not delivered since its last message (held back, or failed:
+  a failed message does not reset the count).
 - **Failing channels**: 5 failed deliveries in a row turn the channel off
   (`disabled_reason`), audited as `notification_channel.disabled`, and
   emit `notification.channel_disabled` (other channels, and the org's
-  notification managers by email). Turning it back on resets the count.
+  notification managers by email). Each failed delivery has used up its
+  retries first, so a receiver down for more than about two hours while
+  events keep coming is turned off. While a channel is off, rules send
+  it nothing (deliveries already queued are recorded as `skipped`).
+  Turning it back on resets the
+  failure count; failed and skipped deliveries are **not** sent again
+  (the delivery log lists them; re-sending is not built).
 - Retention: events and their deliveries are pruned after
   `notifications.retention` (30 days).
 

@@ -25,6 +25,7 @@ import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } f
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
+import { DedicationSection } from "./dedication"
 import { ServerRoutingSection } from "./server-routing"
 import { UpdatesTab } from "./server-updates"
 
@@ -127,6 +128,18 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           ) : null}
         </form>
       </Section>
+      {removed ? null : (
+        <DedicationSection
+          key={server.dedicated_org_id ?? "shared"}
+          kind="server"
+          name={server.name}
+          path={`/servers/${server.id}`}
+          orgId={server.dedicated_org_id}
+          canManage={editable}
+          controlPlane={server.is_control_plane}
+          onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
+        />
+      )}
       <ServerRoutingSection server={server} canManage={editable} />
       {editable && server.is_control_plane ? (
         <Section id="remove-server" title="Remove server" description="Not possible for the control-plane server." layout="aside">

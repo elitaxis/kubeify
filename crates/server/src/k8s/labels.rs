@@ -136,6 +136,37 @@ pub fn domain(slug: &str, domain: Uuid) -> String {
     format!("{slug}-d-{}", short_id(domain))
 }
 
+/// Suffixes Kubeify appends to a resource's slug for the objects it
+/// renders (tracks, the published Service, pull Secret, configuration and
+/// hook workloads). A slug ending in one would name another resource's
+/// objects in the same namespace, so Kubernetes environments refuse them.
+pub const GENERATED_SUFFIXES: [&str; 11] = [
+    "-public",
+    "-blue",
+    "-green",
+    "-canary",
+    "-pull",
+    "-env",
+    "-secret-env",
+    "-files",
+    "-secret-files",
+    "-prehook",
+    "-posthook",
+];
+
+/// Why a slug cannot be used in a Kubernetes environment (`None`: fine).
+#[must_use]
+pub fn slug_problem(slug: &str) -> Option<String> {
+    GENERATED_SUFFIXES
+        .iter()
+        .find(|s| slug.ends_with(*s))
+        .map(|s| {
+            format!(
+                "in a Kubernetes environment a slug cannot end in {s}: Kubeify names the objects of other resources that way"
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +180,30 @@ mod tests {
         assert!(hook_job(&slug, "pre", id).len() <= 63);
         assert!(is_dns_label(&tls_secret("web", id)));
         assert!(is_dns_label(&domain("web", id)));
+    }
+
+    #[test]
+    fn generated_suffixes_are_refused() {
+        for bad in [
+            "web-public",
+            "api-blue",
+            "x-green",
+            "x-canary",
+            "web-pull",
+            "web-env",
+            "a-posthook",
+        ] {
+            assert!(slug_problem(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "web",
+            "public",
+            "blue-web",
+            "web-api",
+            "greenhouse",
+            "canary-shop",
+        ] {
+            assert!(slug_problem(ok).is_none(), "{ok}");
+        }
     }
 }

@@ -762,6 +762,23 @@ async fn seal_registry(
     Ok(Some((ct, auth.username.clone(), server)))
 }
 
+/// Kubernetes environments: slugs that would name another resource's
+/// generated objects, and published ports the cluster refuses (reserved,
+/// privileged, outside the node port range without a load balancer).
+fn check_kubernetes(
+    fields: &mut Fields,
+    slug: Option<&str>,
+    spec: &ResourceSpec,
+    t: &crate::k8s::EnvironmentTarget,
+) {
+    if let Some(why) = slug.and_then(crate::k8s::labels::slug_problem) {
+        fields.push("slug", "slug_reserved_suffix", why);
+    }
+    for e in crate::k8s::edge::spec_problems(spec, t.cluster.load_balancer) {
+        fields.push(&e.field, &e.code, e.message);
+    }
+}
+
 /// Creates a resource (`resource:create` on the environment). Placement
 /// is resolved now (automatic: an online server with Docker running and the
 /// most free memory); published ports get host ports from the server's
@@ -817,6 +834,9 @@ pub async fn create_resource(
     if req.kind == ResourceKind::Volume && req.registry.is_some() {
         fields.push("registry", "not_allowed", "volumes have no image");
     }
+    if let Some(t) = crate::k8s::deploy::target(&state, env.id).await? {
+        check_kubernetes(&mut fields, slug.as_ref().map(|s| s.as_str()), &spec, &t);
+    }
     fields.finish()?;
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(internal(std::io::Error::other("validated input missing")));
@@ -846,7 +866,7 @@ pub async fn create_resource(
     let server = if k8s {
         None
     } else {
-        Some(placement::pick(m.conn(), &req.placement, &spec).await?)
+        Some(placement::pick(m.conn(), env.org_id, &req.placement, &spec).await?)
     };
     let r = db::insert_resource(
         m.conn(),
@@ -991,6 +1011,14 @@ pub async fn update_resource(
     check_placement(&mut fields, &placement);
     let existing = db::list_files(&state.pool, r.id).await?;
     check_files(&mut fields, &spec, &req.files, &existing);
+    if let Some(t) = crate::k8s::deploy::target(&state, r.environment_id).await? {
+        // The slug rule applies to new slugs (a renamed resource).
+        let new_slug = slug
+            .as_ref()
+            .map(|s| s.as_str())
+            .filter(|s| *s != r.slug.as_str());
+        check_kubernetes(&mut fields, new_slug, &spec, &t);
+    }
     fields.finish()?;
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(internal(std::io::Error::other("validated input missing")));
@@ -1021,7 +1049,7 @@ pub async fn update_resource(
         _ if k8s => None,
         (Some(s), Some(cur)) if s == cur => Some(cur),
         (None, Some(cur)) => Some(cur),
-        _ => Some(placement::pick(m.conn(), &placement, &spec).await?),
+        _ => Some(placement::pick(m.conn(), locked.org_id, &placement, &spec).await?),
     };
     if server != locked.server_id
         && locked.current_deployment_id.is_some()

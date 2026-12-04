@@ -393,6 +393,8 @@ async fn builds_end_to_end() {
     // Control plane + agent (its Engine is the throwaway one).
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Declared before the server: drops after it, stops it, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let s = common::start_with_key(
         &db,
@@ -416,6 +418,7 @@ async fn builds_end_to_end() {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
         .as_str()

@@ -169,13 +169,14 @@ pub async fn drain(
     // With no other node to move to (a single-node cluster, or every other
     // node cordoned or not ready), a PodDisruptionBudget would refuse
     // evictions until the timeout and stall upgrades: such pods are
-    // deleted instead, with a warning.
-    let elsewhere = Api::<Node>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map_or(true, |l| can_reschedule_elsewhere(&l.items, node));
+    // deleted instead, with a warning. Re-evaluated on every round: nodes
+    // join, become Ready or get cordoned while a drain waits.
     // Evict, retrying the ones a PodDisruptionBudget refuses (429).
     while !pending.is_empty() {
+        let elsewhere = Api::<Node>::all(client.clone())
+            .list(&ListParams::default())
+            .await
+            .map_or(true, |l| can_reschedule_elsewhere(&l.items, node));
         let mut refused = Vec::new();
         for id in pending {
             let (ns, name) = id.split_once('/').unwrap_or(("default", id.as_str()));

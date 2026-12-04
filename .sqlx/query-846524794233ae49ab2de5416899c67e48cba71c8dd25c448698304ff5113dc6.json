@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE notification_deliveries\n         SET status = 'suppressed', last_error = $2, updated_at = now()\n         WHERE id = $1 AND status = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "846524794233ae49ab2de5416899c67e48cba71c8dd25c448698304ff5113dc6"
+}

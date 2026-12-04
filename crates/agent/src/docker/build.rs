@@ -282,6 +282,8 @@ pub(crate) struct Builder {
     pub(crate) state: String,
     /// Socket volume.
     pub(crate) socket: String,
+    /// The org's own build network.
+    pub(crate) network: String,
 }
 
 impl Builder {
@@ -293,7 +295,17 @@ impl Builder {
             container: naming::buildkit_container(id),
             state: naming::buildkit_state_volume(id),
             socket: naming::buildkit_socket_volume(id),
+            network: naming::build_network(id),
         })
+    }
+
+    /// Labels of the org's build network (the host firewall treats it as
+    /// a build network).
+    pub(crate) fn network_labels(&self) -> HashMap<String, String> {
+        labels(&[
+            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+            (naming::LABEL_BUILD_ORG, &self.org),
+        ])
     }
 
     fn labels(&self, extra: &[(&str, &str)]) -> HashMap<String, String> {
@@ -331,12 +343,7 @@ async fn ensure_buildkitd(
     registry: Option<&pb::BuildRegistry>,
     report: &dyn Report,
 ) -> Result<(), RuntimeError> {
-    super::ensure_network(
-        docker,
-        naming::BUILD_NETWORK,
-        labels(&[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]),
-    )
-    .await?;
+    super::ensure_network(docker, &b.network, b.network_labels()).await?;
     let own = [
         (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
         (naming::LABEL_BUILD_ORG, b.org.as_str()),
@@ -349,6 +356,9 @@ async fn ensure_buildkitd(
     h.update(image.as_bytes());
     h.update(config.as_bytes());
     h.update(keep_mb.to_le_bytes());
+    // Daemons of earlier releases sat on the shared build network: the
+    // changed hash recreates them on the org's own network once idle.
+    h.update(b.network.as_bytes());
     if let Some(r) = registry {
         h.update(&r.ca_pem);
     }
@@ -410,7 +420,7 @@ async fn ensure_buildkitd(
             // (namespaces, overlay mounts). It is Kubeify's own
             // infrastructure, never a user workload.
             privileged: Some(true),
-            network_mode: Some(naming::BUILD_NETWORK.to_owned()),
+            network_mode: Some(b.network.clone()),
             // Started on demand and stopped when idle: not restarted by
             // the Engine on its own.
             restart_policy: Some(RestartPolicy {
@@ -557,6 +567,10 @@ fn touch_builder(state_dir: &std::path::Path, org: &str) {
 /// cache of earlier releases. Returns the containers stopped or removed.
 pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     let docker = rt.client()?;
+    // The shared build network of earlier releases goes once its last
+    // daemon moved to its org's own network (Docker refuses while anything
+    // is attached).
+    let _ = docker.remove_network(naming::LEGACY_BUILD_NETWORK).await;
     let used = load_builders(rt.state_dir());
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let idle = i64::try_from(BUILDER_IDLE_STOP.as_secs()).unwrap_or(900);
@@ -729,12 +743,23 @@ impl Workspace {
             own.push((naming::LABEL_BUILD_ORG, o));
         }
         ensure_volume(docker, &volume, &own).await?;
-        super::ensure_network(
-            docker,
-            naming::BUILD_NETWORK,
-            labels(&[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]),
-        )
-        .await?;
+        // The org's own build network; helpers of no org (Git lookups,
+        // cache clean-up) use the system build network.
+        let network = match &with.builder {
+            Some(b) => {
+                super::ensure_network(docker, &b.network, b.network_labels()).await?;
+                b.network.clone()
+            }
+            None => {
+                super::ensure_network(
+                    docker,
+                    naming::SYSTEM_BUILD_NETWORK,
+                    labels(&[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]),
+                )
+                .await?;
+                naming::SYSTEM_BUILD_NETWORK.to_owned()
+            }
+        };
         let mut mounts = vec![
             Mount {
                 target: Some("/workspace".into()),
@@ -788,7 +813,7 @@ impl Workspace {
             working_dir: Some("/workspace".into()),
             labels: Some(labels(&own)),
             host_config: Some(HostConfig {
-                network_mode: Some(naming::BUILD_NETWORK.to_owned()),
+                network_mode: Some(network),
                 mounts: Some(mounts),
                 log_config: Some(log_config()),
                 ..Default::default()
@@ -935,13 +960,12 @@ async fn check_host(
             _ => return Ok(()),
         },
     };
-    let listed = net::host_allowed(bare, port, allowed);
+    // This host's own addresses (public, LAN, Docker bridge gateways):
+    // builds run on its bridges, which the host firewall trusts.
+    let mut internal = internal.to_vec();
+    internal.extend(net::local_addresses().into_iter().map(net::host_cidr));
     for ip in addrs {
-        let reason = match net::fixed_reason(ip) {
-            Some(r) => Some(r),
-            None if listed => None,
-            None => net::refused_reason(ip, internal),
-        };
+        let reason = net::guarded_reason(bare, port, ip, &internal, allowed);
         if let Some(r) = reason {
             return Err(RuntimeError::new(
                 "host_not_allowed",

@@ -241,8 +241,9 @@ pub struct ActivityQuery {
 /// record the agent's or destination's error text, which can name hosts,
 /// buckets and paths; the feed shows only this code, the text stays in the
 /// audit log and on the backup's page, which need `audit:read` /
-/// `backup:read`).
-fn error_category(raw: &str) -> &'static str {
+/// `backup:read`). Notifications use the same codes
+/// ([`crate::notify::sources`]).
+pub(crate) fn error_category(raw: &str) -> &'static str {
     let e = raw.trim().to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
     if e == "cancelled" || e.starts_with("cancelled") {
@@ -374,11 +375,13 @@ pub async fn project_activity(
             )
             .is_ok()
             {
-                readable.push(e.id.as_uuid());
+                readable.push(e.id);
             }
         }
     }
-    let filtered_env_unreadable = q.environment_id.is_some_and(|e| !readable.contains(&e));
+    let filtered_env_unreadable = q
+        .environment_id
+        .is_some_and(|e| !readable.contains(&EnvironmentId::from_uuid(e)));
     if (!project_wide && readable.is_empty()) || filtered_env_unreadable {
         // Visible (a grant on something inside) but nothing readable.
         return Ok(Json(ActivityPage {
@@ -390,54 +393,30 @@ pub async fn project_activity(
         Some(k) => k.families().to_vec(),
         None => families(),
     };
+    // Readability is part of the query, so unreadable events never leave
+    // a page short or end the history early.
     let filter = activity::ActivityFilter {
         families: &families,
         excluded: EXCLUDED,
         environment: q.environment_id.map(EnvironmentId::from_uuid),
         actor_type: q.actor.map(ActivityActorKind::as_str),
         actor_user: q.actor_id.map(UserId::from_uuid),
+        project_wide,
+        readable_environments: &readable,
     };
-    let allowed = |r: &ActivityRow| match r.environment_id {
-        Some(e) => readable.contains(&e.as_uuid()),
-        None => project_wide,
-    };
-    // Filtered rows may leave a page short: read on until it is full (or
-    // the history ends), bounded.
-    let mut items = Vec::new();
-    let mut next = cursor;
-    let mut more = false;
-    for _ in 0..10 {
-        let rows =
-            activity::project_activity(&state.pool, p.org_id, p.id, &filter, next, limit + 1)
-                .await?;
-        let fetched = rows.len();
-        for r in rows {
-            next = Some(kubeify_db::audit::AuditCursor {
-                occurred_at: r.occurred_at,
-                id: r.id,
-            });
-            if !allowed(&r) {
-                continue;
-            }
-            if items.len() as i64 == limit {
-                more = true;
-                break;
-            }
-            items.extend(item(r));
-        }
-        if more || (fetched as i64) <= limit {
-            break;
-        }
-    }
-    let next_cursor = more
-        .then(|| items.last())
-        .flatten()
-        .map(|i: &ActivityItem| {
-            encode_cursor(kubeify_db::audit::AuditCursor {
-                occurred_at: i.occurred_at,
-                id: kubeify_core::AuditEventId::from_uuid(i.id),
-            })
-        });
+    let mut rows =
+        activity::project_activity(&state.pool, p.org_id, p.id, &filter, cursor, limit + 1).await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(usize::try_from(limit).unwrap_or(0));
+    // The cursor is the last row read, not the last item shown: a row the
+    // feed cannot render never ends the history early.
+    let next_cursor = more.then(|| rows.last()).flatten().map(|r| {
+        encode_cursor(kubeify_db::audit::AuditCursor {
+            occurred_at: r.occurred_at,
+            id: r.id,
+        })
+    });
+    let items = rows.into_iter().filter_map(item).collect();
     Ok(Json(ActivityPage { items, next_cursor }))
 }
 

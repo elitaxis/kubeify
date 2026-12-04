@@ -174,7 +174,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
       <DataTable label="Notification channels" columns={columns} rows={channels} rowKey={(c) => c.id} defaultSort={{ key: "name", direction: "ascending" }} />
       {channels.some((c) => !c.enabled && c.disabled_reason && c.last_error) ? (
         <p className={styles.note}>
-          Kubeify turns a channel off after 5 failed deliveries in a row. Fix it, send a test, then turn it back on.
+          Kubeify retries each message for about two hours, then turns a channel off after 5 failed deliveries in a row. Fix it, send a test, then turn it back on. Missed messages aren’t re-sent; the delivery log lists them.
         </p>
       ) : null}
       {action?.kind === "edit" ? (

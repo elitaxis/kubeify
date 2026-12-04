@@ -448,6 +448,11 @@ pub async fn host_facts(src: &FactsSource) -> pb::HostFacts {
         time_sync: Some(time_sync().await),
         cgroup_version: cgroup_version(),
         listening_ports: listening_ports(),
+        host_addresses: kubeify_core::validate::net::local_addresses()
+            .iter()
+            .take(256)
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 

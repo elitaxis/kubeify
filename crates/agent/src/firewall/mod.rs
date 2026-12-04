@@ -1952,6 +1952,51 @@ mod tests {
         assert_eq!(b, ["br-cccccccccccc".to_owned()].into());
     }
 
+    /// Sec review B #3: every org's own build network (and the system one)
+    /// is a build bridge (the mesh is closed to it but the registry port).
+    #[test]
+    fn per_org_build_networks_are_build_bridges() {
+        use std::collections::HashMap;
+        let l = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let none = HashMap::new();
+        let org_a = l(&[
+            ("kubeify.managed", "true"),
+            ("kubeify.role", "buildkit"),
+            ("kubeify.build-org", "a"),
+        ]);
+        let org_b = l(&[
+            ("kubeify.managed", "true"),
+            ("kubeify.role", "buildkit"),
+            ("kubeify.build-org", "b"),
+        ]);
+        let system = l(&[("kubeify.managed", "true"), ("kubeify.role", "buildkit")]);
+        let (w, b) = classify_bridges([
+            ("aaaaaaaaaaaa0000", &org_a, &none),
+            ("bbbbbbbbbbbb0000", &org_b, &none),
+            ("cccccccccccc0000", &system, &none),
+        ]);
+        assert!(w.is_empty());
+        assert_eq!(
+            b,
+            [
+                "br-aaaaaaaaaaaa".to_owned(),
+                "br-bbbbbbbbbbbb".to_owned(),
+                "br-cccccccccccc".to_owned()
+            ]
+            .into()
+        );
+        // Distinct per org; never the shared network of earlier releases.
+        use kubeify_core::deploy::naming;
+        let (x, y) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        assert_ne!(naming::build_network(x), naming::build_network(y));
+        assert_ne!(naming::build_network(x), naming::LEGACY_BUILD_NETWORK);
+        assert!(naming::build_network(x).len() <= 64);
+    }
+
     fn settings() -> Settings {
         Settings {
             managed: true,
@@ -2347,6 +2392,8 @@ mod tests {
             mesh_endpoint: None,
             mesh_listen_port: None,
             firewall: Settings::default(),
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
         }
         .save(&p)
         .unwrap();
@@ -2391,6 +2438,8 @@ mod tests {
             mesh_endpoint: None,
             mesh_listen_port: None,
             firewall: settings(),
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
         }
         .save(p)
         .unwrap();
@@ -2984,6 +3033,8 @@ mod tests {
             mesh_endpoint: None,
             mesh_listen_port: None,
             firewall: Settings::default(),
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
         }
         .save(&p)
         .unwrap();

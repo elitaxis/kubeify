@@ -93,6 +93,8 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
   const [kubeconfig, setKubeconfig] = useState("")
   const [context, setContext] = useState("")
   const [ingress, setIngress] = useState(true)
+  const [ingressNamespace, setIngressNamespace] = useState("")
+  const [ingressClass, setIngressClass] = useState("")
   const [errors, setErrors] = useState<Record<string, string>>({})
   const kubeconfigError = Object.entries(errors).find(([field]) => field.startsWith("kubeconfig"))?.[1]
   return (
@@ -115,6 +117,8 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             kubeconfig,
             context: context.trim() || null,
             install_ingress: ingress,
+            ingress_namespace: ingress ? null : ingressNamespace.trim() || null,
+            ingress_class: ingress ? null : ingressClass.trim() || null,
           })
           await invalidate(CLUSTERS_KEY)
           notify.success(`Imported ${created.cluster.name}`)
@@ -147,6 +151,21 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         <TextInput value={context} onValueChange={(value: string) => setContext(value)} mono autoComplete="off" spellCheck={false} />
       </FormField>
       <SwitchField label="Install Kubeify’s ingress controller (Traefik)" checked={ingress} onCheckedChange={(checked: boolean) => setIngress(checked)} />
+      {ingress ? null : (
+        <>
+          <FormField
+            label="Traefik namespace"
+            name="ingress_namespace"
+            error={errors.ingress_namespace ?? errors.install_ingress}
+            description="Where the cluster’s own Traefik runs. It needs the traefik.io/v1alpha1 CRDs; tenant network policies admit its pods."
+          >
+            <TextInput value={ingressNamespace} onValueChange={(value: string) => setIngressNamespace(value)} mono autoComplete="off" spellCheck={false} />
+          </FormField>
+          <FormField label="Ingress class" name="ingress_class" error={errors.ingress_class} description="The class that Traefik serves. Kubeify’s routes carry it.">
+            <TextInput value={ingressClass} onValueChange={(value: string) => setIngressClass(value)} mono autoComplete="off" spellCheck={false} />
+          </FormField>
+        </>
+      )}
     </TaskDialog>
   )
 }

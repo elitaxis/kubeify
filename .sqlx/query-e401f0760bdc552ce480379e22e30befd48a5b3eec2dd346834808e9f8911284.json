@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO control_plane_replacement_lease (holder, forced, reason, expires_at)\n         VALUES ($1, $2, $3, now() + make_interval(secs => $4))\n         ON CONFLICT (singleton) DO UPDATE\n           SET holder = EXCLUDED.holder, forced = EXCLUDED.forced, reason = EXCLUDED.reason,\n               acquired_at = now(), expires_at = EXCLUDED.expires_at\n           WHERE control_plane_replacement_lease.expires_at <= now()\n              OR control_plane_replacement_lease.holder = EXCLUDED.holder\n              OR $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e401f0760bdc552ce480379e22e30befd48a5b3eec2dd346834808e9f8911284"
+}

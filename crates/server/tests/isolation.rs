@@ -298,16 +298,13 @@ async fn shared_references_respect_group_permissions() {
     let org = c.org.to_string();
     let (p1, env1) = project(&owner, &org, "One").await;
     let maint_user = common::user(&c.db, "maint@example.com").await;
-    expect(
-        &owner
-            .post(
-                &format!("/api/v1/orgs/{org}/members"),
-                json!({"user_id": maint_user.id, "role_id": role_id(BuiltinRole::Maintainer),
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": maint_user.id, "role_id": role_id(BuiltinRole::Maintainer),
                        "project_id": p1}),
-            )
-            .await,
-        201,
-    );
+    )
+    .await;
     let maint = Api::new(&c.s, Some(&maint_user));
     // An org-level group a project-scoped maintainer cannot read.
     let group = expect(
@@ -525,15 +522,12 @@ async fn resource_references_respect_secret_permissions() {
         201,
     );
     let editor_user = common::user(&c.db, "editor@example.com").await;
-    expect(
-        &owner
-            .post(
-                &format!("/api/v1/orgs/{org}/members"),
-                json!({"user_id": editor_user.id, "role_id": role["id"], "project_id": p1}),
-            )
-            .await,
-        201,
-    );
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": editor_user.id, "role_id": role["id"], "project_id": p1}),
+    )
+    .await;
     let editor = Api::new(&c.s, Some(&editor_user));
     let mk = |slug: &str| {
         image_app(
@@ -661,16 +655,13 @@ async fn resource_references_respect_secret_permissions() {
     // A maintainer writes a reference, then loses access: deploys started
     // by someone who cannot read db's secrets fail.
     let m_user = common::user(&c.db, "maint2@example.com").await;
-    let membership = expect(
-        &owner
-            .post(
-                &format!("/api/v1/orgs/{org}/members"),
-                json!({"user_id": m_user.id, "role_id": role_id(BuiltinRole::Maintainer),
+    let membership = common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": m_user.id, "role_id": role_id(BuiltinRole::Maintainer),
                        "project_id": p1}),
-            )
-            .await,
-        201,
-    );
+    )
+    .await;
     let maint = Api::new(&c.s, Some(&m_user));
     let worker_res = expect(
         &owner

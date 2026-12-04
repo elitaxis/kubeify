@@ -228,17 +228,133 @@ pub async fn channel_failed(
     Ok(n == 1)
 }
 
-/// Messages sent on a channel since `since`.
-pub async fn sent_since<'e>(
-    e: impl PgExecutor<'e>,
+/// Reserves one of a channel's messages for the minute ending now: under
+/// a per-channel lock, counts the deliveries that reserved a slot in the
+/// last minute (sent, being sent or failed) and, when fewer than `limit`,
+/// records this delivery's reservation. Concurrent workers therefore never
+/// send more than `limit` per minute together. `force` reserves even over
+/// the limit (a final attempt is sent rather than lost). Returns whether a
+/// slot was reserved.
+pub async fn reserve_channel_slot(
+    conn: &mut PgConnection,
     channel: Uuid,
-    since: OffsetDateTime,
+    delivery: Uuid,
+    limit: i64,
+    force: bool,
+) -> Result<bool, DbError> {
+    let mut tx = sqlx::Acquire::begin(&mut *conn).await?;
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify-notify-channel:' || $1::uuid::text, 0))",
+        channel,
+    )
+    .execute(&mut *tx)
+    .await?;
+    let used = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM notification_deliveries
+           WHERE channel_id = $1 AND id <> $2 AND reserved_at >= now() - interval '1 minute'"#,
+        channel,
+        delivery,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let ok = force || used < limit;
+    if ok {
+        sqlx::query!(
+            "UPDATE notification_deliveries SET reserved_at = now() WHERE id = $1",
+            delivery
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(ok)
+}
+
+/// The outcome of [`reserve_email_slot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailSlot {
+    /// Send it.
+    Reserved,
+    /// This person got `per_recipient` emails in the last minute.
+    RecipientLimited,
+    /// The instance sent `global` personal emails in the last minute.
+    GlobalLimited,
+}
+
+/// Reserves a personal email for the minute ending now (one lock for all
+/// personal emails, so neither limit is exceeded by concurrent workers).
+pub async fn reserve_email_slot(
+    conn: &mut PgConnection,
+    user: Uuid,
+    delivery: Uuid,
+    per_recipient: i64,
+    global: i64,
+) -> Result<EmailSlot, DbError> {
+    let mut tx = sqlx::Acquire::begin(&mut *conn).await?;
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended('kubeify-notify-email', 0))")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query!(
+        r#"SELECT count(*) FILTER (WHERE user_id = $1) AS "mine!", count(*) AS "all!"
+           FROM notification_deliveries
+           WHERE user_id IS NOT NULL AND id <> $2
+             AND reserved_at >= now() - interval '1 minute'"#,
+        user,
+        delivery,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let slot = if row.mine >= per_recipient {
+        EmailSlot::RecipientLimited
+    } else if row.all >= global {
+        EmailSlot::GlobalLimited
+    } else {
+        sqlx::query!(
+            "UPDATE notification_deliveries SET reserved_at = now() WHERE id = $1",
+            delivery
+        )
+        .execute(&mut *tx)
+        .await?;
+        EmailSlot::Reserved
+    };
+    tx.commit().await?;
+    Ok(slot)
+}
+
+/// Note on personal emails held back by the email rate limits (the next
+/// email to that person mentions how many).
+pub const EMAIL_HELD_NOTE: &str = "held back: too many emails in a minute";
+
+/// Holds a pending personal email back (rate limited).
+pub async fn hold_back_email<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "UPDATE notification_deliveries
+         SET status = 'suppressed', last_error = $2, updated_at = now()
+         WHERE id = $1 AND status = 'pending'",
+        id,
+        EMAIL_HELD_NOTE,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Personal emails to `user` held back by the rate limits since their last
+/// sent email.
+pub async fn emails_held_since_last<'e>(
+    e: impl PgExecutor<'e>,
+    user: Uuid,
 ) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM notification_deliveries
-           WHERE channel_id = $1 AND status = 'sent' AND sent_at >= $2"#,
-        channel,
-        since,
+        r#"SELECT count(*) AS "n!" FROM notification_deliveries d
+           WHERE d.user_id = $1 AND d.status = 'suppressed' AND d.last_error = $2
+             AND d.updated_at > COALESCE((
+                 SELECT max(COALESCE(reserved_at, sent_at)) FROM notification_deliveries
+                 WHERE user_id = $1 AND status = 'sent'
+             ), '-infinity'::timestamptz)"#,
+        user,
+        EMAIL_HELD_NOTE,
     )
     .fetch_one(e)
     .await?)
@@ -431,13 +547,29 @@ pub struct PersonalCandidate {
     pub muted_projects: Option<Vec<Uuid>>,
 }
 
-/// Active users who may hear about an event in `org` (its members), or
-/// with `org` `None` every active user who is an org member or an
-/// instance admin. Authorization is checked by the caller.
+/// Whose personal settings to load for an event (a superset of who may
+/// receive it: authorization is checked by the caller, per person).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonalReach {
+    /// Members of this org.
+    Members(Uuid),
+    /// Instance admins (instance-owned objects, Kubeify updates).
+    InstanceAdmins,
+    /// Instance admins and members with an org-level grant (the only
+    /// grants that can carry `server:read` on the pool).
+    PoolReaders,
+}
+
+/// Active users who may hear about an event: see [`PersonalReach`].
 pub async fn personal_candidates<'e>(
     e: impl PgExecutor<'e>,
-    org: Option<Uuid>,
+    reach: PersonalReach,
 ) -> Result<Vec<PersonalCandidate>, DbError> {
+    let (mode, org) = match reach {
+        PersonalReach::Members(o) => ("members", Some(o)),
+        PersonalReach::InstanceAdmins => ("admins", None),
+        PersonalReach::PoolReaders => ("pool", None),
+    };
     Ok(sqlx::query_as!(
         PersonalCandidate,
         r#"SELECT u.id AS user_id, s.email_events AS "email_events?",
@@ -445,13 +577,17 @@ pub async fn personal_candidates<'e>(
            FROM users u
            LEFT JOIN notification_user_settings s ON s.user_id = u.id
            WHERE u.status = 'active' AND u.deleted_at IS NULL
-             AND (($1::uuid IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.org_id = $1))
-                  OR ($1::uuid IS NULL
-                      AND (u.instance_admin
-                           OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id))))
+             AND CASE $2::text
+                 WHEN 'members' THEN EXISTS (
+                     SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.org_id = $1)
+                 WHEN 'admins' THEN u.instance_admin
+                 WHEN 'pool' THEN u.instance_admin OR EXISTS (
+                     SELECT 1 FROM memberships m
+                     WHERE m.user_id = u.id AND m.project_id IS NULL AND m.environment_id IS NULL)
+                 ELSE FALSE END
            ORDER BY u.id"#,
         org,
+        mode,
     )
     .fetch_all(e)
     .await?)
@@ -692,7 +828,9 @@ pub async fn recent_for_target<'e>(
     .await?)
 }
 
-/// Deliveries of `key` to a target suppressed since its last message.
+/// Deliveries of `key` to a target not delivered since its last message
+/// (suppressed repeats, and failed messages: a failed one does not reset
+/// the count, so the next message still reports what was missed).
 pub async fn suppressed_since_last<'e>(
     e: impl PgExecutor<'e>,
     channel: Option<Uuid>,
@@ -701,11 +839,11 @@ pub async fn suppressed_since_last<'e>(
 ) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM notification_deliveries d
-           WHERE d.coalesce_key = $3 AND d.status = 'suppressed'
+           WHERE d.coalesce_key = $3 AND d.status IN ('suppressed', 'failed')
              AND d.channel_id IS NOT DISTINCT FROM $1 AND d.user_id IS NOT DISTINCT FROM $2
              AND d.created_at > COALESCE((
                  SELECT max(created_at) FROM notification_deliveries
-                 WHERE coalesce_key = $3 AND status IN ('pending', 'sent', 'failed')
+                 WHERE coalesce_key = $3 AND status IN ('pending', 'sent')
                    AND channel_id IS NOT DISTINCT FROM $1 AND user_id IS NOT DISTINCT FROM $2
              ), '-infinity'::timestamptz)"#,
         channel,
@@ -834,8 +972,11 @@ pub struct DeliveryFilter {
     pub user_id: Option<Uuid>,
     /// Status.
     pub status: Option<String>,
-    /// Created before (cursor).
+    /// Created before (cursor) ...
     pub before: Option<OffsetDateTime>,
+    /// ... or at the same time with a smaller ID (`None`: strictly before;
+    /// one event's deliveries share their creation time).
+    pub before_id: Option<Uuid>,
 }
 
 /// The delivery log, newest first.
@@ -856,7 +997,8 @@ pub async fn list_deliveries<'e>(
              AND ($2::uuid IS NULL OR d.channel_id = $2)
              AND ($3::uuid IS NULL OR d.user_id = $3)
              AND ($4::text IS NULL OR d.status = $4)
-             AND ($5::timestamptz IS NULL OR d.created_at < $5)
+             AND ($5::timestamptz IS NULL
+                  OR (d.created_at, d.id) < ($5, COALESCE($7::uuid, '00000000-0000-0000-0000-000000000000'::uuid)))
            ORDER BY d.created_at DESC, d.id DESC
            LIMIT $6"#,
         f.org_id,
@@ -865,6 +1007,7 @@ pub async fn list_deliveries<'e>(
         f.status,
         f.before,
         limit,
+        f.before_id,
     )
     .fetch_all(e)
     .await?)

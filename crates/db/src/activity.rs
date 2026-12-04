@@ -50,6 +50,12 @@ pub struct ActivityFilter<'a> {
     pub actor_type: Option<&'a str>,
     /// Only this acting user.
     pub actor_user: Option<UserId>,
+    /// Whether events without an environment (project-wide ones) are
+    /// readable.
+    pub project_wide: bool,
+    /// The environments whose events are readable (others are left out in
+    /// SQL, so a page is never short because of them).
+    pub readable_environments: &'a [EnvironmentId],
 }
 
 /// A project's events matching `filter`, newest first, after `cursor`.
@@ -68,7 +74,14 @@ pub async fn project_activity<'e>(
 ) -> Result<Vec<ActivityRow>, DbError> {
     let families: Vec<String> = filter.families.iter().map(|f| (*f).to_owned()).collect();
     let excluded: Vec<String> = filter.excluded.iter().map(|f| (*f).to_owned()).collect();
-    let certificates = families.iter().any(|f| f == "certificate") && filter.environment.is_none();
+    let certificates = families.iter().any(|f| f == "certificate")
+        && filter.environment.is_none()
+        && filter.project_wide;
+    let readable: Vec<uuid::Uuid> = filter
+        .readable_environments
+        .iter()
+        .map(|e| e.as_uuid())
+        .collect();
     let rows = sqlx::query!(
         r#"WITH project_certs AS (
                SELECT c.id::text AS id FROM certificates c
@@ -100,6 +113,8 @@ pub async fn project_activity<'e>(
              AND ($9::uuid IS NULL OR environment_id = $9)
              AND ($10::text IS NULL OR actor_type = $10)
              AND ($11::uuid IS NULL OR actor_user_id = $11)
+             AND (CASE WHEN environment_id IS NULL THEN $12::bool
+                       ELSE environment_id = ANY($13::uuid[]) END)
            ORDER BY occurred_at DESC, id DESC
            LIMIT $7"#,
         org as OrgId,
@@ -113,6 +128,8 @@ pub async fn project_activity<'e>(
         filter.environment.map(|e| e.as_uuid()),
         filter.actor_type,
         filter.actor_user.map(|u| u.as_uuid()),
+        filter.project_wide,
+        &readable,
     )
     .fetch_all(e)
     .await?;

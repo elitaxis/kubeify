@@ -67,6 +67,7 @@ pub mod maintenance;
 pub mod metrics;
 pub mod notify;
 pub mod ops;
+pub mod outbound;
 pub mod routing;
 pub mod secrets;
 pub mod selfbackup;

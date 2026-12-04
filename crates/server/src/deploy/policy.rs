@@ -7,11 +7,18 @@
 //! policy when none are stored) with the project's overrides applied
 //! ([`resolve`]). [`enforce_resource`] adds the per-kind exemptions of
 //! one-click databases (curated images, see `docs/security.md`).
+//!
+//! **Instance ceiling** ([`HOST_ESCAPE_RULES`]): the rules that guard the
+//! host — and so every org whose workloads share it — can be loosened by
+//! an org or project only for workloads whose target (the Docker-mode
+//! server, or the environment's cluster) an instance admin dedicated to
+//! that org. On a shared target they apply whatever the org's policy says,
+//! and a deploy that needs them off is refused saying why.
 
 use kubeify_core::deploy::ResourceKind;
 use kubeify_core::deploy::policy::{self, RuntimePolicy, Violation};
 use kubeify_core::deploy::spec::ResourceSpec;
-use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ProjectId};
+use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ProjectId, ServerId};
 use kubeify_db::deploy::Resource;
 use kubeify_db::deploy_controls::{self as dc, OrgRuntimePolicy, ProjectRuntimePolicy};
 use kubeify_db::{DbError, PgPool};
@@ -185,14 +192,55 @@ pub fn unapproved(
         .collect()
 }
 
-/// The effective policy for workloads in an environment (org toggles with
-/// the project's overrides in force; environments have no policy of their
-/// own).
-pub async fn effective(
+/// Rules an org may loosen only on targets dedicated to it: privileged
+/// containers, the host network, host path mounts and runtime sockets
+/// each give root on the host. (Added capabilities are limited to
+/// Docker's default set everywhere, and Kubernetes patches cannot add
+/// any.)
+pub const HOST_ESCAPE_RULES: [&str; 4] = [
+    "block_privileged",
+    "block_host_network",
+    "block_host_path_mounts",
+    "block_docker_socket_mounts",
+];
+
+/// Forces the host-escape rules on; returns the ones that were off.
+#[must_use]
+pub fn cap(p: &mut RuntimePolicy) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (rule, on) in [
+        (HOST_ESCAPE_RULES[0], &mut p.block_privileged),
+        (HOST_ESCAPE_RULES[1], &mut p.block_host_network),
+        (HOST_ESCAPE_RULES[2], &mut p.block_host_path_mounts),
+        (HOST_ESCAPE_RULES[3], &mut p.block_docker_socket_mounts),
+    ] {
+        if !*on {
+            *on = true;
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// The policy in force for a target, and what the instance ceiling took
+/// back from the org's policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effective {
+    /// The policy.
+    pub policy: RuntimePolicy,
+    /// Host-escape rules the org's policy turns off but the shared target
+    /// enforces.
+    pub capped: Vec<&'static str>,
+    /// `"server"` or `"cluster"`: what the target is.
+    pub target: &'static str,
+}
+
+/// The org's policy with the project's overrides in force, before the
+/// instance ceiling.
+async fn org_and_project(
     pool: &PgPool,
     org: OrgId,
     project: ProjectId,
-    _environment: EnvironmentId,
 ) -> Result<RuntimePolicy, DbError> {
     let o = org_policy(dc::org_runtime_policy(pool, org).await?);
     let Some(p) = dc::project_runtime_policy(pool, project).await? else {
@@ -200,6 +248,55 @@ pub async fn effective(
     };
     let approvals = dc::project_loosening_approvals(pool, project).await?;
     Ok(resolve(o, Some(in_force(o, p, &approvals))))
+}
+
+/// [`effective`] with what the ceiling changed. The target is the
+/// environment's cluster when it is bound to one, else `server` (Docker
+/// mode; `None`: not placed yet, treated as shared).
+pub async fn effective_detail(
+    pool: &PgPool,
+    org: OrgId,
+    project: ProjectId,
+    environment: EnvironmentId,
+    server: Option<ServerId>,
+) -> Result<Effective, DbError> {
+    let mut policy = org_and_project(pool, org, project).await?;
+    let (dedicated, target) =
+        match kubeify_db::clusters::environment_cluster(pool, environment).await? {
+            Some((cluster, _)) => (
+                kubeify_db::clusters::dedicated_org(pool, cluster).await?,
+                "cluster",
+            ),
+            None => match server {
+                Some(s) => (kubeify_db::servers::dedicated_org(pool, s).await?, "server"),
+                None => (None, "server"),
+            },
+        };
+    let capped = if dedicated == Some(org) {
+        Vec::new()
+    } else {
+        cap(&mut policy)
+    };
+    Ok(Effective {
+        policy,
+        capped,
+        target,
+    })
+}
+
+/// The effective policy for workloads in an environment (org toggles with
+/// the project's overrides in force; environments have no policy of their
+/// own), under the instance ceiling for the target ([`effective_detail`]).
+pub async fn effective(
+    pool: &PgPool,
+    org: OrgId,
+    project: ProjectId,
+    environment: EnvironmentId,
+    server: Option<ServerId>,
+) -> Result<RuntimePolicy, DbError> {
+    Ok(effective_detail(pool, org, project, environment, server)
+        .await?
+        .policy)
 }
 
 /// The policy for a resource kind: one-click databases run curated images
@@ -215,37 +312,40 @@ pub fn for_kind(mut p: RuntimePolicy, kind: Option<ResourceKind>) -> RuntimePoli
     p
 }
 
-/// Checks `spec` against the environment's policy; the error names the
-/// first violated rule (all of them in its message).
+/// Checks `spec` against the environment's policy for a workload on
+/// `server` (Docker mode); the error names the first violated rule (all of
+/// them in its message).
 pub async fn enforce(
     pool: &PgPool,
     org: OrgId,
     project: ProjectId,
     environment: EnvironmentId,
+    server: Option<ServerId>,
     spec: &ResourceSpec,
 ) -> Result<(), CoreError> {
-    let p = effective(pool, org, project, environment).await?;
-    check(&p, spec)
+    let e = effective_detail(pool, org, project, environment, server).await?;
+    check(&e, e.policy, spec)
 }
 
-/// [`enforce`] for a resource, with its kind's exemptions.
+/// [`enforce`] for a resource (on its server), with its kind's exemptions.
 pub async fn enforce_resource(
     pool: &PgPool,
     resource: &Resource,
     spec: &ResourceSpec,
 ) -> Result<(), CoreError> {
-    let p = effective(
+    let e = effective_detail(
         pool,
         resource.org_id,
         resource.project_id,
         resource.environment_id,
+        resource.server_id,
     )
     .await?;
-    check(&for_kind(p, resource.kind().ok()), spec)
+    check(&e, for_kind(e.policy, resource.kind().ok()), spec)
 }
 
-fn check(p: &RuntimePolicy, spec: &ResourceSpec) -> Result<(), CoreError> {
-    let violations = policy::check(p, spec);
+fn check(e: &Effective, p: RuntimePolicy, spec: &ResourceSpec) -> Result<(), CoreError> {
+    let violations = explain_capped(e, policy::check(&p, spec));
     match violations.first() {
         None => Ok(()),
         Some(first) => Err(CoreError::PolicyViolation {
@@ -253,6 +353,22 @@ fn check(p: &RuntimePolicy, spec: &ResourceSpec) -> Result<(), CoreError> {
             message: summarize(&violations),
         }),
     }
+}
+
+/// Says, for violations of rules the instance ceiling enforced, that the
+/// org's policy allows them only on a target dedicated to the org.
+#[must_use]
+pub fn explain_capped(e: &Effective, mut v: Vec<Violation>) -> Vec<Violation> {
+    for x in &mut v {
+        if e.capped.iter().any(|r| *r == x.rule) {
+            x.message = format!(
+                "{}: your org's policy allows it only on a {t} dedicated to the org, and this {t} is shared with other orgs (an instance admin can dedicate it)",
+                x.message,
+                t = e.target
+            );
+        }
+    }
+    v
 }
 
 /// One sentence listing every violation.
@@ -411,5 +527,39 @@ mod tests {
         assert!(db.block_privileged && db.block_host_network);
         assert_eq!(for_kind(strict, Some(ResourceKind::App)), strict);
         assert_eq!(for_kind(strict, None), strict);
+    }
+
+    /// Sec B #1: on a shared target the host-escape rules apply whatever
+    /// the org says; the other rules stay the org's.
+    #[test]
+    fn ceiling_forces_host_escape_rules() {
+        let mut p = resolve(RuntimePolicy::default(), Some(ALL_OFF));
+        let capped = cap(&mut p);
+        assert_eq!(capped, HOST_ESCAPE_RULES.to_vec());
+        assert!(
+            p.block_privileged
+                && p.block_host_network
+                && p.block_host_path_mounts
+                && p.block_docker_socket_mounts
+        );
+        assert!(!p.block_root_user && !p.require_pinned_digest);
+        let mut strict = RuntimePolicy::default();
+        assert!(cap(&mut strict).is_empty());
+        let e = Effective {
+            policy: p,
+            capped,
+            target: "server",
+        };
+        let spec: ResourceSpec = serde_json::from_value(serde_json::json!({
+            "source": {"type": "image", "image": "nginx"}, "privileged": true
+        }))
+        .unwrap();
+        let v = explain_capped(&e, policy::check(&p, &spec));
+        assert_eq!(v[0].rule, "block_privileged");
+        assert!(
+            v[0].message.contains("dedicated to the org"),
+            "{}",
+            v[0].message
+        );
     }
 }

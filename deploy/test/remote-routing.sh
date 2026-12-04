@@ -30,6 +30,12 @@
 #     the interruption is measured and reported);
 # and finally uninstall --purge and removal of everything it created. Other
 # containers are not touched.
+#
+# JOIN_PORT=0 (environment) installs with `--join-port 0`: the installer's
+# Traefik does not publish 443, so kubeify-edge publishes it and must pass
+# the panel domain through to the installer's Traefik (with PROXY v2, so the
+# server still sees client addresses); the join endpoint is then only on the
+# bootstrap port.
 set -eu
 
 [ $# -ge 6 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
@@ -121,7 +127,7 @@ cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$REL" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
 tar -C "$WORK" -czf - mirror key/minisign.pub | on "tar -C $R -xzf -"
 
-FLAGS="--registry $REG --dev-trust-key $R/key/minisign.pub --host $PUBLIC_HOST --port $PORT"
+FLAGS="--registry $REG --dev-trust-key $R/key/minisign.pub --host $PUBLIC_HOST --port $PORT${JOIN_PORT:+ --join-port $JOIN_PORT}"
 ENV="KUBEIFY_DOWNLOAD_URL=file://$R/mirror KUBEIFY_NO_COSIGN=1"
 
 say "install through install.sh"
@@ -224,12 +230,18 @@ S=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' "https://site.$D/")
 echo "   https://site.$D/ -> $S (Traefik's default certificate until one is issued)"
 [ "$S" = 200 ] || fail "HTTPS through the front door: $S"
 curl -sk -m 10 "https://who.$D/" | grep -E '^X-Forwarded-For' | sed 's/^/   client address seen by the app (PROXY protocol): /'
-JOIN=$(echo | openssl s_client -connect "$IP:443" -servername join.kubeify.internal 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)
-echo "   join.kubeify.internal on 443: $JOIN"
-case $JOIN in *Kubeify*) ;; *) fail "the join endpoint is not the control plane's" ;; esac
-HOOK=$(curl -sk -o /dev/null -m 10 -w '%{http_code} %{content_type}' -X POST "https://$IP/api/v1/github/webhooks/00000000-0000-0000-0000-000000000000")
-echo "   GitHub webhook route on 443 (by IP) -> $HOOK"
-case $HOOK in *problem+json*) ;; *) fail "the webhook route no longer reaches kubeify-server: $HOOK" ;; esac
+if [ "${JOIN_PORT:-}" = 0 ]; then
+  api GET "/servers/$SERVER_ID/routing" | py "sys.exit(1 if d['front_door'] else 0)" || fail "front door with --join-port 0"
+  on "docker port kubeify-edge" | grep -q '443/tcp' || fail "kubeify-edge does not publish 443 with --join-port 0"
+  echo "   --join-port 0: kubeify-edge publishes 443 itself"
+else
+  JOIN=$(echo | openssl s_client -connect "$IP:443" -servername join.kubeify.internal 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)
+  echo "   join.kubeify.internal on 443: $JOIN"
+  case $JOIN in *Kubeify*) ;; *) fail "the join endpoint is not the control plane's" ;; esac
+  HOOK=$(curl -sk -o /dev/null -m 10 -w '%{http_code} %{content_type}' -X POST "https://$IP/api/v1/github/webhooks/00000000-0000-0000-0000-000000000000")
+  echo "   GitHub webhook route on 443 (by IP) -> $HOOK"
+  case $HOOK in *problem+json*) ;; *) fail "the webhook route no longer reaches kubeify-server: $HOOK" ;; esac
+fi
 [ "$(code "$BASE/api/v1/ready" --cacert "$WORK/ca.pem")" = 200 ] || fail "bootstrap port"
 on "nft list table inet kubeify 2>/dev/null | grep -E 'tcp dport .*(80|443)' | head -n 3" | sed 's/^/   firewall: /'
 
@@ -310,6 +322,13 @@ echo "   https://panel.$D/api/v1/ready -> 200; http://panel.$D/login -> $P"
 case $P in "301 https://panel.$D/login" | "308 https://panel.$D/login") ;; *) fail "panel HTTP redirect: $P" ;; esac
 [ "$(code "http://panel.$D/.well-known/acme-challenge/x")" = 404 ] || fail "panel challenge route"
 on "cat /etc/kubeify/traefik/dynamic/kubeify-routing.yml" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("   control-plane routing: http", sorted(d["http"]["routers"]), "tcp", sorted(d.get("tcp", {}).get("routers", {})))'
+if [ "${JOIN_PORT:-}" = 0 ]; then
+  # The panel answered on 443 through kubeify-edge's passthrough to the
+  # installer's Traefik, which trusts the edge's PROXY v2 header (were the
+  # header not trusted, the TLS handshake above would have failed).
+  on "grep -A3 'websecure:' /etc/kubeify/traefik/traefik.yml | grep -q proxyProtocol" || fail "the installer's websecure does not trust PROXY from the edge network"
+  on "docker exec kubeify-edge cat /etc/kubeify-edge/dynamic/kubeify-routing.yml" | python3 -c 'import json, sys; d = json.load(sys.stdin); r = d["tcp"]["routers"]["kubeify-control-plane-tls"]; print("   edge passthrough:", r["rule"], "->", d["tcp"]["services"]["kubeify-control-plane-tls"]["loadBalancer"]["servers"])'
+fi
 
 if [ "$STAGING" = --staging-certs ]; then
   say "certificates from Let's Encrypt STAGING through the HTTP-01 route (joint check)"

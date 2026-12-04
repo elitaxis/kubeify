@@ -567,6 +567,11 @@ message HostFacts {
   // Ports something listens on (TCP) or is bound to (UDP), any address:
   // the control plane never hands these out as published host ports.
   repeated ListeningPort listening_ports = 13;
+  // The host's own interface addresses (IPv4 and IPv6; loopback and IPv6
+  // link-local excluded), Docker bridge gateways included. The control
+  // plane never lets user-supplied hosts point at the control-plane
+  // host's addresses (SSRF guard).
+  repeated string host_addresses = 14;
 }
 
 message ListeningPort {

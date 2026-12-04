@@ -1,11 +1,11 @@
 //! Job endpoints.
 //!
-//! **Phase 0: unauthenticated.** These routes are mounted only when
-//! `server.dev_endpoints` is enabled (exposing job state and cancellation
-//! without authentication is unsafe in a real install). Phase 1 puts
-//! `GET /jobs/{id}`, `POST /jobs/{id}/cancel` and the event stream behind
-//! authentication and always mounts them; the demo enqueue route stays
-//! dev-only.
+//! `GET /jobs/{id}` is always mounted and authorized through the object the
+//! job belongs to (`kubeify_db::job_owner`): reading a backup's job needs
+//! `backup:read` on that backup, a self-backup's `instance:settings`, and
+//! so on; jobs with no known owner are `404`. Cancellation, the event
+//! stream and the demo job are development helpers: mounted only with
+//! `server.dev_endpoints`, and only for instance admins.
 
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use tokio::sync::broadcast::error::RecvError;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::actor::Caller;
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
 use crate::http::origin;
 use crate::jobs::DemoJob;
@@ -267,7 +268,9 @@ fn not_found(id: JobId) -> ApiError {
     .into()
 }
 
-/// Fetches a job.
+/// Fetches a job (progress of a deployment, backup, restore, restore test,
+/// cron run, self-backup, update run, cluster operation or registry
+/// garbage collection), for callers allowed to read that object.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}",
@@ -276,15 +279,75 @@ fn not_found(id: JobId) -> ApiError {
     params(("id" = Uuid, Path, description = "Job ID")),
     responses(
         (status = 200, description = "The job.", body = JobView),
-        (status = 404, description = "No such job.", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Not signed in.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such job (or no access to what it belongs to).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Malformed job ID.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn get_job(
     State(state): State<AppState>,
+    caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<JobView>, ApiError> {
-    Ok(Json(load(&state, JobId::from_uuid(id)).await?.into()))
+    let id = JobId::from_uuid(id);
+    let job = load(&state, id).await?;
+    if job.kind == <DemoJob as kubeify_db::queue::Job>::KIND && state.config.server.dev_endpoints {
+        dev_only(&caller).map_err(|_| not_found(id))?;
+    } else {
+        authorize_job(&state, &caller, id).await?;
+    }
+    Ok(Json(job.into()))
+}
+
+/// The caller may read `id`'s state: through the object the job belongs
+/// to; otherwise (or when it belongs to nothing Kubeify knows) `404`.
+async fn authorize_job(state: &AppState, caller: &Caller, id: JobId) -> Result<(), ApiError> {
+    use kubeify_core::authz::{InstancePermission, Permission, Target};
+    use kubeify_core::{EnvironmentId, OrgId, ProjectId, ResourceId};
+    let Some(o) = kubeify_db::job_owner::job_owner(&state.pool, id).await? else {
+        return Err(not_found(id));
+    };
+    let instance = |p: InstancePermission| caller.authorize_instance(p).map_err(|_| not_found(id));
+    let org_target = || -> Option<Target> {
+        let (org, project, env) = (o.org_id?, o.project_id?, o.environment_id?);
+        let (org_id, project_id, environment_id) = (
+            OrgId::from_uuid(org),
+            ProjectId::from_uuid(project),
+            EnvironmentId::from_uuid(env),
+        );
+        Some(match o.resource_id {
+            Some(r) => Target::Resource {
+                org_id,
+                project_id,
+                environment_id,
+                resource_id: ResourceId::from_uuid(r),
+            },
+            None => Target::Environment {
+                org_id,
+                project_id,
+                environment_id,
+            },
+        })
+    };
+    let read = |p: Permission| match org_target() {
+        Some(t) => caller.ensure_visible(p, &t, "job", id),
+        None => Err(not_found(id)),
+    };
+    match o.kind.as_str() {
+        "deployment" | "cron_run" => read(Permission::ResourceRead),
+        "backup" | "restore" => read(Permission::BackupRead),
+        "self_backup" => instance(InstancePermission::Settings),
+        "self_update" => instance(InstancePermission::Update),
+        "host_update" | "cluster_operation" | "registry_gc" => {
+            instance(InstancePermission::Servers)
+        }
+        _ => Err(not_found(id)),
+    }
+}
+
+/// Development routes: instance admins only.
+fn dev_only(caller: &Caller) -> Result<(), ApiError> {
+    caller.authorize_instance(kubeify_core::authz::InstancePermission::Settings)
 }
 
 /// Requests cancellation of a job.
@@ -308,8 +371,10 @@ pub async fn get_job(
 )]
 pub async fn cancel_job(
     State(state): State<AppState>,
+    caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<(StatusCode, Json<CancelResponse>), ApiError> {
+    dev_only(&caller)?;
     let id = JobId::from_uuid(id);
     let (status, result) = match state.queue.cancel(id, Some("requested via API")).await? {
         CancelOutcome::Cancelled | CancelOutcome::AlreadyFinished(JobState::Cancelled) => {
@@ -351,8 +416,10 @@ pub async fn job_events(
     ApiPath(id): ApiPath<Uuid>,
     headers: HeaderMap,
     crate::auth::session::MaybeSession(session): crate::auth::session::MaybeSession,
+    caller: Caller,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
+    dev_only(&caller)?;
     let id = JobId::from_uuid(id);
     // A handshake authenticated by the session cookie must come from a
     // browser on the dashboard's origin: `Origin` is required then (browsers
@@ -534,8 +601,10 @@ fn in_range(v: u64, min: u64, max: u64) -> Result<u64, InputError> {
 )]
 pub async fn enqueue_demo(
     State(state): State<AppState>,
+    caller: Caller,
     ApiJson(req): ApiJson<DemoJobRequest>,
 ) -> Result<Response, ApiError> {
+    dev_only(&caller)?;
     let mut v = Validator::new();
     v.check("steps", in_range(u64::from(req.steps), 1, 1000));
     v.check("step_ms", in_range(req.step_ms, 0, 60_000));

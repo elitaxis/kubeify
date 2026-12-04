@@ -276,3 +276,60 @@ pub async fn last_log_at<'e>(
     .fetch_one(e)
     .await?)
 }
+
+// ------------------------------------------------------------ purges
+
+/// Kubernetes objects to remove after a hard delete (written by triggers
+/// on `resources` and `environments`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Purge {
+    /// ID.
+    pub id: Uuid,
+    /// Cluster.
+    pub cluster_id: Uuid,
+    /// Namespace.
+    pub namespace: String,
+    /// Environment (the namespace's).
+    pub environment_id: Uuid,
+    /// `None`: the whole namespace; else the resource's objects and claims.
+    pub resource_id: Option<Uuid>,
+    /// Failed attempts so far.
+    pub attempts: i32,
+}
+
+/// Pending purges of a cluster, oldest first.
+pub async fn list_purges<'e>(
+    e: impl PgExecutor<'e>,
+    cluster: Uuid,
+    limit: i64,
+) -> Result<Vec<Purge>, DbError> {
+    Ok(sqlx::query_as!(
+        Purge,
+        "SELECT id, cluster_id, namespace, environment_id, resource_id, attempts
+         FROM k8s_purges WHERE cluster_id = $1 ORDER BY created_at LIMIT $2",
+        cluster,
+        limit
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// A purge is done (or abandoned).
+pub async fn finish_purge<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM k8s_purges WHERE id = $1", id)
+        .execute(e)
+        .await?;
+    Ok(())
+}
+
+/// A purge attempt failed (retried on the next pass).
+pub async fn fail_purge<'e>(e: impl PgExecutor<'e>, id: Uuid, error: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE k8s_purges SET attempts = attempts + 1, last_error = $2 WHERE id = $1",
+        id,
+        error
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}

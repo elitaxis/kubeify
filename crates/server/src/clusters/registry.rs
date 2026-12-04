@@ -346,9 +346,35 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
             )
             .await;
         }
+        // Kubeify's own token: renewed with itself before it expires.
+        if let Some(expires) = c.credential_expires_at
+            && expires - now
+                < time::Duration::try_from(super::provision::TOKEN_RENEW_BEFORE)
+                    .unwrap_or(time::Duration::days(30))
+        {
+            match super::provision::rotate_credential(state, &c).await {
+                Ok(()) => {
+                    let _ = kubeify_db::clusters::insert_event(
+                        &state.pool,
+                        c.id,
+                        None,
+                        "info",
+                        "Renewed Kubeify's access token",
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::warn!(cluster = %c.id, error = %e.0, "renewing Kubeify's cluster token")
+                }
+            }
+        }
+        // A cluster still on the long-lived token Secret: its next
+        // reconfigure moves it to short-lived tokens.
+        let legacy_token = c.credential_expires_at.is_none();
         let desired = node_registry(state, c.id).await?;
         let applied = db::node_config_hash(&state.pool, c.id).await?;
-        if desired.cas.is_empty()
+        if !legacy_token
+            && desired.cas.is_empty()
             && desired.acme_upstreams.is_empty()
             && desired.public_ports.is_empty()
             && applied.is_none()
@@ -357,7 +383,7 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
             // published port) and nothing given before.
             continue;
         }
-        if applied.as_deref() == Some(desired.hash.as_str()) {
+        if !legacy_token && applied.as_deref() == Some(desired.hash.as_str()) {
             continue;
         }
         let ops = kubeify_db::clusters::list_operations(&state.pool, c.id, 10).await?;

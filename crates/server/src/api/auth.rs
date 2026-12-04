@@ -970,7 +970,8 @@ async fn send_verification(
 
 /// Self sign-up, subject to the registration policy (public sign-up is
 /// disabled by default; a valid invite addressed to the email always
-/// works). Never signs in and never reveals whether the email is already
+/// works). Without an invite the address must be verified, so sign-up
+/// needs a mail provider in every mode (`412 mail_not_configured`). Never signs in and never reveals whether the email is already
 /// registered: the answer is `202` with `status: verification_required`
 /// (a link was mailed; without an invite, when mail is configured) or
 /// `status: sign_in` (the account can be used now: sign in with
@@ -1023,8 +1024,10 @@ pub async fn signup(
     }
     let mail_ready =
         state.keyring.is_configured() && kubeify_db::mail::get(&mut *tx).await?.is_some();
-    let open = settings.registration_mode == kubeify_core::registration::RegistrationMode::Open;
-    if !has_invite && !mail_ready && !open {
+    // Without an invite, every self sign-up proves its address first, in
+    // every mode (`open` too): an unverified account could squat someone
+    // else's address and later be granted that person's roles.
+    if !has_invite && !mail_ready {
         return Err(auth::with_reason(
             CoreError::PreconditionFailed(
                 "sign-up needs email verification, but mail is not configured on this instance"

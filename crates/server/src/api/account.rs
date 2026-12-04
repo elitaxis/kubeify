@@ -2,8 +2,9 @@
 //! recovery codes, passkeys), linked identities, sessions, API tokens and
 //! invite acceptance.
 //!
-//! Everything except `GET /me` needs a browser session
-//! ([`SessionCaller`]): API tokens get `403` (`reason: session_required`),
+//! Everything except `GET /me` and `GET /me/invites` needs a browser
+//! session ([`SessionCaller`], or for invite acceptance a caller that is
+//! not an API token): API tokens get `403` (`reason: session_required`),
 //! so a leaked token cannot change credentials, sessions or other tokens.
 //! Removing a factor or changing the password needs re-authentication
 //! (current password or TOTP code, or a sign-in within the last 10
@@ -1606,6 +1607,209 @@ pub async fn revoke_token(
 }
 
 // ---------------------------------------------------------------- invites
+
+/// The org of a pending invite.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MyInviteOrg {
+    /// Org ID.
+    pub id: Uuid,
+    /// Name.
+    pub name: String,
+    /// Slug.
+    pub slug: String,
+}
+
+/// The role a pending invite grants.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MyInviteRole {
+    /// Role ID.
+    pub id: Uuid,
+    /// Key (`admin`, ...).
+    pub key: String,
+    /// Name.
+    pub name: String,
+}
+
+/// A pending invite addressed to the signed-in user.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MyInvite {
+    /// Invite ID.
+    pub id: Uuid,
+    /// The org.
+    pub org: MyInviteOrg,
+    /// Where the role is granted.
+    pub scope: super::common::ScopeView,
+    /// Project name (project and environment scopes).
+    pub project_name: Option<String>,
+    /// Environment name (environment scope).
+    pub environment_name: Option<String>,
+    /// The role.
+    pub role: MyInviteRole,
+    /// Who sent it (their email; null when that account is gone).
+    pub invited_by: Option<String>,
+    /// Sent.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Expiry.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// Pending invites addressed to the signed-in user.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MyInviteList {
+    /// Newest first.
+    pub items: Vec<MyInvite>,
+    /// Whether the user's email is verified (accepting here needs it).
+    pub email_verified: bool,
+}
+
+/// Lists pending invites addressed to the caller's primary email (an org
+/// admin adding an existing user creates one; nobody joins an org without
+/// accepting).
+#[utoipa::path(
+    get, path = "/api/v1/me/invites", tag = "account", operation_id = "listMyInvites",
+    responses(
+        (status = 200, description = "Pending invites.", body = MyInviteList),
+    ),
+)]
+pub async fn list_my_invites(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<MyInviteList>, ApiError> {
+    let user = me(&state, &caller).await?;
+    let items = tenancy::pending_invites_for_email(&state.pool, &user.email)
+        .await?
+        .into_iter()
+        .map(|p| MyInvite {
+            id: p.invite.id.as_uuid(),
+            org: MyInviteOrg {
+                id: p.invite.scope.org_id().as_uuid(),
+                name: p.org_name,
+                slug: p.org_slug,
+            },
+            scope: p.invite.scope.into(),
+            project_name: p.project_name,
+            environment_name: p.environment_name,
+            role: MyInviteRole {
+                id: p.invite.role_id.as_uuid(),
+                key: p.role_key,
+                name: p.role_name,
+            },
+            invited_by: p.inviter_email,
+            created_at: p.invite.created_at,
+            expires_at: p.invite.expires_at,
+        })
+        .collect();
+    Ok(Json(MyInviteList {
+        items,
+        email_verified: user.email_verified_at.is_some(),
+    }))
+}
+
+/// What accepting an invite granted.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AcceptedMyInvite {
+    /// `accepted`.
+    pub status: String,
+    /// The new membership.
+    pub membership_id: Uuid,
+    /// Its org.
+    pub org_id: Uuid,
+}
+
+/// A signed-in browser session, not an API token: accepting or declining
+/// an invite changes what the account (and so its tokens) may do.
+fn no_token(caller: &Caller) -> Result<(), ApiError> {
+    if caller.actor.token_id().is_some() {
+        return Err(auth::with_reason(
+            ApiError::new(
+                ErrorCode::PermissionDenied,
+                "Accepting or declining an invite needs a signed-in browser session, not an API token.",
+            ),
+            "session_required",
+        ));
+    }
+    Ok(())
+}
+
+/// Accepts a pending invite addressed to the caller (needs a verified
+/// email; the inviter must still be allowed to grant the role; a browser
+/// session, not an API token).
+#[utoipa::path(
+    post, path = "/api/v1/me/invites/{invite_id}/accept", tag = "account", operation_id = "acceptMyInvite",
+    params(("invite_id" = Uuid, Path, description = "Invite ID")),
+    responses(
+        (status = 200, description = "Accepted.", body = AcceptedMyInvite),
+        (status = 403, description = "An API token (`reason: session_required`).", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such invite for you.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "You already have a role there.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "`reason`: `email_not_verified`, `invite_invalid` (expired, revoked or used) or `inviter_lacks_rights`.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn accept_my_invite(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(invite_id): ApiPath<Uuid>,
+) -> Result<Json<AcceptedMyInvite>, ApiError> {
+    no_token(&caller)?;
+    let user = me(&state, &caller).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let accepted = crate::tenancy::accept_invite_by_id(
+        &mut tx,
+        kubeify_core::InviteId::from_uuid(invite_id),
+        &user,
+        &caller.meta,
+    )
+    .await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    caller.mark.set();
+    Ok(Json(AcceptedMyInvite {
+        status: "accepted".to_owned(),
+        membership_id: accepted.membership_id.as_uuid(),
+        org_id: accepted.scope.org_id().as_uuid(),
+    }))
+}
+
+/// Declines a pending invite addressed to the caller (its link stops
+/// working too).
+#[utoipa::path(
+    post, path = "/api/v1/me/invites/{invite_id}/decline", tag = "account", operation_id = "declineMyInvite",
+    params(("invite_id" = Uuid, Path, description = "Invite ID")),
+    responses(
+        (status = 204, description = "Declined."),
+        (status = 403, description = "An API token (`reason: session_required`).", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such invite for you.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "Already accepted, revoked or expired (`reason: invite_invalid`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn decline_my_invite(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(invite_id): ApiPath<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    no_token(&caller)?;
+    let user = me(&state, &caller).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    crate::tenancy::decline_invite(
+        &mut tx,
+        kubeify_core::InviteId::from_uuid(invite_id),
+        &user,
+        &caller.meta,
+    )
+    .await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    caller.mark.set();
+    Ok(StatusCode::NO_CONTENT)
+}
 
 /// Accept an invite.
 #[derive(Debug, Deserialize, ToSchema)]

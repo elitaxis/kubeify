@@ -113,6 +113,8 @@ pub async fn enroll(
         ));
     }
     id.store(paths)?;
+    // A re-join keeps the host's hardening switches.
+    let previous = AgentConfig::load(paths).ok();
     let cfg = AgentConfig {
         server_id: resp.server_id.clone(),
         server_name: resp.server_name.clone(),
@@ -129,6 +131,10 @@ pub async fn enroll(
         mesh_endpoint: None,
         mesh_listen_port: None,
         firewall: crate::firewall::Settings::default(),
+        allow_host_shell: previous.as_ref().is_none_or(|p| p.allow_host_shell),
+        allow_privileged_workloads: previous
+            .as_ref()
+            .is_none_or(|p| p.allow_privileged_workloads),
     };
     cfg.save(paths)?;
     // A new registration starts the control plane's routing and

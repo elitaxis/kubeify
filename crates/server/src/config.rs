@@ -409,7 +409,19 @@ pub const KEYS: &[Key] = &[
         "jobs.concurrency",
         Kind::Int,
         "4",
-        "Jobs executed concurrently by this instance.",
+        "Slots of the general job class: kinds that no class lists (every built-in kind has a class; see jobs.classes).",
+    ),
+    key(
+        "jobs.classes",
+        Kind::List,
+        "",
+        "Job class sizes, overriding the built-in ones: <class>=<slots>[/<per-key>] (e.g. workload=8/3, control=6; per-key 0 = no cap). Built in: control=4, workload=4/2, backup=2/2, delivery=2/1, maintenance=2. A new name defines a class (use with jobs.class_kinds).",
+    ),
+    key(
+        "jobs.class_kinds",
+        Kind::List,
+        "",
+        "Moves job kinds between classes: <kind>=<class> (e.g. cron.run=maintenance).",
     ),
     key(
         "jobs.shutdown_grace",
@@ -724,6 +736,18 @@ pub const KEYS: &[Key] = &[
         "How often the certificate leader issues missing certificates, renews, raises expiry alerts and redistributes (it also wakes on every routing change).",
     ),
     key(
+        "certs.org_orders_per_hour",
+        Kind::Int,
+        "20",
+        "New ACME orders an organization may start per hour (first issuance and \"renew now\"; scheduled renewals of issued certificates are not counted). Every organization shares the instance's ACME account and its CA rate limits.",
+    ),
+    key(
+        "certs.org_orders_burst",
+        Kind::Int,
+        "30",
+        "New ACME orders an organization may start at once before `certs.org_orders_per_hour` applies.",
+    ),
+    key(
         "certs.cloudflare_api_url",
         Kind::Str,
         "https://api.cloudflare.com/client/v4",
@@ -823,7 +847,7 @@ pub const KEYS: &[Key] = &[
         "notifications.retry_base",
         Kind::Duration,
         "15s",
-        "First retry delay of a failed notification delivery (doubles per attempt, 8 attempts).",
+        "First retry delay of a failed notification delivery (doubles per attempt, at most an hour apart, 10 attempts: about two hours with the default).",
     ),
     key(
         "notifications.dispatch_interval",
@@ -842,6 +866,18 @@ pub const KEYS: &[Key] = &[
         Kind::Duration,
         "720h",
         "How long notification events and the delivery log are kept.",
+    ),
+    key(
+        "notifications.email_per_minute",
+        Kind::Int,
+        "6",
+        "Personal notification emails one person gets per minute at most. Over it, emails are held back (listed in their delivery log) and the next email says how many were.",
+    ),
+    key(
+        "notifications.email_global_per_minute",
+        Kind::Int,
+        "120",
+        "Personal notification emails the whole instance sends per minute at most (protects the mail provider's sending limits). Over it, emails wait and retry.",
     ),
 ];
 
@@ -1008,8 +1044,11 @@ impl fmt::Debug for TelemetryConfig {
 pub struct JobsConfig {
     /// Run workers in this instance.
     pub enabled: bool,
-    /// Concurrent jobs.
+    /// Slots of the general class (kinds without a class).
     pub concurrency: usize,
+    /// Concurrency classes (built-in table with `jobs.classes` /
+    /// `jobs.class_kinds` applied).
+    pub classes: Vec<kubeify_db::queue::ClassSpec>,
     /// Grace period for running jobs on shutdown.
     pub shutdown_grace: Duration,
     /// Finished-job retention.
@@ -1025,6 +1064,91 @@ pub struct LeaderTiming {
     pub retry_interval: Duration,
     /// Leader connection check period.
     pub check_interval: Duration,
+}
+
+/// The built-in job classes with `jobs.classes` and `jobs.class_kinds`
+/// applied. Problems are reported; the affected entry is ignored.
+fn build_job_classes(r: &mut Reader<'_>) -> Vec<kubeify_db::queue::ClassSpec> {
+    let mut classes = crate::jobs::default_classes();
+    let valid_name = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 32
+            && n != kubeify_db::queue::GENERAL_CLASS
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    };
+    for entry in r.list("jobs.classes").unwrap_or_default() {
+        let parsed = entry.split_once('=').and_then(|(name, size)| {
+            let (slots, per_key) = match size.split_once('/') {
+                Some((s, k)) => (s, Some(k)),
+                None => (size, None),
+            };
+            let slots = slots
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=256).contains(n))?;
+            let per_key = match per_key {
+                None => None,
+                Some(k) => Some(k.trim().parse::<u32>().ok().filter(|n| *n <= 256)?),
+            };
+            Some((name.trim().to_owned(), slots, per_key))
+        });
+        let Some((name, slots, per_key)) = parsed.filter(|(n, _, _)| valid_name(n)) else {
+            r.err(
+                "jobs.classes",
+                format_args!(
+                    "'{entry}' is not <class>=<slots>[/<per-key>] (class: lowercase letters, digits, _ or -, not 'general'; slots 1-256; per-key 0-256)"
+                ),
+            );
+            continue;
+        };
+        let per_key_limit = |old: Option<u32>| match per_key {
+            None => old,
+            Some(0) => None,
+            Some(n) => Some(n),
+        };
+        if let Some(c) = classes.iter_mut().find(|c| c.name == name) {
+            c.concurrency = slots;
+            c.per_key_limit = per_key_limit(c.per_key_limit);
+        } else {
+            classes.push(kubeify_db::queue::ClassSpec {
+                name,
+                kinds: Vec::new(),
+                concurrency: slots,
+                per_key_limit: per_key_limit(None),
+            });
+        }
+    }
+    for entry in r.list("jobs.class_kinds").unwrap_or_default() {
+        let Some((kind, class)) = entry
+            .split_once('=')
+            .map(|(k, c)| (k.trim().to_owned(), c.trim().to_owned()))
+            .filter(|(k, _)| !k.is_empty())
+        else {
+            r.err(
+                "jobs.class_kinds",
+                format_args!("'{entry}' is not <kind>=<class>"),
+            );
+            continue;
+        };
+        if !classes.iter().any(|c| c.name == class) {
+            r.err(
+                "jobs.class_kinds",
+                format_args!(
+                    "'{entry}': no class '{class}' (built-in: control, workload, backup, delivery, maintenance; define others in jobs.classes)"
+                ),
+            );
+            continue;
+        }
+        for c in &mut classes {
+            c.kinds.retain(|k| *k != kind);
+        }
+        if let Some(c) = classes.iter_mut().find(|c| c.name == class) {
+            c.kinds.push(kind);
+        }
+    }
+    classes
 }
 
 /// Default edge router image (Traefik v3.5, multi-arch index digest).
@@ -1092,6 +1216,10 @@ pub struct CertsConfig {
     pub cloudflare_api_url: String,
     /// Route 53 endpoint override.
     pub route53_endpoint: Option<String>,
+    /// New orders per organization per hour (token refill).
+    pub org_orders_per_hour: u32,
+    /// New orders per organization at once (token bucket size).
+    pub org_orders_burst: u32,
 }
 
 /// Agent endpoints, the internal CA and server health settings.
@@ -1412,6 +1540,10 @@ pub struct NotificationsConfig {
     pub coalesce_window: Duration,
     /// Event and delivery log retention.
     pub retention: Duration,
+    /// Personal emails per person per minute.
+    pub email_per_minute: i64,
+    /// Personal emails per minute, instance-wide.
+    pub email_global_per_minute: i64,
 }
 
 /// Kubeify self-update (Phase 8).
@@ -1796,6 +1928,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let jobs = JobsConfig {
         enabled: r.bool("jobs.enabled", true),
         concurrency: r.int("jobs.concurrency", 4_usize, 1, 256),
+        classes: build_job_classes(r),
         shutdown_grace: r.duration("jobs.shutdown_grace", secs(30), Duration::ZERO),
         // Pruning a finished job also forgets its idempotency key, so a
         // shorter retention would silently shrink deduplication.
@@ -1874,6 +2007,13 @@ fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
             "notifications.retention",
             Duration::from_secs(30 * 86_400),
             Duration::from_secs(3600),
+        ),
+        email_per_minute: r.int("notifications.email_per_minute", 6_i64, 1, 1000),
+        email_global_per_minute: r.int(
+            "notifications.email_global_per_minute",
+            120_i64,
+            1,
+            100_000,
         ),
     }
 }
@@ -2034,6 +2174,8 @@ fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
         ),
         cloudflare_api_url,
         route53_endpoint,
+        org_orders_per_hour: r.int("certs.org_orders_per_hour", 20, 1, 10_000),
+        org_orders_burst: r.int("certs.org_orders_burst", 30, 1, 10_000),
     }
 }
 
@@ -2967,6 +3109,54 @@ mod tests {
         assert!(c.telemetry.metrics);
         assert!(c.telemetry.otlp_endpoint.is_none());
         assert!(l.warnings.is_empty());
+    }
+
+    #[test]
+    fn job_classes_default_and_overrides() {
+        let c = load_from(None, &env(&[DB])).unwrap().config;
+        let class = |c: &Config, n: &str| c.jobs.classes.iter().find(|x| x.name == n).cloned();
+        let workload = class(&c, "workload").unwrap();
+        assert_eq!((workload.concurrency, workload.per_key_limit), (4, Some(2)));
+        assert!(workload.kinds.iter().any(|k| k == "deploy.run"));
+        let acme = class(&c, "acme").unwrap();
+        assert_eq!((acme.concurrency, acme.per_key_limit), (3, Some(1)));
+        assert!(acme.kinds.iter().any(|k| k == "cert.issue"));
+
+        let c = load_from(
+            None,
+            &env(&[
+                DB,
+                (
+                    "KUBEIFY_JOBS_CLASSES",
+                    "workload=8/3, control=6, delivery=3/0, slow=1",
+                ),
+                ("KUBEIFY_JOBS_CLASS_KINDS", "cron.run=slow"),
+            ]),
+        )
+        .unwrap()
+        .config;
+        let workload = class(&c, "workload").unwrap();
+        assert_eq!((workload.concurrency, workload.per_key_limit), (8, Some(3)));
+        assert!(!workload.kinds.iter().any(|k| k == "cron.run"));
+        assert_eq!(class(&c, "control").unwrap().concurrency, 6);
+        assert_eq!(class(&c, "control").unwrap().per_key_limit, None);
+        assert_eq!(class(&c, "delivery").unwrap().per_key_limit, None);
+        assert_eq!(class(&c, "slow").unwrap().kinds, ["cron.run"]);
+
+        for (k, v) in [
+            ("KUBEIFY_JOBS_CLASSES", "workload"),
+            ("KUBEIFY_JOBS_CLASSES", "workload=0"),
+            ("KUBEIFY_JOBS_CLASSES", "general=2"),
+            ("KUBEIFY_JOBS_CLASSES", "Bad=2"),
+            ("KUBEIFY_JOBS_CLASS_KINDS", "cron.run=nope"),
+            ("KUBEIFY_JOBS_CLASS_KINDS", "cron.run"),
+        ] {
+            let errs = errors(load_from(None, &env(&[DB, (k, v)])));
+            assert!(
+                errs.iter().any(|e| e.contains("jobs.class")),
+                "{k}={v}: {errs:?}"
+            );
+        }
     }
 
     #[test]

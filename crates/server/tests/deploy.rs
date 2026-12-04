@@ -249,6 +249,8 @@ async fn docker_deployments_end_to_end() {
     }
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Declared before the server: drops after it, stops it, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let s = common::start_with_key(
         &db,
@@ -271,6 +273,7 @@ async fn docker_deployments_end_to_end() {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
 
     // A server: enroll the in-process agent and wait for Docker facts.
@@ -495,14 +498,12 @@ async fn docker_deployments_end_to_end() {
 
     // Permissions: a viewer sees masked values and cannot reveal.
     let viewer = common::user(&db, "viewer@example.com").await;
-    expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
     let vapi = Api::new(&s, Some(&viewer));
     let vl = expect(
         &vapi

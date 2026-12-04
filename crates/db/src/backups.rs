@@ -929,9 +929,16 @@ pub enum PruneGate {
     Started,
     /// A queued or running restore or restore test uses it: skipped.
     InUse,
-    /// Already pruned, being pruned, or gone.
+    /// Another prune of it is in progress (its marker is fresh).
+    InProgress,
+    /// Already pruned, or gone.
     Gone,
 }
+
+/// A prune marker that made no progress for this long belongs to a prune
+/// that died (control-plane crash): it is taken over or cleared. A live
+/// prune refreshes it after every copy ([`touch_prune`]).
+pub const STALE_PRUNE_SECS: i64 = 3600;
 
 /// Takes a backup out of service for pruning, under its row lock (in
 /// `conn`'s transaction): refused while a restore or restore test of it is
@@ -947,8 +954,15 @@ pub async fn begin_prune(conn: &mut PgConnection, id: Uuid) -> Result<PruneGate,
     else {
         return Ok(PruneGate::Gone);
     };
-    if row.pruned_at.is_some() || row.pruning_at.is_some() {
+    if row.pruned_at.is_some() {
         return Ok(PruneGate::Gone);
+    }
+    // A fresh marker: another prune is working on it. A stale one (that
+    // prune died): resume the deletion here.
+    if let Some(at) = row.pruning_at
+        && at > OffsetDateTime::now_utc() - time::Duration::seconds(STALE_PRUNE_SECS)
+    {
+        return Ok(PruneGate::InProgress);
     }
     let restoring = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM backup_restores
@@ -968,6 +982,34 @@ pub async fn begin_prune(conn: &mut PgConnection, id: Uuid) -> Result<PruneGate,
         .execute(&mut *conn)
         .await?;
     Ok(PruneGate::Started)
+}
+
+/// Records progress of a prune (keeps its marker fresh).
+pub async fn touch_prune<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backups SET pruning_at = now()
+         WHERE id = $1 AND pruned_at IS NULL AND pruning_at IS NOT NULL",
+        id
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Clears prune markers left by prunes that died (no progress for
+/// [`STALE_PRUNE_SECS`]): the backups become usable (restorable, and
+/// considered by retention again). Each row is updated under its row
+/// lock, so this never races [`begin_prune`] or [`lock_for_restore`].
+pub async fn clear_stale_prunes<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "UPDATE backups SET pruning_at = NULL
+         WHERE pruned_at IS NULL AND pruning_at IS NOT NULL
+           AND pruning_at < now() - make_interval(secs => $1)
+         RETURNING id",
+        STALE_PRUNE_SECS as f64
+    )
+    .fetch_all(e)
+    .await?)
 }
 
 /// A prune that left copies behind: the backup is usable again.
@@ -1265,6 +1307,28 @@ pub async fn stuck_restores<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbE
     .await?)
 }
 
+/// Fails restore tests left `pending`/`running` by a job that
+/// ended without finishing them (control-plane crash); otherwise retention
+/// treats the backup as in use forever. Returns the backups.
+pub async fn fail_stuck_restore_tests<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "UPDATE backups b
+            SET restore_test_status = 'failed',
+                restore_test_message = 'the restore test was interrupted',
+                restore_test_at = now()
+          WHERE b.restore_test_status IN ('pending', 'running')
+            AND b.status NOT IN ('queued', 'running')
+            AND COALESCE(b.restore_test_at, b.finished_at) < now() - interval '2 minutes'
+            AND NOT EXISTS (SELECT 1 FROM jobs j
+                            WHERE j.kind = 'backup.restore_test'
+                              AND j.idempotency_key = 'backup-restore-test:' || b.id::text
+                              AND j.state IN ('queued', 'running'))
+          RETURNING b.id"
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// The mesh (overlay) address a server's agent reported, if any.
 pub async fn mesh_address<'e>(
     e: impl PgExecutor<'e>,
@@ -1278,6 +1342,21 @@ pub async fn mesh_address<'e>(
     .fetch_optional(e)
     .await?;
     Ok(r.flatten())
+}
+
+/// Serializes starting backups and restores of one resource (in `conn`'s
+/// transaction): the "is a backup or restore of it active?" checks and the
+/// insert happen under this lock on every path (API backup, scheduler,
+/// restore), so a backup never starts next to a restore of the same
+/// resource or the other way round.
+pub async fn lock_resource_backups(conn: &mut PgConnection, resource: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.backup-resource:' || $1, 0))",
+        resource.to_string()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Active (queued or running) backups of a resource.
