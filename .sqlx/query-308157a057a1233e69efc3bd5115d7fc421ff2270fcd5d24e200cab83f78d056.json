@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name AS \"name!\" FROM (\n               SELECT 'server ' || name AS name FROM servers\n               WHERE dedicated_org_id = $1 AND removed_at IS NULL\n               UNION ALL\n               SELECT 'cluster ' || name FROM clusters\n               WHERE dedicated_org_id = $1 AND deleted_at IS NULL) t\n           ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "308157a057a1233e69efc3bd5115d7fc421ff2270fcd5d24e200cab83f78d056"
+}

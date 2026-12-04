@@ -36,6 +36,15 @@ pub fn confirm_destructive(question: &str) -> Result<bool> {
     }
 }
 
+/// Asks `question` (default: no); `None` without a terminal (the caller
+/// decides what that means).
+pub fn ask_if_terminal(question: &str) -> Result<Option<bool>> {
+    match ask(question) {
+        Err(Error::Aborted(_)) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 fn ask(question: &str) -> Result<bool> {
     let tty = std::fs::OpenOptions::new()
         .read(true)

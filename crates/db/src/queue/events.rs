@@ -80,7 +80,7 @@ pub struct JobEventListener {
 impl JobEventListener {
     /// Opens a dedicated listening connection.
     pub async fn connect(pool: &PgPool) -> Result<Self, DbError> {
-        let mut listener = PgListener::connect_with(pool).await?;
+        let mut listener = crate::pool::listener(pool).await?;
         listener.listen(CHANNEL_EVENTS).await?;
         Ok(Self { listener })
     }

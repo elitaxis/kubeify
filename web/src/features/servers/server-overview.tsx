@@ -272,6 +272,7 @@ export const eventNames: Record<string, { label: string; tone?: "warning" | "dan
   mesh_address_rejected: { label: "Tailnet address refused", tone: "warning" },
   mesh_auth_key_sent: { label: "Tailscale key handed out" },
   pending_expired: { label: "Removed: never connected", tone: "warning" },
+  dedication_conflict: { label: "Other orgs' resources on a dedicated server", tone: "warning" },
   removed: { label: "Removed" },
   decommissioned: { label: "Agent stopped" },
 }

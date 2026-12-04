@@ -83,6 +83,10 @@ message EnrollResponse {
   // TLS server name the control endpoints present (the agent verifies it;
   // `control.kubeify.internal`).
   string control_server_name = 8;
+  // The join question's answer chosen with the join token (other orgs'
+  // work runs on this server): the agent uses it when enrolled without an
+  // explicit `--shared`. Unset: not recorded (older tokens).
+  optional bool shared = 9;
 }
 
 // Mesh information an agent advertises (enrollment) - an extension point

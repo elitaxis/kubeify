@@ -137,6 +137,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           orgId={server.dedicated_org_id}
           canManage={editable}
           controlPlane={server.is_control_plane}
+          cluster={server.cluster}
           onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
         />
       )}

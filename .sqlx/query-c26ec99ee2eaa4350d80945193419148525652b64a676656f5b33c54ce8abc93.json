@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, backup_id, target_resource_id, target_resource_name, mode,\n                destination_id, status, safety_backup_id, error, job_id, agent_command_id,\n                requested_by, started_at, finished_at, created_at\n         FROM backup_restores\n         WHERE org_id = $1 AND ($2::uuid IS NULL OR backup_id = $2)\n           AND ($3::uuid IS NULL OR target_resource_id = $3)\n         ORDER BY created_at DESC LIMIT $4",
+  "query": "SELECT id, org_id, backup_id, target_resource_id, target_resource_name, mode,\n                destination_id, status, safety_backup_id, error, job_id, agent_command_id,\n                requested_by, started_at, finished_at, created_at,\n                CASE WHEN status IN ('queued', 'running')\n                     THEN run_state #>> '{recovery,reason}' END AS recovery\n         FROM backup_restores WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -178,14 +178,17 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "ordinal": 16,
+        "name": "recovery",
+        "type_info": "Text",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Uuid",
-        "Uuid",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -204,8 +207,9 @@
       true,
       true,
       true,
-      false
+      false,
+      null
     ]
   },
-  "hash": "a0b886444d86f7e33725c0ed8c345b2063be6930c27273bdda43273de90e3de2"
+  "hash": "c26ec99ee2eaa4350d80945193419148525652b64a676656f5b33c54ce8abc93"
 }

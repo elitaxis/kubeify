@@ -359,6 +359,37 @@ async fn start_fresh(
     if req.trigger.creates_release() && !req.override_freeze && !req.emergency {
         controls::freeze::enforce(state, env).await?;
     }
+    // Dedication (final council round 2, Sol #1): nothing of this org
+    // starts on a server or cluster dedicated to another org (a resource
+    // restored there, or placed before the dedication held on the hosts).
+    // Stopping stays possible.
+    if req.trigger != Trigger::Stop {
+        super::dedication::admit(
+            &state.pool,
+            resource.org_id,
+            resource.environment_id,
+            resource.server_id,
+        )
+        .await?;
+        // A CSI restore recreating a claim of the environment from its
+        // snapshot (final council round 2, Sol #3): a deploy would render
+        // an empty claim under that name.
+        if kubeify_db::backups::restore_recovering_in_environment(
+            &state.pool,
+            resource.environment_id.as_uuid(),
+        )
+        .await?
+        {
+            return Err(crate::auth::with_reason(
+                CoreError::Conflict(
+                    "a restore in this environment is recreating a volume claim from its \
+                     snapshot; deploy once it finished (or abandon its recovery)"
+                        .to_owned(),
+                ),
+                "restore_recovering",
+            ));
+        }
+    }
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let server_id = match resource.server_id {

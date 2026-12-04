@@ -16,6 +16,13 @@
 //!   host-level access (privileged, host network, host paths, runtime
 //!   sockets) run on the target or are being deployed there, and while its
 //!   builds run there: stop or move them first.
+//! - **Every placement counts, every start is checked.** Deleted
+//!   resources and environments count as present until they are purged (a
+//!   restore keeps their server or cluster); restoring one onto a target
+//!   dedicated to another org is refused, and so is every deploy, start,
+//!   restart, scale and cron run there ([`admit`]); the agents leader
+//!   reports older placements that contradict a dedication
+//!   ([`audit_conflicts`]).
 //! - **Host access is remembered.** The first deploy checked against a
 //!   dedication that lets the org loosen those rules records it on the
 //!   target (`host_access_*`). Changing that target's dedication then
@@ -238,8 +245,9 @@ pub async fn check_change(
         if !others.is_empty() {
             return Err(refusal(
                 format!(
-                    "resources or builds of {} other org(s) are on {} or its servers; move or \
-                     delete them first",
+                    "resources or builds of {} other org(s) are on {} or its servers (deleted \
+                     resources count until they are purged: a restore would bring them back \
+                     there); move them, or wait for the purge, first",
                     others.len(),
                     target.name()
                 ),
@@ -286,8 +294,9 @@ pub async fn check_join(
                 (
                     "other_orgs_present",
                     format!(
-                        "{server_name} runs resources or builds of {} other org(s); the cluster \
-                         is dedicated, so move them first",
+                        "{server_name} holds resources or builds of {} other org(s) (deleted \
+                         resources count until they are purged); the cluster is dedicated, so \
+                         move them first",
                         others.len()
                     ),
                 )
@@ -295,6 +304,107 @@ pub async fn check_join(
         }
         _ => Ok(None),
     }
+}
+
+/// Why `org`'s workloads may not run on their target: the environment's
+/// cluster (Kubernetes mode) or `server` (Docker mode) is dedicated to
+/// another org (`None`: they may). Placements from before the dedication
+/// held on the hosts, and resources restored onto a host dedicated
+/// meanwhile, end here (final council round 2, Sol #1).
+pub async fn foreign_dedication(
+    pool: &sqlx::PgPool,
+    org: OrgId,
+    environment: kubeify_core::EnvironmentId,
+    server: Option<ServerId>,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    if let Some((cluster, _)) = kubeify_db::clusters::environment_cluster(pool, environment).await?
+    {
+        let Some(c) = kubeify_db::clusters::get_cluster(pool, cluster).await? else {
+            return Ok(None);
+        };
+        return Ok(c.dedicated_org_id.filter(|o| *o != org).map(|_| {
+            format!(
+                "the environment's cluster {} is dedicated to another org: its workloads no                  longer run there; bind the environment to another cluster (or ask an instance                  admin to change the dedication)",
+                c.name
+            )
+        }));
+    }
+    let Some(id) = server else {
+        return Ok(None);
+    };
+    let Some(s) = kubeify_db::servers::get_server(pool, id).await? else {
+        return Ok(None);
+    };
+    Ok(s.dedicated_org_id.filter(|o| *o != org).map(|_| {
+        format!(
+            "server {} is dedicated to another org: this resource no longer runs there; move it              to another server (change its placement) and deploy it again",
+            s.name
+        )
+    }))
+}
+
+/// The `409` for [`foreign_dedication`].
+#[must_use]
+pub fn dedicated_elsewhere(message: String) -> ApiError {
+    refusal(message, "target_dedicated_elsewhere")
+}
+
+/// Refuses work of `org` on a target dedicated to another org
+/// ([`foreign_dedication`]).
+pub async fn admit(
+    pool: &sqlx::PgPool,
+    org: OrgId,
+    environment: kubeify_core::EnvironmentId,
+    server: Option<ServerId>,
+) -> Result<(), ApiError> {
+    match foreign_dedication(pool, org, environment, server).await? {
+        Some(m) => Err(dedicated_elsewhere(m)),
+        None => Ok(()),
+    }
+}
+
+/// Reports servers and clusters dedicated to one org that other orgs
+/// still use (resources or environments, deleted but restorable ones
+/// included): a `dedication_conflict` server event or a cluster warning,
+/// at most once a day per message. Deploys of those workloads there are
+/// refused ([`admit`]); moving or deleting them is up to their org. Run
+/// by the agents leader when it takes the role and every hour. Returns how
+/// many targets conflict.
+pub async fn audit_conflicts(
+    pool: &sqlx::PgPool,
+    instance: Option<kubeify_core::InstanceId>,
+) -> Result<usize, kubeify_db::DbError> {
+    let mut n = 0;
+    for c in db::server_conflicts(pool).await? {
+        n += 1;
+        let msg = format!(
+            "dedicated to one org, but resources of other orgs are placed here (from before the              dedication held on the hosts): {}. Their deploys here are refused; move or delete              them",
+            c.slugs.join(", ")
+        );
+        let id = ServerId::from_uuid(c.id);
+        if !kubeify_db::servers::recent_event_with_message(pool, id, "dedication_conflict", &msg, 1)
+            .await?
+        {
+            tracing::warn!(server = %c.id, name = %c.name, resources = %c.slugs.join(","),
+                "server dedicated to one org holds other orgs' resources");
+            kubeify_db::servers::insert_event(pool, id, "dedication_conflict", &msg, instance)
+                .await?;
+        }
+    }
+    for c in db::cluster_conflicts(pool).await? {
+        n += 1;
+        let msg = format!(
+            "dedicated to one org, but environments of other orgs are bound here: {}. Their              deploys here are refused; bind them to another cluster",
+            c.slugs.join(", ")
+        );
+        let id = ClusterId::from_uuid(c.id);
+        if !kubeify_db::clusters::recent_warning(pool, id, &msg).await? {
+            tracing::warn!(cluster = %c.id, name = %c.name, environments = %c.slugs.join(","),
+                "cluster dedicated to one org has other orgs' environments");
+            kubeify_db::clusters::insert_event(pool, id, None, "warning", &msg).await?;
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

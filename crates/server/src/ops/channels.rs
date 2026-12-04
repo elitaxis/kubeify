@@ -24,7 +24,6 @@ use kubeify_proto::agent::v1 as pb;
 use kubeify_proto::agent::v1::envelope::Payload;
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -343,7 +342,7 @@ pub async fn listen(hub: AgentHub, relays: Relays, stop: CancellationToken) {
     let mut backoff = Duration::from_millis(200);
     loop {
         let connect = async {
-            let mut l = PgListener::connect_with(hub.pool()).await?;
+            let mut l = kubeify_db::pool::listener(hub.pool()).await?;
             l.listen(CHANNEL).await?;
             Ok::<_, sqlx::Error>(l)
         };

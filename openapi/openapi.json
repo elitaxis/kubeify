@@ -1032,7 +1032,7 @@
         "tags": [
           "backups"
         ],
-        "summary": "Cancels a restore (`backup:restore` on the target; audited). A queued\nrestore ends at once; a running one stops on the agent only while it\ndownloads and verifies — once it writes to the target it finishes (a\nhalf-written target is worse), and its result says which happened.",
+        "summary": "Cancels a restore (`backup:restore` on the target; audited). A queued\nrestore ends at once; a running one stops on the agent only while it\ndownloads and verifies — once it writes to the target it finishes (a\nhalf-written target is worse), and its result says which happened. A\nCSI snapshot restore pending recovery (`recovery`) is refused\n(`409`, `reason: restore_recovering`) unless `abandon_recovery=true`.",
         "operationId": "cancelBackupRestore",
         "parameters": [
           {
@@ -1044,11 +1044,20 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "abandon_recovery",
+            "in": "query",
+            "description": "Give up on a restore pending recovery (`recovery` set): it is\nfinished as failed and the target unlocked without the restored\nclaim (audited as `restore.recovery_abandoned`).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
           "202": {
-            "description": "Cancelled, or cancellation requested from the running restore.",
+            "description": "Cancelled, cancellation requested from the running restore, or its recovery abandoned.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1058,7 +1067,7 @@
             }
           },
           "409": {
-            "description": "The restore already finished.",
+            "description": "The restore already finished, or it is pending recovery (`reason: restore_recovering`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5617,7 +5626,7 @@
             }
           },
           "409": {
-            "description": "Its slug was reused meanwhile.",
+            "description": "Its slug was reused meanwhile, or its cluster is now dedicated to another org (`target_dedicated_elsewhere`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -12454,7 +12463,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), for the last remaining org\n(`reason: only_org`), and for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`).",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), and for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`).",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -12493,7 +12502,7 @@
             }
           },
           "409": {
-            "description": "Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18822,7 +18831,7 @@
             }
           },
           "409": {
-            "description": "Its slug was reused meanwhile.",
+            "description": "Its slug was reused meanwhile, or its server (or its environment's cluster) is now dedicated to another org (`target_dedicated_elsewhere`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -39196,6 +39205,13 @@
             "$ref": "#/components/schemas/RestoreMode",
             "description": "`same`, `new`, `other`."
           },
+          "recovery": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A CSI snapshot restore that deleted the original claim and cannot\ncomplete the replacement yet (the cluster is unreachable, a claim\nthat is not the snapshot's holds the name, or its workloads are not\nscaled back): why. It stays `running` (the target locked) and is\nretried; cancelling it needs `abandon_recovery=true`."
+          },
           "safety_backup_id": {
             "type": [
               "string",
@@ -40357,6 +40373,17 @@
             "format": "date-time",
             "description": "Expiry of the agent's current certificate."
           },
+          "cluster": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerClusterView",
+                "description": "The cluster the server is a node of: its dedication is the\ncluster's and changes only there (`409 server_in_cluster`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "connected_since": {
             "type": [
               "string",
@@ -40474,6 +40501,25 @@
           "status": {
             "$ref": "#/components/schemas/ServerState",
             "description": "State."
+          }
+        }
+      },
+      "ServerClusterView": {
+        "type": "object",
+        "description": "The cluster a server is a node of.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cluster ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Cluster name."
           }
         }
       },

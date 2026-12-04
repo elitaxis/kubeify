@@ -348,14 +348,15 @@ pub async fn set_ingress<'e>(
     Ok(())
 }
 
-/// Orgs with live environments bound to a cluster.
+/// Orgs with environments bound to a cluster, deleted ones that can
+/// still be restored included (final council round 2, Sol #1).
 pub async fn orgs_on_cluster<'e>(
     e: impl PgExecutor<'e>,
     cluster: ClusterId,
 ) -> Result<Vec<OrgId>, DbError> {
     let rows = sqlx::query_scalar!(
         r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM environments
-           WHERE cluster_id = $1 AND deleted_at IS NULL"#,
+           WHERE cluster_id = $1"#,
         cluster as ClusterId
     )
     .fetch_all(e)
@@ -1087,6 +1088,24 @@ pub async fn insert_event<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// Whether the cluster has a warning event with exactly `message` from
+/// the last day (a periodic report records it once a day).
+pub async fn recent_warning<'e>(
+    e: impl PgExecutor<'e>,
+    cluster: ClusterId,
+    message: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM cluster_events
+                          WHERE cluster_id = $1 AND level = 'warning' AND message = $2
+                            AND at > now() - interval '1 day') AS "found!""#,
+        cluster as ClusterId,
+        message,
+    )
+    .fetch_one(e)
+    .await?)
 }
 
 /// Recent events, newest first.

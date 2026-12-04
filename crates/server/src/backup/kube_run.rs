@@ -92,6 +92,50 @@ pub struct ClaimPlan {
     /// Replaces an existing claim (else creates the claim of a new
     /// resource).
     pub replace: bool,
+    /// The UID of the claim it replaces: only that claim is deleted, and a
+    /// claim with that UID is still the original (final council round 2,
+    /// Sol #4). Plans of older releases have none.
+    #[serde(default)]
+    pub original_uid: Option<String>,
+}
+
+/// Where a CSI snapshot restore's claim replacement stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    /// No replacement planned.
+    NoPlan,
+    /// The original claim is still there (never deleted).
+    Original,
+    /// The target holds the replacement restored from the snapshot.
+    Restored,
+}
+
+/// What running a recorded cleanup achieved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// The target now holds the restored claim (a CSI snapshot restore
+    /// that got past the deletion of the original).
+    pub restored: bool,
+    /// A CSI snapshot restore that started changing the target has not
+    /// converged — the replacement claim is not there (and verified) or
+    /// its workloads are not scaled back: why. The restore stays running
+    /// (the target locked) and is retried (final council round 2, Sol #3).
+    pub pending: Option<String>,
+}
+
+/// How a CSI snapshot restore ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// Restored and scaled back.
+    Done,
+    /// Started changing the target and not converged yet (retried from
+    /// the record).
+    Pending {
+        /// Why.
+        reason: String,
+        /// The attempt's own failure, if it had one.
+        error: Option<String>,
+    },
 }
 
 /// Where a restore records its progress (`backup_restores.run_state`).
@@ -233,13 +277,13 @@ impl Cleanup {
     /// Removes the run's objects and scales back what was stopped.
     /// Idempotent (a takeover may run it again). A claim replacement
     /// whose original claim is gone is completed first (the workloads
-    /// would otherwise come back without their data); true when the
-    /// target now holds the restored claim.
-    pub async fn run(self) -> bool {
+    /// would otherwise come back without their data); while it cannot be,
+    /// the workloads stay stopped and the result is pending.
+    pub async fn run(self) -> Settled {
         let Some(p) = self.place.clone() else {
-            return false;
+            return Settled::default();
         };
-        let restored = self.complete_claim(&p).await;
+        let claim = self.complete_claim(&p).await;
         if let Some(g) = &self.grant {
             kube::revoke(&p.client, g).await;
         }
@@ -249,42 +293,95 @@ impl Cleanup {
         if let Some(ns) = &self.namespace {
             kube::delete_namespace(&p.client, ns).await;
         }
-        if let Some(q) = &self.quiesced {
-            // The helper must be gone before a ReadWriteOnce claim can be
-            // mounted elsewhere; the workloads wait for that themselves.
-            kube::resume(&p.client, &p.ns, q).await;
+        // A plan that started changing the target must converge; anything
+        // else is best effort (the reconciler re-applies replicas).
+        let must_converge = self.claim.is_some() && !self.steps.is_empty();
+        let mut pending = None;
+        match &claim {
+            Err(e) => {
+                tracing::warn!(claim = ?self.claim.as_ref().map(|c| &c.name), error = %e,
+                    "cannot complete the restored claim");
+                if must_converge {
+                    // Not scaled back: the workloads would start without
+                    // the restored data.
+                    pending = Some(e.clone());
+                } else if let Some(q) = &self.quiesced {
+                    kube::resume(&p.client, &p.ns, q).await;
+                }
+            }
+            Ok(_) => {
+                if let Some(q) = &self.quiesced {
+                    // The helper must be gone before a ReadWriteOnce claim
+                    // can be mounted elsewhere; the workloads wait for that
+                    // themselves.
+                    if let Err(e) = kube::try_resume(&p.client, &p.ns, q).await {
+                        tracing::warn!(error = %e, "cannot scale back after a restore");
+                        if must_converge {
+                            pending = Some(format!("scaling the workloads back: {e}"));
+                        }
+                    }
+                }
+            }
         }
-        restored
+        Settled {
+            restored: matches!(claim, Ok(ClaimState::Restored)),
+            pending,
+        }
     }
 
     /// Creates the recorded replacement claim when the original is gone
-    /// (its deletion started); leaves an original that is still there.
-    async fn complete_claim(&self, p: &Place) -> bool {
+    /// (its deletion started) and checks it is the restore's
+    /// ([`kube::check_replacement`]); leaves an original that is still
+    /// there. Errors: the cluster is unreachable, or a claim that is
+    /// neither holds the name.
+    async fn complete_claim(&self, p: &Place) -> Result<ClaimState, String> {
         let Some(plan) = &self.claim else {
-            return false;
+            return Ok(ClaimState::NoPlan);
         };
         if self.done(step::CLAIM_CREATED) {
-            return true;
+            return Ok(ClaimState::Restored);
         }
-        let res = async {
-            if kube::claim_present(&p.client, &p.ns, &plan.name).await? {
-                // Created by an attempt that died before recording it, or
-                // the original that was never deleted.
-                return Ok(self.done(step::CLAIM_DELETED));
+        let wanted: k8s_openapi::api::core::v1::PersistentVolumeClaim =
+            serde_json::from_value(plan.object.clone()).map_err(s)?;
+        let original = plan.original_uid.as_deref();
+        let found = kube::current_claim(&p.client, &p.ns, &plan.name).await?;
+        if let Some(c) = &found {
+            let is_original = plan.replace
+                && match original {
+                    Some(u) => c.metadata.uid.as_deref() == Some(u),
+                    // Older plans: before the deletion, the claim there is
+                    // the original.
+                    None => !self.done(step::CLAIM_DELETED),
+                };
+            if is_original || (plan.replace && !self.done(step::SCALED)) {
+                return Ok(ClaimState::Original);
             }
-            if plan.replace && !self.done(step::SCALED) {
-                return Ok(false);
-            }
-            let claim = serde_json::from_value(plan.object.clone()).map_err(s)?;
-            kube::create_claim(&p.client, &p.ns, &claim).await?;
-            Ok::<bool, String>(true)
+            return kube::check_replacement(c, &wanted, original)
+                .map(|()| ClaimState::Restored)
+                .map_err(|e| {
+                    format!(
+                        "{e}: remove that claim so the restore can recreate {} from the snapshot \
+                         (or abandon the recovery)",
+                        plan.name
+                    )
+                });
         }
-        .await;
-        res.unwrap_or_else(|e| {
-            tracing::warn!(claim = %plan.name, error = %e,
-                "cannot create the restored claim");
-            false
-        })
+        if plan.replace && !self.done(step::SCALED) {
+            // Never touched (the claim went away by itself).
+            return Ok(ClaimState::Original);
+        }
+        kube::create_claim(&p.client, &p.ns, &wanted).await?;
+        let created = kube::current_claim(&p.client, &p.ns, &plan.name)
+            .await?
+            .ok_or_else(|| format!("the claim {} disappeared after its creation", plan.name))?;
+        kube::check_replacement(&created, &wanted, original).map_err(|e| {
+            format!(
+                "{e}: another claim took the name while the restore recreated it; remove it so \
+                 the restore can recreate {} from the snapshot (or abandon the recovery)",
+                plan.name
+            )
+        })?;
+        Ok(ClaimState::Restored)
     }
 }
 
@@ -488,6 +585,14 @@ pub async fn snapshot(state: &AppState, b: &Backup) -> Result<SnapshotOutcome, S
     db::start_cluster_backup(&state.pool, b.id)
         .await
         .map_err(s)?;
+    // Claim names can collide; the label says whose data it holds (final
+    // council round 2, Sol #4). Checked again once the snapshot is ready:
+    // the claim it was taken of must still be this one.
+    let uid = kube::owned_claim(&site.client, site.ns(), &claim, &r)
+        .await?
+        .metadata
+        .uid;
+    rec["claim_uid"] = json!(uid);
     let class = kube::snapshot_class(&site.client, site.ns(), &claim).await?;
     rec["snapshot_class"] = json!(class);
     rec["snapshot"] = json!(kube::snapshot_name(&claim, b.id));
@@ -501,6 +606,13 @@ pub async fn snapshot(state: &AppState, b: &Backup) -> Result<SnapshotOutcome, S
         SNAPSHOT_TIMEOUT,
     )
     .await?;
+    let after = kube::owned_claim(&site.client, site.ns(), &claim, &r).await;
+    if after.as_ref().map(|c| &c.metadata.uid) != Ok(&uid) {
+        let _ = kube::delete_snapshot(&site.client, site.ns(), &name).await;
+        return Err(format!(
+            "the claim {claim} was replaced while it was snapshotted; the snapshot was discarded"
+        ));
+    }
     Ok(SnapshotOutcome { name, class, size })
 }
 
@@ -798,7 +910,7 @@ pub async fn restore_snapshot(
     target: &Resource,
     volume: &str,
     journal: &Journal<'_>,
-) -> Result<(), String> {
+) -> Result<Recovery, String> {
     let k = b
         .kubernetes
         .clone()
@@ -848,6 +960,7 @@ pub async fn restore_snapshot(
                 name: claim,
                 object: serde_json::to_value(&fresh).map_err(s)?,
                 replace: false,
+                original_uid: None,
             });
         }
         Some(current) => {
@@ -865,6 +978,7 @@ pub async fn restore_snapshot(
                 name: claim,
                 object: serde_json::to_value(&fresh).map_err(s)?,
                 replace: true,
+                original_uid: current.metadata.uid.clone(),
             });
         }
     }
@@ -873,10 +987,12 @@ pub async fn restore_snapshot(
 }
 
 /// Carries a recorded claim replacement on from its steps: scale down,
-/// delete the original, create the replacement, scale back. Never reads
-/// the original claim (it may be gone): the replacement is the recorded
-/// object.
-async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<(), String> {
+/// delete the original (by its recorded UID), create the replacement and
+/// check it is the one planned, scale back. Never reads the original
+/// claim's spec (it may be gone): the replacement is the recorded object.
+/// Once the original is deleted, the restore is pending until the
+/// replacement is there and the workloads run again ([`Recovery`]).
+async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recovery, String> {
     let (Some(p), Some(plan)) = (c.place.clone(), c.claim.clone()) else {
         return Err("the restore has no recorded claim plan".into());
     };
@@ -885,44 +1001,55 @@ async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<(), Str
         if plan.replace && !c.done(step::CLAIM_DELETED) {
             kube::quiesce_apply(&p.client, &p.ns, &plan.name, &q).await?;
             c.mark(step::SCALED, Some(journal)).await?;
-            kube::delete_claim(&p.client, &p.ns, &plan.name).await?;
+            kube::delete_claim(&p.client, &p.ns, &plan.name, plan.original_uid.as_deref()).await?;
             c.mark(step::CLAIM_DELETED, Some(journal)).await?;
         }
         if !c.done(step::CLAIM_CREATED) {
-            let claim = serde_json::from_value(plan.object.clone()).map_err(s)?;
-            if !kube::claim_present(&p.client, &p.ns, &plan.name).await? {
-                kube::create_claim(&p.client, &p.ns, &claim).await?;
+            match c.complete_claim(&p).await? {
+                ClaimState::Restored => c.mark(step::CLAIM_CREATED, Some(journal)).await?,
+                ClaimState::Original | ClaimState::NoPlan => {
+                    return Err(format!("the claim {} was not replaced", plan.name));
+                }
             }
-            c.mark(step::CLAIM_CREATED, Some(journal)).await?;
         }
-        Ok::<(), String>(())
+        kube::try_resume(&p.client, &p.ns, &q)
+            .await
+            .map_err(|e| format!("scaling the workloads back: {e}"))
     }
     .await;
     match res {
-        Ok(()) => {
-            kube::resume(&p.client, &p.ns, &q).await;
-            Ok(())
-        }
+        Ok(()) => Ok(Recovery::Done),
         // The cleanup completes a replacement whose original is gone and
         // scales back; an original still there is left as it was.
         Err(e) => {
-            let restored = c.run().await;
-            if restored { Ok(()) } else { Err(e) }
+            let settled = c.run().await;
+            match settled.pending {
+                Some(reason) => Ok(Recovery::Pending {
+                    reason,
+                    error: Some(e),
+                }),
+                None if settled.restored => Ok(Recovery::Done),
+                None => Err(e),
+            }
         }
     }
 }
 
 /// Finishes a CSI snapshot restore an interrupted attempt started
-/// ([`CleanupRecord::claim_started`]) from its record.
+/// ([`CleanupRecord::claim_started`]) from its record. Pending while the
+/// cluster cannot be reached.
 pub async fn resume_snapshot(
     state: &AppState,
     record: &CleanupRecord,
     journal: &Journal<'_>,
-) -> Result<(), String> {
-    let c = Cleanup::from_record(state, record)
-        .await
-        .ok_or_else(|| "cannot reach the cluster to finish the restore".to_owned())?;
-    run_claim_plan(c, journal).await
+) -> Result<Recovery, String> {
+    match Cleanup::from_record(state, record).await {
+        Some(c) => run_claim_plan(c, journal).await,
+        None => Ok(Recovery::Pending {
+            reason: "cannot reach the cluster to finish the restore".into(),
+            error: None,
+        }),
+    }
 }
 
 /// Creates the claim of a new `volume` resource in a Kubernetes

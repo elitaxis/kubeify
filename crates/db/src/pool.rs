@@ -123,6 +123,35 @@ pub fn connect_lazy(config: &DbConfig) -> Result<PgPool, DbError> {
         .connect_lazy_with(config.connect_options()?))
 }
 
+/// A `LISTEN` connection that does not take capacity from `pool`.
+///
+/// `PgListener::connect_with(pool)` keeps one of the pool's connections
+/// checked out for as long as the listener lives (it reconnects through
+/// that pool too). Kubeify runs several listeners per instance (jobs,
+/// agents, logs, channels, certificates, notifications, data keys); taken
+/// from the main pool they left a small pool (tests run with 10) with one
+/// or two connections for every request and job, which then timed out
+/// waiting for one (final council round 2). Each listener gets a
+/// single-connection pool of its own, with the main pool's connect
+/// options; it is not closed with the main pool, so callers stop it with
+/// their own cancellation.
+///
+/// # Errors
+///
+/// Connecting failed.
+// The one place a listener is built on a pool: its own.
+#[allow(clippy::disallowed_methods)]
+pub async fn listener(pool: &PgPool) -> Result<sqlx::postgres::PgListener, sqlx::Error> {
+    let own = PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .acquire_timeout(pool.options().get_acquire_timeout())
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_lazy_with((*pool.connect_options()).clone());
+    sqlx::postgres::PgListener::connect_with(&own).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

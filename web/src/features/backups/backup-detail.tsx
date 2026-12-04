@@ -309,7 +309,8 @@ export function RestoresTable({ rows, loading = false, now, empty, showBackup = 
           header: "Status",
           cell: (row) => {
             const status = restoreStatus(row.status)
-            return <Status tone={status.tone} label={status.label} detail={row.status === "failed" && row.error ? row.error.split("\n")[0] : undefined} />
+            const detail = row.recovery ? `Recovering: ${row.recovery}` : row.status === "failed" && row.error ? row.error.split("\n")[0] : undefined
+            return <Status tone={row.recovery ? "warning" : status.tone} label={status.label} detail={detail} />
           },
         },
         { key: "safety", header: "Safety backup", cell: (row) => (row.safety_backup_id ? <Link className="link" href={backupRoutes.backup(row.safety_backup_id)}>Kept</Link> : <span className={styles.faint}>—</span>), hideOnNarrow: true },

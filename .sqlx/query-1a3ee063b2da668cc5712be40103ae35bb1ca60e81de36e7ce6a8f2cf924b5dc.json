@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backup_restores\n         SET run_state = jsonb_set(COALESCE(run_state, '{}'::jsonb), '{recovery}', $2)\n         WHERE id = $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1a3ee063b2da668cc5712be40103ae35bb1ca60e81de36e7ce6a8f2cf924b5dc"
+}

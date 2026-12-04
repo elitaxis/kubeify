@@ -4,7 +4,7 @@ How the build covers [`spec.md`](spec.md), requirement by requirement.
 Status was checked against the code and the tests, not only against the
 other docs. Where Kubeify deliberately differs from the spec, the
 **Decision** column links the agreed decision in
-[`decisions.md`](decisions.md) (`D1`–`D14` are the table rows, `n1`–`n47`
+[`decisions.md`](decisions.md) (`D1`–`D14` are the table rows, `n1`–`n49`
 the dated notes); [`decisions.md` § Current deviations](decisions.md#current-deviations)
 lists all of them in one table.
 

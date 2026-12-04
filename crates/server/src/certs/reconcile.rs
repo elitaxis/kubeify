@@ -37,7 +37,7 @@ pub const RETRY_DELIVERY: time::Duration = time::Duration::seconds(30);
 /// The leader loop: a pass every `certs.reconcile_interval` and on every
 /// `kubeify_certs` notification.
 pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
-    let mut listener = match sqlx::postgres::PgListener::connect_with(&state.pool).await {
+    let mut listener = match kubeify_db::pool::listener(&state.pool).await {
         Ok(mut l) => match l.listen(db::CHANNEL_CERTS).await {
             Ok(()) => Some(l),
             Err(e) => {

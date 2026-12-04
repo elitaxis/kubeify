@@ -5,7 +5,7 @@ describes the system as built through Phase 10 (the security review of the
 whole system included). Section titles name the phase that built each
 part. Everything Kubeify knowingly does not prevent is collected in
 [Known residual risks](#known-residual-risks) at the end. Decisions
-D1–D14 and the notes `n1`–`n47` refer to [`decisions.md`](decisions.md).
+D1–D14 and the notes `n1`–`n49` refer to [`decisions.md`](decisions.md).
 Report vulnerabilities privately to the maintainers, not in public issues.
 
 ## Threat model
@@ -1483,7 +1483,17 @@ nodes and stays with a node that leaves), the change also needs
 `acknowledge_host_access` (audited): that org may have changed the host
 itself (a cron job, a modified binary, data in host paths), which
 Kubeify cannot inspect. **Reprovision such a host before sharing it with
-other orgs.** **Paths under
+other orgs.** Every placement counts and every start is checked
+([n49](decisions.md#n49)): deleted resources and environments count as
+present until they are purged, restoring one onto a server or cluster
+dedicated to another org is refused, and so is every deploy, start,
+restart, scale and cron run there (`target_dedicated_elsewhere`, checked
+at the API and again by the worker). Placements from before the
+dedication held on the hosts are reported hourly by the agents leader (a
+`dedication_conflict` server event, a cluster warning). An org that owns
+dedicated servers or clusters is not deleted (`dedicated_targets_remain`;
+a database trigger refuses it on any other path), so a host never returns
+to the pool without the release checks and acknowledgement. **Paths under
 `/proc`, `/sys` and `/dev` are never mounted** (`host_path_forbidden`),
 whatever the policy or dedication: `/proc/1/root` is the host's whole
 filesystem. The agent re-checks every host mount itself before creating
@@ -1605,7 +1615,12 @@ networks keep working. IP literals are refused when the resource or org
 registry is saved. Git errors shown to users are one short line, never the
 remote's own output (`remote: ...`), and scrubbed. Git never follows HTTP
 redirects (`http.followRedirects=false`): an allowed host cannot send the
-fetch to an address that was never checked. *Residual*: a name can
+fetch to an address that was never checked. A name the agent cannot
+resolve (DNS error, timeout, no address) is refused, not handed to the
+tool unchecked: the build or check stops with the retryable
+`git_unreachable` / `registry_unreachable` ([n47](decisions.md#n47)), so a
+split-horizon name only the Docker daemon can resolve fails too.
+*Residual*: a name can
 resolve differently between the check and git's own lookup (DNS
 rebinding); the agent's check narrows probing, it does not pin addresses.
 Image pulls (`docker pull` by the Engine) are not resolved by the agent;
@@ -3003,7 +3018,12 @@ you apply on your installation.
   what such a workload did to the host, and per-org BuildKit state (layer
   cache) of an org that built there stays until the daemon's least-recently
   used eviction. *Operator*: reprovision the host before acknowledging
-  ([n48](decisions.md#n48)).
+  ([n48](decisions.md#n48)). Other orgs' resources placed on a host
+  before it was dedicated (an upgrade from a release that dedicated only
+  the cluster) keep running until their org moves or deletes them; their
+  deploys there are refused and the host shows a `dedication_conflict`
+  event. *Operator*: have them moved, or release the dedication
+  ([n49](decisions.md#n49)).
   Dedicating the control-plane host lets its org's admins take over the
   instance (the dashboard warns). ([n37](decisions.md#n37), [n38](decisions.md#n38))
 - **Shared build servers.** Each org has its own BuildKit daemon, state
@@ -3042,7 +3062,9 @@ you apply on your installation.
 ### User-supplied URLs (SSRF)
 
 - **DNS rebinding.** Git and registry host checks resolve names right
-  before use; git, BuildKit and the Docker Engine resolve again
+  before use (a name they cannot resolve is refused,
+  `git_unreachable` / `registry_unreachable`, [n47](decisions.md#n47));
+  git, BuildKit and the Docker Engine resolve again
   themselves, so a name that changes between the two lookups is not
   caught. Image pulls by the Engine are not resolved by the agent (only
   never-allowed IP literals are refused when saved). Docker's default
@@ -3118,6 +3140,19 @@ and crashes:
   reason are printed and written to the CLI log; `restore-fixup` records
   only `self_backup.restored` afterwards.
 - No test has a second instance adopt a live Kubernetes restore.
+- **Rolling upgrades and CSI restores.** The recorded plan and its pending
+  recovery ([n48](decisions.md#n48), [n49](decisions.md#n49)) are read
+  only by releases that know them. While instances of an older release
+  still run, one of them can lead the backup sweep: a release before n48
+  cannot read a CSI restore's run state (`server_id: null`) and a release
+  before n49 does not know `recovery`, so if a new instance dies in the
+  middle of a claim replacement (or a recovery is pending), the old leader
+  can finish that restore as failed without recreating the claim. The
+  target is then unlocked without the restored claim (the snapshot still
+  holds the data; restore it again). Narrow: a CSI restore, a crash or an
+  unreachable cluster, and an old backups leader during the upgrade
+  window. *Operator*: avoid starting CSI snapshot restores during a
+  rolling upgrade.
 
 ### Kubernetes networks
 

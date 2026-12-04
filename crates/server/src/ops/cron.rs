@@ -397,6 +397,20 @@ impl JobHandler for CronRunHandler {
                 let Some(server) = resource.server_id else {
                     return fail("the app is not placed on a server".into()).await;
                 };
+                // Never on a server dedicated to another org (final
+                // council round 2, Sol #1).
+                match crate::deploy::dedication::foreign_dedication(
+                    &state.pool,
+                    resource.org_id,
+                    resource.environment_id,
+                    Some(server),
+                )
+                .await
+                {
+                    Ok(None) => {}
+                    Ok(Some(msg)) => return fail(msg).await,
+                    Err(e) => return Err(JobError::retryable(e.to_string())),
+                }
                 let spec =
                     snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
                 // Runtime policy (spec §4): checked before every run, so a

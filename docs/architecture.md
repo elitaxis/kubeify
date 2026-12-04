@@ -5,7 +5,7 @@ dashboard (`kubeify-web`), an agent on every managed server
 (`kubeify-agent`) and a CLI (`kubeify`). This page describes how they fit
 together. `docs/spec.md` is the product spec and `docs/decisions.md` (which
 wins where the two differ) records the agreed decisions, referenced here as
-D1–D14 (and its dated notes as `n1`–`n40`). Everything described here is
+D1–D14 (and its dated notes as `n1`–`n49`). Everything described here is
 built; section titles name the phase that built each part, and "Phase N
 adds …" sentences record how a part grew. What is deliberately not built
 or left open is in [`security.md` § Known residual risks](security.md#known-residual-risks)
@@ -208,10 +208,21 @@ certificate renewals, mail and notifications behind them.
   `<class>=<slots>[/<per-key>]` (`/0` removes the cap; a new name defines a
   class), `jobs.class_kinds = ["cron.run=maintenance"]` moves kinds between
   classes, `jobs.concurrency` sizes the general class. Worst-case
-  concurrency per instance is the sum of the slots (18 by default); keep
+  concurrency per instance is the sum of the slots (23 by default); keep
   `database.max_connections` comfortably above it (handlers hold a pool
   connection only per query, and heartbeats use their own one-connection
   pool).
+- **Connections outside the pool.** Every `LISTEN` connection (jobs,
+  job events, agents, logs, channels, certificates, notifications, data
+  keys: 8 per instance) has a one-connection pool of its own
+  (`kubeify_db::pool::listener`; clippy forbids
+  `PgListener::connect_with` elsewhere): a listener built on the main pool
+  keeps one of its connections for good, and 8 of them left a 10-connection
+  pool starving (n49). Leader elections use their own connections too (one
+  per role, 12). Postgres therefore needs `max_connections` of at least
+  `database.max_connections` + 8 + 12 + 1 per job worker, about 41 per
+  instance with the defaults (Postgres' default of 100 covers two
+  instances; size an external database for more).
 
 ## Tenancy and authorization (Phase 1)
 
@@ -1885,6 +1896,17 @@ target (`host_access_org_id`, `host_access_at`; a cluster's record goes to
 its nodes, and a node leaving the cluster inherits it) with a conditional
 update that also re-reads the dedication; changing that target then needs
 `acknowledge_host_access` (audited), which clears the record.
+The inventories (`servers::orgs_on_server`, `clusters::orgs_on_cluster`)
+include deleted resources and environments until they are purged (a
+restore keeps the server or cluster). `deploy::dedication::admit` /
+`foreign_dedication` refuse work of an org on a target dedicated to
+another (`target_dedicated_elsewhere`): resource and environment restore,
+`ops::start_fresh` for every trigger but stop, the deploy worker before it
+dispatches, the cron runner. `audit_conflicts` (agents leader, hourly and
+on taking the role) records a `dedication_conflict` server event or a
+cluster warning for placements that contradict a dedication (n49). Org
+deletion is refused while the org owns live dedicated targets, and the
+`orgs_keep_dedications` trigger refuses it on any other path.
 
 ```text
  API ──▶ clusters / cluster_nodes / cluster_operations (one queued or running per cluster)
@@ -2452,6 +2474,28 @@ because the first attempt scaled down). The recorded cleanup — sweep,
 cancel, a failed attempt — creates the recorded claim when the original is
 gone, then scales back to the recorded counts; the restore then counts as
 succeeded (the target holds the restored data).
+
+**CSI claim identity and convergence (n49).** The plan records the
+original claim's UID; the deletion carries it as a precondition, and a
+claim with that UID is still the original. A claim found under the name
+afterwards counts as the replacement only if `kube::check_replacement`
+accepts it (the target's `kubeify.dev/resource-id`, the snapshot as
+`dataSource`, not the original UID) — also after a create that answered
+`409`. A snapshot backup checks the claim's owner label when it runs and,
+once the snapshot is ready, that the claim still has the UID it had
+(else the snapshot is deleted and the backup fails). Once a plan has a
+step, `Cleanup::run` reports `Settled { restored, pending }`: pending while
+the cluster is unreachable, the replacement is missing or not the planned
+one, or the scale-back failed (the workloads are not scaled back while the
+claim is missing). A pending restore is not finalized: it stays `running`
+with `run_state.recovery` (reason, original error, attempts, `next_at`;
+`set_restore_run_state` keeps it), which keeps
+`restore_active_in_environment` true (reconciler) and the target lock;
+`ops::start_fresh` refuses deploys in the environment meanwhile
+(`restore_recovering`, they would render an empty claim).
+`stuck_restores` → `finish_stuck` retries it after the backoff (15 s
+doubling to 10 min). Cancel answers `409 restore_recovering`;
+`?abandon_recovery=true` finishes it as failed (audited).
 
 **Restarts and crashes (n46).** Before it dispatches, the job records on
 the restore row what another instance needs (`run_state`: the server and,

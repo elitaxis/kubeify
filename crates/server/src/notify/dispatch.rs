@@ -284,7 +284,7 @@ pub async fn run(state: AppState, leadership: Leadership) {
     let mut n: u64 = 0;
     loop {
         if listener.is_none() {
-            match PgListener::connect_with(&state.pool).await {
+            match kubeify_db::pool::listener(&state.pool).await {
                 Ok(mut l) => match l.listen(db::NOTIFY_CHANNEL).await {
                     Ok(()) => listener = Some(l),
                     Err(e) => tracing::warn!(error = %e, "notifications: LISTEN failed"),

@@ -535,6 +535,32 @@ impl DeployHandler {
         let k8s_target = crate::k8s::deploy::target(state, resource.environment_id)
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
+        // Dedication, checked again where the work runs (final council
+        // round 2, Sol #1): the target may have been dedicated to another
+        // org since the deployment was queued. Stopping stays possible.
+        if trigger != Trigger::Stop {
+            let server = k8s_target.is_none().then_some(d.server_id);
+            match super::dedication::foreign_dedication(
+                &state.pool,
+                resource.org_id,
+                resource.environment_id,
+                server,
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(Some(msg)) => {
+                    return finish(
+                        state,
+                        &d,
+                        &mut stages,
+                        End::failed("target_dedicated_elsewhere", msg, true),
+                    )
+                    .await;
+                }
+                Err(e) => return Err(JobError::retryable(e.to_string())),
+            }
+        }
         if let Some(t) = &k8s_target
             && !trigger.creates_release()
         {

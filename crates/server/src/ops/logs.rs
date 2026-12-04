@@ -22,7 +22,6 @@ use kubeify_db::ops as db;
 use kubeify_db::{DbError, PgPool};
 use kubeify_proto::agent::v1 as pb;
 use kubeify_proto::agent::v1::envelope::Payload;
-use sqlx::postgres::PgListener;
 use time::{Date, OffsetDateTime};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -340,7 +339,7 @@ pub async fn listen(pool: PgPool, tx: broadcast::Sender<Uuid>, stop: Cancellatio
     let mut backoff = Duration::from_millis(200);
     loop {
         let listener = async {
-            let mut l = PgListener::connect_with(&pool).await?;
+            let mut l = kubeify_db::pool::listener(&pool).await?;
             l.listen(CHANNEL_LOGS).await?;
             Ok::<_, sqlx::Error>(l)
         };

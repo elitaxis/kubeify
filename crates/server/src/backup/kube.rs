@@ -985,11 +985,20 @@ pub async fn quiesce_apply(
 /// Scales back what [`quiesce_apply`] stopped. Best effort (the reconciler
 /// re-applies the recorded replicas on its next pass anyway).
 pub async fn resume(client: &kube::Client, ns: &str, q: &Quiesced) {
+    if let Err(e) = try_resume(client, ns, q).await {
+        tracing::warn!(error = %e, "cannot scale back after a restore");
+    }
+}
+
+/// [`resume`], with the first failure (every workload is tried).
+pub async fn try_resume(client: &kube::Client, ns: &str, q: &Quiesced) -> Result<(), String> {
+    let mut first = None;
     for (kind, name, n) in &q.scaled {
         if let Err(e) = scale(client, ns, kind, name, *n).await {
-            tracing::warn!(error = %e, "cannot scale back after a restore");
+            first.get_or_insert(e);
         }
     }
+    first.map_or(Ok(()), Err)
 }
 
 // ----------------------------------------------------------- restore tests
@@ -1500,15 +1509,95 @@ pub fn bytes_of(q: &str) -> u128 {
 
 /// Deletes `claim` and waits until it is gone (its workloads must be
 /// scaled down, [`quiesce_apply`]; the old volume is released by its
-/// reclaim policy). A claim already gone is fine.
-pub async fn delete_claim(client: &kube::Client, ns: &str, claim: &str) -> Result<(), String> {
+/// reclaim policy). A claim already gone is fine. With `uid`, only that
+/// claim: one recreated under the name since is refused (final council
+/// round 2, Sol #4).
+pub async fn delete_claim(
+    client: &kube::Client,
+    ns: &str,
+    claim: &str,
+    uid: Option<&str>,
+) -> Result<(), String> {
     let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
-    match api.delete(claim, &DeleteParams::foreground()).await {
+    let mut dp = DeleteParams::foreground();
+    if let Some(u) = uid {
+        dp = dp.preconditions(kube::api::Preconditions {
+            uid: Some(u.to_owned()),
+            resource_version: None,
+        });
+    }
+    match api.delete(claim, &dp).await {
         Ok(_) => {}
         Err(kube::Error::Api(e)) if e.code == 404 => return Ok(()),
+        Err(kube::Error::Api(e)) if e.code == 409 && uid.is_some() => {
+            return Err(format!(
+                "the claim {claim} is not the one the restore planned to replace (it was \
+                 recreated since); nothing was deleted"
+            ));
+        }
         Err(e) => return Err(kerr("deleting the claim", &e)),
     }
     wait_claim_gone(&api, claim).await
+}
+
+/// `claim` as it is now (`None`: absent; a claim being deleted counts as
+/// gone once it is, this waits for it).
+pub async fn current_claim(
+    client: &kube::Client,
+    ns: &str,
+    claim: &str,
+) -> Result<Option<PersistentVolumeClaim>, String> {
+    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
+    match api
+        .get_opt(claim)
+        .await
+        .map_err(|e| kerr("reading the claim", &e))?
+    {
+        Some(c) if c.metadata.deletion_timestamp.is_some() => {
+            wait_claim_gone(&api, claim).await?;
+            Ok(None)
+        }
+        c => Ok(c),
+    }
+}
+
+/// Whether `found` is the replacement claim a restore planned (`wanted`):
+/// not the claim it replaced (`original_uid`), the same owner
+/// (`kubeify.dev/resource-id`) and the same data source (the snapshot).
+/// A claim someone else created under the name in the replacement window
+/// is not the restored data (final council round 2, Sol #4).
+///
+/// # Errors
+///
+/// Why it is not.
+pub fn check_replacement(
+    found: &PersistentVolumeClaim,
+    wanted: &PersistentVolumeClaim,
+    original_uid: Option<&str>,
+) -> Result<(), String> {
+    let name = found.metadata.name.as_deref().unwrap_or_default();
+    if original_uid.is_some() && found.metadata.uid.as_deref() == original_uid {
+        return Err(format!("the claim {name} is still the original"));
+    }
+    let owner = |c: &PersistentVolumeClaim| {
+        c.metadata
+            .labels
+            .as_ref()
+            .and_then(|m| m.get(l::RESOURCE))
+            .cloned()
+    };
+    if owner(wanted).is_none() || owner(found) != owner(wanted) {
+        return Err(format!(
+            "the claim {name} does not carry the target's ownership label"
+        ));
+    }
+    let source = |c: &PersistentVolumeClaim| c.spec.as_ref().and_then(|s| s.data_source.clone());
+    if source(found) != source(wanted) {
+        return Err(format!(
+            "the claim {name} was not created from the restore's snapshot"
+        ));
+    }
+    Ok(())
 }
 
 async fn wait_claim_gone(api: &Api<PersistentVolumeClaim>, claim: &str) -> Result<(), String> {
@@ -1522,26 +1611,9 @@ async fn wait_claim_gone(api: &Api<PersistentVolumeClaim>, claim: &str) -> Resul
     Ok(())
 }
 
-/// Whether `claim` exists now. A claim being deleted counts as gone (this
-/// waits for it).
-pub async fn claim_present(client: &kube::Client, ns: &str, claim: &str) -> Result<bool, String> {
-    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
-    match api
-        .get_opt(claim)
-        .await
-        .map_err(|e| kerr("reading the claim", &e))?
-    {
-        Some(c) if c.metadata.deletion_timestamp.is_some() => {
-            wait_claim_gone(&api, claim).await?;
-            Ok(false)
-        }
-        Some(_) => Ok(true),
-        None => Ok(false),
-    }
-}
-
 /// Creates a claim (an object recorded before; an existing claim of that
-/// name is left as it is).
+/// name is left as it is: the caller checks what is there,
+/// [`check_replacement`]).
 pub async fn create_claim(
     client: &kube::Client,
     ns: &str,
@@ -1578,6 +1650,43 @@ mod tests {
             ),
             vec![row("StatefulSet", "db", 2), row("Deployment", "web", 3)]
         );
+    }
+
+    /// Final council round 2 (Sol #4): a claim that took the name in the
+    /// replacement window is not the restored data.
+    #[test]
+    fn replacements_are_checked_against_the_plan() {
+        let owner = Uuid::now_v7().to_string();
+        let template = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                labels: Some(BTreeMap::from([(l::RESOURCE.to_owned(), owner.clone())])),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        let wanted = claim_from_snapshot("web-data", "ns", &template, "snap-1", None);
+        let mut found = wanted.clone();
+        found.metadata.uid = Some("new".into());
+        assert_eq!(check_replacement(&found, &wanted, Some("old")), Ok(()));
+        // The original (by UID) is not a replacement.
+        assert!(check_replacement(&found, &wanted, Some("new")).is_err());
+        // Another resource's claim, or an unlabelled one.
+        let mut other = found.clone();
+        other.metadata.labels = Some(BTreeMap::from([(
+            l::RESOURCE.to_owned(),
+            Uuid::now_v7().to_string(),
+        )]));
+        assert!(check_replacement(&other, &wanted, Some("old")).is_err());
+        other.metadata.labels = None;
+        assert!(check_replacement(&other, &wanted, Some("old")).is_err());
+        // Right owner, but empty or from another snapshot.
+        let mut empty = found.clone();
+        if let Some(sp) = empty.spec.as_mut() {
+            sp.data_source = None;
+        }
+        assert!(check_replacement(&empty, &wanted, Some("old")).is_err());
+        let other_snap = claim_from_snapshot("web-data", "ns", &template, "snap-2", None);
+        assert!(check_replacement(&other_snap, &wanted, None).is_err());
     }
 
     #[test]

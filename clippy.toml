@@ -1,3 +1,9 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# A listener built on the main pool keeps one of its connections for good
+# (final council round 2: the pool starved). Use kubeify_db::pool::listener.
+disallowed-methods = [
+    { path = "sqlx::postgres::PgListener::connect_with", reason = "takes a connection out of the pool for good; use kubeify_db::pool::listener" },
+]

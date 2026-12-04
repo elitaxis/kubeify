@@ -1366,14 +1366,23 @@ Dedication holds on the machines themselves:
   the server (or the cluster's nodes) before sharing it with other orgs**,
   then confirm in the dashboard (or `acknowledge_host_access: true`); the
   confirmation is audited.
+- Deleted apps count until they are purged (a restore would bring them
+  back onto the same server), so a server holding another org's deleted
+  apps cannot be dedicated until then. Restoring, deploying or starting an
+  app on a server (or in a cluster) dedicated to another org is refused:
+  move it first. An organization that still owns dedicated servers or
+  clusters cannot be deleted; return them to the shared pool first.
+  Apps of other orgs left on a dedicated server by an upgrade show as an
+  event on the server page.
 
 **Joining a shared server.** Servers → Add server asks whether other
 orgs' apps or builds may run on the new server (on by default once the
 instance has more than one org). When they may, the join command carries
 `--shared` and the new agent's `agent.toml` gets both switches below set to
 `false`; otherwise it carries `--shared=false`. `kubeify join` without the
-flag asks the same question on the terminal (no terminal, or `--yes`: not
-shared).
+flag asks the same question on the terminal; with no terminal, or with
+`--yes`, the answer chosen for the join token in the dashboard applies
+(tokens from older releases: not shared). The join prints which it was.
 
 **Agent switches.** Two settings in `/etc/kubeify-agent/agent.toml` make
 the agent refuse work whatever the control plane sends (defence in depth if

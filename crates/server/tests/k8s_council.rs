@@ -549,6 +549,186 @@ async fn dedication_covers_the_hosts() {
     assert_eq!(v["dedicated_org_id"], Value::Null, "{v}");
 }
 
+/// Final council round 2 (Sol #1, #2): dedication across the lifecycle.
+/// Deleted resources and environments count until purged; nothing of
+/// another org is restored onto, or started on, a dedicated target
+/// (placements from before the dedication held on the hosts included),
+/// and the agents leader reports such placements; an org that owns
+/// dedicated targets is not deleted (nor by a database cascade).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedication_lifecycle() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = common::start(&db, &[]).await;
+    let (owner, org_a) = common::first_owner(&db).await;
+    let o = Http::new(&s, Some(&owner));
+    let b = expect(&o.post("/api/v1/orgs", json!({"name": "Bravo"})).await, 201);
+    let org_b: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let host = insert_server(&db, "host-1").await;
+    let (_, env_a) = project(&o, &org_a.to_string(), "Alpha").await;
+    let plain = json!({"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1"}});
+    let live = running(&db, &o, &env_a, "live", Some(host), plain.clone()).await;
+    let gone = running(&db, &o, &env_a, "gone", Some(host), plain.clone()).await;
+    for (id, slug) in [(gone, "gone"), (live, "live")] {
+        expect(
+            &o.delete(
+                &format!("/api/v1/resources/{id}"),
+                Some(json!({"confirm": slug})),
+            )
+            .await,
+            200,
+        );
+    }
+    let ded = format!("/api/v1/servers/{host}/dedication");
+
+    // Deleted resources still count: a restore would bring them back.
+    let r = expect(&o.put(&ded, json!({"org_id": org_b})).await, 409);
+    assert_eq!(r["reason"], "other_orgs_present", "{r}");
+
+    // A placement from before the dedication held on the hosts (what the
+    // upgrade stamping a cluster's org on its nodes leaves).
+    sqlx::query("UPDATE servers SET dedicated_org_id = $2 WHERE id = $1")
+        .bind(host)
+        .bind(org_b)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Not restored onto it...
+    let r = expect(
+        &o.post(&format!("/api/v1/resources/{gone}/restore"), json!({}))
+            .await,
+        409,
+    );
+    assert_eq!(r["reason"], "target_dedicated_elsewhere", "{r}");
+    assert!(
+        r["detail"].as_str().unwrap().contains("host-1"),
+        "names the server: {r}"
+    );
+    // ... and nothing of org A starts there (a resource restored before
+    // the dedication changed, here).
+    sqlx::query("UPDATE resources SET deleted_at = NULL, purge_after = NULL WHERE id = $1")
+        .bind(live)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (path, body) in [
+        ("deploy", json!({})),
+        ("start", json!({})),
+        ("scale", json!({"replicas": 2})),
+    ] {
+        let r = expect(
+            &o.post(&format!("/api/v1/resources/{live}/{path}"), body)
+                .await,
+            409,
+        );
+        assert_eq!(r["reason"], "target_dedicated_elsewhere", "{path}: {r}");
+    }
+    assert!(
+        kubeify_server::deploy::dedication::foreign_dedication(
+            &db.pool,
+            kubeify_core::OrgId::from_uuid(org_a),
+            kubeify_core::EnvironmentId::from_uuid(env_a.parse().unwrap()),
+            Some(kubeify_core::ServerId::from_uuid(host)),
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "the worker's check refuses it too"
+    );
+
+    // The leader reports the conflict once (a server event naming them).
+    let audit = || async {
+        kubeify_server::deploy::dedication::audit_conflicts(&db.pool, None)
+            .await
+            .unwrap()
+    };
+    assert_eq!(audit().await, 1);
+    assert_eq!(audit().await, 1);
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM server_events WHERE server_id = $1 AND kind = 'dedication_conflict'",
+    )
+    .bind(host)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0].contains("gone, live"),
+        "deleted ones too: {events:?}"
+    );
+
+    // An environment on a cluster dedicated to another org meanwhile is
+    // not restored either.
+    let cluster = cluster_row(&db, "bravo-only").await;
+    sqlx::query(
+        "UPDATE environments SET cluster_id = $2, cluster_namespace = 'alpha-prod' WHERE id = $1",
+    )
+    .bind(env_a.parse::<Uuid>().unwrap())
+    .bind(cluster.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE environments SET deleted_at = now(), purge_after = now() + interval '7 days' WHERE id = $1")
+        .bind(env_a.parse::<Uuid>().unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let r = expect(
+        &o.put(
+            &format!("/api/v1/clusters/{cluster}/dedication"),
+            json!({"org_id": org_b}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(
+        r["reason"], "other_orgs_present",
+        "deleted environments count: {r}"
+    );
+    sqlx::query("UPDATE clusters SET dedicated_org_id = $2 WHERE id = $1")
+        .bind(cluster.as_uuid())
+        .bind(org_b)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let r = expect(
+        &o.post(&format!("/api/v1/environments/{env_a}/restore"), json!({}))
+            .await,
+        409,
+    );
+    assert_eq!(r["reason"], "target_dedicated_elsewhere", "{r}");
+    assert_eq!(audit().await, 2, "the cluster is reported too");
+
+    // Sol #2: org B owns dedicated targets, so it is not deleted — not
+    // through the API, nor by a cascade from a plain SQL delete.
+    let del = format!("/api/v1/orgs/{org_b}");
+    let r = expect(
+        &o.delete(&del, Some(json!({"confirm": "bravo"}))).await,
+        409,
+    );
+    assert_eq!(r["reason"], "dedicated_targets_remain", "{r}");
+    assert!(
+        r["detail"].as_str().unwrap().contains("server host-1"),
+        "{r}"
+    );
+    let err = sqlx::query("DELETE FROM orgs WHERE id = $1")
+        .bind(org_b)
+        .execute(&db.pool)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dedicated"), "{err}");
+    // Released through the normal checks, it can go.
+    for path in [
+        ded.clone(),
+        format!("/api/v1/clusters/{cluster}/dedication"),
+    ] {
+        expect(&o.put(&path, json!({"org_id": null})).await, 200);
+    }
+    expect(
+        &o.delete(&del, Some(json!({"confirm": "bravo"}))).await,
+        204,
+    );
+}
+
 async fn cluster_row(db: &TestDatabase, name: &str) -> ClusterId {
     let id = ClusterId::from_uuid(Uuid::now_v7());
     sqlx::query(

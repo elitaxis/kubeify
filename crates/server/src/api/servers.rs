@@ -142,6 +142,51 @@ pub struct ServerView {
     /// that org places resources and builds on it, and only its workloads
     /// may loosen host-escape rules (privileged, host paths, host network).
     pub dedicated_org_id: Option<Uuid>,
+    /// The cluster the server is a node of: its dedication is the
+    /// cluster's and changes only there (`409 server_in_cluster`).
+    pub cluster: Option<ServerClusterView>,
+}
+
+/// The cluster a server is a node of.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ServerClusterView {
+    /// Cluster ID.
+    pub id: Uuid,
+    /// Cluster name.
+    pub name: String,
+}
+
+/// The clusters of the servers that are nodes, by server.
+async fn node_clusters(
+    pool: &sqlx::PgPool,
+) -> Result<BTreeMap<ServerId, ServerClusterView>, ApiError> {
+    Ok(kubeify_db::dedication::node_clusters(pool)
+        .await?
+        .into_iter()
+        .map(|(s, c, name)| {
+            (
+                s,
+                ServerClusterView {
+                    id: c.as_uuid(),
+                    name,
+                },
+            )
+        })
+        .collect())
+}
+
+/// [`ServerView::new`] with the cluster the server is a node of.
+async fn view_of(
+    pool: &sqlx::PgPool,
+    s: Server,
+    metrics: Option<MetricsView>,
+) -> Result<ServerView, ApiError> {
+    let mut clusters = node_clusters(pool).await?;
+    let cluster = clusters.remove(&s.id);
+    Ok(ServerView {
+        cluster,
+        ..ServerView::new(s, metrics)
+    })
 }
 
 fn labels_of(v: &serde_json::Value) -> BTreeMap<String, String> {
@@ -176,6 +221,7 @@ impl ServerView {
             enrolled_from: s.enrolled_from,
             enrolled_at: s.enrolled_at,
             removed_at: s.removed_at,
+            cluster: None,
         }
     }
 }
@@ -210,12 +256,17 @@ pub async fn list_servers(
         .iter()
         .map(|m| (m.server_id, m.into()))
         .collect();
+    let mut clusters = node_clusters(&state.pool).await?;
     Ok(Json(
         servers
             .into_iter()
             .map(|s| {
                 let m = latest.remove(&s.id);
-                ServerView::new(s, m)
+                let cluster = clusters.remove(&s.id);
+                ServerView {
+                    cluster,
+                    ..ServerView::new(s, m)
+                }
             })
             .collect(),
     ))
@@ -252,7 +303,7 @@ pub async fn get_server(
     .await?
     .first()
     .map(MetricsView::from);
-    Ok(Json(ServerView::new(s, m)))
+    Ok(Json(view_of(&state.pool, s, m).await?))
 }
 
 /// Change a server's name or labels (omitted fields unchanged).
@@ -370,7 +421,7 @@ pub async fn update_server(
     )
     .await?;
     let s = load(&state, server_id).await?;
-    Ok(Json(ServerView::new(s, None)))
+    Ok(Json(view_of(&state.pool, s, None).await?))
 }
 
 /// Dedicates a server or cluster to an org, or returns it to the shared
@@ -498,7 +549,7 @@ pub async fn set_server_dedication(
     )
     .await?;
     let s = load(&state, server_id).await?;
-    Ok(Json(ServerView::new(s, None)))
+    Ok(Json(view_of(&state.pool, s, None).await?))
 }
 
 /// Removes a server from the pool (`instance:servers`): its certificate is
@@ -1105,6 +1156,8 @@ pub async fn create_join_token(
         &opts,
     )
     .await?;
+    // The agent falls back to it when the join command has no `--shared`.
+    db::set_token_shared(m.conn(), row.id, shared).await?;
     let view = JoinTokenView::from(&row);
     m.commit(
         AuditEntry::new(

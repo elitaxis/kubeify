@@ -28,6 +28,45 @@ pub struct Enrolled {
     /// The mesh assignment could not be applied yet (it is stored; the
     /// service retries it): what went wrong.
     pub mesh_error: Option<String>,
+    /// Joined as a server other orgs' work runs on (hardened).
+    pub shared: bool,
+    /// Where that answer came from: `flag` (`--shared[=x]`), `token` (the
+    /// dashboard's choice for the join token) or `default` (neither: not
+    /// shared).
+    pub shared_from: &'static str,
+}
+
+/// The enrollment's shared-server decision in words (printed by
+/// `kubeify-agent enroll` and `kubeify join`).
+#[must_use]
+pub fn shared_words(shared: bool, from: &str) -> String {
+    let why = match from {
+        "flag" => "as asked on the command line",
+        "token" => "as chosen for the join token in the dashboard",
+        _ => "no choice was given or recorded for the join token",
+    };
+    if shared {
+        format!(
+            "Joined as a server shared between organizations ({why}): the host shell and \
+             privileged workloads are turned off in agent.toml"
+        )
+    } else {
+        format!(
+            "Joined as a server not shared with other organizations ({why}): the host shell and \
+             privileged workloads stay as configured in agent.toml"
+        )
+    }
+}
+
+/// The join question's answer: the explicit flag, else the join token's
+/// recorded choice, else not shared.
+#[must_use]
+pub fn shared_answer(flag: Option<bool>, token: Option<bool>) -> (bool, &'static str) {
+    match (flag, token) {
+        (Some(v), _) => (v, "flag"),
+        (None, Some(v)) => (v, "token"),
+        (None, None) => (false, "default"),
+    }
 }
 
 /// The hardening switches `agent.toml` gets at enrollment
@@ -56,19 +95,19 @@ pub async fn enroll(
     mesh: &dyn MeshAgent,
     force: bool,
 ) -> Result<Enrolled, AgentError> {
-    enroll_with(paths, token_text, server, mesh, force, false).await
+    enroll_with(paths, token_text, server, mesh, force, None).await
 }
 
 /// [`enroll`]; `shared`: other orgs' work runs on this server, so the
 /// host shell and privileged workloads are turned off in `agent.toml`
-/// ([`hardening`]).
+/// ([`hardening`]); `None`: as chosen for the join token ([`shared_answer`]).
 pub async fn enroll_with(
     paths: &Paths,
     token_text: &str,
     server: Option<&str>,
     mesh: &dyn MeshAgent,
     force: bool,
-    shared: bool,
+    shared: Option<bool>,
 ) -> Result<Enrolled, AgentError> {
     let token = JoinToken::parse(token_text).map_err(|e| AgentError::Config(e.to_string()))?;
     if Identity::exists(paths) && !force {
@@ -146,6 +185,7 @@ pub async fn enroll_with(
     // A re-join keeps the host's hardening switches; a shared server gets
     // both off.
     let previous = AgentConfig::load(paths).ok();
+    let (shared, shared_from) = shared_answer(shared, resp.shared);
     let (allow_host_shell, allow_privileged_workloads) = hardening(previous.as_ref(), shared);
     let cfg = AgentConfig {
         server_id: resp.server_id.clone(),
@@ -197,6 +237,8 @@ pub async fn enroll_with(
         not_after: id.not_after,
         ca_fingerprint: token.ca_fingerprint_text(),
         mesh_error,
+        shared,
+        shared_from,
     })
 }
 
@@ -219,5 +261,15 @@ mod tests {
         assert_eq!(hardening(Some(&hardened), false), (false, false));
         assert_eq!(hardening(Some(&open), false), (true, true));
         assert_eq!(hardening(Some(&open), true), (false, false));
+    }
+
+    /// GLM/DeepSeek final round 2: without `--shared` (`kubeify join
+    /// --yes`) the join token's choice applies, not "not shared".
+    #[test]
+    fn the_token_answers_when_the_flag_does_not() {
+        assert_eq!(shared_answer(None, Some(true)), (true, "token"));
+        assert_eq!(shared_answer(Some(false), Some(true)), (false, "flag"));
+        assert_eq!(shared_answer(Some(true), None), (true, "flag"));
+        assert_eq!(shared_answer(None, None), (false, "default"));
     }
 }
