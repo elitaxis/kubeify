@@ -149,7 +149,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
@@ -324,7 +324,7 @@ add_key "$(api POST "/resources/$SID/git/deploy-key" '{}' | py "print(d['public_
 DS=$(api POST "/resources/$SID/deploy" '{}' | py "print(d['id'])")
 wait_deployment "$DS"
 on "docker ps --filter label=kubeify.resource=$SID --format '{{.Names}} {{.Label \"kubeify.component\"}} {{.Status}}'" | tee "$WORK/stack.txt"
-grep -q " web Up" "$WORK/stack.txt" && grep -q " client Up" "$WORK/stack.txt" || fail "the stack is not running"
+{ grep -q " web Up" "$WORK/stack.txt" && grep -q " client Up" "$WORK/stack.txt"; } || fail "the stack is not running"
 api GET "/resources/$SID" | py "print('status:', (d.get('status') or {}).get('summary'))"
 
 say "registry garbage collection plan (nothing a kept release uses)"

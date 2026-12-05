@@ -112,7 +112,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"

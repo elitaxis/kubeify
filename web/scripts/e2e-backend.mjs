@@ -23,7 +23,16 @@ const MIRROR_IMAGE = "mirror.gcr.io/library/postgres:16-alpine"
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 function docker(args, options = {}) {
-  return execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options }).trim()
+  let out
+  try {
+    out = execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options })
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("docker is not on PATH; the e2e backend runs Postgres in a Docker container")
+    const stderr = typeof error.stderr === "string" ? error.stderr.trim() : ""
+    throw new Error(`docker ${args.join(" ")} failed (exit ${error.status ?? error.code})${stderr ? `: ${stderr}` : ""}`)
+  }
+  // With stdio "inherit" (docker pull) there is no captured output.
+  return (out ?? "").trim()
 }
 
 function containerExists() {
@@ -176,13 +185,18 @@ export async function stop() {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const command = process.argv[2] ?? "status"
-  if (command === "start") {
-    const state = await start()
-    console.log(`kubeify-server ready at ${state.apiUrl} (setup token ${state.setupToken}, log ${state.logFile})`)
-  } else if (command === "stop") {
-    await stop()
-    console.log("Stopped.")
-  } else {
-    console.log(JSON.stringify(readState(), null, 2))
+  try {
+    if (command === "start") {
+      const state = await start()
+      console.log(`kubeify-server ready at ${state.apiUrl} (setup token ${state.setupToken}, log ${state.logFile})`)
+    } else if (command === "stop") {
+      await stop()
+      console.log("Stopped.")
+    } else {
+      console.log(JSON.stringify(readState(), null, 2))
+    }
+  } catch (error) {
+    console.error(`e2e-backend ${command}: ${error instanceof Error ? error.message : error}`)
+    process.exit(1)
   }
 }

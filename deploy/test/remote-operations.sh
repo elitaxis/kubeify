@@ -93,7 +93,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
@@ -178,8 +178,10 @@ say "an app that reaches the database by name"
 APP=$(api POST "/environments/$ENV_ID/resources" "{\"name\":\"Client\",\"slug\":\"client\",\"kind\":\"app\",\"spec\":{\"source\":{\"type\":\"image\",\"image\":\"$PG_CLIENT\"},\"command\":[\"sh\",\"-c\",\"i=0; while true; do i=\$((i+1)); echo \\\"tick \$i token=\$API_TOKEN\\\"; sleep 1; done\"],\"volumes\":[{\"name\":\"data\",\"path\":\"/data\"}],\"drain_seconds\":0,\"stop_grace_seconds\":2}}")
 RID=$(printf '%s' "$APP" | py "print(d['id'])")
 api POST "/resources/$RID/variables" "{\"name\":\"API_TOKEN\",\"value\":\"$SECRET\",\"secret\":true}" >/dev/null
+# shellcheck disable=SC2016 # the ${{ }} reference is literal API input
 api POST "/resources/$RID/variables" '{"name":"DATABASE_URL","value":"${{ db.DATABASE_URL }}"}' >/dev/null
 wait_deployment "$(api POST "/resources/$RID/deploy" '{}' | py "print(d['id'])")"
+# shellcheck disable=SC2016 # $DATABASE_URL and $API_TOKEN expand inside the cron container
 JOB=$(api POST "/resources/$RID/cron-jobs" '{"name":"Check DB","schedule":"* * * * *","timezone":"Europe/Berlin","command":["sh","-c","psql \"$DATABASE_URL\" -tAc \"select 40+2\"; echo token=$API_TOKEN"],"timeout_seconds":60}')
 JOB_ID=$(printf '%s' "$JOB" | py "print(d['id'])")
 RUN=$(api POST "/cron-jobs/$JOB_ID/run" '{}' | py "print(d['id'])")
@@ -198,6 +200,7 @@ api GET "/resources/$RID/logs?q=tick&limit=3" | py "[print('   ', l['at'], l['co
 api GET "/resources/$RID/logs?q=$SECRET" | py "assert d['items'] == [], d"
 
 say "container terminal over WebSocket"
+# shellcheck disable=SC2016 # the command runs in the remote terminal
 ws "/resources/$RID/terminal?cols=100&rows=30" 'expect:"opened"' 'send:stty size; echo kube$((40+2)); ls -la /data; exit 3\n' "expect:kube42" 'expect:"closed"' >"$WORK/term.txt" || { cat "$WORK/term.txt"; fail "terminal"; }
 grep -q '"exit_code":3' "$WORK/term.txt" || { cat "$WORK/term.txt"; fail "no exit status 3"; }
 grep -q '30 100' "$WORK/term.txt" || fail "terminal size not applied"
@@ -207,6 +210,7 @@ api GET "/orgs/$ORG/audit?action=terminal.*" | py "print('   audit:', sorted({e[
 
 say "host shell (re-authentication, single-use ticket)"
 TICKET=$(api POST "/servers/$SERVER_ID/host-shell/tickets" "{\"current_password\":\"$PASSWORD\"}" | py "print(d['ticket'])")
+# shellcheck disable=SC2016 # the command runs in the remote host shell
 ws "/servers/$SERVER_ID/host-shell?ticket=$TICKET&cols=100&rows=30" 'expect:"opened"' 'send:echo host-$(hostname)-$(id -u); exit 0\n' 'expect:"closed"' >"$WORK/host.txt" || { cat "$WORK/host.txt"; fail "host shell"; }
 grep -q "host-.*-0" "$WORK/host.txt" || { cat "$WORK/host.txt"; fail "host shell did not run as root"; }
 if ws "/servers/$SERVER_ID/host-shell?ticket=$TICKET" 'expect:"opened"' >/dev/null 2>&1; then fail "a used ticket opened a shell"; fi

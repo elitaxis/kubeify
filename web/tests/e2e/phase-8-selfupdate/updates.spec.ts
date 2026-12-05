@@ -19,6 +19,8 @@ mkdirSync(shots, { recursive: true })
 // Written by the backend's start (scripts/e2e-backend.mjs), so read once the suite runs.
 const fixtures = path.join(stateDir, "selfupdate")
 const fixture = (name: string) => readFileSync(path.join(fixtures, name), "utf8")
+// The fixture release is the next minor version after the server's (scripts/selfupdate-fixture.mjs).
+const releaseVersion = () => JSON.parse(fixture("manifest.json")).version as string
 const runId = randomUUID()
 
 async function open(page: Page) {
@@ -60,15 +62,15 @@ test("a tampered manifest is refused and the signed one becomes the available re
   await dialog.getByRole("button", { name: "Verify and add" }).click()
   await expect(dialog).toBeHidden()
   const available = page.getByRole("region", { name: "Available release" })
-  await expect(available.getByText("0.2.0", { exact: true })).toBeVisible()
+  await expect(available.getByText(releaseVersion(), { exact: true })).toBeVisible()
   await expect(available.getByText("Verified (uploaded)")).toBeVisible()
   await review(page, "updates-available", shots)
 })
 
 test("the plan lists digests, migrations by phase and what blocks the update", async ({ page }) => {
   await open(page)
-  await page.getByRole("button", { name: "Update to 0.2.0" }).click()
-  const dialog = page.getByRole("dialog", { name: "Update to 0.2.0" })
+  await page.getByRole("button", { name: `Update to ${releaseVersion()}` }).click()
+  const dialog = page.getByRole("dialog", { name: `Update to ${releaseVersion()}` })
   // Every pending migration is a row labelled with its phase (a release usually has several expand
   // migrations), so check the phase on the fixture's own rows.
   const migrations = dialog.getByRole("table", { name: "Migrations" })

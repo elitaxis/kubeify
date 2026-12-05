@@ -393,6 +393,8 @@
   border-right: 1px solid var(--color-border);
   background: var(--color-bg-sunken);
   color: var(--color-text);
+  /* A long project list must not push the links below it off a short screen. */
+  overflow-y: auto;
   overscroll-behavior: contain;
   transition: translate var(--duration-slow) var(--ease-out);
 }

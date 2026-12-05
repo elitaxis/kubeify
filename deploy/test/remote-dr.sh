@@ -119,7 +119,7 @@ for attempt in 1 2 3 4 5; do
 done
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"

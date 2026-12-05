@@ -136,7 +136,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
@@ -271,7 +271,7 @@ on "stat -c '%a' /etc/rancher/k3s/registries.yaml" | grep -qx 600 || fail "regis
 on "grep -A3 '\"$REGADDR\":' /etc/rancher/k3s/registries.yaml" | grep -q 'username: "kc-' || fail "no node credential for $REGADDR in registries.yaml"
 NUSER=$(on "grep -A3 '\"$REGADDR\":' /etc/rancher/k3s/registries.yaml" | sed -n 's/^ *username: "\(.*\)"$/\1/p')
 NPASS=$(on "grep -A4 '\"$REGADDR\":' /etc/rancher/k3s/registries.yaml" | sed -n 's/^ *password: "\(.*\)"$/\1/p')
-[ -n "$NUSER" ] && [ -n "$NPASS" ] || fail "cannot read the node credential"
+{ [ -n "$NUSER" ] && [ -n "$NPASS" ]; } || fail "cannot read the node credential"
 SCOPE="repository:$(printf '%s' "$ORG" | tr -d -)/0123456789abcdef0123456789abcdef:pull"
 code=$(on "curl -s -o /tmp/p6f-tok.json -w '%{http_code}' -u '$NUSER:$NPASS' 'http://$MESH:8445/registry/token?service=kubeify-registry&scope=$SCOPE'")
 [ "$code" = 200 ] || fail "the token endpoint did not answer the node credential on the mesh ($code)"

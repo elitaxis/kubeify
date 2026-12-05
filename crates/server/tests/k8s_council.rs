@@ -1179,6 +1179,7 @@ async fn scoped_identity_and_own_ingress() {
         )
         .await
         .unwrap();
+    kube_access::testing::wait_for_default_service_account(&admin, "edge").await;
     let pods: Api<Pod> = Api::namespaced(admin.clone(), "edge");
     pods.create(
         &PostParams::default(),

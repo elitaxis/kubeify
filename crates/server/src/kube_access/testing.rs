@@ -57,6 +57,27 @@ async fn docker(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Waits (up to a minute) until namespace `ns` has its `default`
+/// ServiceAccount. The controller-manager creates it shortly after the
+/// namespace; until then ServiceAccount admission refuses pods there with
+/// 403 "error looking up service account".
+///
+/// # Panics
+///
+/// When it does not appear in time.
+pub async fn wait_for_default_service_account(client: &kube::Client, ns: &str) {
+    let api: kube::Api<k8s_openapi::api::core::v1::ServiceAccount> =
+        kube::Api::namespaced(client.clone(), ns);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !matches!(api.get_opt("default").await, Ok(Some(_))) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "namespace {ns} has no default ServiceAccount after 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Whether Docker is usable (tests skip otherwise).
 pub async fn docker_available() -> bool {
     docker(&["version", "--format", "{{.Server.Version}}"])
@@ -156,6 +177,20 @@ impl TestCluster {
                 ])
                 .await
                     && out.contains(" Ready")
+                    // Pods in `default` need its ServiceAccount, which the
+                    // controller-manager creates after startup.
+                    && docker(&[
+                        "exec",
+                        &self.container,
+                        "kubectl",
+                        "-n",
+                        "default",
+                        "get",
+                        "serviceaccount",
+                        "default",
+                    ])
+                    .await
+                    .is_ok()
                 {
                     return Ok(());
                 }

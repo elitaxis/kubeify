@@ -141,7 +141,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
@@ -170,8 +170,8 @@ line_of() { grep -n "$1" "$WORK/install.out" | head -n 1 | cut -d: -f1; }
 N_BOTH=$(line_of "control route: public and on the mesh address")
 N_CONN=$(line_of "connected through the mesh endpoint")
 N_MESH=$(line_of "control route: mesh only")
-[ -n "$N_BOTH" ] && [ -n "$N_CONN" ] && [ -n "$N_MESH" ] || fail "the route switch steps are missing from the install output"
-[ "$N_BOTH" -lt "$N_CONN" ] && [ "$N_CONN" -lt "$N_MESH" ] || fail "the public control route was removed before the mesh endpoint worked"
+{ [ -n "$N_BOTH" ] && [ -n "$N_CONN" ] && [ -n "$N_MESH" ]; } || fail "the route switch steps are missing from the install output"
+{ [ "$N_BOTH" -lt "$N_CONN" ] && [ "$N_CONN" -lt "$N_MESH" ]; } || fail "the public control route was removed before the mesh endpoint worked"
 grep -q "control route: public again" "$WORK/install.out" && fail "the switch to the mesh was rolled back"
 echo "public + mesh (line $N_BOTH) -> agent connected via the mesh (line $N_CONN) -> mesh only (line $N_MESH)"
 say "--yes confirmed only because this SSH session's port is allowed (the proof)"
