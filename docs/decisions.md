@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n50`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n51`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -1720,3 +1720,29 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   snapshot) or abandons the recovery; without `scaled`, it fails with
   nothing changed. *Why not identify it by creation time*: Kubeify has no
   installs with such plans; the fail-safe needs no new state.
+- <a id="n51"></a>**2026-12-04, spec §8 / D11 (final council round 4,
+  Sol).** (1) *Claim locks close the restore race* (Sol R4 High; completes
+  [n50](#n50) (3)): an apply that had already read the restore plans
+  could still create an empty claim after a CSI restore deleted the
+  original. Every volume claim now has a lock (a Postgres advisory lock
+  keyed by environment and claim name, `k8s::lock`). A CSI restore holds it
+  while it reads the claim and records its plan. Every apply of rendered
+  objects (rollout steps, stops, the drift reconciler) holds the locks of
+  the claims it renders from its restore check until the apply returns.
+  So an apply either finished before the plan was recorded, and the
+  restore reads what it left, or it sees the plan. A rollout then fails,
+  a stop leaves the claim out, and the reconciler skips the resource.
+  Rollouts and restores wait up to 5 minutes and the reconciler up to 10
+  seconds; a restore that times out fails without changing anything.
+  *Why not the resource lock* (the deploy/reconciler lock of [n34](#n34) (5)): a
+  volume resource's claim is also rendered by every resource that mounts
+  it, and those take their own resource locks. A deploy also holds its
+  resource lock for its whole rollout, so a restore would wait out
+  rollouts. The claim lock is held only for one apply, or while a plan
+  is recorded. Holding it until the replacement exists is not needed:
+  once the plan is recorded, every later apply sees it. (2) *Pre-deploy
+  hooks* (Sol R4 note): a rollout with a pre-deploy hook checks for
+  planned claims before the hook runs (the apply checks again under the
+  locks). (3) *Stopped stays stopped* (Sol R4 note): when a restore scales
+  workloads back, it skips those of resources recorded as stopped (a stop
+  during the restore). Starting the resource brings them back.

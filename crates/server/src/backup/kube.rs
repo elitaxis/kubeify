@@ -990,6 +990,49 @@ pub async fn resume(client: &kube::Client, ns: &str, q: &Quiesced) {
     }
 }
 
+/// `q` without the workloads of resources recorded as stopped (their
+/// desired state; a stop during a restore scaled them down for good, so a
+/// restore does not start them again). A workload whose resource cannot be
+/// read stays (the reconciler re-applies the desired replicas).
+pub async fn without_stopped(
+    pool: &sqlx::PgPool,
+    client: &kube::Client,
+    ns: &str,
+    q: &Quiesced,
+) -> Quiesced {
+    let mut scaled = Vec::with_capacity(q.scaled.len());
+    for (kind, name, n) in &q.scaled {
+        let labels = if kind == "StatefulSet" {
+            Api::<StatefulSet>::namespaced(client.clone(), ns)
+                .get_opt(name)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|o| o.metadata.labels)
+        } else {
+            Api::<Deployment>::namespaced(client.clone(), ns)
+                .get_opt(name)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|o| o.metadata.labels)
+        };
+        let resource = labels
+            .as_ref()
+            .and_then(|m| m.get(l::RESOURCE))
+            .and_then(|v| v.parse::<Uuid>().ok());
+        if let Some(r) = resource
+            && let Ok(Some(w)) =
+                kubeify_db::k8s::get(pool, kubeify_core::ResourceId::from_uuid(r)).await
+            && w.stopped
+        {
+            continue;
+        }
+        scaled.push((kind.clone(), name.clone(), *n));
+    }
+    Quiesced { scaled }
+}
+
 /// [`resume`], with the first failure (every workload is tried).
 pub async fn try_resume(client: &kube::Client, ns: &str, q: &Quiesced) -> Result<(), String> {
     let mut first = None;
