@@ -34,6 +34,10 @@ pub const ROLE: &str = "k8s";
 /// Pass interval.
 pub const INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long a pass waits for a restore that holds a resource's claims
+/// (it holds them only while it records its plan) before it skips it.
+const CLAIM_WAIT: Duration = Duration::from_secs(10);
+
 /// What a pass did for one resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassResult {
@@ -89,9 +93,33 @@ async fn reconcile_one(
     }
     super::deploy::check_foreign(&client, &target.namespace, resource.id.as_uuid(), &objects)
         .await?;
-    let changed = apply::apply_all(&client, &objects, false)
-        .await
-        .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+    // The claims' locks from the restore check through the apply: a CSI
+    // restore records its plan to replace a claim under its lock, so the
+    // pass either applied before or sees the restore (final council round
+    // 4, Sol). Held by a restore: skip this pass.
+    let environment_id = resource.environment_id.as_uuid();
+    let Ok(lock) =
+        super::deploy::claim_locks(&state.pool, environment_id, &objects, CLAIM_WAIT).await
+    else {
+        return Ok(PassResult::default());
+    };
+    let changed = async {
+        if !matches!(
+            kubeify_db::backups::restore_active_in_environment(&state.pool, environment_id).await,
+            Ok(false)
+        ) {
+            return Ok(None);
+        }
+        apply::apply_all(&client, &objects, false)
+            .await
+            .map(Some)
+            .map_err(|(k, e)| format!("applying {k}: {e}"))
+    }
+    .await;
+    lock.release().await;
+    let Some(changed) = changed? else {
+        return Ok(PassResult::default());
+    };
     let hash = apply::set_hash(&objects);
     let pruned = apply::prune(
         &client,

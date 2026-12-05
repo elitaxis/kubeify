@@ -45,6 +45,7 @@ use kubeify_agent::control::{self, Exit, Timing};
 use kubeify_agent::mesh::NoMesh;
 use kubeify_core::{EnvironmentId, Error as CoreError};
 use kubeify_db::testing::TestDatabase;
+use kubeify_server::k8s::lock::ResourceLock;
 use kubeify_server::k8s::{ApiEndpoint, ClusterAccess, ClusterTarget, EnvironmentTarget};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
@@ -732,21 +733,9 @@ async fn final_council_restores(
         assert_eq!(replicas().await, Some(1), "scaled back");
         ready_pod(kube, ns, "files").await;
     };
-    // Died after deleting the claim; the job runs again. (The row comes
-    // first: an active restore keeps the reconciler from re-creating the
-    // deleted claim from the release.)
-    let id = restore_row(
-        db,
-        snap,
-        files,
-        &csi(json!(["scaled", "claim_deleted"])),
-        None,
-    )
-    .await;
-    delete_claim().await;
-    // Round 3 (Sol #2): meanwhile, a rollout that got past the API (no
-    // recovery recorded yet) is refused where it applies, and a stop
-    // scales down without creating the claim from the release.
+    // Round 3 (Sol #2): a rollout that got past the API (no recovery
+    // recorded yet) is refused where it applies, and a stop scales down
+    // without creating the claim from the release.
     let ended = |id: String| async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         loop {
@@ -772,6 +761,62 @@ async fn final_council_restores(
             .unwrap()
             .to_owned()
     };
+    // Round 4 (Sol): the overlap. The test holds the claim's lock as a
+    // restore does while it reads the claim and records its plan; a
+    // rollout started before the plan exists cannot apply meanwhile (it
+    // would recreate the claim the restore is about to delete)...
+    let environment: Uuid =
+        sqlx::query_scalar("SELECT environment_id FROM resources WHERE id = $1")
+            .bind(files.parse::<Uuid>().unwrap())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let held = ResourceLock::claims(
+        &db.pool,
+        environment,
+        &["files-data"],
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let deploy = op("deploy").await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let d = expect(
+        &api.get(&format!("/api/v1/deployments/{deploy}")).await,
+        200,
+    );
+    assert!(
+        !["succeeded", "failed", "cancelled"].contains(&d["deployment"]["state"].as_str().unwrap()),
+        "the rollout waits for the claim: {d}"
+    );
+    // ... the restore records its plan and deletes the claim (died after
+    // that; the job runs again below), then lets go of the lock. (An
+    // active restore keeps the reconciler from re-creating the claim.)
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled", "claim_deleted"])),
+        None,
+    )
+    .await;
+    delete_claim().await;
+    held.release().await;
+    // The rollout sees the plan once it has the lock.
+    let d = ended(deploy).await;
+    assert_eq!(d["state"], "failed", "{d}");
+    assert!(
+        d["error_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replacing the volume claim files-data"),
+        "{d}"
+    );
+    assert!(
+        claims.get_opt("files-data").await.unwrap().is_none(),
+        "no empty claim under the name"
+    );
     let d = ended(op("deploy").await).await;
     assert_eq!(d["state"], "failed", "{d}");
     assert!(
@@ -790,6 +835,13 @@ async fn final_council_restores(
     rerun(s, db, id).await;
     let r = wait_restore(api, &id.to_string()).await;
     assert_eq!(r["status"], "succeeded", "{r}");
+    // Stopped meanwhile: the restore does not start it again (round 4
+    // note).
+    assert_eq!(
+        replicas().await,
+        Some(0),
+        "a stopped resource stays stopped"
+    );
     let d = ended(op("start").await).await;
     assert_eq!(d["state"], "succeeded", "{d}");
     restored().await;
@@ -962,6 +1014,95 @@ async fn final_council_restores(
     );
     assert_eq!(restore_state(db, id).await.0, "failed");
     scale(1).await;
+
+    // Round 4 (Sol): a CSI restore waits for an apply holding the claim
+    // before it reads the claim and records its plan, then goes on (here
+    // to refuse a claim relabelled meanwhile, so nothing changes).
+    let snap2 = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name,
+             trigger, source_kind, volume, method, status, dir, finished_at, kubernetes)
+         SELECT $1, org_id, project_id, environment_id, id, slug, 'manual', 'volume', 'data',
+                'snapshot', 'succeeded', '', now(), $3
+         FROM resources WHERE id = $2",
+    )
+    .bind(snap2)
+    .bind(files.parse::<Uuid>().unwrap())
+    .bind(
+        json!({"snapshot": "files-snap", "cluster_id": cluster, "namespace": ns,
+                 "claim": "files-data"}),
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let id = restore_row(db, snap2, files, &json!({}), None).await;
+    let backup = kubeify_db::backups::get_backup(&db.pool, snap2)
+        .await
+        .unwrap()
+        .unwrap();
+    let target = kubeify_db::deploy::get_resource(
+        &db.pool,
+        kubeify_core::ResourceId::from_uuid(files.parse().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let held = ResourceLock::claims(
+        &db.pool,
+        target.environment_id.as_uuid(),
+        &["files-data"],
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let state = s.state().clone();
+    let restore = tokio::spawn(async move {
+        let journal = kubeify_server::backup::kube_run::Journal {
+            state: &state,
+            restore: id,
+            server: None,
+        };
+        kubeify_server::backup::kube_run::restore_snapshot(
+            &state, &backup, &target, "data", &journal,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!restore.is_finished(), "the restore waits for the apply");
+    claims
+        .patch(
+            "files-data",
+            &PatchParams::default(),
+            &owner_label(&Uuid::now_v7().to_string()),
+        )
+        .await
+        .unwrap();
+    held.release().await;
+    let res = tokio::time::timeout(Duration::from_secs(120), restore)
+        .await
+        .expect("goes on once the lock is free")
+        .unwrap();
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.contains("belongs to another resource")),
+        "read the claim after the apply: {res:?}"
+    );
+    assert_eq!(
+        claims.get("files-data").await.unwrap().metadata.uid,
+        uid,
+        "untouched"
+    );
+    assert_eq!(replicas().await, Some(1));
+    claims
+        .patch("files-data", &PatchParams::default(), &owner_label(files))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE backup_restores SET status = 'failed', finished_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 }
 
 /// Council R5 (DS 7–8 note 1): a restore test whose job died after its

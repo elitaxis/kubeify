@@ -53,6 +53,7 @@ use uuid::Uuid;
 use super::access::EnvironmentTarget;
 use super::apply::{self, Progress};
 use super::labels as l;
+use super::lock;
 use super::overrides::{self, OverridePatch};
 use super::render::{
     self, Cron, EnvironmentInput, Kind, NamespaceQuota, Object, PullAuth, Release, ResourceInput,
@@ -704,6 +705,35 @@ fn restore_held(
     Ok(objects.iter().filter(|o| !held(o)).cloned().collect())
 }
 
+/// Takes the locks of the volume claims among `objects`
+/// ([`lock::ResourceLock::claims`]), waiting up to `wait`.
+///
+/// # Errors
+///
+/// A claim still locked then (a restore recording its plan to replace
+/// it), or a database error.
+pub async fn claim_locks(
+    pool: &sqlx::PgPool,
+    environment: Uuid,
+    objects: &[Object],
+    wait: Duration,
+) -> Result<lock::ResourceLock, String> {
+    let claims: Vec<&str> = objects
+        .iter()
+        .filter(|o| o.kind == Kind::PersistentVolumeClaim)
+        .map(|o| o.name.as_str())
+        .collect();
+    lock::ResourceLock::claims(pool, environment, &claims, wait)
+        .await
+        .map_err(|e| format!("volume claim locks: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "a restore of the volume claim(s) {} kept them locked; try again",
+                claims.join(", ")
+            )
+        })
+}
+
 /// The per-deployment runner.
 struct Run<'a> {
     state: &'a AppState,
@@ -818,17 +848,24 @@ impl Run<'_> {
         // A CSI snapshot restore replacing one of these claims (recorded
         // before it touches the original): a rollout waits for it, a stop
         // leaves the claims alone — neither may create an empty claim
-        // under the name (final council round 3, Sol #2).
-        let planned = kubeify_db::backups::restore_planned_claims(
-            &self.state.pool,
-            self.ctx.resource.environment_id.as_uuid(),
-        )
-        .await
-        .map_err(|e| format!("checking for restores: {e}"))?;
-        let applied = restore_held(&objects, &planned, self.stopping)?;
-        apply::apply_all(&self.client, &applied, false)
-            .await
-            .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+        // under the name (final council round 3, Sol #2). The claims'
+        // locks are held from the check through the apply, so a restore
+        // that records its plan meanwhile waits for this apply (round 4).
+        let environment = self.ctx.resource.environment_id.as_uuid();
+        let lock = claim_locks(&self.state.pool, environment, &objects, lock::CLAIM_WAIT).await?;
+        let applied = async {
+            let planned =
+                kubeify_db::backups::restore_planned_claims(&self.state.pool, environment)
+                    .await
+                    .map_err(|e| format!("checking for restores: {e}"))?;
+            let applied = restore_held(&objects, &planned, self.stopping)?;
+            apply::apply_all(&self.client, &applied, false)
+                .await
+                .map_err(|(k, e)| format!("applying {k}: {e}"))
+        }
+        .await;
+        lock.release().await;
+        applied?;
         if prune {
             let deleted = apply::prune(
                 &self.client,
@@ -879,6 +916,26 @@ impl Run<'_> {
                 Some(m) = rx.recv() => log(state, id, "system", &format!("{workload}: {m}")).await,
             }
         }
+    }
+
+    /// Refuses a rollout of `rel` early when a restore replaces one of the
+    /// claims it renders (the apply checks again, under the claims'
+    /// locks). A rendering error is left to the apply to report.
+    async fn restore_precheck(&self, rel: &LoadedRelease) -> Result<(), String> {
+        let layout = Layout {
+            tracks: vec![track(self.ctx.resource.slug.clone(), 0, Some(0), None)],
+            ..Layout::default()
+        };
+        let Ok(objects) = self.ctx.render(&[rel], &layout) else {
+            return Ok(());
+        };
+        let planned = kubeify_db::backups::restore_planned_claims(
+            &self.state.pool,
+            self.ctx.resource.environment_id.as_uuid(),
+        )
+        .await
+        .map_err(|e| format!("checking for restores: {e}"))?;
+        restore_held(&objects, &planned, false).map(drop)
     }
 
     /// Runs a hook Job of `release` (pre/post); `Err` aborts the rollout.
@@ -1009,7 +1066,7 @@ pub async fn run(
         .map_err(retry)?;
     // The drift reconciler never applies this resource while the run holds
     // its lock (taken before the recorded state is read).
-    let lock = super::lock::ResourceLock::acquire(&state.pool, resource.id.as_uuid())
+    let lock = lock::ResourceLock::acquire(&state.pool, resource.id.as_uuid())
         .await
         .map_err(|e| JobError::retryable(format!("resource lock: {e}")))?;
     let end = Box::pin(run_locked(
@@ -1360,6 +1417,13 @@ async fn release_inner(
         (RolloutStrategy::Canary(_), Trigger::Rollback) => RolloutStrategy::default(),
         (s, _) => s.clone(),
     };
+    // A restore replacing one of the release's claims refuses the rollout
+    // where it applies; a pre-deploy hook must not run before that.
+    if new.spec.pre_deploy.is_some()
+        && let Err(m) = run.restore_precheck(new).await
+    {
+        return failed("kubernetes_apply_failed", m, true);
+    }
     if let Err(m) = run.hook(new, "pre").await {
         return failed("pre_deploy_failed", m, true);
     }

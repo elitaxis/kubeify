@@ -46,6 +46,9 @@ pub struct Cleanup {
     namespace: Option<String>,
     claim: Option<ClaimPlan>,
     steps: Vec<String>,
+    /// Server state: workloads of stopped resources are not scaled back
+    /// ([`kube::without_stopped`]; without it, all are).
+    state: Option<AppState>,
 }
 
 impl std::fmt::Debug for Cleanup {
@@ -271,6 +274,7 @@ impl Cleanup {
             namespace: r.scratch_namespace.clone(),
             claim: r.claim.clone(),
             steps: r.steps.clone(),
+            state: Some(state.clone()),
         })
     }
 
@@ -306,7 +310,7 @@ impl Cleanup {
                     // the restored data.
                     pending = Some(e.clone());
                 } else if let Some(q) = &self.quiesced {
-                    kube::resume(&p.client, &p.ns, q).await;
+                    kube::resume(&p.client, &p.ns, &self.awake(&p, q).await).await;
                 }
             }
             Ok(_) => {
@@ -314,7 +318,9 @@ impl Cleanup {
                     // The helper must be gone before a ReadWriteOnce claim
                     // can be mounted elsewhere; the workloads wait for that
                     // themselves.
-                    if let Err(e) = kube::try_resume(&p.client, &p.ns, q).await {
+                    if let Err(e) =
+                        kube::try_resume(&p.client, &p.ns, &self.awake(&p, q).await).await
+                    {
                         tracing::warn!(error = %e, "cannot scale back after a restore");
                         if must_converge {
                             pending = Some(format!("scaling the workloads back: {e}"));
@@ -326,6 +332,15 @@ impl Cleanup {
         Settled {
             restored: matches!(claim, Ok(ClaimState::Restored)),
             pending,
+        }
+    }
+
+    /// The workloads of `q` to scale back: not those of resources stopped
+    /// meanwhile (a stop during the restore scaled them down for good).
+    async fn awake(&self, p: &Place, q: &Quiesced) -> Quiesced {
+        match &self.state {
+            Some(state) => kube::without_stopped(&state.pool, &p.client, &p.ns, q).await,
+            None => q.clone(),
         }
     }
 
@@ -780,6 +795,7 @@ pub async fn prepare_restore(
     // that started (`agent.write_hold`, DS 7–8 N15).
     let write_hold = super::hub(state).map_err(s)?.config().write_hold;
     let mut cleanup = Cleanup::for_site(site);
+    cleanup.state = Some(state.clone());
     let prior: Vec<(String, String, i32)> = prior
         .filter(|p| p.cluster_id == site.cluster() && p.namespace == ns)
         .map(|p| p.scaled.clone())
@@ -939,10 +955,47 @@ pub async fn restore_snapshot(
         );
     }
     let claim = kube::claim_of(target, volume);
+    // The claim's lock while it is read and the plan recorded: an apply
+    // that renders the claim (a rollout, a stop, the reconciler — of any
+    // resource mounting it) holds it from its restore check through its
+    // apply, so it finished before (the claim read here is what it left)
+    // or sees the plan and never creates the claim (final council round
+    // 4, Sol).
+    let lock = crate::k8s::lock::ResourceLock::claims(
+        &state.pool,
+        target.environment_id.as_uuid(),
+        &[claim.as_str()],
+        crate::k8s::lock::CLAIM_WAIT,
+    )
+    .await
+    .map_err(s)?
+    .ok_or_else(|| {
+        format!(
+            "a deploy of a resource mounting the claim {claim} kept applying it; nothing was \
+             changed, try the restore again once it finished"
+        )
+    })?;
+    let planned = plan_claim(state, target, &site, &k, &snap, claim, journal).await;
+    lock.release().await;
+    run_claim_plan(planned?, journal).await
+}
+
+/// Reads the claim a snapshot restore replaces (or creates) and records
+/// the plan ([`ClaimPlan`], the replica counts) before anything changes.
+async fn plan_claim(
+    state: &AppState,
+    target: &Resource,
+    site: &Site,
+    k: &serde_json::Value,
+    snap: &str,
+    claim: String,
+    journal: &Journal<'_>,
+) -> Result<Cleanup, String> {
     let size = k["restore_size"].as_str().map(str::to_owned);
     let claims: ::kube::Api<k8s_openapi::api::core::v1::PersistentVolumeClaim> =
         ::kube::Api::namespaced(site.client.clone(), site.ns());
-    let mut cleanup = Cleanup::for_site(&site);
+    let mut cleanup = Cleanup::for_site(site);
+    cleanup.state = Some(state.clone());
     match claims.get_opt(&claim).await.map_err(s)? {
         None => {
             // A new volume resource: its claim from the snapshot, shaped
@@ -963,7 +1016,7 @@ pub async fn restore_snapshot(
                 &target.slug,
             ));
             let fresh =
-                kube::claim_from_snapshot(&claim, site.ns(), &template, &snap, size.as_deref());
+                kube::claim_from_snapshot(&claim, site.ns(), &template, snap, size.as_deref());
             cleanup.claim = Some(ClaimPlan {
                 name: claim,
                 object: serde_json::to_value(&fresh).map_err(s)?,
@@ -979,7 +1032,7 @@ pub async fn restore_snapshot(
                 ));
             }
             let fresh =
-                kube::claim_from_snapshot(&claim, site.ns(), &current, &snap, size.as_deref());
+                kube::claim_from_snapshot(&claim, site.ns(), &current, snap, size.as_deref());
             cleanup.quiesced =
                 Some(kube::quiesce_plan(&site.client, site.ns(), &claim, &[]).await?);
             cleanup.claim = Some(ClaimPlan {
@@ -991,7 +1044,7 @@ pub async fn restore_snapshot(
         }
     }
     journal.save(&cleanup).await?;
-    run_claim_plan(cleanup, journal).await
+    Ok(cleanup)
 }
 
 /// Carries a recorded claim replacement on from its steps: scale down,
@@ -1036,7 +1089,7 @@ async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recover
                 }
             }
         }
-        kube::try_resume(&p.client, &p.ns, &q)
+        kube::try_resume(&p.client, &p.ns, &c.awake(&p, &q).await)
             .await
             .map_err(|e| format!("scaling the workloads back: {e}"))
     }
