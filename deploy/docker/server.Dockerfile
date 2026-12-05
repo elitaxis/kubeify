@@ -19,7 +19,7 @@
 ARG BIN_SOURCE=build
 
 # --- from source (native build for the target platform) ---------------------
-FROM mirror.gcr.io/library/rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
+FROM mirror.gcr.io/library/rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 # The image's toolchain is the pinned one; skip rust-toolchain.toml's extra
