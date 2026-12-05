@@ -10,7 +10,7 @@
 # Base images are pinned by digest (Docker Hub images through mirror.gcr.io,
 # same digests). The pnpm version matches web/package.json "packageManager".
 
-FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS build
+FROM mirror.gcr.io/library/node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS build
 ARG PNPM_VERSION=11.28.12
 ENV CI=1 \
     NEXT_TELEMETRY_DISABLED=1 \
