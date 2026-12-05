@@ -146,7 +146,7 @@ curve25519-dalek = "5.1.0"
 
 # Secrets encryption and mail (crates/server)
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 # Authentication (crates/server)
 argon2 = { version = "0.5.3", features = ["std"] }
 hmac = "0.13.0"
