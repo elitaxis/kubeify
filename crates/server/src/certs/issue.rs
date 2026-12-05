@@ -35,6 +35,23 @@ pub struct IssueJob {
     /// Ignore the backoff ("renew now", "retry now").
     #[serde(default)]
     pub force: bool,
+    /// The certificate's SHA-256 fingerprint when the order was queued
+    /// (empty without material). An order whose certificate got new
+    /// material since is done already and is dropped (see
+    /// [`superseded`]). `None`: queued by an older version (not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_fingerprint: Option<String>,
+}
+
+/// Whether an order queued for `queued_fingerprint` is done already: the
+/// certificate has other material now. "Renew now" makes the certificate
+/// due and queues a forced order, and the reconciler may queue a scheduled
+/// one for the same state (another fairness key, so they can run one
+/// after the other): without this the second would order a duplicate
+/// certificate on the shared ACME account.
+#[must_use]
+pub fn superseded(queued_fingerprint: Option<&str>, current: Option<&str>) -> bool {
+    queued_fingerprint.is_some_and(|q| q != current.unwrap_or_default())
 }
 
 impl Job for IssueJob {
@@ -134,6 +151,7 @@ pub async fn enqueue(
             &IssueJob {
                 certificate_id: id,
                 force,
+                queued_fingerprint: Some(cert.fingerprint_sha256.clone().unwrap_or_default()),
             },
             EnqueueOptions::new()
                 .idempotency_key(key)
@@ -352,6 +370,24 @@ impl JobHandler for IssueHandler {
         {
             return Ok(());
         }
+        // Read again under the claim: another order may have finished
+        // between the read above and the claim.
+        let Some(cert) = db::get_certificate(&state.pool, job.certificate_id)
+            .await
+            .map_err(db_err)?
+        else {
+            return Ok(());
+        };
+        if superseded(
+            job.queued_fingerprint.as_deref(),
+            cert.fingerprint_sha256.as_deref(),
+        ) {
+            db::release_issuance(&state.pool, cert.id)
+                .await
+                .map_err(db_err)?;
+            tracing::info!(certificate = %cert.id, "certificate already issued since this order was queued; nothing to order");
+            return Ok(());
+        }
         let renewal = cert.chain_pem.is_some();
         if let Some(reason) = preflight(state, &cert, renewal, job.force)
             .await
@@ -553,6 +589,28 @@ mod tests {
             unconfirmed_route(&names, &[row("b.example.com", 1, 4, 3)], now),
             None
         );
+    }
+
+    #[test]
+    fn orders_for_material_replaced_since_are_dropped() {
+        // Queued for this material: still to do (first issue, renewal, retry).
+        assert!(!superseded(Some(""), None));
+        assert!(!superseded(Some("aa"), Some("aa")));
+        // Issued or renewed since it was queued: done.
+        assert!(superseded(Some(""), Some("aa")));
+        assert!(superseded(Some("aa"), Some("bb")));
+        // Queued by an older version: not checked.
+        assert!(!superseded(None, Some("bb")));
+        let job: IssueJob = serde_json::from_value(
+            serde_json::json!({"certificate_id": Uuid::nil(), "force": true}),
+        )
+        .unwrap_or(IssueJob {
+            certificate_id: Uuid::nil(),
+            force: false,
+            queued_fingerprint: Some("x".into()),
+        });
+        assert_eq!(job.queued_fingerprint, None);
+        assert!(job.force);
     }
 
     #[test]

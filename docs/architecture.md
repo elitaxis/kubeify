@@ -1590,7 +1590,11 @@ an automatic ACME certificate for every routed name that has neither a
 usable certificate nor an order (exact names → HTTP-01, `*.` names →
 DNS-01) and queues the job; users order certificates (any names, HTTP-01 or
 DNS-01, optional DNS provider, key type) through the API. The job claims
-the row (`issuing`; a claim older than 30 minutes is taken over), then two
+the row (`issuing`; a claim older than 30 minutes is taken over) and reads
+it again: an order whose certificate got new material since it was queued
+(its fingerprint in the job differs) is dropped — "Renew now" makes the
+certificate due and queues a forced order while the leader may queue a
+scheduled one, and the second would otherwise order a duplicate. Then
 checks that may defer the order without contacting the CA (the row goes
 back with the reason in `last_error` and a next attempt, no failure
 counted): names routed only on servers without an HTTP-01 path (above),
