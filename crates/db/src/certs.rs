@@ -867,6 +867,67 @@ pub async fn routed_hosts_named<'e>(
     .await?)
 }
 
+/// A routed name with the routing state of the server that routes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedHostRouting {
+    /// Server.
+    pub server_id: ServerId,
+    /// Host name.
+    pub hostname: String,
+    /// When the name was (last) added to this server's routing.
+    pub routed_at: OffsetDateTime,
+    /// The server's current routing revision (0: never recorded).
+    pub revision: i64,
+    /// The revision its agent confirmed (served by the edge router).
+    pub applied_revision: i64,
+    /// The last failed push, if any.
+    pub last_error: Option<String>,
+}
+
+/// Where these names are routed, with each server's routing revision and
+/// the revision its agent confirmed.
+pub async fn routed_hosts_routing<'e>(
+    exec: impl PgExecutor<'e>,
+    hostnames: &[String],
+) -> Result<Vec<RoutedHostRouting>, DbError> {
+    Ok(sqlx::query_as!(
+        RoutedHostRouting,
+        r#"SELECT h.server_id AS "server_id: ServerId", h.hostname,
+                  h.updated_at AS routed_at,
+                  COALESCE(r.revision, 0) AS "revision!",
+                  COALESCE(r.applied_revision, 0) AS "applied_revision!",
+                  r.last_error
+           FROM tls_routed_hosts h
+           LEFT JOIN server_routing r ON r.server_id = h.server_id
+           WHERE h.hostname = ANY($1)
+           ORDER BY h.server_id, h.target, h.hostname"#,
+        hostnames
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Shows why an order waits (`last_error`) on a certificate no order is
+/// running for, when that is news. Leaves `updated_at` alone (it
+/// deduplicates queued orders and paces "renew now"). Returns whether
+/// anything changed.
+pub async fn note_waiting<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    reason: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET last_error = $2, last_error_at = now()
+           WHERE id = $1 AND issue_state <> 'issuing' AND last_error IS DISTINCT FROM $2"#,
+        id,
+        reason
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// A name the Kubernetes reconciler routes over TLS in a cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterRoutedHostRow {

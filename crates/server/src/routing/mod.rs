@@ -8,7 +8,9 @@
 //!               (kubeify_core::routing::ServerRouting), bump the revision when its
 //!               hash changed, certs::hosts::set_routed_hosts (same transaction),
 //!               commit, then EdgeApplyRouting (sealed) to the agent and record
-//!               the applied revision / error
+//!               the applied revision / error (a confirmed revision wakes the
+//!               certificates leader: HTTP-01 orders of newly routed names wait
+//!               for it, `certs::issue::route_pending`)
 //! ```
 //!
 //! The document holds everything the agent needs except the replicas: it
@@ -444,7 +446,7 @@ async fn push(
             if let Some(CommandOutput::EdgeRouting(s)) = &o.output
                 && records_status(revision, s.applied_revision)
             {
-                db::record_applied(
+                record_applied(
                     &state.pool,
                     server,
                     i64::try_from(s.applied_revision).unwrap_or(revision),
@@ -468,6 +470,36 @@ async fn push(
             Ok(())
         }
     }
+}
+
+/// Records a revision the agent confirmed (its edge router serves it) and
+/// wakes the certificate reconciler: HTTP-01 orders for names this
+/// revision routes wait for exactly this (`certs::issue::route_pending`).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn record_applied(
+    pool: &kubeify_db::PgPool,
+    server: ServerId,
+    applied_revision: i64,
+    front_door: bool,
+    warnings: &[String],
+    published: &[String],
+) -> Result<(), CoreError> {
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
+    db::record_applied(
+        &mut *tx,
+        server,
+        applied_revision,
+        front_door,
+        warnings,
+        published,
+    )
+    .await?;
+    kubeify_db::certs::notify_changed(&mut tx).await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(())
 }
 
 /// Whether the agent's answer to the push of `pushed` is recorded: not

@@ -720,7 +720,14 @@ the control plane). A `CAA` record, if you have one, must allow the CA
 (`0 issue "letsencrypt.org"`). The Domains tab shows each name's state;
 a failed order shows the CA's message (for example "DNS problem: NXDOMAIN"
 or "Timeout during connect") and is retried automatically (10 minutes,
-doubling up to a day), or now with *Retry now*.
+doubling up to a day), or now with *Retry now*. A name you just added (an
+app domain, or the panel domain) is ordered only once the server routing it
+has confirmed that its edge router serves the new routing, usually a few
+seconds; until then the name shows *pending* with "waiting for server …
+to load its routing". The order is placed right after, so the CA never
+validates against an edge that is still starting (no failed validation, no
+10-minute wait). If the server does not confirm within 5 minutes (it is
+offline, or applying its routing keeps failing), the order goes out anyway.
 
 **Wildcards and DNS-01.** `*.example.com` (and any name you choose to
 validate through DNS) needs a **DNS provider** for the zone: *Settings →

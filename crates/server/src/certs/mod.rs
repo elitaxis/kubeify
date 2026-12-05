@@ -10,6 +10,8 @@
 //!                                                                            ▼
 //!  `certs` leader (reconcile, every certs.reconcile_interval and on NOTIFY)
 //!    ├─ names without a usable certificate ─▶ ACME certificate row (auto) ─▶ cert.issue job
+//!    │    HTTP-01 waits until the name's servers confirmed the routing revision
+//!    │    that serves it (their edge routers load it; routing NOTIFYs on confirm)
 //!    ├─ renewals due (renew_before_days, jittered) ───────────────────────▶ cert.issue job
 //!    ├─ expiry alerts (21/7/3/1 days) ─▶ audit `certificate.expiring` (Activity, Phase 9)
 //!    └─ desired set per (server, Traefik) changed ─▶ revision + 1 ─▶ cert.distribute job

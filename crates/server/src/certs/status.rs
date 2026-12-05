@@ -47,7 +47,8 @@ pub enum HostCertState {
     /// The last order failed (see `reason`); retried with backoff.
     Failed,
     /// Waiting to be ordered (`reason` says why when an order was
-    /// deferred: no HTTP-01 challenge path from the server, or the
+    /// deferred: no HTTP-01 challenge path from the server, the server's
+    /// edge router not serving the name's routing yet, or the
     /// organization's order budget).
     Pending,
     /// No certificate and none ordered (e.g. automatic issuance is off).
@@ -197,7 +198,8 @@ pub fn compute(
                 )
             } else if let Some(o) = ordered.first() {
                 // Waiting: a deferred order says why (no HTTP-01 challenge
-                // path from the server, the organization's order budget).
+                // path from the server, routing not confirmed yet, the
+                // organization's order budget).
                 let waiting = ordered.iter().find(|c| c.last_error.is_some()).unwrap_or(o);
                 (
                     HostCertState::Pending,

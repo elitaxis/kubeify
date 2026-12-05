@@ -184,7 +184,7 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 },
             )
             .await?;
-            issue::enqueue(&state.queue, &mut tx, &c, false).await?;
+            // Queued below (step 2), once its routing is confirmed.
             tracing::info!(hostname = %host, "ordering a certificate for a routed name");
             certs.push(c);
         }
@@ -218,6 +218,19 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             && c.renew_after.is_some_and(|t| t <= now)
             && c.issue_state != "issuing"
             && due_retry;
+        // A name routed moments ago: wait until its server's edge router
+        // serves the routing (HTTP-01 challenge route included), or the
+        // CA's validation fails and the order backs off for 10 minutes.
+        // Routing wakes this loop when the agent confirms.
+        if (first || renew)
+            && !stale
+            && let Some(reason) = issue::route_pending(state, c).await?
+        {
+            if db::note_waiting(&state.pool, c.id, &reason).await? {
+                tracing::info!(certificate = %c.id, reason = %reason, "certificate order waits for routing");
+            }
+            continue;
+        }
         if first || renew || stale {
             let mut tx = state.pool.begin().await?;
             issue::enqueue(&state.queue, &mut tx, c, false).await?;

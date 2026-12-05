@@ -144,10 +144,100 @@ pub async fn enqueue(
         .map(|_| ())
 }
 
+/// How long an order waits for the edge routers of a newly routed name to
+/// confirm its routing (see [`route_pending`]). Past it the order goes out
+/// anyway and the CA decides (an edge that keeps failing to apply its
+/// routing must not hold a certificate back forever).
+pub const ROUTE_SETTLE: time::Duration = time::Duration::minutes(5);
+
+/// The HTTP-01 names of `cert` (wildcards and DNS-01 certificates have
+/// none).
+fn http01_names(cert: &Certificate) -> Vec<String> {
+    if cert.challenge.as_deref() == Some("dns-01") {
+        return Vec::new();
+    }
+    cert.domains
+        .iter()
+        .filter(|d| !d.starts_with("*."))
+        .cloned()
+        .collect()
+}
+
+/// A routed name whose server has not confirmed the routing that serves
+/// it yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedRoute {
+    /// Host name.
+    pub hostname: String,
+    /// Server routing it.
+    pub server_id: kubeify_core::ServerId,
+    /// Revision that has to be confirmed.
+    pub revision: i64,
+    /// The last failed push.
+    pub last_error: Option<String>,
+}
+
+/// The first of `names` that a server routes since less than
+/// [`ROUTE_SETTLE`] without its agent having confirmed that routing
+/// revision. The agent confirms a revision only once the edge router
+/// serves it (HTTP-01 challenge route included: `kubeify-edge` and, on a
+/// control-plane host, the installer's Traefik file); before that a CA's
+/// validation request may hit no listener or a router that is not loaded.
+/// A name is in the revision current when the row was read: routing
+/// writes the names and bumps the revision in one transaction.
+#[must_use]
+pub fn unconfirmed_route(
+    names: &[String],
+    rows: &[db::RoutedHostRouting],
+    now: OffsetDateTime,
+) -> Option<UnconfirmedRoute> {
+    rows.iter()
+        .filter(|r| names.contains(&r.hostname))
+        .find(|r| r.applied_revision < r.revision && now - r.routed_at < ROUTE_SETTLE)
+        .map(|r| UnconfirmedRoute {
+            hostname: r.hostname.clone(),
+            server_id: r.server_id,
+            revision: r.revision,
+            last_error: r.last_error.clone(),
+        })
+}
+
+/// Why `cert`'s order waits for routing, if it does: one of its HTTP-01
+/// names was just routed and its server's edge router has not confirmed
+/// serving that routing yet. An order now would fail validation and back
+/// off for [`BACKOFF_BASE`] (and spend one of the account's failed
+/// validations). The reconciler orders as soon as the agent confirms
+/// (routing wakes it).
+pub async fn route_pending(
+    state: &AppState,
+    cert: &Certificate,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    let names = http01_names(cert);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let rows = db::routed_hosts_routing(&state.pool, &names).await?;
+    let Some(u) = unconfirmed_route(&names, &rows, OffsetDateTime::now_utc()) else {
+        return Ok(None);
+    };
+    let server = kubeify_db::servers::get_server(&state.pool, u.server_id)
+        .await?
+        .map_or_else(|| u.server_id.to_string(), |s| s.name);
+    let mut reason = format!(
+        "{}: waiting for server {server} to load its routing (revision {}) so the CA's HTTP-01 request reaches Kubeify; the order starts as soon as its edge router serves it",
+        u.hostname, u.revision
+    );
+    if let Some(e) = u.last_error {
+        reason.push_str(&format!(" (last attempt: {e})"));
+    }
+    Ok(Some(reason))
+}
+
 /// Why an order must wait before contacting the CA (and for how long):
-/// none of its HTTP-01 names has a challenge path, or its organization's
-/// order budget is used up (first issuance and forced orders; scheduled
-/// renewals of issued certificates never wait for it).
+/// none of its HTTP-01 names has a challenge path, the routing that serves
+/// one is not confirmed yet, or its organization's order budget is used up
+/// (first issuance and forced orders; scheduled renewals of issued
+/// certificates never wait for it).
 async fn preflight(
     state: &AppState,
     cert: &Certificate,
@@ -156,6 +246,11 @@ async fn preflight(
 ) -> Result<Option<(String, Duration)>, kubeify_db::DbError> {
     if let Some(reason) = http01_blocked(state, cert).await? {
         return Ok(Some((reason, BLOCKED_RETRY)));
+    }
+    // Due right away: the reconciler queues the order once routing is
+    // confirmed (it checks the same condition, and routing wakes it).
+    if let Some(reason) = route_pending(state, cert).await? {
+        return Ok(Some((reason, Duration::ZERO)));
     }
     let Some(org) = cert.org_id else {
         return Ok(None);
@@ -192,15 +287,7 @@ async fn http01_blocked(
     state: &AppState,
     cert: &Certificate,
 ) -> Result<Option<String>, kubeify_db::DbError> {
-    if cert.challenge.as_deref() == Some("dns-01") {
-        return Ok(None);
-    }
-    let names: Vec<String> = cert
-        .domains
-        .iter()
-        .filter(|d| !d.starts_with("*."))
-        .cloned()
-        .collect();
+    let names = http01_names(cert);
     if names.is_empty() {
         return Ok(None);
     }
@@ -407,6 +494,78 @@ mod tests {
         assert_eq!(backoff(50, false), BACKOFF_MAX);
         assert_eq!(backoff(1, true), RATE_LIMIT_MIN);
         assert_eq!(backoff(0, false), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn orders_wait_for_confirmed_routing_of_new_names() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let server = kubeify_core::ServerId::from_uuid(Uuid::now_v7());
+        let row = |host: &str, age_s: i64, revision: i64, applied: i64| db::RoutedHostRouting {
+            server_id: server,
+            hostname: host.to_owned(),
+            routed_at: now - time::Duration::seconds(age_s),
+            revision,
+            applied_revision: applied,
+            last_error: None,
+        };
+        let names = vec!["app.example.com".to_owned()];
+        // Just routed, the agent has not confirmed: wait.
+        let u = unconfirmed_route(&names, &[row("app.example.com", 2, 4, 3)], now);
+        assert_eq!(
+            u.map(|u| (u.hostname, u.revision)),
+            Some(("app.example.com".into(), 4))
+        );
+        // Confirmed (or a newer revision confirmed): go.
+        assert_eq!(
+            unconfirmed_route(&names, &[row("app.example.com", 2, 4, 4)], now),
+            None
+        );
+        assert_eq!(
+            unconfirmed_route(&names, &[row("app.example.com", 2, 4, 5)], now),
+            None
+        );
+        // Never pushed through routing (no routing row): nothing to wait for.
+        assert_eq!(
+            unconfirmed_route(&names, &[row("app.example.com", 2, 0, 0)], now),
+            None
+        );
+        // Routed long ago: another change on that server never holds a
+        // renewal back, and a server that keeps failing stops blocking.
+        let settled = ROUTE_SETTLE.whole_seconds();
+        assert_eq!(
+            unconfirmed_route(&names, &[row("app.example.com", settled, 9, 3)], now),
+            None
+        );
+        assert!(
+            unconfirmed_route(&names, &[row("app.example.com", settled - 1, 9, 3)], now).is_some()
+        );
+        // Every server that routes the name must have confirmed.
+        let other = db::RoutedHostRouting {
+            server_id: kubeify_core::ServerId::from_uuid(Uuid::now_v7()),
+            ..row("app.example.com", 1, 2, 1)
+        };
+        assert!(
+            unconfirmed_route(&names, &[row("app.example.com", 2, 4, 4), other], now).is_some()
+        );
+        // Other names do not matter.
+        assert_eq!(
+            unconfirmed_route(&names, &[row("b.example.com", 1, 4, 3)], now),
+            None
+        );
+    }
+
+    #[test]
+    fn http01_names_skip_wildcards_and_dns01() {
+        let mut c = super::super::select::tests_support::cert(
+            "acme",
+            &["a.example.com", "*.example.com"],
+            30,
+        );
+        c.challenge = Some("http-01".into());
+        assert_eq!(http01_names(&c), vec!["a.example.com".to_owned()]);
+        c.challenge = Some("dns-01".into());
+        assert!(http01_names(&c).is_empty());
     }
 
     #[test]

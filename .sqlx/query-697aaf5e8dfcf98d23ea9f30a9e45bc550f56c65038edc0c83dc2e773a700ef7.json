@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.server_id AS \"server_id: ServerId\", h.hostname,\n                  h.updated_at AS routed_at,\n                  COALESCE(r.revision, 0) AS \"revision!\",\n                  COALESCE(r.applied_revision, 0) AS \"applied_revision!\",\n                  r.last_error\n           FROM tls_routed_hosts h\n           LEFT JOIN server_routing r ON r.server_id = h.server_id\n           WHERE h.hostname = ANY($1)\n           ORDER BY h.server_id, h.target, h.hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tls_routed_hosts",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tls_routed_hosts",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "routed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tls_routed_hosts",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "revision!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "applied_revision!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "last_error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "697aaf5e8dfcf98d23ea9f30a9e45bc550f56c65038edc0c83dc2e773a700ef7"
+}

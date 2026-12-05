@@ -303,6 +303,16 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     // it (test only).
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // The test plays routing (revisions and names) and the agent's edge
+    // (confirming them): hold the routing leader role so the server's own
+    // reconciler never rebuilds this server's routing (it would replace the
+    // names and push a document to the agent, which manages a real
+    // `kubeify-edge`).
+    let routing_held = CancellationToken::new();
+    let (mut routing_leader, routing_election) =
+        kubeify_db::LeaderElection::new(&db.pool, kubeify_server::routing::ROLE, "test")
+            .spawn(routing_held.clone());
+    routing_leader.acquired().await.unwrap();
     // Declared before the server: drops after it, stops it, then sweeps.
     let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
@@ -461,10 +471,16 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
         &net,
         "-p",
         "127.0.0.1::8443/tcp",
+        "-p",
+        "127.0.0.1::5002/tcp",
         kubeify_server::config::DEFAULT_EDGE_IMAGE,
         "--entrypoints.web.address=:5002",
         "--entrypoints.websecure.address=:8443",
         "--entrypoints.traefik.address=127.0.0.1:9180",
+        // The API on the container's loopback, as on `kubeify-edge` (the
+        // agent confirms routing through it).
+        "--api=true",
+        "--api.insecure=true",
         "--ping=true",
         "--ping.entrypoint=traefik",
         "--providers.file.directory=/etc/kubeify-edge/dynamic",
@@ -478,6 +494,7 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     ]);
     must(&["start", &traefik]);
     let tls_port = published(&traefik, "8443/tcp");
+    let web_port = published(&traefik, "5002/tcp");
     let traefik_ip = must(&[
         "inspect",
         "-f",
@@ -526,12 +543,26 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     let dock = rt.client().unwrap();
     let host_dir = kubeify_agent::tls_store::edge_host_dir(&rt.edge_dir());
 
-    // ---- HTTP-01: routing reports a name; the reconciler orders it.
+    // ---- HTTP-01: routing reports a name; the reconciler orders it once
+    // the server confirmed that routing. As `routing::record_document`
+    // does: a new revision and the names in one transaction.
     let route = |names: Vec<&str>| {
         let pool = db.pool.clone();
         let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
         async move {
             let mut tx = pool.begin().await.unwrap();
+            let row = kubeify_db::routing::lock_server_routing(&mut tx, server)
+                .await
+                .unwrap();
+            let revision = row.revision + 1;
+            kubeify_db::routing::set_revision(
+                &mut tx,
+                server,
+                revision,
+                &format!("test-{revision}"),
+            )
+            .await
+            .unwrap();
             let hosts: Vec<RoutedHost> = names
                 .into_iter()
                 .map(|h| RoutedHost {
@@ -544,14 +575,91 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
+            revision
         }
     };
-    route(vec!["app.kp5c.example"]).await;
+    // The agent's part (`edge::apply_routing`), for this stand-in edge:
+    // confirm a revision only once Traefik serves the HTTP-01 route (its
+    // API lists the router, and a challenge request through the entry
+    // point reaches Kubeify, not Traefik's own 404), then
+    // report it the way routing records an agent's answer.
+    let confirm = |revision: i64| {
+        let (pool, traefik) = (db.pool.clone(), traefik.clone());
+        async move {
+            wait_for(
+                "the edge serving the HTTP-01 route",
+                Duration::from_secs(60),
+                || async {
+                    let (listed, _) = docker(&[
+                        "exec",
+                        &traefik,
+                        "wget",
+                        "-q",
+                        "-T",
+                        "2",
+                        "-O",
+                        "/dev/null",
+                        "http://127.0.0.1:9180/api/http/routers/kubeify-acme-http01@file",
+                    ]);
+                    if !listed {
+                        return false;
+                    }
+                    // An unknown token: Kubeify answers 404 as a problem
+                    // document with its request ID; Traefik without the
+                    // router answers its own plain-text 404 (what the CA
+                    // got when it was asked too early).
+                    let Ok(r) = reqwest::get(format!(
+                        "http://127.0.0.1:{web_port}/.well-known/acme-challenge/kubeify-probe"
+                    ))
+                    .await
+                    else {
+                        return false;
+                    };
+                    let from_kubeify = r.headers().contains_key("x-request-id")
+                        && r.headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|ct| ct.starts_with("application/problem+json"));
+                    r.status() == StatusCode::NOT_FOUND && from_kubeify
+                },
+            )
+            .await;
+            kubeify_server::routing::record_applied(&pool, server, revision, false, &[], &[])
+                .await
+                .unwrap();
+        }
+    };
     let status = |names: &str| {
         let api = api.clone();
         let url = format!("/api/v1/orgs/{org}/certificates/status?hostnames={names}");
         async move { expect(&api.get(&url).await, 200) }
     };
+    let rev = route(vec!["app.kp5c.example"]).await;
+    // Not confirmed yet: the certificate is created but no order goes to
+    // the CA (it would fail validation and back off for 10 minutes).
+    wait_for(
+        "the order waiting for routing",
+        Duration::from_secs(30),
+        || async {
+            let v = status("app.kp5c.example").await;
+            let i = &v["items"][0];
+            assert_ne!(i["state"], "failed", "ordered before routing: {i}");
+            assert_ne!(i["state"], "issuing", "ordered before routing: {i}");
+            i["state"] == "pending"
+                && i["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("waiting for server"))
+        },
+    )
+    .await;
+    let (attempts, order_url): (i32, Option<String>) = sqlx::query_as(
+        "SELECT failures, acme_order_url FROM certificates WHERE 'app.kp5c.example' = ANY(domains)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((attempts, order_url), (0, None), "no order placed yet");
+    confirm(rev).await;
     wait_for(
         "HTTP-01 issuance and delivery",
         Duration::from_secs(120),
@@ -680,7 +788,8 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     );
     assert!(mock.records.lock().unwrap().is_empty());
     // A new routed name the wildcard covers: no new order, delivered.
-    route(vec!["app.kp5c.example", "wild.kp5c.example"]).await;
+    let rev = route(vec!["app.kp5c.example", "wild.kp5c.example"]).await;
+    confirm(rev).await;
     wait_for("wildcard delivery", Duration::from_secs(60), || async {
         let v = status("wild.kp5c.example").await;
         v["items"][0]["certificate"]["id"] == wid.as_str()
@@ -804,7 +913,8 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     assert_eq!(renewals, 1);
 
     // ---- Unrouting removes the certificates from that Traefik's set.
-    route(vec![]).await;
+    let rev = route(vec![]).await;
+    confirm(rev).await;
     wait_for("empty set delivered", Duration::from_secs(60), || async {
         let (n, d, a): (i64, i64, i64) = sqlx::query_as("SELECT cardinality(certificate_ids)::bigint, desired_revision, applied_revision FROM cert_distributions WHERE server_id = $1 AND target = 'edge'")
             .bind(server.as_uuid())
@@ -842,6 +952,8 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
     s.shutdown().await;
+    routing_held.cancel();
+    routing_election.await.unwrap();
 }
 
 const BIND: &str = "mirror.gcr.io/internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1";

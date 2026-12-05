@@ -1364,7 +1364,15 @@ whose mesh status shows no working address right now keeps its last one
 that worked (`acme_mesh_last_good`). With none ever, the `cert.issue` job
 does not contact the CA for names routed only on such servers: the order
 waits 10 minutes with the reason "no HTTP-01 challenge path from server
-<name>" (shown on the name's status), without counting a failure. The edge's default
+<name>" (shown on the name's status), without counting a failure. A name
+added to a server's routing is ordered only once that server's agent
+confirmed the revision that routes it (`server_routing.applied_revision`;
+the agent confirms only after Traefik's API shows the routers loaded, and
+on a control-plane host after the installer Traefik's file is written), so
+the CA's request never meets a `kubeify-edge` that does not exist yet or
+has not loaded its routers (`certs::issue::route_pending`; routing NOTIFYs
+the certificates leader on every confirmation). The wait is bounded: a name
+routed more than 5 minutes ago (`ROUTE_SETTLE`) is ordered regardless. The edge's default
 network is Docker's `bridge`, not a workload network, so the host firewall's
 workload→mesh drop does not apply to it.
 
@@ -1586,7 +1594,9 @@ the row (`issuing`; a claim older than 30 minutes is taken over), then two
 checks that may defer the order without contacting the CA (the row goes
 back with the reason in `last_error` and a next attempt, no failure
 counted): names routed only on servers without an HTTP-01 path (above),
-and, for a first issuance or a forced order of an org's certificate, a
+HTTP-01 names whose routing is not confirmed yet (above; due again at once,
+the leader queues the order when routing confirms and shows the reason
+meanwhile, `note_waiting`), and, for a first issuance or a forced order of an org's certificate, a
 token from the org's budget (`acme_order_budget`, a token bucket of
 `certs.org_orders_burst` refilled at `certs.org_orders_per_hour`, taken
 under an advisory lock; scheduled renewals of issued certificates never
@@ -2079,7 +2089,9 @@ on port 8448: the agent's HTTP-01 relay (`kubeify_agent::acme_relay`),
 which forwards only challenge `GET`s to the control plane's mesh
 entrypoints (`K3sInstall.acme_upstreams`, every control-plane host's
 `<mesh>:8445`) and returns only key authorizations. Every pass it also
-registers the names its resources route (`set_cluster_routed_hosts`); the
+registers the names its resources route (`set_cluster_routed_hosts`) —
+only once the HTTP-01 IngressRoute existed before that pass, so Traefik
+has loaded it before any order; the
 certificates leader orders them (HTTP-01 through that route) and renews
 them, and the renderer delivers the org's own certificates as TLS Secrets
 in each resource's namespace — re-rendered every pass, so a renewal is
