@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM clusters c JOIN environments en ON en.cluster_id = c.id\n             WHERE c.id = $1 AND c.dedicated_org_id IS NOT NULL\n               AND en.org_id <> c.dedicated_org_id\n           ) OR EXISTS (\n             SELECT 1 FROM clusters c\n             JOIN cluster_nodes n ON n.cluster_id = c.id AND n.state <> 'removed'\n             JOIN resources r ON r.server_id = n.server_id\n             WHERE c.id = $1 AND c.dedicated_org_id IS NOT NULL\n               AND r.org_id <> c.dedicated_org_id\n           ) AS \"conflicted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "conflicted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "254da86719c9cdbaf5a10a29f707c423df1118e172cdfa4df03da25f24a75b94"
+}

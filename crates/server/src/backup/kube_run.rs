@@ -346,15 +346,23 @@ impl Cleanup {
         let original = plan.original_uid.as_deref();
         let found = kube::current_claim(&p.client, &p.ns, &plan.name).await?;
         if let Some(c) = &found {
-            let is_original = plan.replace
-                && match original {
-                    Some(u) => c.metadata.uid.as_deref() == Some(u),
-                    // Older plans: before the deletion, the claim there is
-                    // the original.
-                    None => !self.done(step::CLAIM_DELETED),
-                };
+            let is_original =
+                plan.replace && original.is_some() && c.metadata.uid.as_deref() == original;
             if is_original || (plan.replace && !self.done(step::SCALED)) {
                 return Ok(ClaimState::Original);
+            }
+            if plan.replace && original.is_none() && !self.done(step::CLAIM_DELETED) {
+                // An older plan (no UID of the original) that may have
+                // deleted the original without recording it: the claim
+                // there may be the original, the replacement or another
+                // one; nothing identifies it (final council round 3,
+                // Sol #3).
+                return Err(format!(
+                    "the restore's plan predates claim UIDs and the claim {0} cannot be \
+                     identified as the original or the restored one; check it, then remove it \
+                     so the restore can recreate {0} from the snapshot (or abandon the recovery)",
+                    plan.name
+                ));
             }
             return kube::check_replacement(c, &wanted, original)
                 .map(|()| ClaimState::Restored)
@@ -999,10 +1007,26 @@ async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recover
     let q = c.quiesced.clone().unwrap_or_default();
     let res = async {
         if plan.replace && !c.done(step::CLAIM_DELETED) {
-            kube::quiesce_apply(&p.client, &p.ns, &plan.name, &q).await?;
-            c.mark(step::SCALED, Some(journal)).await?;
-            kube::delete_claim(&p.client, &p.ns, &plan.name, plan.original_uid.as_deref()).await?;
-            c.mark(step::CLAIM_DELETED, Some(journal)).await?;
+            match plan.original_uid.as_deref() {
+                Some(uid) => {
+                    kube::quiesce_apply(&p.client, &p.ns, &plan.name, &q).await?;
+                    c.mark(step::SCALED, Some(journal)).await?;
+                    kube::delete_claim(&p.client, &p.ns, &plan.name, Some(uid)).await?;
+                    c.mark(step::CLAIM_DELETED, Some(journal)).await?;
+                }
+                // Never by name only (final council round 3, Sol #3): an
+                // older plan without the original's UID deletes nothing.
+                // [`Cleanup::complete_claim`] creates the replacement once
+                // the claim is gone, and keeps the restore pending while a
+                // claim it cannot identify holds the name.
+                None if c.done(step::SCALED) => {}
+                None => {
+                    return Err(format!(
+                        "the restore's plan predates claim UIDs; nothing was changed on {}",
+                        plan.name
+                    ));
+                }
+            }
         }
         if !c.done(step::CLAIM_CREATED) {
             match c.complete_claim(&p).await? {

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backup_restores\n         SET run_state = CASE WHEN jsonb_typeof(run_state -> 'recovery') = 'object'\n                              THEN $2 || jsonb_build_object('recovery', run_state -> 'recovery')\n                              ELSE $2 END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "37bbbcfc5bde3b229d72f264c6c888e0c1a227bb87445cd11a0608968c2cad19"
+}

@@ -1370,7 +1370,7 @@ pub async fn set_restore_run_state<'e>(
 ) -> Result<(), DbError> {
     sqlx::query!(
         "UPDATE backup_restores
-         SET run_state = CASE WHEN run_state ? 'recovery'
+         SET run_state = CASE WHEN jsonb_typeof(run_state -> 'recovery') = 'object'
                               THEN $2 || jsonb_build_object('recovery', run_state -> 'recovery')
                               ELSE $2 END
          WHERE id = $1",
@@ -1608,7 +1608,9 @@ pub async fn restore_active_in_environment<'e>(
 /// Whether a CSI snapshot restore into a resource of `environment` is
 /// pending recovery (`run_state.recovery`: its original claim is gone and
 /// the replacement is not complete). Deploys there would render an empty
-/// claim under the name, so they wait.
+/// claim under the name, so they wait. Only a recorded recovery object
+/// counts: other restores record `"recovery": null` or nothing (final
+/// council round 3, Sol note).
 pub async fn restore_recovering_in_environment<'e>(
     e: impl PgExecutor<'e>,
     environment: Uuid,
@@ -1617,11 +1619,31 @@ pub async fn restore_recovering_in_environment<'e>(
         r#"SELECT EXISTS (
              SELECT 1 FROM backup_restores br JOIN resources r ON r.id = br.target_resource_id
              WHERE r.environment_id = $1 AND br.status IN ('queued', 'running')
-               AND br.run_state ? 'recovery'
+               AND jsonb_typeof(br.run_state -> 'recovery') = 'object'
            ) AS "recovering!""#,
         environment
     )
     .fetch_one(e)
+    .await?)
+}
+
+/// Claims that an active (queued or running) CSI snapshot restore into a
+/// resource of `environment` replaces (`run_state.kubernetes.claim`,
+/// recorded before the original claim is touched). A rollout must not
+/// create them while the restore runs: that would be an empty claim under
+/// the name (final council round 3, Sol #2).
+pub async fn restore_planned_claims<'e>(
+    e: impl PgExecutor<'e>,
+    environment: Uuid,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT br.run_state #>> '{kubernetes,claim,name}' AS "name!"
+           FROM backup_restores br JOIN resources r ON r.id = br.target_resource_id
+           WHERE r.environment_id = $1 AND br.status IN ('queued', 'running')
+             AND br.run_state #>> '{kubernetes,claim,name}' IS NOT NULL"#,
+        environment
+    )
+    .fetch_all(e)
     .await?)
 }
 

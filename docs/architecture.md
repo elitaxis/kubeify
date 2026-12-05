@@ -2492,7 +2492,14 @@ with `run_state.recovery` (reason, original error, attempts, `next_at`;
 `set_restore_run_state` keeps it), which keeps
 `restore_active_in_environment` true (reconciler) and the target lock;
 `ops::start_fresh` refuses deploys in the environment meanwhile
-(`restore_recovering`, they would render an empty claim).
+(`restore_recovering`, they would render an empty claim; only a recovery
+object counts, never `null`). Where workloads are applied,
+`k8s::deploy::Run::apply` reads `restore_planned_claims` (the claim plans
+of active restores in the environment, recorded before the original is
+touched): a rollout rendering one fails before applying, a stop applies
+everything but that claim (n50). A plan without `original_uid` never
+deletes a claim; with `scaled` and no `claim_deleted`, a claim under the
+name keeps it pending.
 `stuck_restores` → `finish_stuck` retries it after the backoff (15 s
 doubling to 10 min). Cancel answers `409 restore_recovering`;
 `?abandon_recovery=true` finishes it as failed (audited).

@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n49`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n50`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -37,7 +37,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
-| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49) |
+| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49), [n50](#n50) |
 | Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
 | UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
 | Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
@@ -1690,3 +1690,33 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   connections, and requests and jobs timed out waiting ("pool timed out").
   The job classes were not the cause: a job holds a pool connection only
   per query.
+- <a id="n50"></a>**2026-12-04, spec §4 / §8 / D11 (final council round 3,
+  Sol).** (1) *Only a recorded recovery holds deploys* (Sol R3 note;
+  fixes [n49](#n49) (3)): archive restores wrote `"recovery": null` into
+  their run state, and the `restore_recovering` deploy guard tested only
+  for the key, so any archive restore refused every deploy of its
+  environment. The guard (and the run-state write that keeps a pending
+  recovery) now require a recovery object, and `null` is no longer
+  written. (2) *A conflicting dedication is shared* (Sol R3 #1; extends
+  n49 (1)): while a dedicated server holds other orgs' resources (deleted
+  ones included), or a dedicated cluster has other orgs' environments
+  bound to it or other orgs' resources on one of its nodes — what the
+  `dedication_conflict` audit reports — the dedicated org's workloads
+  there get the shared host-escape ceiling, and no host access is
+  recorded, until the conflict is resolved. (3) *No empty claim during a
+  CSI restore* (Sol R3 #2): the guard sits where Kubernetes workloads are
+  applied, not only at the API. While a queued or running restore has a
+  claim plan recorded (`run_state.kubernetes.claim`, written before the
+  original claim is touched), a rollout of any resource of the
+  environment that renders that claim fails before it applies anything
+  (deploys already queued included), and a stop applies everything except
+  that claim (it scales down; claims are never pruned). (4) *No
+  name-only delete* (Sol R3 #3; extends n49 (4)): a restore plan without
+  the original claim's UID (only plans written before n49) never deletes a
+  claim. Once it recorded `scaled` without `claim_deleted`, a claim
+  holding the name cannot be identified (the original, the replacement or
+  another one), so the restore stays pending with that reason until an
+  admin removes the claim (the restore then recreates it from the
+  snapshot) or abandons the recovery; without `scaled`, it fails with
+  nothing changed. *Why not identify it by creation time*: Kubeify has no
+  installs with such plans; the fail-safe needs no new state.

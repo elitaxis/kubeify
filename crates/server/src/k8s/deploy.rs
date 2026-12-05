@@ -679,6 +679,31 @@ pub fn serving_workload(slug: &str, w: Option<&kubeify_db::k8s::Workload>) -> St
     }
 }
 
+/// The rendered `objects` to apply while restores replace the claims
+/// `planned` ([`kubeify_db::backups::restore_planned_claims`]): a stop
+/// applies everything but those claims (it scales down and never creates
+/// one); anything else that renders one of them is refused until the
+/// restore finished (or its recovery was abandoned).
+///
+/// # Errors
+///
+/// Why a rollout waits.
+fn restore_held(
+    objects: &[Object],
+    planned: &[String],
+    stopping: bool,
+) -> Result<Vec<Object>, String> {
+    let held = |o: &Object| o.kind == Kind::PersistentVolumeClaim && planned.contains(&o.name);
+    if !stopping && let Some(o) = objects.iter().find(|o| held(o)) {
+        return Err(format!(
+            "a restore is replacing the volume claim {} from its snapshot; deploy once it \
+             finished (or abandon its recovery)",
+            o.name
+        ));
+    }
+    Ok(objects.iter().filter(|o| !held(o)).cloned().collect())
+}
+
 /// The per-deployment runner.
 struct Run<'a> {
     state: &'a AppState,
@@ -688,6 +713,8 @@ struct Run<'a> {
     cancel: CancellationToken,
     stages: &'a mut Value,
     timeout: Duration,
+    /// A stop: scales to zero and never creates a volume claim.
+    stopping: bool,
 }
 
 impl Run<'_> {
@@ -788,7 +815,18 @@ impl Run<'_> {
             &objects,
         )
         .await?;
-        apply::apply_all(&self.client, &objects, false)
+        // A CSI snapshot restore replacing one of these claims (recorded
+        // before it touches the original): a rollout waits for it, a stop
+        // leaves the claims alone — neither may create an empty claim
+        // under the name (final council round 3, Sol #2).
+        let planned = kubeify_db::backups::restore_planned_claims(
+            &self.state.pool,
+            self.ctx.resource.environment_id.as_uuid(),
+        )
+        .await
+        .map_err(|e| format!("checking for restores: {e}"))?;
+        let applied = restore_held(&objects, &planned, self.stopping)?;
+        apply::apply_all(&self.client, &applied, false)
             .await
             .map_err(|(k, e)| format!("applying {k}: {e}"))?;
         if prune {
@@ -1051,6 +1089,7 @@ async fn run_locked(
         cancel,
         stages,
         timeout: state.config.deploy.rollout_timeout,
+        stopping: trigger == Trigger::Stop,
     };
     run.log(&format!(
         "Kubernetes: cluster {}, namespace {}",
@@ -1421,6 +1460,7 @@ async fn roll_back_inner(
         cancel: CancellationToken::new(),
         stages: &mut Value::Null,
         timeout: run.timeout,
+        stopping: false,
     };
     // Blue-green: the previous color must be ready before the Service
     // points at it again (it normally still is: it keeps its pods until
@@ -2026,6 +2066,7 @@ async fn abort_canary_inner(
         cancel: CancellationToken::new(),
         stages: &mut Value::Null,
         timeout: run.timeout,
+        stopping: false,
     };
     match restore.apply(&[cur], &layout, true).await {
         Ok(_) => {
@@ -2221,6 +2262,38 @@ pub fn result_json(namespace: &str, strategy: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_planned_claims_are_never_created_by_a_rollout() {
+        let obj = |kind, name: &str| Object {
+            kind,
+            name: name.to_owned(),
+            namespace: Some("ns".into()),
+            body: json!({}),
+            sensitive: false,
+        };
+        let objects = vec![
+            obj(Kind::PersistentVolumeClaim, "files-data"),
+            obj(Kind::PersistentVolumeClaim, "files-cache"),
+            obj(Kind::Deployment, "files"),
+        ];
+        let planned = vec!["files-data".to_owned()];
+        // Nothing planned: everything applies.
+        assert_eq!(restore_held(&objects, &[], false).unwrap(), objects);
+        // A rollout waits (final council round 3, Sol #2).
+        let e = restore_held(&objects, &planned, false).unwrap_err();
+        assert!(e.contains("files-data"), "{e}");
+        // A stop scales down without the claim a restore replaces.
+        let names: Vec<String> = restore_held(&objects, &planned, true)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(names, ["files-cache", "files"]);
+        // A Deployment named like the claim is not held.
+        let other = vec![obj(Kind::Deployment, "files-data")];
+        assert_eq!(restore_held(&other, &planned, false).unwrap(), other);
+    }
 
     #[test]
     fn canary_replica_counts() {

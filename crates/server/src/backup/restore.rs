@@ -100,8 +100,9 @@ struct RunState {
     #[serde(default)]
     kubernetes: Option<super::kube_run::CleanupRecord>,
     /// A CSI snapshot restore that started changing the target and has not
-    /// converged (final council round 2, Sol #3).
-    #[serde(default)]
+    /// converged (final council round 2, Sol #3). Never written as
+    /// `null` (final council round 3, Sol note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Recovering>,
 }
 
@@ -1400,5 +1401,20 @@ mod tests {
         assert!(csi.server_id.is_none() && k.claim_started());
         // Plans of older releases have no original UID.
         assert!(k.claim.unwrap().original_uid.is_none());
+    }
+
+    #[test]
+    fn no_pending_recovery_is_not_written() {
+        // Final council round 3 (Sol note): `"recovery": null` read as a
+        // pending recovery held every deploy of the environment.
+        let rs = RunState {
+            server_id: Some(Uuid::now_v7()),
+            kubernetes: None,
+            recovery: None,
+        };
+        let v = serde_json::to_value(&rs).unwrap();
+        assert!(v.get("recovery").is_none(), "{v}");
+        let back: RunState = serde_json::from_value(v).unwrap();
+        assert!(back.recovery.is_none());
     }
 }
