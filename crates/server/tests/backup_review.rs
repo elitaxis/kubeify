@@ -2246,3 +2246,66 @@ async fn restore_tests_queue_under_their_org() {
         assert_eq!(keys, vec![Some(format!("org:{org}"))], "backup {b}");
     }
 }
+
+/// Final council round 3 (Sol note): an archive restore records
+/// `"recovery": null` (older writes) or no recovery at all; neither holds
+/// the deploys of its environment. Only a recorded CSI recovery does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_recorded_recovery_holds_deploys() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "recov").await;
+    let target = database(&owner, &env, "rdb1", &c.server_id).await;
+    let other = database(&owner, &env, "rdb2", &c.server_id).await;
+    let b = backup_row(&c.db, &target).await;
+    let r = running_restore(&c.db, c.org, b, &target, &c.server_id, None, None).await;
+    let env_id: Uuid = env.parse().unwrap();
+    let recovering = || async {
+        kubeify_db::backups::restore_recovering_in_environment(&c.db.pool, env_id)
+            .await
+            .unwrap()
+    };
+    let deploy_reason = || async {
+        let (status, v) = owner
+            .post(&format!("/api/v1/resources/{other}/deploy"), json!({}))
+            .await;
+        (status, v["reason"].as_str().map(str::to_owned))
+    };
+    // What an archive restore records before its dispatch, `null` included.
+    for rs in [
+        json!({"server_id": c.server_id, "kubernetes": null, "recovery": null}),
+        json!({"server_id": c.server_id, "kubernetes": null}),
+    ] {
+        kubeify_db::backups::set_restore_run_state(&c.db.pool, r, &rs)
+            .await
+            .unwrap();
+        assert!(!recovering().await, "{rs}");
+        let (status, reason) = deploy_reason().await;
+        assert_ne!(
+            reason.as_deref(),
+            Some("restore_recovering"),
+            "{status} {rs}"
+        );
+    }
+    // A recorded CSI recovery does hold them, and survives a later write
+    // of the run state.
+    kubeify_db::backups::set_restore_recovery(
+        &c.db.pool,
+        r,
+        &json!({"reason": "cannot reach the cluster", "attempts": 1, "next_at": 0}),
+    )
+    .await
+    .unwrap();
+    assert!(recovering().await);
+    kubeify_db::backups::set_restore_run_state(
+        &c.db.pool,
+        r,
+        &json!({"server_id": null, "kubernetes": null}),
+    )
+    .await
+    .unwrap();
+    assert!(recovering().await, "kept across a run-state write");
+    let (status, reason) = deploy_reason().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reason.as_deref(), Some("restore_recovering"));
+}

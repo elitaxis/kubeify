@@ -1490,8 +1490,10 @@ dedicated to another org is refused, and so is every deploy, start,
 restart, scale and cron run there (`target_dedicated_elsewhere`, checked
 at the API and again by the worker). Placements from before the
 dedication held on the hosts are reported hourly by the agents leader (a
-`dedication_conflict` server event, a cluster warning). An org that owns
-dedicated servers or clusters is not deleted (`dedicated_targets_remain`;
+`dedication_conflict` server event, a cluster warning), and while they
+remain the target counts as shared for the host-escape ceiling: its
+dedicated org cannot loosen those rules there ([n50](decisions.md#n50)).
+An org that owns dedicated servers or clusters is not deleted (`dedicated_targets_remain`;
 a database trigger refuses it on any other path), so a host never returns
 to the pool without the release checks and acknowledgement. **Paths under
 `/proc`, `/sys` and `/dev` are never mounted** (`host_path_forbidden`),
@@ -3021,9 +3023,10 @@ you apply on your installation.
   ([n48](decisions.md#n48)). Other orgs' resources placed on a host
   before it was dedicated (an upgrade from a release that dedicated only
   the cluster) keep running until their org moves or deletes them; their
-  deploys there are refused and the host shows a `dedication_conflict`
-  event. *Operator*: have them moved, or release the dedication
-  ([n49](decisions.md#n49)).
+  deploys there are refused, the host shows a `dedication_conflict`
+  event, and the shared host-escape ceiling applies to the dedicated org
+  there until they are gone. *Operator*: have them moved, or release the
+  dedication ([n49](decisions.md#n49), [n50](decisions.md#n50)).
   Dedicating the control-plane host lets its org's admins take over the
   instance (the dashboard warns). ([n37](decisions.md#n37), [n38](decisions.md#n38))
 - **Shared build servers.** Each org has its own BuildKit daemon, state
@@ -3152,7 +3155,12 @@ and crashes:
   holds the data; restore it again). Narrow: a CSI restore, a crash or an
   unreachable cluster, and an old backups leader during the upgrade
   window. *Operator*: avoid starting CSI snapshot restores during a
-  rolling upgrade.
+  rolling upgrade. An older release's queued deploy or stop also lacks
+  the claim guard of [n50](decisions.md#n50) (3) and can create an empty
+  claim under the name; the restore then stays pending until it is
+  removed. A plan written before n49 has no claim UID: it never deletes
+  a claim, and one that may have deleted the original stays pending for
+  an admin (n50 (4)).
 
 ### Kubernetes networks
 

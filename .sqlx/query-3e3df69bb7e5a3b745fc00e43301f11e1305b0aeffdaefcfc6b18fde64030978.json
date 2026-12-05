@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM backup_restores br JOIN resources r ON r.id = br.target_resource_id\n             WHERE r.environment_id = $1 AND br.status IN ('queued', 'running')\n               AND jsonb_typeof(br.run_state -> 'recovery') = 'object'\n           ) AS \"recovering!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recovering!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3e3df69bb7e5a3b745fc00e43301f11e1305b0aeffdaefcfc6b18fde64030978"
+}

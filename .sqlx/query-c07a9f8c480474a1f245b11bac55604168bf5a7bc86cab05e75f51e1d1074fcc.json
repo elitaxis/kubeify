@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM servers s JOIN resources r ON r.server_id = s.id\n             WHERE s.id = $1 AND s.dedicated_org_id IS NOT NULL\n               AND r.org_id <> s.dedicated_org_id\n           ) AS \"conflicted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "conflicted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c07a9f8c480474a1f245b11bac55604168bf5a7bc86cab05e75f51e1d1074fcc"
+}

@@ -656,6 +656,66 @@ async fn dedication_lifecycle() {
         "deleted ones too: {events:?}"
     );
 
+    // Round 3 (Sol #1): while org A's workloads are still placed there,
+    // org B does not get host-level access on its dedicated server: the
+    // shared ceiling stays in force until the conflict is resolved.
+    let policy_b = format!("/api/v1/orgs/{org_b}/runtime-policy");
+    let mut loose = expect(&o.get(&policy_b).await, 200);
+    loose["block_privileged"] = json!(false);
+    expect(&o.put(&policy_b, loose).await, 200);
+    // (No project of org B: one would keep it from being deleted below.
+    // An environment bound to no cluster places on the server.)
+    let eff_b = || async {
+        kubeify_server::deploy::policy::effective_detail(
+            &db.pool,
+            kubeify_core::OrgId::from_uuid(org_b),
+            kubeify_core::ProjectId::from_uuid(Uuid::now_v7()),
+            kubeify_core::EnvironmentId::from_uuid(Uuid::now_v7()),
+            Some(kubeify_core::ServerId::from_uuid(host)),
+        )
+        .await
+        .unwrap()
+    };
+    let host_access = || async {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT host_access_org_id FROM servers WHERE id = $1",
+        )
+        .bind(host)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let eff = eff_b().await;
+    assert!(eff.capped.contains(&"block_privileged"), "{eff:?}");
+    assert!(eff.policy.block_privileged, "{eff:?}");
+    assert_eq!(host_access().await, None, "no host access recorded");
+    // Resolved (org A's resources moved elsewhere): the dedication counts.
+    let elsewhere = insert_server(&db, "host-2").await;
+    let move_to = |to: Uuid, from: Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query("UPDATE resources SET server_id = $1 WHERE server_id = $2")
+                .bind(to)
+                .bind(from)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    move_to(elsewhere, host).await;
+    let eff = eff_b().await;
+    assert!(eff.capped.is_empty(), "{eff:?}");
+    assert!(!eff.policy.block_privileged, "{eff:?}");
+    assert_eq!(host_access().await, Some(org_b));
+    // (Back as it was for the rest of this test.)
+    move_to(host, elsewhere).await;
+    kubeify_db::dedication::clear_server_host_access(
+        &db.pool,
+        kubeify_core::ServerId::from_uuid(host),
+    )
+    .await
+    .unwrap();
+
     // An environment on a cluster dedicated to another org meanwhile is
     // not restored either.
     let cluster = cluster_row(&db, "bravo-only").await;

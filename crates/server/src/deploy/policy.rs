@@ -285,7 +285,20 @@ pub async fn effective_detail(
         let mut p = policy;
         !cap(&mut p).is_empty()
     };
+    // A dedicated target that still holds other orgs' workloads (a
+    // recorded `dedication_conflict`) is shared until they are gone: the
+    // shared ceiling stays in force (final council round 3, Sol #1).
+    let conflicted = match (dedicated == Some(org) && relaxable, place) {
+        (true, Some(Place::Server(s))) => {
+            kubeify_db::dedication::server_conflicted(pool, s).await?
+        }
+        (true, Some(Place::Cluster(c))) => {
+            kubeify_db::dedication::cluster_conflicted(pool, c).await?
+        }
+        _ => false,
+    };
     let dedicated_here = dedicated == Some(org)
+        && !conflicted
         && match (relaxable, place) {
             (false, _) | (true, None) => true,
             (true, Some(p)) => note_host_access(pool, p, org).await?,

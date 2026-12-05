@@ -343,6 +343,51 @@ pub async fn server_conflicts<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Conflict
         .collect())
 }
 
+/// Whether `server` is dedicated to an org but holds resources of other
+/// orgs (deleted ones included, [`server_conflicts`]): it is shared until
+/// they are gone (final council round 3, Sol #1).
+pub async fn server_conflicted<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM servers s JOIN resources r ON r.server_id = s.id
+             WHERE s.id = $1 AND s.dedicated_org_id IS NOT NULL
+               AND r.org_id <> s.dedicated_org_id
+           ) AS "conflicted!""#,
+        server as ServerId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Whether `cluster` is dedicated to an org but other orgs' environments
+/// are bound to it ([`cluster_conflicts`]) or other orgs' resources are
+/// placed on one of its live nodes ([`server_conflicts`]): it is shared
+/// until they are gone (final council round 3, Sol #1).
+pub async fn cluster_conflicted<'e>(
+    e: impl PgExecutor<'e>,
+    cluster: ClusterId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM clusters c JOIN environments en ON en.cluster_id = c.id
+             WHERE c.id = $1 AND c.dedicated_org_id IS NOT NULL
+               AND en.org_id <> c.dedicated_org_id
+           ) OR EXISTS (
+             SELECT 1 FROM clusters c
+             JOIN cluster_nodes n ON n.cluster_id = c.id AND n.state <> 'removed'
+             JOIN resources r ON r.server_id = n.server_id
+             WHERE c.id = $1 AND c.dedicated_org_id IS NOT NULL
+               AND r.org_id <> c.dedicated_org_id
+           ) AS "conflicted!""#,
+        cluster as ClusterId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Clusters dedicated to an org that other orgs' environments are bound
 /// to.
 pub async fn cluster_conflicts<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Conflict>, DbError> {

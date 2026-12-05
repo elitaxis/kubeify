@@ -744,9 +744,54 @@ async fn final_council_restores(
     )
     .await;
     delete_claim().await;
+    // Round 3 (Sol #2): meanwhile, a rollout that got past the API (no
+    // recovery recorded yet) is refused where it applies, and a stop
+    // scales down without creating the claim from the release.
+    let ended = |id: String| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            let d = expect(&api.get(&format!("/api/v1/deployments/{id}")).await, 200);
+            let d = d["deployment"].clone();
+            if ["succeeded", "failed", "cancelled"].contains(&d["state"].as_str().unwrap()) {
+                return d;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "deployment stuck: {d}"
+            );
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+    };
+    let op = |path: &'static str| async move {
+        expect(
+            &api.post(&format!("/api/v1/resources/{files}/{path}"), json!({}))
+                .await,
+            202,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let d = ended(op("deploy").await).await;
+    assert_eq!(d["state"], "failed", "{d}");
+    assert!(
+        d["error_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replacing the volume claim files-data"),
+        "{d}"
+    );
+    let d = ended(op("stop").await).await;
+    assert_eq!(d["state"], "succeeded", "{d}");
+    assert!(
+        claims.get_opt("files-data").await.unwrap().is_none(),
+        "no empty claim under the name"
+    );
     rerun(s, db, id).await;
     let r = wait_restore(api, &id.to_string()).await;
     assert_eq!(r["status"], "succeeded", "{r}");
+    let d = ended(op("start").await).await;
+    assert_eq!(d["state"], "succeeded", "{d}");
     restored().await;
     // Died after deleting the claim; the job died too (the sweep).
     let id = restore_row(
@@ -867,15 +912,10 @@ async fn final_council_restores(
     restored().await;
     // Died after scaling down, before deleting: the sweep leaves the claim.
     let uid = claims.get("files-data").await.unwrap().metadata.uid;
+    let mut planned = csi(json!(["scaled"]));
+    planned["kubernetes"]["claim"]["original_uid"] = json!(uid);
     scale(0).await;
-    let id = restore_row(
-        db,
-        snap,
-        files,
-        &csi(json!(["scaled"])),
-        Some(Uuid::now_v7()),
-    )
-    .await;
+    let id = restore_row(db, snap, files, &planned, Some(Uuid::now_v7())).await;
     kubeify_server::backup::restore::finish_stuck(s.state(), id)
         .await
         .unwrap();
@@ -886,6 +926,42 @@ async fn final_council_restores(
         "untouched"
     );
     assert_eq!(replicas().await, Some(1));
+
+    // Round 3 (Sol #3): an older plan without the original's UID that
+    // recorded `scaled` only, and its job runs again. Whatever claim holds
+    // the name cannot be identified (the original may already be gone):
+    // nothing is deleted by name, and the restore stays pending with the
+    // reason until someone checks (here: abandons the recovery).
+    scale(0).await;
+    let id = restore_row(db, snap, files, &csi(json!(["scaled"])), None).await;
+    rerun(s, db, id).await;
+    wait_for(
+        "the unidentified claim to hold the restore",
+        Duration::from_secs(120),
+        || async {
+            recovery(id)
+                .await
+                .is_some_and(|r| r.contains("cannot be identified"))
+        },
+    )
+    .await;
+    assert_eq!(restore_state(db, id).await.0, "running");
+    assert_eq!(
+        claims.get("files-data").await.unwrap().metadata.uid,
+        uid,
+        "nothing deleted by name"
+    );
+    assert_eq!(replicas().await, Some(0), "not started on it either");
+    expect(
+        &api.post(
+            &format!("/api/v1/backup-restores/{id}/cancel?abandon_recovery=true"),
+            json!({}),
+        )
+        .await,
+        202,
+    );
+    assert_eq!(restore_state(db, id).await.0, "failed");
+    scale(1).await;
 }
 
 /// Council R5 (DS 7–8 note 1): a restore test whose job died after its
