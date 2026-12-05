@@ -140,7 +140,7 @@ semver = { version = "1.0.28", features = ["serde"] }
 rustix = { version = "1.1.6", features = ["process", "fs"] }
 # RFC 3339 on the wire via `time::serde::rfc3339`.
 time = { version = "0.3.55", features = ["std", "serde", "formatting", "parsing"] }
-getrandom = "0.3.4"
+getrandom = "0.4.3"
 # WireGuard keys generated on the node (X25519; crates/agent).
 curve25519-dalek = "5.1.0"
 
