@@ -73,7 +73,7 @@ push() { # <local-image> <repository path> -> prints digest
 say "push Kubeify images"
 SERVER_DIGEST=$(push "$SERVER_IMAGE" elitaxis/kubeify-server)
 WEB_DIGEST=$(push "$WEB_IMAGE" elitaxis/kubeify-web)
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "could not determine pushed digests"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "could not determine pushed digests"
 
 say "mirror pinned third-party images (digests unchanged)"
 for dep in postgres traefik; do
@@ -100,11 +100,27 @@ cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$REL" && sha256sum kubeify-x86_64-unknown-linux-musl install.sh manifest.json manifest.json.minisig > SHA256SUMS)
 
 ARGS="--yes --registry $REG --dev-trust-key $WORK/key/minisign.pub --host 127.0.0.1 --port $PORT"
+# With --yes the installer confirms the host firewall only with proof that
+# SSH stays reachable (an SSH session's port, or sshd -T agreeing with its
+# listening sockets). A CI runner is not an SSH session, so the change stays
+# armed to revert in 180 s. Nobody uses SSH here: do what the installer tells
+# the admin to (confirm, then re-run `kubeify install` to record it). Any
+# other unconfirmed state is left alone and fails `kubeify status`.
+confirm_firewall() {
+  if grep -q "firewall is applied but NOT confirmed: --yes could not prove that your SSH port stays open" "$1"; then
+    say "confirm the host firewall (no SSH session on this runner) and record it"
+    sudo /usr/local/bin/kubeify-agent firewall confirm || fail "kubeify-agent firewall confirm"
+    # shellcheck disable=SC2086 # ARGS is a list of flags
+    sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR" \
+      || fail "the re-run that records the confirmed firewall"
+  fi
+}
 say "fresh install through install.sh"
 # shellcheck disable=SC2086 # ARGS is a list of flags
 sudo env KUBEIFY_DOWNLOAD_URL="file://$MIRROR" KUBEIFY_NO_COSIGN=1 \
-  sh "$ROOT/deploy/install/install.sh" --version "$VERSION" $ARGS | tee "$WORK/install.out"
+  sh "$ROOT/deploy/install/install.sh" --version "$VERSION" $ARGS 2>&1 | tee "$WORK/install.out"
 grep -q "is running" "$WORK/install.out" || fail "install did not report success"
+confirm_firewall "$WORK/install.out"
 
 say "dashboard over HTTPS with the printed fingerprint"
 # shellcheck disable=SC2024 # read as root, write the copy as this user
@@ -191,7 +207,10 @@ sudo /usr/local/bin/kubeify uninstall --yes
 docker volume inspect kubeify-postgres-data >/dev/null || fail "data volume was removed without --purge"
 [ -z "$(docker ps -aq --filter label=dev.kubeify.instance=kubeify)" ] || fail "containers left after uninstall"
 # shellcheck disable=SC2086
-sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
+sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR" 2>&1 | tee "$WORK/reinstall.out"
+grep -q "is running" "$WORK/reinstall.out" || fail "reinstall did not report success"
+confirm_firewall "$WORK/reinstall.out"
+sudo /usr/local/bin/kubeify status || fail "status reports problems after the reinstall"
 curl -fsS --cacert "$WORK/ca.pem" "https://localhost:$PORT/api/v1/ready" >/dev/null || fail "not ready after reinstall"
 [ "$(sudo sha256sum /etc/kubeify/secrets/master-key)" = "$MASTER_KEY" ] || fail "the master key changed on reinstall"
 

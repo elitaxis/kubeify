@@ -812,14 +812,19 @@ impl SelfUpdater {
             .mode(0o600)
             .open(&path)
             .map_err(|e| fail("io", format!("{}: {e}", path.display())))?;
-        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-            |_| {
-                fail(
+        // A process spawned elsewhere in this process holds a copy of a
+        // just-released lock's descriptor until it execs, so a lock dropped
+        // a moment ago can still look held: retry briefly before "busy".
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            if std::time::Instant::now() >= deadline {
+                return Err(fail(
                     "busy",
                     "another agent update or rollback is in progress on this host",
-                )
-            },
-        )?;
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         Ok(f)
     }
 

@@ -92,7 +92,7 @@ for d in json.load(open(sys.argv[1]))["dependencies"].values():
 DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
 SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
 WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
-[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "no digests from the server: $DIGESTS"
 
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
@@ -147,11 +147,11 @@ say "first-admin setup; the control-plane host's agent comes online with Docker"
 api POST /setup "{\"token\":\"$TOKEN\",\"email\":\"owner@example.com\",\"password\":\"correct horse battery staple 1\",\"display_name\":\"Owner\",\"org_name\":\"Test\"}" >/dev/null
 cp_ready() { api GET /servers | py "sys.exit(0 if any(s['is_control_plane'] and s['status'] == 'online' and s['facts'] and s['facts']['docker']['state'] == 'running' for s in d) else 1)"; }
 wait_for "the control-plane server online with Docker" 120 cp_ready
-SERVER_ID=$(api GET /servers | py "print([s['id'] for s in d if s['is_control_plane']][0])")
 ORG=$(api GET /orgs | py "print((d['items'] if isinstance(d, dict) else d)[0]['id'])")
 
 say "project, environment and an nginx app with a published port"
 ENV_ID=$(api POST "/orgs/$ORG/projects" '{"name":"Shop"}' | py "print(d['environments'][0]['id'])")
+# shellcheck disable=SC2016 # the ${{ }} reference is literal API input
 api POST "/environments/$ENV_ID/variables" '{"name":"GREETING","value":"hello ${{ KUBEIFY_RESOURCE }}"}' >/dev/null
 RES=$(api POST "/environments/$ENV_ID/resources" "{\"name\":\"Web\",\"slug\":\"web\",\"kind\":\"app\",\"spec\":{\"source\":{\"type\":\"image\",\"image\":\"$NGINX_OLD\"},\"ports\":[{\"container_port\":80,\"publish\":{}}],\"health_check\":{\"probe\":{\"type\":\"http\",\"port\":80,\"path\":\"/\"},\"interval_seconds\":2,\"timeout_seconds\":2,\"retries\":3},\"drain_seconds\":2}}")
 RID=$(printf '%s' "$RES" | py "print(d['id'])")
@@ -257,7 +257,7 @@ say "remove the app (type the slug); its containers go"
 api DELETE "/resources/$RID" '{"confirm":"web"}' >/dev/null
 gone() { [ "$(on "docker ps -aq --filter label=kubeify.resource=$RID | wc -l")" = 0 ]; }
 wait_for "the app's containers to be removed" 120 gone
-curl -fsS -o /dev/null -m 5 "http://$PUBLIC_HOST:$APP_PORT/" 2>/dev/null && echo "(the port answers: edge HTTP fallback until purge)" || true
+if curl -fsS -o /dev/null -m 5 "http://$PUBLIC_HOST:$APP_PORT/" 2>/dev/null; then echo "(the port answers: edge HTTP fallback until purge)"; fi
 api GET "/orgs/$ORG/audit?limit=200" | py "import collections; c = collections.Counter(e['action'] for e in d['items'] if e['action'].startswith(('resource.', 'deployment.', 'variable', 'secret'))); [print('   ', k, v) for k, v in sorted(c.items())]"
 
 cleanup_remote

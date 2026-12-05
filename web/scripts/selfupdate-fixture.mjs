@@ -1,4 +1,5 @@
-// Builds the Phase 8 self-update e2e fixture at test time: a release manifest for 0.2.0 that lists the
+// Builds the Phase 8 self-update e2e fixture at test time: a release manifest for the next minor version
+// after the workspace's (so it is always newer than the server under test) that lists the
 // repository's current migrations (plus two probe migrations the spec looks for), signed with a minisign
 // key generated here for this run only. The private key never leaves this process (it is not written
 // anywhere); the backend trusts the public half as its development key (KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE)
@@ -22,6 +23,14 @@ const PROBE_MIGRATIONS = [
   { version: 30000101000001, description: "add update probe", phase: "expand" },
   { version: 30000101000002, description: "drop legacy column", phase: "contract" },
 ]
+
+/** The next minor version after `[workspace.package] version` in Cargo.toml (the server's version). */
+export function fixtureVersion() {
+  const cargo = readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8")
+  const m = cargo.match(/^\[workspace\.package\][^[]*?^version = "(\d+)\.(\d+)\.\d+"/ms)
+  if (!m) throw new Error("no [workspace.package] version in Cargo.toml")
+  return `${m[1]}.${Number(m[2]) + 1}.0`
+}
 
 /** Phase of a migration: `-- kubeify:phase=contract` in the leading comment block, else expand
  * (the rule of `migration_phase` in crates/release/src/manifest.rs). */
@@ -81,8 +90,11 @@ function minisign(privateKey, keyId, bytes, trustedComment) {
 export function writeSelfupdateFixture(outDir) {
   mkdirSync(outDir, { recursive: true, mode: 0o700 })
   const template = JSON.parse(readFileSync(templatePath, "utf8"))
+  const version = fixtureVersion()
   const manifest = {
     ...template,
+    version,
+    images: Object.fromEntries(Object.entries(template.images).map(([k, v]) => [k, { ...v, tag: version }])),
     released_at: new Date().toISOString(),
     migrations: [...currentMigrations(), ...PROBE_MIGRATIONS],
   }

@@ -1247,8 +1247,7 @@ pub async fn start_scratch(
             .create(&pp, &secret)
             .await
             .map_err(|e| kerr("creating the restore-test Secret", &e))?;
-        Api::<Pod>::namespaced(client.clone(), &ns)
-            .create(&pp, &pod)
+        create_pod_in_new_namespace(client, &ns, &pod)
             .await
             .map_err(|e| kerr("creating the restore-test pod", &e))?;
         let init = (!target.seed_container.is_empty()).then_some(SEED_CONTAINER);
@@ -1260,6 +1259,38 @@ pub async fn start_scratch(
         return Err(e);
     }
     Ok(target)
+}
+
+/// Whether a pod create was refused only because the namespace's `default`
+/// ServiceAccount does not exist yet (the controller-manager creates it
+/// shortly after the namespace; ServiceAccount admission refuses pods until
+/// then).
+fn service_account_not_yet_created(e: &kube::Error) -> bool {
+    matches!(e, kube::Error::Api(s) if s.code == 403
+        && s.message.contains("error looking up service account")
+        && s.message.contains("not found"))
+}
+
+/// Creates a pod in a namespace created moments ago, retrying while its
+/// `default` ServiceAccount is still being created (up to a minute).
+async fn create_pod_in_new_namespace(
+    client: &kube::Client,
+    ns: &str,
+    pod: &Pod,
+) -> Result<Pod, kube::Error> {
+    let api = Api::<Pod>::namespaced(client.clone(), ns);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match api.create(&PostParams::default(), pod).await {
+            Err(e)
+                if service_account_not_yet_created(&e)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Deletes restore-test namespaces whose `kubeify.dev/expires-at` passed

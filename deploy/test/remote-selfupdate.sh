@@ -140,7 +140,7 @@ EOF
 }
 DB=$(push_server "$SB" b)
 DC=$(push_server "$SC" c)
-[ -n "$DA" ] && [ -n "$DB" ] && [ -n "$DC" ] && [ -n "$WEB_DIGEST" ] || fail "missing digests"
+{ [ -n "$DA" ] && [ -n "$DB" ] && [ -n "$DC" ] && [ -n "$WEB_DIGEST" ]; } || fail "missing digests"
 echo "   server $VA=$DA $VB=$DB $VC=$DC"
 
 release() { # <dir> <version> <server digest> <with probe migration: yes|no>

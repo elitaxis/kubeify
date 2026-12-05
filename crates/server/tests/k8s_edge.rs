@@ -325,7 +325,20 @@ impl K3s {
                     "jsonpath={.status.availableReplicas}",
                 ])
                 .1 == "1";
-            if node && tr {
+            // Pods in `default` need its ServiceAccount, which the
+            // controller-manager creates after startup.
+            let sa = docker(&[
+                "exec",
+                name,
+                "kubectl",
+                "-n",
+                "default",
+                "get",
+                "serviceaccount",
+                "default",
+            ])
+            .0;
+            if node && tr && sa {
                 break;
             }
             assert!(

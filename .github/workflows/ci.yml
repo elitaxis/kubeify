@@ -161,9 +161,12 @@ jobs:
           pnpm gen:api
           git diff --exit-code -- src/lib/api/schema.ts \
             || { echo "::error file=web/src/lib/api/schema.ts::schema.ts is stale; run: cd web && pnpm gen:api"; exit 1; }
+      # The Playwright suite reuses this build (E2E_SKIP_BUILD) and covers the design gallery,
+      # which only exists in builds made with KUBEIFY_GALLERY=1.
       - run: pnpm build
         env:
           NEXT_TELEMETRY_DISABLED: "1"
+          KUBEIFY_GALLERY: "1"
       - name: Install Chromium for Playwright
         run: pnpm exec playwright install --with-deps chromium
       - name: Playwright (Chromium)
@@ -237,6 +240,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Pinned instead of the runner's apt shellcheck, so CI and local runs agree.
+      - name: Install shellcheck (pinned, checksum verified)
+        env:
+          SHELLCHECK_VERSION: v0.11.0
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
       - name: shellcheck (POSIX sh)
         run: shellcheck --version && shellcheck -s sh deploy/install/install.sh deploy/ci/*.sh deploy/test/*.sh
       - name: install.sh stays short
