@@ -542,6 +542,20 @@ pub struct PortConfig {
     /// only reachable by other resources in the environment).
     #[serde(default)]
     pub publish: Option<Publish>,
+    /// Set by Kubeify, not typed: the port a resource that may build with
+    /// Railpack got because it declared none. Each build sets it from the
+    /// builder it resolved to (the Dockerfile's first `EXPOSE`d TCP port,
+    /// else Railpack's 8080). Editing the ports clears it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defaulted: bool,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_protocol() -> String {
@@ -1086,10 +1100,11 @@ impl ResourceSpec {
         }
     }
 
-    /// For a new resource that may build with Railpack and declares no
-    /// port: the default one ([`super::railpack::DEFAULT_PORT`], not
-    /// published), so domains can route to it and the app is told to
-    /// listen on it (`PORT`). Returns whether a port was added.
+    /// For a resource that may build with Railpack and declares no port:
+    /// the default one ([`super::railpack::DEFAULT_PORT`], not published,
+    /// marked [`PortConfig::defaulted`]), so domains can route to it and
+    /// the app is told to listen on it (`PORT`). Returns whether a port
+    /// was added.
     pub fn add_default_railpack_port(&mut self, kind: ResourceKind) -> bool {
         let applies = matches!(kind, ResourceKind::App | ResourceKind::Service)
             && self.ports.is_empty()
@@ -1100,9 +1115,62 @@ impl ResourceSpec {
                 container_port: super::railpack::DEFAULT_PORT,
                 protocol: default_protocol(),
                 publish: None,
+                defaulted: true,
             });
         }
         applies
+    }
+
+    /// Settles the ports of a spec a client sent (`previous`: the stored
+    /// spec on an update, `None` on create), then adds the default port
+    /// ([`Self::add_default_railpack_port`]). A client cannot mark a port
+    /// defaulted: the marker survives only when the ports are exactly the
+    /// stored ones (a client sending back what it read); any edit makes
+    /// them the user's. Returns whether a default port was added.
+    pub fn settle_ports(&mut self, previous: Option<&Self>, kind: ResourceKind) -> bool {
+        let same = |a: &PortConfig, b: &PortConfig| {
+            a.container_port == b.container_port
+                && a.protocol == b.protocol
+                && a.publish == b.publish
+        };
+        let unchanged = previous.is_some_and(|p| {
+            p.ports.len() == self.ports.len()
+                && p.ports.iter().zip(&self.ports).all(|(a, b)| same(a, b))
+        });
+        for (i, port) in self.ports.iter_mut().enumerate() {
+            port.defaulted = unchanged
+                && previous
+                    .and_then(|p| p.ports.get(i))
+                    .is_some_and(|p| p.defaulted);
+        }
+        self.add_default_railpack_port(kind)
+    }
+
+    /// The default port ([`PortConfig::defaulted`]) after a build that
+    /// used `resolved`: the Dockerfile's first `EXPOSE`d TCP port
+    /// (`exposed`, unchanged when it exposes none) or Railpack's
+    /// [`super::railpack::DEFAULT_PORT`]. Returns `(old, new)` when the
+    /// port changed; ports the user set are never touched.
+    pub fn reconcile_default_port(
+        &mut self,
+        resolved: super::railpack::Resolved,
+        exposed: Option<u16>,
+    ) -> Option<(u16, u16)> {
+        let [port] = self.ports.as_mut_slice() else {
+            return None;
+        };
+        if !port.defaulted || port.publish.is_some() || port.protocol != "tcp" {
+            return None;
+        }
+        let old = port.container_port;
+        let new = match resolved {
+            super::railpack::Resolved::Dockerfile => exposed.filter(|p| *p > 0).unwrap_or(old),
+            super::railpack::Resolved::Railpack => super::railpack::DEFAULT_PORT,
+        };
+        (new != old).then(|| {
+            port.container_port = new;
+            (old, new)
+        })
     }
 
     /// Memory the resource reserves on its server (limit × replicas), for
@@ -1321,6 +1389,13 @@ impl ResourceSpec {
         }
         if self.source.as_ref().is_some_and(Source::needs_build) {
             self.build.check(p);
+        }
+        if self.builder() == Some(Builder::Railpack) && self.build.platforms.len() > 1 {
+            p.push(
+                "build/platforms",
+                "railpack_single_platform",
+                "Railpack builds for one platform at a time: list at most one platform, or build with a Dockerfile",
+            );
         }
     }
 
@@ -2131,6 +2206,10 @@ mod tests {
         assert_eq!(auto.ports[0].container_port, 8080);
         assert_eq!(auto.ports[0].protocol, "tcp");
         assert!(auto.ports[0].publish.is_none());
+        assert!(auto.ports[0].defaulted);
+        // Stored with the marker; a typed port never carries it.
+        let v = serde_json::to_value(&auto.ports).unwrap();
+        assert_eq!(v[0]["defaulted"], true);
         // Once is enough; typed ports are kept.
         assert!(!auto.add_default_railpack_port(ResourceKind::App));
         let mut typed = app(
@@ -2147,5 +2226,112 @@ mod tests {
         assert!(image.ports.is_empty());
         assert_eq!(auto.builder(), Some(Builder::Auto));
         assert_eq!(image.builder(), None);
+        assert!(
+            serde_json::to_value(&typed.ports).unwrap()[0]
+                .get("defaulted")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn defaulted_ports_are_settled_on_create_and_update() {
+        let url = "https://h.example/a/b.git";
+        // Create: a client cannot mark its own port defaulted.
+        let mut created = app(
+            serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"},
+            "ports": [{"container_port": 3000, "defaulted": true}]}),
+        );
+        assert!(!created.settle_ports(None, ResourceKind::App));
+        assert!(!created.ports[0].defaulted);
+        // Create without ports: the default one.
+        let mut stored =
+            app(serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"}}));
+        assert!(stored.settle_ports(None, ResourceKind::App));
+        assert!(stored.ports[0].defaulted);
+        // Update sending back what it read: the marker stays.
+        let mut same = stored.clone();
+        same.ports[0].defaulted = false;
+        assert!(!same.settle_ports(Some(&stored), ResourceKind::App));
+        assert!(same.ports[0].defaulted);
+        // Update changing the port, or publishing it: the user's now.
+        let mut edited = stored.clone();
+        edited.ports[0].container_port = 3000;
+        edited.settle_ports(Some(&stored), ResourceKind::App);
+        assert!(!edited.ports[0].defaulted);
+        let mut published = stored.clone();
+        published.ports[0].publish = Some(Publish { host_port: None });
+        published.settle_ports(Some(&stored), ResourceKind::App);
+        assert!(!published.ports[0].defaulted);
+        // A portless Dockerfile app switched to auto gets the default.
+        let docker = app(serde_json::json!({"source": {"type": "git", "url": url}}));
+        let mut switched =
+            app(serde_json::json!({"source": {"type": "git", "url": url, "builder": "railpack"}}));
+        assert!(switched.settle_ports(Some(&docker), ResourceKind::App));
+        assert_eq!(switched.ports[0].container_port, 8080);
+        assert!(switched.ports[0].defaulted);
+        // Removing every port of an auto app brings the default back.
+        let mut cleared = stored.clone();
+        cleared.ports.clear();
+        assert!(cleared.settle_ports(Some(&stored), ResourceKind::App));
+    }
+
+    #[test]
+    fn defaulted_ports_follow_the_resolved_builder() {
+        use super::super::railpack::Resolved;
+        let url = "https://h.example/a/b.git";
+        let mut s =
+            app(serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"}}));
+        s.add_default_railpack_port(ResourceKind::App);
+        // A Dockerfile exposing 3000.
+        assert_eq!(
+            s.reconcile_default_port(Resolved::Dockerfile, Some(3000)),
+            Some((8080, 3000))
+        );
+        assert_eq!(s.ports[0].container_port, 3000);
+        assert!(s.ports[0].defaulted, "still Kubeify's choice");
+        // Exposing nothing: unchanged.
+        assert_eq!(s.reconcile_default_port(Resolved::Dockerfile, None), None);
+        // Back to Railpack (the Dockerfile was removed): 8080.
+        assert_eq!(
+            s.reconcile_default_port(Resolved::Railpack, None),
+            Some((3000, 8080))
+        );
+        assert_eq!(s.reconcile_default_port(Resolved::Railpack, None), None);
+        // Ports the user set are never touched.
+        let mut typed = app(
+            serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"},
+            "ports": [{"container_port": 5000}]}),
+        );
+        typed.settle_ports(None, ResourceKind::App);
+        assert_eq!(
+            typed.reconcile_default_port(Resolved::Dockerfile, Some(3000)),
+            None
+        );
+        assert_eq!(typed.reconcile_default_port(Resolved::Railpack, None), None);
+        assert_eq!(typed.ports[0].container_port, 5000);
+    }
+
+    #[test]
+    fn railpack_builds_one_platform() {
+        let url = "https://h.example/a/b.git";
+        let check = |builder: &str, platforms: serde_json::Value| -> Vec<String> {
+            app(
+                serde_json::json!({"source": {"type": "git", "url": url, "builder": builder},
+                "build": {"platforms": platforms}}),
+            )
+            .validate(ResourceKind::App, "spec")
+            .into_iter()
+            .map(|e| format!("{} {}", e.field, e.code))
+            .collect()
+        };
+        let two = serde_json::json!(["linux/amd64", "linux/arm64"]);
+        assert_eq!(
+            check("railpack", two.clone()),
+            ["spec/build/platforms railpack_single_platform"]
+        );
+        assert!(check("railpack", serde_json::json!(["linux/arm64"])).is_empty());
+        // auto may build the Dockerfile; the build decides (and says so).
+        assert!(check("auto", two.clone()).is_empty());
+        assert!(check("dockerfile", two).is_empty());
     }
 }

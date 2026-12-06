@@ -781,6 +781,7 @@ mod tests {
                 container_port: 80,
                 protocol: "tcp".into(),
                 publish: None,
+                defaulted: false,
             }],
             kubernetes: k,
             ..ResourceSpec::default()

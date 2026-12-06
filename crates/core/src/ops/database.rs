@@ -370,6 +370,7 @@ pub fn spec(v: &Version, limits: Limits, public: Option<Option<u16>>) -> Resourc
             container_port: port,
             protocol: "tcp".into(),
             publish: public.map(|host_port| Publish { host_port }),
+            defaulted: false,
         }],
         replicas: 1,
         limits,

@@ -95,6 +95,91 @@ pub const DEFAULT_PORT: u16 = 8080;
 pub const PORT_VARIABLE: &str = "PORT";
 /// Most bytes of a plan or info file read back from `railpack prepare`.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+/// Most bytes of a Railpack config file (`railpack.json`) Kubeify lets
+/// `railpack prepare` read.
+pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
+/// The config file Railpack reads from the root directory.
+pub const CONFIG_FILE: &str = "railpack.json";
+/// The build variable that names another config file.
+pub const CONFIG_FILE_VARIABLE: &str = "RAILPACK_CONFIG_FILE";
+
+/// What an agent able to build with Railpack and run `SourceDetect`
+/// announces in its `Hello` capabilities. Agents of earlier releases
+/// ignore the builder of a build and do not know `SourceDetect`.
+pub const CAPABILITY: &str = "railpack";
+
+/// The value `railpack prepare` sees for a build variable that must not
+/// reach its process environment ([`reaches_planner`]): the variable is
+/// still declared in the plan (by name) and the build gets its real value
+/// as a BuildKit secret, but the planner runs with Kubeify's fixed
+/// environment.
+pub const PLACEHOLDER_VALUE: &str = "kubeify-build-variable";
+
+/// Whether a build variable's value may be placed in the environment of
+/// `railpack prepare` (which `--env NAME` reads it from). Names that
+/// change how the planner itself, mise or a program they start runs (the
+/// search path, the loader, proxies, CA bundles, the Go runtime, mise's
+/// settings, temporary and home directories, the shell) never do: they
+/// reach the plan by name with [`PLACEHOLDER_VALUE`], and the build gets
+/// their value as a secret.
+#[must_use]
+pub fn reaches_planner(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "IFS",
+        "PS4",
+        "CDPATH",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "PWD",
+        "OLDPWD",
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "NO_COLOR",
+        "ZONEINFO",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_OPTIONS",
+        "RAILPACK_VERBOSE",
+    ];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "MISE_",
+        "GO",
+        "XDG_",
+        "SSL_",
+        "GIT_",
+        "DOCKER_",
+        "BUILDKIT_",
+        "RUST_",
+    ];
+    let upper = name.to_ascii_uppercase();
+    !(EXACT.contains(&upper.as_str())
+        || PREFIXES.iter().any(|p| upper.starts_with(p))
+        || upper.ends_with("_PROXY"))
+}
+
+/// Whether a plan has a step that lists some, not all (`*`), of the
+/// build's secrets. Railpack's frontend (v0.43.1,
+/// `buildkit/build_llb/build_graph.go`) hashes the listed secrets for
+/// such a step in an `alpine:latest` container: an image no plan names,
+/// so Kubeify cannot pin it.
+#[must_use]
+pub fn uses_partial_secrets(plan: &serde_json::Value) -> bool {
+    plan["steps"].as_array().into_iter().flatten().any(|s| {
+        s["secrets"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty() && !l.iter().any(|x| x == "*"))
+    })
+}
 
 /// The builder a source actually uses for one checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,6 +795,52 @@ mod tests {
         );
         assert_eq!(dockerfile_port("EXPOSE 80", None), None);
         assert_eq!(dockerfile_port("from x\nexpose 53/udp\n", None), None);
+    }
+
+    #[test]
+    fn planner_environment_is_fixed() {
+        for n in [
+            "PATH",
+            "path",
+            "HOME",
+            "LD_PRELOAD",
+            "MISE_PARANOID",
+            "GODEBUG",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "IFS",
+            "GIT_SSH_COMMAND",
+            "DOCKER_CONFIG",
+            "BUILDKIT_HOST",
+            "RAILPACK_VERBOSE",
+        ] {
+            assert!(!reaches_planner(n), "{n}");
+        }
+        for n in [
+            "NODE_ENV",
+            "DATABASE_URL",
+            "RAILPACK_NODE_VERSION",
+            "RAILPACK_CONFIG_FILE",
+            "API_KEY",
+        ] {
+            assert!(reaches_planner(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn partial_secret_steps() {
+        let plan =
+            serde_json::json!({"steps": [{"name": "install", "secrets": ["*"]}, {"name": "x"}]});
+        assert!(!uses_partial_secrets(&plan));
+        let plan = serde_json::json!({"steps": [{"name": "build", "secrets": ["NPM_TOKEN"]}]});
+        assert!(uses_partial_secrets(&plan));
+        let plan = serde_json::json!({"steps": [{"name": "build", "secrets": []}]});
+        assert!(!uses_partial_secrets(&plan));
+        assert!(!uses_partial_secrets(&serde_json::json!({})));
     }
 
     #[test]
