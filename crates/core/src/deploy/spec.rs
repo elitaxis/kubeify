@@ -111,14 +111,16 @@ pub enum Source {
         /// `nginx@sha256:...`.
         image: String,
     },
-    /// Build a Dockerfile from a repository (any path, build args, target
-    /// stage; secret build variables become BuildKit secrets).
+    /// Build a repository (a GitHub App or any Git repository) with its
+    /// Dockerfile (any path, build args, target stage; secret build
+    /// variables become BuildKit secrets) or, with `builder` `auto` or
+    /// `railpack`, with Railpack when there is no Dockerfile.
     Dockerfile(DockerfileSource),
     /// A Docker Compose stack: every service becomes a sub-workload of the
     /// resource.
     Compose(ComposeSource),
-    /// A generic Git URL built with its Dockerfile (shorthand for
-    /// `dockerfile` with a `git` repository).
+    /// A generic Git URL built with its Dockerfile or Railpack (shorthand
+    /// for `dockerfile` with a `git` repository).
     Git(GitSource),
 }
 
@@ -203,7 +205,60 @@ fn default_context() -> String {
     ".".to_owned()
 }
 
-/// Build a Dockerfile from a repository.
+/// How a Git source is turned into an image (spec §5 "Builds").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Builder {
+    /// The Dockerfile at `dockerfile` when it exists, otherwise Railpack.
+    Auto,
+    /// The Dockerfile at `dockerfile` (a missing file fails the build).
+    /// What an omitted `builder` means, so resources saved before builders
+    /// existed keep building exactly as they did.
+    #[default]
+    Dockerfile,
+    /// Railpack (zero-config: detects the language and framework, no
+    /// Dockerfile needed).
+    Railpack,
+}
+
+impl Builder {
+    /// Stable name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dockerfile => "dockerfile",
+            Self::Railpack => "railpack",
+        }
+    }
+
+    /// Parses a stable name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "auto" => Self::Auto,
+            "dockerfile" => Self::Dockerfile,
+            "railpack" => Self::Railpack,
+            _ => return None,
+        })
+    }
+
+    /// Whether this is the default (`dockerfile`, omitted when
+    /// serialized).
+    #[must_use]
+    pub fn is_dockerfile(&self) -> bool {
+        *self == Self::Dockerfile
+    }
+
+    /// Whether Railpack may build the source (`auto` or `railpack`).
+    #[must_use]
+    pub const fn may_use_railpack(self) -> bool {
+        matches!(self, Self::Auto | Self::Railpack)
+    }
+}
+
+/// Build a repository with its Dockerfile or Railpack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -223,9 +278,21 @@ pub struct DockerfileSource {
     /// Target stage.
     #[serde(default)]
     pub target: Option<String>,
+    /// How the image is built: `auto` (the Dockerfile when it exists, else
+    /// Railpack), `dockerfile` or `railpack`. Omitted means `dockerfile`
+    /// (how every resource built before builders existed); new resources
+    /// should send `auto`.
+    #[serde(default, skip_serializing_if = "Builder::is_dockerfile")]
+    pub builder: Builder,
+    /// Railpack only: replaces the detected build command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    /// Railpack only: replaces the detected start command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_command: Option<String>,
 }
 
-/// A generic Git URL built with its Dockerfile.
+/// A generic Git URL built with its Dockerfile or Railpack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -247,6 +314,18 @@ pub struct GitSource {
     /// Target stage.
     #[serde(default)]
     pub target: Option<String>,
+    /// How the image is built: `auto` (the Dockerfile when it exists, else
+    /// Railpack), `dockerfile` or `railpack`. Omitted means `dockerfile`
+    /// (how every resource built before builders existed); new resources
+    /// should send `auto`.
+    #[serde(default, skip_serializing_if = "Builder::is_dockerfile")]
+    pub builder: Builder,
+    /// Railpack only: replaces the detected build command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    /// Railpack only: replaces the detected start command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_command: Option<String>,
 }
 
 /// Per-service settings of a compose stack that are not in the compose
@@ -308,6 +387,12 @@ pub struct DockerfileBuild<'a> {
     pub build_args: &'a BTreeMap<String, String>,
     /// Target.
     pub target: Option<&'a str>,
+    /// Builder.
+    pub builder: Builder,
+    /// Railpack build command override.
+    pub build_command: Option<&'a str>,
+    /// Railpack start command override.
+    pub start_command: Option<&'a str>,
 }
 
 impl Source {
@@ -355,6 +440,9 @@ impl Source {
                 context: &g.context,
                 build_args: &g.build_args,
                 target: g.target.as_deref(),
+                builder: g.builder,
+                build_command: g.build_command.as_deref(),
+                start_command: g.start_command.as_deref(),
             }),
             Self::Dockerfile(d) => match &d.repository {
                 Repository::Git { url, git_ref } => Some(DockerfileBuild {
@@ -364,6 +452,9 @@ impl Source {
                     context: &d.context,
                     build_args: &d.build_args,
                     target: d.target.as_deref(),
+                    builder: d.builder,
+                    build_command: d.build_command.as_deref(),
+                    start_command: d.start_command.as_deref(),
                 }),
                 Repository::Github(g) if !g.url.is_empty() => Some(DockerfileBuild {
                     url: &g.url,
@@ -372,6 +463,9 @@ impl Source {
                     context: &d.context,
                     build_args: &d.build_args,
                     target: d.target.as_deref(),
+                    builder: d.builder,
+                    build_command: d.build_command.as_deref(),
+                    start_command: d.start_command.as_deref(),
                 }),
                 Repository::Github(_) => None,
             },
@@ -981,6 +1075,36 @@ impl ResourceSpec {
             .collect()
     }
 
+    /// The builder of a single-image Git source (`None` for images and
+    /// compose stacks).
+    #[must_use]
+    pub fn builder(&self) -> Option<Builder> {
+        match &self.source {
+            Some(Source::Git(g)) => Some(g.builder),
+            Some(Source::Dockerfile(d)) => Some(d.builder),
+            _ => None,
+        }
+    }
+
+    /// For a new resource that may build with Railpack and declares no
+    /// port: the default one ([`super::railpack::DEFAULT_PORT`], not
+    /// published), so domains can route to it and the app is told to
+    /// listen on it (`PORT`). Returns whether a port was added.
+    pub fn add_default_railpack_port(&mut self, kind: ResourceKind) -> bool {
+        let applies = matches!(kind, ResourceKind::App | ResourceKind::Service)
+            && self.ports.is_empty()
+            && !self.host_network
+            && self.builder().is_some_and(Builder::may_use_railpack);
+        if applies {
+            self.ports.push(PortConfig {
+                container_port: super::railpack::DEFAULT_PORT,
+                protocol: default_protocol(),
+                publish: None,
+            });
+        }
+        applies
+    }
+
     /// Memory the resource reserves on its server (limit × replicas), for
     /// placement.
     #[must_use]
@@ -1168,6 +1292,13 @@ impl ResourceSpec {
                     &g.build_args,
                     g.target.as_deref(),
                 );
+                check_builder_fields(
+                    p,
+                    g.builder,
+                    g.build_command.as_deref(),
+                    g.start_command.as_deref(),
+                    g.target.as_deref(),
+                );
             }
             (Some(Source::Dockerfile(d)), _) => {
                 check_repository(p, "source/repository", &d.repository);
@@ -1176,6 +1307,13 @@ impl ResourceSpec {
                     &d.dockerfile,
                     &d.context,
                     &d.build_args,
+                    d.target.as_deref(),
+                );
+                check_builder_fields(
+                    p,
+                    d.builder,
+                    d.build_command.as_deref(),
+                    d.start_command.as_deref(),
                     d.target.as_deref(),
                 );
             }
@@ -1474,6 +1612,57 @@ fn check_dockerfile_fields(
             "source/target",
             "build_target_invalid",
             "a stage name (letters, digits, '_', '.', '-')",
+        );
+    }
+}
+
+/// Most bytes of a Railpack build or start command.
+pub const MAX_COMMAND_BYTES: usize = 4096;
+
+fn check_builder_fields(
+    p: &mut Problems,
+    builder: Builder,
+    build_command: Option<&str>,
+    start_command: Option<&str>,
+    target: Option<&str>,
+) {
+    for (field, cmd) in [
+        ("source/build_command", build_command),
+        ("source/start_command", start_command),
+    ] {
+        let Some(c) = cmd else { continue };
+        if !builder.may_use_railpack() {
+            p.push(
+                field,
+                "railpack_only",
+                "only Railpack builds take a build or start command; set builder to auto or railpack (a Dockerfile sets its own)",
+            );
+        }
+        if c.trim().is_empty() {
+            p.push(
+                field,
+                "command_empty",
+                "must not be empty (omit it to use the detected command)",
+            );
+        } else if c.len() > MAX_COMMAND_BYTES {
+            p.push(
+                field,
+                "command_too_long",
+                format!("at most {MAX_COMMAND_BYTES} bytes"),
+            );
+        } else if c.chars().any(|ch| ch.is_control() && ch != '\t') {
+            p.push(
+                field,
+                "command_invalid",
+                "one line without control characters",
+            );
+        }
+    }
+    if builder == Builder::Railpack && target.is_some() {
+        p.push(
+            "source/target",
+            "dockerfile_only",
+            "a target stage only applies to Dockerfile builds",
         );
     }
 }
@@ -1821,5 +2010,142 @@ mod tests {
         assert!(c.validate(ResourceKind::App, "spec").is_empty());
         assert_eq!(ResourceKind::parse("cron"), Some(ResourceKind::Cron));
         assert!(!ResourceKind::Cron.is_available());
+    }
+
+    #[test]
+    fn builder_defaults_and_round_trip() {
+        // Stored specs without a builder keep building with their Dockerfile
+        // and serialize byte-for-byte as before (no config-hash drift).
+        let legacy = serde_json::json!({"type": "dockerfile",
+            "repository": {"type": "git", "url": "https://h.example/a/b.git", "ref": "main"},
+            "dockerfile": "Dockerfile", "context": ".", "build_args": {}, "target": null});
+        let src: Source = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(src.dockerfile_build().unwrap().builder, Builder::Dockerfile);
+        assert_eq!(serde_json::to_value(&src).unwrap(), legacy);
+        let git: Source = serde_json::from_value(serde_json::json!({"type": "git",
+            "url": "https://h.example/a/b.git", "builder": "auto", "start_command": "npm start"}))
+        .unwrap();
+        let b = git.dockerfile_build().unwrap();
+        assert_eq!(b.builder, Builder::Auto);
+        assert_eq!(b.start_command, Some("npm start"));
+        assert_eq!(b.build_command, None);
+        let v = serde_json::to_value(&git).unwrap();
+        assert_eq!(v["builder"], "auto");
+        assert!(v.get("build_command").is_none());
+        let gh: Source = serde_json::from_value(serde_json::json!({"type": "dockerfile",
+            "repository": {"type": "github", "installation_id": uuid::Uuid::nil(), "repository": "a/b",
+                           "url": "https://github.com/a/b.git"},
+            "builder": "railpack", "build_command": "make"}))
+        .unwrap();
+        assert_eq!(gh.dockerfile_build().unwrap().builder, Builder::Railpack);
+        assert!(
+            serde_json::from_value::<Source>(serde_json::json!({"type": "git",
+                "url": "https://h.example/a/b.git", "builder": "nixpacks"}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn builder_fields_are_validated() {
+        let check = |src: serde_json::Value| {
+            codes(&app(serde_json::json!({"source": src})).validate(ResourceKind::App, "spec"))
+        };
+        let url = "https://h.example/a/b.git";
+        assert!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "railpack",
+            "build_command": "npm run build", "start_command": "node server.js"})
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "auto",
+            "target": "prod", "start_command": "node server.js"})
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            check(serde_json::json!({"type": "git", "url": url, "start_command": "node x"})),
+            [(
+                "spec/source/start_command".to_owned(),
+                "railpack_only".to_owned()
+            )]
+        );
+        assert_eq!(
+            check(
+                serde_json::json!({"type": "dockerfile", "builder": "dockerfile",
+                "repository": {"type": "git", "url": url}, "build_command": "make"})
+            ),
+            [(
+                "spec/source/build_command".to_owned(),
+                "railpack_only".to_owned()
+            )]
+        );
+        assert_eq!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "railpack", "target": "prod"})
+            ),
+            [(
+                "spec/source/target".to_owned(),
+                "dockerfile_only".to_owned()
+            )]
+        );
+        assert_eq!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "auto", "build_command": "  "})
+            ),
+            [(
+                "spec/source/build_command".to_owned(),
+                "command_empty".to_owned()
+            )]
+        );
+        assert_eq!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "auto", "start_command": "a\nb"})
+            ),
+            [(
+                "spec/source/start_command".to_owned(),
+                "command_invalid".to_owned()
+            )]
+        );
+        assert_eq!(
+            check(
+                serde_json::json!({"type": "git", "url": url, "builder": "auto",
+                "start_command": "x".repeat(MAX_COMMAND_BYTES + 1)})
+            ),
+            [(
+                "spec/source/start_command".to_owned(),
+                "command_too_long".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn railpack_resources_get_a_default_port() {
+        let url = "https://h.example/a/b.git";
+        let mut auto =
+            app(serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"}}));
+        assert!(auto.add_default_railpack_port(ResourceKind::App));
+        assert_eq!(auto.ports.len(), 1);
+        assert_eq!(auto.ports[0].container_port, 8080);
+        assert_eq!(auto.ports[0].protocol, "tcp");
+        assert!(auto.ports[0].publish.is_none());
+        // Once is enough; typed ports are kept.
+        assert!(!auto.add_default_railpack_port(ResourceKind::App));
+        let mut typed = app(
+            serde_json::json!({"source": {"type": "dockerfile", "builder": "railpack",
+            "repository": {"type": "git", "url": url}}, "ports": [{"container_port": 3000}]}),
+        );
+        assert!(!typed.add_default_railpack_port(ResourceKind::App));
+        assert_eq!(typed.ports[0].container_port, 3000);
+        // Dockerfile builds, images and volumes are left alone.
+        let mut docker = app(serde_json::json!({"source": {"type": "git", "url": url}}));
+        assert!(!docker.add_default_railpack_port(ResourceKind::App));
+        let mut image = app(serde_json::json!({"source": {"type": "image", "image": "nginx"}}));
+        assert!(!image.add_default_railpack_port(ResourceKind::App));
+        assert!(image.ports.is_empty());
+        assert_eq!(auto.builder(), Some(Builder::Auto));
+        assert_eq!(image.builder(), None);
     }
 }
