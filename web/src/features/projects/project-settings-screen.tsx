@@ -222,7 +222,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
           />
         </Section>
       ) : null}
-      <DeletedResources environments={environments} canRestore={perms.can("resource:delete")} />
+      <DeletedResources project={project} environments={environments} />
       <ProjectMembers project={project} />
       <ProjectSettings
         key={project.updated_at}
@@ -479,19 +479,21 @@ function EnvironmentDialogs({
 }
 
 // Resources deleted in any environment, restorable until they're removed for good.
-function DeletedResources({ environments, canRestore }: { environments: readonly Environment[]; canRestore: boolean }) {
-  if (!canRestore || environments.length === 0) return null
+// Each environment asks for its own permission: someone may hold resource:delete in staging only.
+function DeletedResources({ project, environments }: { project: Project; environments: readonly Environment[] }) {
+  if (environments.length === 0) return null
   return (
     <>
       {environments.map((env) => (
-        <DeletedInEnvironment key={env.id} environment={env} />
+        <DeletedInEnvironment key={env.id} project={project} environment={env} />
       ))}
     </>
   )
 }
 
-function DeletedInEnvironment({ environment }: { environment: Environment }) {
-  const key = apiKey(`/environments/${environment.id}/resources`, { deleted: true })
+function DeletedInEnvironment({ project, environment }: { project: Project; environment: Environment }) {
+  const perms = usePermissions({ orgId: project.org_id, projectId: project.id, environmentId: environment.id })
+  const key = perms.can("resource:delete") ? apiKey(`/environments/${environment.id}/resources`, { deleted: true }) : null
   const deleted = useApi<ItemList<Resource>>(key)
   const removed = (deleted.data?.items ?? []).filter((item) => item.deleted_at)
   if (removed.length === 0) return null
