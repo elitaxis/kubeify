@@ -1159,6 +1159,15 @@ What an update does, on each control-plane host in turn:
    timer the old binary armed before the swap
    (`kubeify-agent-update-guard-*`).
 
+**Railpack builds across versions.** Railpack builds (`builder: auto` or
+`railpack`) and source detection need agents that announce Railpack
+support: update the build servers' agents with the control plane (a build
+on an older agent fails with "update that agent", detection skips it).
+While a rolling update of several control-plane hosts is still running,
+don't create or edit resources with a `builder` or let them build with a
+default port: the previous release cannot read those settings until every
+instance runs the new one.
+
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the
 dashboard lets an administrator go ahead with a reason, which is audited;

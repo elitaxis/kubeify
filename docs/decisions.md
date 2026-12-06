@@ -25,7 +25,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
 | Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
 | Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
-| Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build and images a provider names itself are not pinned by Kubeify. | [n52](#n52) |
+| Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n52](#n52) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
@@ -1778,3 +1778,35 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   repository therefore needs the resource (and its deploy key) first.
   *Why not detect on the control plane*: it has no Git tooling, and
   fetching there would expose it to user-chosen hosts.
+  (5) *Hardening (council round)*: the planner runs as
+  `/usr/local/bin/railpack` under `env -i` with a fixed environment;
+  build variables whose names change how it runs (`PATH`, `LD_*`,
+  `MISE_*`, proxies, CA bundles, ...) reach it only as a placeholder
+  (declared in the plan, real value as the BuildKit secret), so a `PATH`
+  build variable cannot make it run a checkout binary next to the Git
+  credentials and the BuildKit socket. Secrets are scrubbed from logs and
+  reported output, never from the plan BuildKit builds. A config file
+  leading out of the checkout is refused. Detection: scratch container
+  limited (1 GiB, 2 CPUs, 512 processes; volume removed on any failure;
+  no disk limit, Docker volumes take none), at most 2 per server (counted
+  with builds for least-busy choice), an explicit server must qualify
+  like an automatic one, its own 360 s request timeout (agent time capped
+  at 320 s), identical requests share one run, build variables not
+  applied, credential reuse and first-use host keys audited. *Mixed
+  versions*: agents announce the `railpack` capability (stored per
+  server); `auto`/`railpack` builds and detection need it ("update the
+  agent" otherwise), and a result that ignored the requested builder is
+  rejected. Kubeify has no mechanism for spec compatibility across
+  control-plane releases: a release before this one cannot parse a spec
+  with `builder` or `ports[].defaulted` (`deny_unknown_fields`), so during
+  a rolling control-plane update such resources should not be created or
+  edited until every instance runs this release (upgrade notes in
+  `docs/install.md`). *Port*: the default port is marked `defaulted` and
+  reconciled per build (Dockerfile: first `EXPOSE`d TCP port; Railpack:
+  8080), with the domains on it. `auto` that finds the Dockerfile with
+  Railpack commands set warns (build log, detection `warnings`);
+  `railpack` with several platforms is refused. *Not pinned*: Railpack
+  v0.43.1's frontend hashes the secrets of a step listing only some of
+  them in `alpine:latest` (`build_graph.go`); no plan names it, so it
+  cannot be pinned without vendoring the frontend (not done); the build
+  log notes when a plan takes that path.

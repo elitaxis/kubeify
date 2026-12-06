@@ -591,7 +591,7 @@ audited.
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
 | `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}`: allow builds on the resources' own servers |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
-| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs on a builder server, nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, no build server) |
+| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs on a builder server, nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server; `warnings`: `commands_ignored`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
 | `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
@@ -645,8 +645,10 @@ block deploys (`422 reference_unknown`) until fixed. `shared`,
 **Deployment state.** `state`: `queued → deploying → succeeded` (image
 sources) or `queued → building → pushing → deploying → succeeded`
 (builds), or `failed` / `cancelled`. Deployments carry `commit`,
-`source_type`, `build_server_id` and `built_images` (pinned references;
-only on deploys that built); rollbacks and redeploys reuse the stored
+`source_type`, `builder` (`dockerfile` or `railpack`, what the build
+used: `null` for image and compose sources and before the build; redeploys
+and rollbacks show their release's), `build_server_id` and `built_images`
+(pinned references; only on deploys that built); rollbacks and redeploys reuse the stored
 digest (their `build`/`push` stages are `skipped`). The deploy preview
 resolves the ref now and shows `diff.commit {before, after}` (or
 `commit_error` when no build server could check). `stages[]` lists `queued, build, push, roll_out, healthy`
