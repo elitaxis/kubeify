@@ -513,6 +513,105 @@ test.describe("canvas", () => {
     await page.keyboard.type("api settings")
     await expect(palette(page).getByRole("option", { name: "api settings" })).toHaveCount(1)
   })
+
+  test("anything that stays in the open panel replaces its entry: Overview's link, the palette", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/projects")
+    await hydrated(page)
+    const backToCanvasThenProjects = async () => {
+      await page.keyboard.press("Escape")
+      await expect(panel(page)).toHaveCount(0)
+      await page.goBack()
+      await expect(page).not.toHaveURL(/resource=|tab=/)
+      await expect(panel(page)).toHaveCount(0)
+      await page.goBack()
+      await expect(page).toHaveURL(/\/projects$/)
+    }
+    // Overview's "All deployments".
+    await page.goto(canvasPath())
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await tile(page, "api").click()
+    await panel(page).getByRole("link", { name: "All deployments" }).click()
+    await expect(page).toHaveURL(/resource=api&tab=deployments/)
+    await backToCanvasThenProjects()
+    // The palette's "api settings" and "api logs".
+    await page.goto(canvasPath())
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await tile(page, "api").click()
+    await expect(panel(page).getByRole("heading", { level: 2, name: "api" })).toBeFocused()
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("api settings")
+    await page.keyboard.press("Enter")
+    await expect(page).toHaveURL(/resource=api&tab=settings/)
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("api logs")
+    await page.keyboard.press("Enter")
+    await expect(page).toHaveURL(/resource=api&tab=logs/)
+    await panel(page).getByRole("heading", { level: 2, name: "api" }).focus()
+    await backToCanvasThenProjects()
+  })
+
+  test("a key the edge batch owns loads in its slots, even when a panel reads or invalidates it", async ({ page }) => {
+    await installSampleApi(page)
+    const active = new Set<Request>()
+    let peak = 0
+    let left = false
+    let finishedAfterLeaving = 0
+    const variables = (request: Request) => /\/api\/v1\/resources\/[^/]+\/variables$/.test(request.url()) && request.method() === "GET"
+    page.on("request", (request) => {
+      if (!variables(request)) return
+      active.add(request)
+      peak = Math.max(peak, active.size)
+    })
+    page.on("requestfailed", (request) => active.delete(request))
+    page.on("requestfinished", (request) => {
+      if (!variables(request)) return
+      active.delete(request)
+      if (left) finishedAfterLeaving += 1
+    })
+    await page.route(/\/api\/v1\/resources\/[^/]+\/variables$/, async (route) => {
+      if (route.request().method() === "GET") await new Promise((resolve) => setTimeout(resolve, 5000))
+      await route.fallback().catch(() => undefined)
+    })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    // Four slots busy; nightly-report's key waits. Its panel reads it and a new variable invalidates it.
+    await tile(page, "nightly-report").click()
+    await panel(page).getByRole("tab", { name: "Environment" }).click()
+    await panel(page).getByRole("button", { name: "Add variable" }).click()
+    const dialog = page.getByRole("dialog", { name: "Add variable" })
+    await dialog.getByRole("textbox", { name: "Name" }).fill("API_URL")
+    await dialog.getByRole("textbox", { name: "Value" }).fill("${{ api.URL }}")
+    await dialog.getByRole("button", { name: "Add variable" }).click()
+    // The dialog closes once its refresh (the delayed variables read) is done.
+    await expect(dialog).toBeHidden({ timeout: 20_000 })
+    expect(peak).toBeLessThanOrEqual(4)
+    left = true
+    await page.keyboard.press("Escape")
+    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).click()
+    await expect(page).toHaveURL(/\/servers$/)
+    await page.waitForTimeout(5500)
+    expect(peak).toBeLessThanOrEqual(4)
+    expect(finishedAfterLeaving).toBe(0)
+    expect(active.size).toBe(0)
+  })
+
+  test("a G pressed before shortcuts go off and on again is forgotten", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/settings")
+    await hydrated(page)
+    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
+    await page.keyboard.press("g")
+    await toggle.click()
+    await toggle.click()
+    await expect(toggle).toBeChecked()
+    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.keyboard.press("s")
+    await page.waitForTimeout(400)
+    await expect(page).toHaveURL(/\/settings$/)
+  })
 })
 
 test.describe("phone breakpoint", () => {
