@@ -41,6 +41,9 @@ struct Ctx {
     org: Uuid,
     server_id: String,
     _dir: tempfile::TempDir,
+    /// A leader role the test holds instead of the server (released on
+    /// drop).
+    _held: Option<(kubeify_db::LeaderHandle, tokio_util::sync::DropGuard)>,
 }
 
 async fn setup() -> Ctx {
@@ -52,8 +55,28 @@ async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
 }
 
 async fn setup_keyed(key: &str, extra: &[(&str, &str)]) -> Ctx {
+    Box::pin(setup_inner(key, extra, None)).await
+}
+
+/// Like [`setup_with`], with `role` held by the test before the server
+/// starts, so the server never runs that leader's loop: a test that drives
+/// `backup::schedule::tick` itself is not raced by the scheduler's own pass
+/// every `TICK`.
+async fn setup_holding(role: &str, extra: &[(&str, &str)]) -> Ctx {
+    Box::pin(setup_inner(&common::master_key(), extra, Some(role))).await
+}
+
+async fn setup_inner(key: &str, extra: &[(&str, &str)], hold: Option<&str>) -> Ctx {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    let mut held = None;
+    if let Some(role) = hold {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (mut leader, _election) =
+            kubeify_db::LeaderElection::new(&db.pool, role, "test").spawn(stop.clone());
+        leader.acquired().await.unwrap();
+        held = Some((leader, stop.drop_guard()));
+    }
     let enroll = free_port();
     let enroll_listen = format!("127.0.0.1:{enroll}");
     let mut overrides = vec![
@@ -78,6 +101,7 @@ async fn setup_keyed(key: &str, extra: &[(&str, &str)]) -> Ctx {
         org,
         server_id: enrolled.server_id,
         _dir: dir,
+        _held: held,
     }
 }
 
@@ -920,7 +944,13 @@ async fn mesh_store_and_registry_ports_never_collide() {
 /// policy, or that finished recently are left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copyless_unmanaged_backups_are_pruned() {
-    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    // The test runs the scheduler pass itself: the server's own pass (every
+    // 10 s) could prune `copyless` between its setup and the query below.
+    let c = setup_holding(
+        kubeify_server::backup::ROLE,
+        &[("KUBEIFY_JOBS_ENABLED", "false")],
+    )
+    .await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let org = c.org.to_string();
     let (_, env) = project(&owner, &org, "Copyless").await;
@@ -1504,6 +1534,7 @@ async fn a_restart_leaves_the_restore_command_running() {
         org,
         server_id,
         _dir,
+        ..
     } = Box::pin(setup_keyed(&key, &[("KUBEIFY_JOBS_SHUTDOWN_GRACE", "1s")])).await;
     let api = Api::new(&s, Some(&owner));
     let (_, env) = project(&api, &org.to_string(), "Restart").await;
