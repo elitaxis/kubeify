@@ -493,3 +493,120 @@ async fn identical_detections_share_one_run() {
     .unwrap();
     assert_eq!(n, 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_port_switches_only_when_a_release_goes_live() {
+    let c = setup().await;
+    let server = insert_server(&c.db, "app-1", false, true).await;
+    let app = create_app(&c, &c.env, server, json!({"source": git_source("main")})).await;
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let resource = kubeify_core::ResourceId::from_uuid(Uuid::parse_str(&rid).unwrap());
+    let domain = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/resources/{rid}/domains"),
+                json!({"hostname": "gates.railpack-test.net"}),
+            )
+            .await,
+        201,
+    );
+    assert_eq!(domain["target_port"], 8080, "{domain}");
+    let port_of = || async {
+        let r = expect(&c.api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+        let d = expect(
+            &c.api.get(&format!("/api/v1/resources/{rid}/domains")).await,
+            200,
+        );
+        (
+            r["spec"]["ports"][0]["container_port"].as_u64().unwrap(),
+            r["spec"]["ports"][0]["defaulted"]
+                .as_bool()
+                .unwrap_or(false),
+            d["domains"][0]["target_port"].as_u64().unwrap(),
+        )
+    };
+    let live = |port: u16| {
+        let pool = c.db.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let moved = kubeify_db::deploy::apply_release_port(&mut tx, resource, port)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            moved
+        }
+    };
+    assert_eq!(
+        kubeify_db::deploy::default_port(&c.db.pool, resource)
+            .await
+            .unwrap(),
+        Some(8080)
+    );
+    // A release on 9090 goes live: the resource and its domain follow, in
+    // one transaction (a failed rollout never gets here, so the running
+    // release keeps 8080).
+    assert_eq!(live(9090).await, Some(8080));
+    assert_eq!(port_of().await, (9090, true, 9090));
+    assert_eq!(live(9090).await, None, "already there");
+    // Rolling back to the 8080 release brings its port back.
+    assert_eq!(live(8080).await, Some(9090));
+    assert_eq!(port_of().await, (8080, true, 8080));
+
+    // The user sets a port while a build runs: the build sees it is no
+    // longer Kubeify's port and the release that goes live moves nothing.
+    let current = expect(&c.api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    let mut spec = current["spec"].clone();
+    spec["ports"] = json!([{"container_port": 5000}]);
+    expect(
+        &c.api
+            .patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
+            .await,
+        200,
+    );
+    assert_eq!(
+        kubeify_db::deploy::default_port(&c.db.pool, resource)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(live(3000).await, None);
+    let (port, defaulted, target) = port_of().await;
+    assert_eq!((port, defaulted), (5000, false));
+    assert_eq!(target, 8080, "domains are the user's to move then");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detection_says_build_variables_are_not_applied() {
+    let c = setup().await;
+    let v = expect(
+        &detect(&c.api, &c.env, json!({"source": git_source("main")})).await,
+        200,
+    );
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/variables", c.env),
+                json!({"name": "RAILPACK_NODE_VERSION", "value": "20", "build": true, "runtime": false}),
+            )
+            .await,
+        201,
+    );
+    let mut source = git_source("main");
+    source["build_args"] = json!({"NPM_FLAGS": "--x"});
+    let v = expect(
+        &detect(&c.api, &c.env, json!({"source": source})).await,
+        200,
+    );
+    assert_eq!(
+        v["warnings"][0]["code"], "build_variables_not_applied",
+        "{v}"
+    );
+    let msg = v["warnings"][0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("RAILPACK_NODE_VERSION") && msg.contains("NPM_FLAGS"),
+        "{msg}"
+    );
+    // (The run itself found no build server here.)
+    assert_eq!(v["problems"][0]["code"], "build_server_unavailable", "{v}");
+}

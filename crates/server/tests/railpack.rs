@@ -14,7 +14,9 @@
 //! build variables (a secret whose value also appears in the plan, a name
 //! the planner never sees), the app answering on the `PORT` Kubeify set,
 //! and the default port following the Dockerfile's `EXPOSE` (with its
-//! domain) once the resource builds a Dockerfile branch.
+//! domain) only when that release goes live: a failed rollout keeps the
+//! running port, a rollback brings its own back. Detection runs in a
+//! tmpfs workspace and leftover detection containers are swept on start.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::print_stderr)]
@@ -209,6 +211,16 @@ fn make_repo(dir: &Path) {
     std::os::unix::fs::symlink("/dev/zero", work.join("railpack.json")).unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "evil"]);
+    // A Dockerfile app that exposes 7070 but never starts.
+    git(&["checkout", "-q", "--orphan", "broken"]);
+    git(&["rm", "-q", "-rf", "."]);
+    std::fs::write(
+        work.join("Dockerfile"),
+        format!("FROM {BUSYBOX}\nEXPOSE 7070\nCMD [\"false\"]\n"),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "broken"]);
     git(&["checkout", "-q", "main"]);
     let (ok, out) = run(
         "git",
@@ -330,6 +342,23 @@ async fn railpack_detect_build_and_port() {
     cfg.docker_socket = dind.host.clone();
     cfg.docker_certs_dir = Some(certs.to_string_lossy().into_owned());
     cfg.save(&p).unwrap();
+    // A detection container an earlier agent left behind: swept on start.
+    dind.ok(&["pull", "-q", BUSYBOX]);
+    dind.ok(&[
+        "create",
+        "--name",
+        "kubeify-build-dleftover",
+        "--label",
+        "kubeify.managed=true",
+        "--label",
+        "kubeify.role=build",
+        "--label",
+        "kubeify.scratch=detect",
+        BUSYBOX,
+        "sleep",
+        "3600",
+    ]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let stop = CancellationToken::new();
     let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
         control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
@@ -340,6 +369,17 @@ async fn railpack_detect_build_and_port() {
         || async {
             let v = expect(&api.get(&format!("/api/v1/servers/{server_id}")).await, 200);
             v["status"] == "online" && v["facts"]["docker"]["state"] == "running"
+        },
+    )
+    .await;
+    wait_for(
+        "the leftover detection container swept",
+        Duration::from_secs(30),
+        || async {
+            !dind
+                .docker(&["ps", "-a", "--format", "{{.Names}}"])
+                .1
+                .contains("dleftover")
         },
     )
     .await;
@@ -666,14 +706,31 @@ async fn railpack_detect_build_and_port() {
     let log = logs(&api, &dep_id).await;
     assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
     assert!(log.contains("container port 9090 (was 8080)"), "{log}");
+    assert!(log.contains("switch when this release goes live"), "{log}");
     assert_eq!(dep["deployment"]["builder"], "dockerfile", "{dep}");
     assert!(!log.contains("listens on PORT"), "{log}");
-    let after = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
-    assert_eq!(
-        after["spec"]["ports"],
-        json!([{"container_port": 9090, "protocol": "tcp", "publish": null, "defaulted": true}]),
-        "{after}"
-    );
+    // Live: the resource and its domain follow the release's port.
+    let port_and_target = || async {
+        let r = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+        let d = expect(
+            &api.get(&format!("/api/v1/resources/{rid}/domains")).await,
+            200,
+        );
+        (
+            r["spec"]["ports"].clone(),
+            d["domains"][0]["target_port"].clone(),
+        )
+    };
+    let on = |port: u16| {
+        (
+            json!([{"container_port": port, "protocol": "tcp", "publish": null, "defaulted": true}]),
+            json!(port),
+        )
+    };
+    wait_for("the resource on 9090", Duration::from_secs(30), || async {
+        port_and_target().await == on(9090)
+    })
+    .await;
     assert_eq!(
         dep["config"]["spec"]["ports"][0]["container_port"], 9090,
         "{dep}"
@@ -685,7 +742,31 @@ async fn railpack_detect_build_and_port() {
     assert_eq!(domains["domains"][0]["target_port"], 9090, "{domains}");
     assert_eq!(domains["ports"], json!([9090]), "{domains}");
 
-    // A rollback to the Railpack release shows that release's builder.
+    // A build whose release resolves to 7070 but fails its rollout: the
+    // running release keeps 9090, and so do the resource and the domain.
+    let current = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    let mut spec = current["spec"].clone();
+    spec["source"]["repository"]["ref"] = json!("broken");
+    expect(
+        &api.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
+            .await,
+        200,
+    );
+    let dep = expect(
+        &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let broken_id = dep["id"].as_str().unwrap().to_owned();
+    let dep = wait_deployment(&api, &broken_id).await;
+    let log = logs(&api, &broken_id).await;
+    assert_eq!(dep["deployment"]["state"], "failed", "{dep}\n{log}");
+    assert!(log.contains("container port 7070 (was 9090)"), "{log}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(port_and_target().await, on(9090));
+
+    // A rollback to the Railpack release shows that release's builder and
+    // brings its port (8080) back to the resource and the domain.
     let rb = expect(
         &api.post(
             &format!("/api/v1/resources/{rid}/rollback"),
@@ -697,6 +778,12 @@ async fn railpack_detect_build_and_port() {
     let rb = wait_deployment(&api, rb["id"].as_str().unwrap()).await;
     assert_eq!(rb["deployment"]["state"], "succeeded", "{rb}");
     assert_eq!(rb["deployment"]["builder"], "railpack", "{rb}");
+    wait_for(
+        "the resource back on 8080",
+        Duration::from_secs(30),
+        || async { port_and_target().await == on(8080) },
+    )
+    .await;
 
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
