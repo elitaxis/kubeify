@@ -206,6 +206,14 @@ export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { co
         entry.owners.delete(batch)
       }
       controller.abort()
+      // Keys this batch had queued but not started are dropped with it. Anyone still reading one (the open
+      // Environment tab's variables) would wait forever, so ask again for them: after this commit's effects,
+      // so a next batch that keeps the key owns the request and its slot; otherwise it loads directly.
+      queueMicrotask(() => {
+        for (const [index, entry] of entries.entries()) {
+          if (entry.stale && !entry.promise && entry.listeners.size > 0) void request(list[index]!)
+        }
+      })
     }
   }, [joined, concurrency])
   const out = new Map<string, Snapshot<T>>()
