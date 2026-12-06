@@ -677,7 +677,7 @@
   }
 
   .envButton {
-    height: 2rem;
+    height: var(--control-height);
     margin-left: 2px;
   }
 

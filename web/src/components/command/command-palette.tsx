@@ -137,10 +137,9 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
-        if (!next) {
-          setPages([])
-          setHighlight(null)
-        }
+        // Opening highlights the first command, so Enter runs it right away.
+        setHighlight(next ? (groups[0]?.commands[0]?.id ?? null) : null)
+        if (!next) setPages([])
       }}
     >
       {children}

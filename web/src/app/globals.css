@@ -198,3 +198,15 @@ svg.lucide {
     margin-block: -14px;
   }
 }
+
+/* The shell's top bar (and the phone tab bar) stay put while the page scrolls: focused and linked-to
+   elements scroll into view clear of them (WCAG 2.4.11). */
+html {
+  scroll-padding-top: calc(var(--topbar-height) + var(--space-2));
+}
+
+@media (max-width: 56.25rem) {
+  html {
+    scroll-padding-bottom: calc(3.5rem + env(safe-area-inset-bottom) + var(--space-2));
+  }
+}

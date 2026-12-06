@@ -1,10 +1,9 @@
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import AxeBuilder from "@axe-core/playwright"
 import { expect, test, type Page } from "@playwright/test"
 import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
-import { settledPage } from "../support/ui"
+import { axeWithStaticChrome, settledPage } from "../support/ui"
 
 // Phones (Phase 9): every main screen at 375 px wide (and the drawer at 360) with touch. Each screen must not
 // scroll sideways, keep every control at least 44 px tall and wide (inline text links are exempt, WCAG 2.5.8),
@@ -15,7 +14,6 @@ const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-9/m
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
-const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 const serverId = randomUUID()
 const serverName = unique("pocket")
 let projectId = ""
@@ -108,7 +106,7 @@ async function phone(page: Page, name: string, fullPage = true) {
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme })
     await page.waitForTimeout(250)
-    const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze()
+    const results = await axeWithStaticChrome(page)
     expect.soft(
       results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(" ")) })),
       `${name} in ${colorScheme}`,

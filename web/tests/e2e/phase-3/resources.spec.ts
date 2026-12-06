@@ -60,7 +60,7 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(empty).toBeVisible()
   await review(page, "project-empty", phaseThreeShots)
 
-  await page.getByRole("link", { name: "New resource" }).click()
+  await empty.getByRole("button", { name: "New resource" }).click()
   await expect(page).toHaveURL(/\/new\?environment=production/)
   await settledPage(page)
   await review(page, "new-resource-app", phaseThreeShots)

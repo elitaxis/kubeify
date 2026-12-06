@@ -74,7 +74,7 @@ test("profile and security show the real account", async ({ page }) => {
 test("the account menu and the palette reach account pages", async ({ page }) => {
   await page.goto("/projects")
   await settledPage(page)
-  await page.getByRole("button", { name: new RegExp(`^${owner.name}`) }).click()
+  await page.getByRole("button", { name: `Account: ${owner.name}` }).click()
   await page.getByRole("menuitem", { name: "Security" }).click()
   await expect(page).toHaveURL(/\/account\/security$/)
 

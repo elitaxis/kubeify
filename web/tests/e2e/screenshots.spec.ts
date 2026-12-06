@@ -70,8 +70,8 @@ for (const theme of ["light", "dark"] as const) {
     }
     await page.goto("/_gallery/screens/project")
     await hydrated(page)
-    await page.getByRole("banner").getByRole("button", { name: /^Account:/ }).click()
-    await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible()
+    // Phones navigate from the tab bar at the bottom.
+    await expect(page.getByRole("navigation", { name: "Main" })).toBeInViewport()
     await page.waitForTimeout(500)
     await page.screenshot({ path: `${outDir}navigation-${theme}-390.png` })
   })
