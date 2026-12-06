@@ -214,8 +214,21 @@ pub async fn source_spec(
     git_ref: &str,
     commit: Option<&str>,
 ) -> Result<pb::GitSourceSpec, CoreError> {
-    let parsed = GitUrl::parse(url).map_err(|e| CoreError::Conflict(e.to_string()))?;
     let s = secrets(state, org, resource).await?;
+    source_spec_with(state, org, &s, url, git_ref, commit).await
+}
+
+/// [`source_spec`] with given credentials (detection before a resource
+/// exists: none, or a GitHub installation token).
+pub async fn source_spec_with(
+    state: &AppState,
+    org: OrgId,
+    s: &Secrets,
+    url: &str,
+    git_ref: &str,
+    commit: Option<&str>,
+) -> Result<pb::GitSourceSpec, CoreError> {
+    let parsed = GitUrl::parse(url).map_err(|e| CoreError::Conflict(e.to_string()))?;
     Ok(pb::GitSourceSpec {
         url: url.to_owned(),
         r#ref: git_ref.to_owned(),

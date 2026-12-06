@@ -21,6 +21,7 @@ pub mod cron;
 pub mod databases;
 pub mod deploy_controls;
 pub mod deployments;
+pub mod detect;
 pub mod github;
 pub mod hostmaint;
 pub mod instance;
@@ -431,6 +432,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(builds::list_git_host_keys))
         .routes(routes!(builds::forget_git_host_keys))
         .routes(routes!(builds::validate_compose))
+        .routes(routes!(detect::detect_source))
         .routes(routes!(
             builds::get_environment_build_settings,
             builds::set_environment_build_settings

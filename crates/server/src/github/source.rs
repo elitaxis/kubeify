@@ -153,6 +153,16 @@ pub async fn clone_credentials(
     let Some(g) = spec.source.as_ref().and_then(|s| s.github()) else {
         return Ok(None);
     };
+    repository_credentials(state, org, g).await.map(Some)
+}
+
+/// Clone credentials for a GitHub repository of the org's installation
+/// (filled in by [`prepare`]): an installation token scoped to it.
+pub async fn repository_credentials(
+    state: &AppState,
+    org: OrgId,
+    g: &kubeify_core::deploy::spec::GithubRepository,
+) -> Result<crate::deploy::git::Secrets, CoreError> {
     let (inst, app) = installation_of(state, org, g.installation_id)
         .await?
         .ok_or_else(|| {
@@ -167,9 +177,9 @@ pub async fn clone_credentials(
     let token = client::installation_token(state, &app, inst.installation_id, g.repository_id)
         .await
         .map_err(|e| CoreError::Conflict(format!("cannot get a GitHub token: {e}")))?;
-    Ok(Some(crate::deploy::git::Secrets {
+    Ok(crate::deploy::git::Secrets {
         ssh_private_key: Zeroizing::new(String::new()),
         https_token: token,
         https_user: "x-access-token".to_owned(),
-    }))
+    })
 }
