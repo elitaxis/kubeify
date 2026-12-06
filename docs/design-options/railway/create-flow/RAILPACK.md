@@ -28,17 +28,19 @@ in production"). On the builder agent, inside the existing build container
 **Detection** runs on a builder agent (new `SourceDetect` command): Kubeify's
 control plane has no checkout and must not fetch user repositories itself.
 Shallow fetch (depth 1, existing fetch code), command timeout
-`deploy.git_timeout`, outputs capped at 512 KiB, output scrubbed of
+`deploy.git_timeout` + 3 min, outputs capped at 512 KiB, output scrubbed of
 credentials.
 
 ```
 POST /api/v1/environments/{environment_id}/source/detect   (resource:create)
 { "source": <Source: git | dockerfile>, "resource_id"?: uuid, "build_server_id"?: uuid }
-200 { "builder": "dockerfile" | "railpack" | null, "commit": str|null,
-      "dockerfile_path": str|null,
-      "railpack": { "providers": [str], "framework"?, "language_version"?,
-                    "package_manager"?, "build_command"?, "start_command"? } | null,
-      "port": int|null, "problems": [{ "code", "message", "hint" }] }
+200 { "builder": "dockerfile" | "railpack" | null, "requested_builder": "auto" | …,
+      "commit": str|null, "dockerfile_path": str|null,
+      "railpack": { "providers": [str], "framework", "language_version",
+                    "package_manager", "build_command", "start_command",
+                    "version" } | null,
+      "port": int|null, "problems": [{ "code", "message", "hint" }],
+      "server_id": uuid|null }
 ```
 `resource_id` reuses that resource's stored Git credentials (deploy key or
 token); GitHub sources use a short-lived installation token.
