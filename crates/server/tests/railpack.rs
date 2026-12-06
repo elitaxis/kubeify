@@ -7,10 +7,14 @@
 //! test needs internet access.
 //!
 //! Covered: source detection (a Dockerfile branch, a Node branch without a
-//! Dockerfile, an empty branch, no access), a resource created with
-//! `builder: auto` and no port getting the default one, a Railpack build of
-//! the Node app through BuildKit, and the app answering on the `PORT`
-//! Kubeify set.
+//! Dockerfile, an empty branch, a `railpack.json` linked to `/dev/zero`, no
+//! access, commands `auto` ignores for a Dockerfile, the first-use host key
+//! audited), a resource created with `builder: auto` and no port getting
+//! the default one, a Railpack build of the Node app through BuildKit with
+//! build variables (a secret whose value also appears in the plan, a name
+//! the planner never sees), the app answering on the `PORT` Kubeify set,
+//! and the default port following the Dockerfile's `EXPOSE` (with its
+//! domain) once the resource builds a Dockerfile branch.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::print_stderr)]
@@ -194,6 +198,17 @@ fn make_repo(dir: &Path) {
     std::fs::write(work.join("README.md"), "nothing to build here\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "empty"]);
+    // A Node app whose railpack.json leads to an endless input.
+    git(&["checkout", "-q", "--orphan", "evil"]);
+    git(&["rm", "-q", "-rf", "."]);
+    std::fs::write(
+        work.join("package.json"),
+        r#"{"name": "evil", "version": "1.0.0", "scripts": {"start": "node x.js"}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/dev/zero", work.join("railpack.json")).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "evil"]);
     git(&["checkout", "-q", "main"]);
     let (ok, out) = run(
         "git",
@@ -385,7 +400,7 @@ async fn railpack_detect_build_and_port() {
     let rid = app["id"].as_str().unwrap().to_owned();
     assert_eq!(
         app["spec"]["ports"],
-        json!([{"container_port": 8080, "protocol": "tcp", "publish": null}]),
+        json!([{"container_port": 8080, "protocol": "tcp", "publish": null, "defaulted": true}]),
         "{app}"
     );
     assert_eq!(app["spec"]["source"]["builder"], "auto", "{app}");
@@ -440,6 +455,10 @@ async fn railpack_detect_build_and_port() {
         if with_key {
             body["resource_id"] = json!(rid);
         }
+        if git_ref == "main+commands" {
+            body["source"]["repository"]["ref"] = json!("main");
+            body["source"]["start_command"] = json!("node server.js");
+        }
         let api = &api;
         let path = format!("/api/v1/environments/{env_id}/source/detect");
         async move { expect(&api.post(&path, body).await, 200) }
@@ -453,8 +472,43 @@ async fn railpack_detect_build_and_port() {
     assert_eq!(d["problems"], json!([]), "{d}");
     assert!(d["commit"].as_str().unwrap().len() == 40, "{d}");
     assert_eq!(d["railpack"], Value::Null, "{d}");
+    assert_eq!(d["warnings"], json!([]), "{d}");
     // No secret ever comes back.
     assert!(!d.to_string().contains("PRIVATE KEY"), "{d}");
+    // Its stored deploy key was used, and the Git host's key recorded on
+    // first use: both audited.
+    let audited = |action: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE action = $1")
+                .bind(action)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(audited("source.detect_with_credentials").await >= 1);
+    assert_eq!(audited("git_host_key.record").await, 1);
+    // auto with a start command but a Dockerfile: built with the
+    // Dockerfile, and the command is ignored (said so).
+    let w = detect("main+commands", true).await;
+    assert_eq!(w["builder"], "dockerfile", "{w}");
+    assert_eq!(w["problems"], json!([]), "{w}");
+    assert_eq!(w["warnings"][0]["code"], "commands_ignored", "{w}");
+    // A railpack.json leading out of the checkout is refused.
+    let evil = detect("evil", true).await;
+    assert_eq!(evil["builder"], Value::Null, "{evil}");
+    assert_eq!(
+        evil["problems"][0]["code"], "railpack_config_invalid",
+        "{evil}"
+    );
+    assert!(
+        evil["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the repository"),
+        "{evil}"
+    );
 
     // A Node repository without a Dockerfile: Railpack.
     let n = detect("node", true).await;
@@ -501,6 +555,20 @@ async fn railpack_detect_build_and_port() {
         "{denied}"
     );
 
+    // Build variables: a secret whose value also appears in Railpack's plan
+    // (NODE_ENV=production) must not rewrite it, and a name that would
+    // change how the planner runs reaches it only as a placeholder.
+    for v in [
+        json!({"name": "DEPLOY_STAGE", "value": "production", "secret": true, "build": true, "runtime": false}),
+        json!({"name": "GOFLAGS", "value": "-mod=mod", "secret": false, "build": true, "runtime": false}),
+    ] {
+        expect(
+            &api.post(&format!("/api/v1/resources/{rid}/variables"), v)
+                .await,
+            201,
+        );
+    }
+
     // Build the Node app with Railpack (no Dockerfile, no port typed).
     let dep = expect(
         &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
@@ -523,6 +591,9 @@ async fn railpack_detect_build_and_port() {
         !log.contains("railpack-builder:mise"),
         "the plan's base image was not pinned: {log}"
     );
+    assert_eq!(d1["builder"], "railpack", "{d1}");
+    let railpack_release = dep_id.clone();
+    assert_eq!(d1["source_type"], "dockerfile", "{d1}");
     let digest = d1["image_digest"].as_str().unwrap().to_owned();
     assert!(digest.contains("@sha256:"), "{digest}");
 
@@ -555,6 +626,77 @@ async fn railpack_detect_build_and_port() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(page, "hello from railpack on 8080");
+    // The plan kept Railpack's NODE_ENV although a secret has that value.
+    assert_eq!(
+        dind.ok(&["exec", &replica, "printenv", "NODE_ENV"]),
+        "production"
+    );
+
+    // The default port follows the builder: the Dockerfile branch exposes
+    // 9090, so the next build moves the port (and the domain on it).
+    let domain = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/domains"),
+            json!({"hostname": "hello.railpack-test.net"}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(domain["target_port"], 8080, "{domain}");
+    let current = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    let mut spec = current["spec"].clone();
+    spec["source"]["repository"]["ref"] = json!("main");
+    spec["ports"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("defaulted");
+    let moved = expect(
+        &api.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
+            .await,
+        200,
+    );
+    assert_eq!(moved["spec"]["ports"][0]["defaulted"], true, "{moved}");
+    let dep = expect(
+        &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dep_id = dep["id"].as_str().unwrap().to_owned();
+    let dep = wait_deployment(&api, &dep_id).await;
+    let log = logs(&api, &dep_id).await;
+    assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
+    assert!(log.contains("container port 9090 (was 8080)"), "{log}");
+    assert_eq!(dep["deployment"]["builder"], "dockerfile", "{dep}");
+    assert!(!log.contains("listens on PORT"), "{log}");
+    let after = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    assert_eq!(
+        after["spec"]["ports"],
+        json!([{"container_port": 9090, "protocol": "tcp", "publish": null, "defaulted": true}]),
+        "{after}"
+    );
+    assert_eq!(
+        dep["config"]["spec"]["ports"][0]["container_port"], 9090,
+        "{dep}"
+    );
+    let domains = expect(
+        &api.get(&format!("/api/v1/resources/{rid}/domains")).await,
+        200,
+    );
+    assert_eq!(domains["domains"][0]["target_port"], 9090, "{domains}");
+    assert_eq!(domains["ports"], json!([9090]), "{domains}");
+
+    // A rollback to the Railpack release shows that release's builder.
+    let rb = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/rollback"),
+            json!({"deployment_id": railpack_release}),
+        )
+        .await,
+        202,
+    );
+    let rb = wait_deployment(&api, rb["id"].as_str().unwrap()).await;
+    assert_eq!(rb["deployment"]["state"], "succeeded", "{rb}");
+    assert_eq!(rb["deployment"]["builder"], "railpack", "{rb}");
 
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;

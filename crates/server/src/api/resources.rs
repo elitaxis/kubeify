@@ -846,8 +846,10 @@ pub async fn create_resource(
     let mut spec = spec;
     crate::github::source::prepare(&state, env.org_id, &mut spec).await?;
     // Railpack apps listen on $PORT: with no port typed they get the
-    // default one (domains need a container port).
-    spec.add_default_railpack_port(req.kind);
+    // default one (domains need a container port), which each build sets
+    // from the builder it resolved to. A client cannot mark ports as
+    // Kubeify's.
+    spec.settle_ports(None, req.kind);
     check_registry_images(&state, env.org_id, id, &spec).await?;
     let spec_json = serde_json::to_value(&spec).map_err(internal)?;
     let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;
@@ -1029,6 +1031,10 @@ pub async fn update_resource(
     if new_spec {
         // GitHub App repositories: repository ID and clone URL from GitHub.
         crate::github::source::prepare(&state, r.org_id, &mut spec).await?;
+        // The default port: kept while the ports are the stored ones, given
+        // to a portless app switched to auto/railpack.
+        let previous = serde_json::from_value::<ResourceSpec>(r.spec.clone()).ok();
+        spec.settle_ports(previous.as_ref(), kind);
     }
     check_registry_images(&state, r.org_id, r.id, &spec).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
