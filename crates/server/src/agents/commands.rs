@@ -107,6 +107,9 @@ pub enum AgentCommand {
     RegistryEnsure(Box<pb::RegistryEnsure>),
     /// Builds: registry garbage collection.
     RegistryGc(Box<pb::RegistryGc>),
+    /// Builds: fetch a repository and detect how it would build (carries
+    /// Git credentials).
+    SourceDetect(Box<pb::SourceDetect>),
     /// TLS (Phase 5): the full certificate set of one Traefik (carries
     /// private keys).
     ApplyCertificates(Box<pb::ApplyCertificates>),
@@ -192,6 +195,7 @@ impl AgentCommand {
             Self::BuildCacheClear(_) => "build_cache_clear",
             Self::RegistryEnsure(_) => "registry_ensure",
             Self::RegistryGc(_) => "registry_gc",
+            Self::SourceDetect(_) => "source_detect",
             Self::ApplyCertificates(_) => "apply_certificates",
             Self::EdgeApplyRouting(_) => "edge_apply_routing",
             Self::K3sInstall(_) => "k3s_install",
@@ -235,6 +239,10 @@ impl AgentCommand {
             Self::DockerRunJob(_) => true,
             Self::DockerVolumeFiles(f) => !f.data.is_empty(),
             Self::GitResolve(g) => g
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.ssh_private_key.is_empty() || !s.https_token.is_empty()),
+            Self::SourceDetect(g) => g
                 .source
                 .as_ref()
                 .is_some_and(|s| !s.ssh_private_key.is_empty() || !s.https_token.is_empty()),
@@ -298,6 +306,7 @@ impl AgentCommand {
             Self::BuildCacheClear(c) => pb::command::Kind::BuildCacheClear((**c).clone()),
             Self::RegistryEnsure(c) => pb::command::Kind::RegistryEnsure((**c).clone()),
             Self::RegistryGc(c) => pb::command::Kind::RegistryGc((**c).clone()),
+            Self::SourceDetect(c) => pb::command::Kind::SourceDetect((**c).clone()),
             Self::ApplyCertificates(c) => pb::command::Kind::ApplyCertificates((**c).clone()),
             Self::EdgeApplyRouting(c) => pb::command::Kind::EdgeApplyRouting((**c).clone()),
             Self::K3sInstall(c) => pb::command::Kind::K3sInstall((**c).clone()),
@@ -392,6 +401,8 @@ pub enum CommandOutput {
     RegistryStatus(Box<pb::RegistryStatus>),
     /// `registry_gc`.
     RegistryGc(Box<pb::RegistryGcResult>),
+    /// `source_detect`.
+    SourceDetected(Box<pb::SourceDetected>),
     /// `apply_certificates`.
     CertificatesApplied(Box<pb::CertificatesApplied>),
     /// `edge_apply_routing`.
@@ -476,6 +487,9 @@ impl CommandOutput {
             }
             Some(pb::command_result::Output::RegistryStatus(r)) => {
                 Self::RegistryStatus(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::SourceDetected(r)) => {
+                Self::SourceDetected(Box::new(r.clone()))
             }
             Some(pb::command_result::Output::RegistryGc(r)) => {
                 Self::RegistryGc(Box::new(r.clone()))

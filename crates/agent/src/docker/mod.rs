@@ -462,6 +462,9 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
         // Git lookups run in a helper container on the system build
         // network (no org, no user code).
         Kind::GitResolve(_) => return ensure_build_network(&docker, None).await,
+        // Detection reads the checkout and runs `railpack prepare` (no
+        // build, no user code) in a helper container of no org.
+        Kind::SourceDetect(_) => return ensure_build_network(&docker, None).await,
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
