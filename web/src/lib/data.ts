@@ -89,8 +89,13 @@ function liveOwner(entry: Entry): Batch | undefined {
 
 // Every request for a key goes through here: a key a live useApiMany batch owns loads in that batch's slots
 // and under its signal (an invalidate, a useApi reader, polling, a reload after a change); any other directly.
+// A request means "fetch now": the entry is marked stale first, so a key whose last load failed (which
+// leaves it fresh, with its error) is fetched again, directly or in its batch's slot. A request already in
+// flight is the fetch, so the key isn't marked again (and isn't fetched twice).
 function request(key: string): Promise<void> {
-  const owner = liveOwner(entryFor(key))
+  const entry = entryFor(key)
+  if (!entry.promise) entry.stale = true
+  const owner = liveOwner(entry)
   return owner ? owner.enqueue(key) : load(key)
 }
 
