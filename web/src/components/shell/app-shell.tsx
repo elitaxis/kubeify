@@ -30,7 +30,7 @@ export function AppShell({ children, workspace, commands }: { children: ReactNod
         <AgentBridge />
         <TopbarSlotProvider slots={slots}>
           <CommandPalette>
-            <a href="#main" className={styles.skipLink}>
+            <a href="#main" className={styles.skipLink} data-modal-inert="">
               Skip to content
             </a>
             <div className={styles.shell}>

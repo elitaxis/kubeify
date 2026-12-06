@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
 import { usePageApprovals, usePageView } from "@/components/shell/shell-actions"
+import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { TopbarPortal } from "@/components/shell/topbar-slot"
 import { useWorkspace } from "@/lib/workspace"
 import { buttonClass } from "@/components/ui/button-class"
@@ -143,6 +144,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const phone = useIsPhone()
   const now = useNow(30_000)
   const perms = usePermissions({ orgId: project.org_id, projectId: project.id, environmentId: selected.id })
+  const keys = useSingleKeyShortcuts()
 
   // URL state
   const view: "canvas" | "table" = search.get("view") === "table" ? "table" : "canvas"
@@ -170,7 +172,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const requests = useApi<DeploymentRequestList>(requestsKey)
   usePolling(requestsKey, 30_000)
   const pending = useMemo(() => requests.data?.items ?? [], [requests.data])
-  const { edges } = useReferenceEdges(resources)
+  // Phones show a list without edges: nothing to fetch there.
+  const { edges } = useReferenceEdges(resources, !phone)
 
   const nodes = useMemo<CanvasNode[]>(
     () =>
@@ -229,8 +232,9 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
 
   const closePanel = useCallback(() => {
     if (openId) pendingFocus.current = { kind: "node", id: openId }
-    else if (activityOpen) pendingFocus.current = { kind: "selector", selector: "[data-approvals-indicator], [aria-keyshortcuts='A']" }
-    router.push(href({ resource: null, tab: null, deployment: null, panel: null }), { scroll: false })
+    else if (activityOpen) pendingFocus.current = { kind: "selector", selector: "[data-approvals-indicator]" }
+    // Replace, not push: Back after closing goes where you were before opening, not into the panel again.
+    router.replace(href({ resource: null, tab: null, deployment: null, panel: null }), { scroll: false })
   }, [openId, activityOpen, router, href])
 
   const [, setFocusTick] = useState(0)
@@ -238,7 +242,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     if (phone) {
       // Phones have no side panel: the approvals are at the top of the list.
       pendingFocus.current = { kind: "selector", selector: "[data-phone-approvals]" }
-      if (resourceSlug) router.push(href({ resource: null, tab: null, deployment: null }), { scroll: false })
+      if (resourceSlug) router.replace(href({ resource: null, tab: null, deployment: null }), { scroll: false })
       else setFocusTick((value) => value + 1)
       return
     }
@@ -316,6 +320,12 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       return
     }
     const active = document.activeElement
+    const heading = () => panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
+    // The panel just became a modal dialog: focus belongs inside it, whatever had it before.
+    if (phone && openId && !(active instanceof Node && panelRef.current?.contains(active))) {
+      heading()?.focus({ preventScroll: true })
+      return
+    }
     if (visible(active) && active !== document.body) return
     const last = lastFocus.current
     let target: HTMLElement | null = null
@@ -354,11 +364,12 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           ? canvasHref(project.id, { ...query, resource: resource.slug, tab: "deployments", deployment: id, panel: null })
           : (`/resources/${resourceId}/deployments/${id}` as Route)
       },
+      fullPage: (resourceId, next) => resourceHref(resourceId, next && next !== "overview" ? next : undefined),
     }),
     [resources, project.id, query],
   )
 
-  useCanvasCommands({ project, environments, selected, resources, perms, view, phone, openResource, switchEnvironment, setView, toggleActivity })
+  useCanvasCommands({ project, environments, selected, resources, perms, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity })
 
   const canCreate = perms.can("resource:create")
   const modal = phone && Boolean(openId)
@@ -366,7 +377,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   // On phones the open panel is a modal dialog: the shell around it is inert.
   useEffect(() => {
     if (!modal) return
-    const chrome = document.querySelectorAll<HTMLElement>("[data-shell-chrome]")
+    const chrome = document.querySelectorAll<HTMLElement>("[data-shell-chrome], [data-modal-inert]")
     chrome.forEach((el) => el.setAttribute("inert", ""))
     return () => chrome.forEach((el) => el.removeAttribute("inert"))
   }, [modal])
@@ -401,7 +412,10 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               <SkeletonLines lines={5} label="Loading resources…" />
             </div>
           ) : (
-            <>
+            // One layout per breakpoint, so the hidden one never fetches or opens deploy streams.
+            phone ? (
+              <PhoneList project={project} environment={selected} environments={environments} nodes={nodes} summary={summary} onOpen={(id) => openResource(id, "pointer")} canCreate={canCreate} />
+            ) : (
               <div className={styles.desktopOnly}>
                 {view === "canvas" ? (
                   <ProjectCanvas label={`${heading}, canvas`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} insetRight={inset} resetKey={selected.id} />
@@ -411,7 +425,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                 <div className={styles.header}>
                   <Segmented
                     aria-label="View"
-                    aria-keyshortcuts="V"
+                    aria-keyshortcuts={keys ? "V" : undefined}
                     data-focus-key="view"
                     value={view}
                     onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
@@ -420,7 +434,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                       { value: "table", label: "Table" },
                     ]}
                   />
-                  <kbd aria-hidden="true">V</kbd>
+                  {keys ? <kbd aria-hidden="true">V</kbd> : null}
                   <span className={styles.headerFacts}>
                     <span className={styles.headerEnv} translate="no">
                       {selected.name}
@@ -471,8 +485,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                   ) : null}
                 </div>
               </div>
-              <PhoneList project={project} environment={selected} environments={environments} nodes={nodes} summary={summary} onOpen={(id) => openResource(id, "pointer")} canCreate={canCreate} />
-            </>
+            )
           )}
         </div>
         {open ? (
@@ -527,6 +540,7 @@ function useCanvasCommands({
   perms,
   view,
   phone,
+  keys,
   openResource,
   switchEnvironment,
   setView,
@@ -539,6 +553,7 @@ function useCanvasCommands({
   perms: ReturnType<typeof usePermissions>
   view: "canvas" | "table"
   phone: boolean
+  keys: boolean
   openResource: (id: string, how?: "pointer" | "keyboard" | "arrow", options?: { tab?: string; focus?: PendingFocus }) => void
   switchEnvironment: (slug: string) => void
   setView: (view: "canvas" | "table") => void
@@ -624,11 +639,11 @@ function useCanvasCommands({
       label: project.name,
       order: 6,
       commands: [
-        { kind: "action", id: "approvals-activity", label: "Approvals and activity", icon: History, keys: ["A"], keywords: ["approve", "reject", "requests", "feed", "history"], run: () => toggleActivity() },
+        { kind: "action", id: "approvals-activity", label: "Approvals and activity", icon: History, keys: keys ? ["A"] : undefined, keywords: ["approve", "reject", "requests", "feed", "history"], run: () => toggleActivity() },
         // Phones show only the list, so there is no view to switch to.
         ...(phone
           ? []
-          : [{ kind: "action" as const, id: "toggle-view", label: view === "table" ? "Canvas view" : "Table view", icon: Table2, keys: ["V"], keywords: ["canvas", "table", "list", "view"], run: () => setView(view === "table" ? "canvas" : "table") }]),
+          : [{ kind: "action" as const, id: "toggle-view", label: view === "table" ? "Canvas view" : "Table view", icon: Table2, keys: keys ? ["V"] : undefined, keywords: ["canvas", "table", "list", "view"], run: () => setView(view === "table" ? "canvas" : "table") }]),
         ...environments
           .filter((env) => env.id !== selected.id)
           .map((env) => ({ kind: "action" as const, id: `env:${env.id}`, label: `Switch to ${env.name}`, hint: "Environment", icon: ChevronRight, keywords: ["environment", env.slug], run: () => switchEnvironment(env.slug) })),
@@ -646,7 +661,7 @@ function useCanvasCommands({
         { kind: "link", id: "project-settings", label: `Settings of ${project.name}`, href: `/projects/${project.id}/settings` as Route, icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
       ],
     }
-  }, [resources, perms, project, environments, selected, view, phone, openResource, switchEnvironment, setView, toggleActivity])
+  }, [resources, perms, project, environments, selected, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity])
 
   useRegisterCommands(resourcesGroup)
   useRegisterCommands(actionsGroup)

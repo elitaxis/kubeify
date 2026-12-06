@@ -9,11 +9,14 @@ import { deploymentHref, resourceHref } from "./model"
 export interface ResourceLinks {
   tab: (resourceId: string, tab?: string) => Route
   deployment: (resourceId: string, deploymentId: string) => Route
+  // The resource's own page (the panel's way to everything it cuts short).
+  fullPage: (resourceId: string, tab?: string) => Route
 }
 
 const pageLinks: ResourceLinks = {
   tab: (resourceId, tab) => resourceHref(resourceId, tab && tab !== "overview" ? tab : undefined),
   deployment: deploymentHref,
+  fullPage: (resourceId, tab) => resourceHref(resourceId, tab && tab !== "overview" ? tab : undefined),
 }
 
 const LinksContext = createContext<ResourceLinks>(pageLinks)

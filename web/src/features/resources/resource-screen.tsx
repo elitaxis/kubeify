@@ -165,7 +165,8 @@ export function ResourceFrame({
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
-      <ResourceCommands tabHref={panel?.tabHref} />
+      {/* In the canvas, the canvas registers every resource's tabs; the panel adds only its deploy actions. */}
+      <ResourceCommands tabHref={panel?.tabHref} links={!panel} />
       <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} value={tab} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
         {children}
       </ResourceTabs>
@@ -367,7 +368,7 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   )
 }
 
-function ResourceCommands({ tabHref }: { tabHref?: (tab: string) => Route }) {
+function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) => Route; links?: boolean }) {
   const { resource, perms } = useResource()
   const href = (tab?: string) => (tabHref ? tabHref(tab ?? "overview") : resourceHref(resource.id, tab))
   const group = useMemo<PaletteGroup>(
@@ -389,7 +390,7 @@ function ResourceCommands({ tabHref }: { tabHref?: (tab: string) => Route }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `href` follows tabHref, which changes with the URL
     [resource.id, resource.name, resource.slug, perms, tabHref],
   )
-  useRegisterCommands(group)
+  useRegisterCommands(links ? group : null)
   return <DeployCommands />
 }
 

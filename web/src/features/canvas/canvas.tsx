@@ -131,6 +131,30 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
     }
   }
 
+  // Pans so a tile the keyboard moved to is inside the area the header, zoom bar and panel leave visible.
+  // Worked out from the layout and the current transform, not the tile's on-screen box, which may still be
+  // mid-transition.
+  const reveal = useCallback(
+    (id: string) => {
+      const box = layout.boxes[id]
+      if (!box) return
+      const left = offsetX + box.x * zoom
+      const top = offsetY + box.y * zoom
+      const right = left + box.w * zoom
+      const bottom = top + box.h * zoom
+      const minX = PAD_X / 2
+      const maxX = size.w - insetRight - PAD_X / 2
+      const minY = PAD_TOP
+      const maxY = size.h - PAD_BOTTOM
+      const dx = left < minX ? minX - left : right > maxX ? Math.max(minX - left, maxX - right) : 0
+      const dy = top < minY ? minY - top : bottom > maxY ? Math.max(minY - top, maxY - bottom) : 0
+      if (dx === 0 && dy === 0) return
+      setAnimate(true)
+      setView((current) => ({ mode: "manual", zoom, x: current.x + dx, y: current.y + dy }))
+    },
+    [layout.boxes, offsetX, offsetY, zoom, size.w, size.h, insetRight],
+  )
+
   // Arrows move the selection to the nearest tile in that direction, on screen.
   const move = useCallback(
     (key: string, from: HTMLElement | null) => {
@@ -164,9 +188,10 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
       if (!next) return
       next.focus({ preventScroll: true })
       const id = next.dataset.nodeId
+      if (id) reveal(id)
       if (id && openId) onOpen(id, "arrow")
     },
-    [layout.order, openId, onOpen],
+    [layout.order, openId, onOpen, reveal],
   )
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

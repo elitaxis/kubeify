@@ -21,12 +21,12 @@ import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
 import { actorLabel, GithubOrigin, originFromConfig, originShort } from "@/features/github/origin"
 import { LoadError } from "@/features/shared/load-error"
-import { api, apiFetch } from "@/lib/api"
+import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { CommitStatusList, DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
-import { socketUrl, useJsonStream } from "@/lib/stream"
+import { useDeploymentEvents } from "@/lib/stream"
 import { ConfigDiff } from "./config-diff"
 import {
   canRollBackTo,
@@ -44,6 +44,7 @@ import {
   triggerLabel,
   triggerPast,
 } from "./model"
+import { useResourceLinks } from "./links"
 import { resourceTrail, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -247,7 +248,7 @@ function useLiveDeployment(deploymentId: string) {
   const log = useDeploymentLog(deploymentId, live, canLogs)
   const [progress, setProgress] = useState<string | null>(null)
 
-  const streamState = useJsonStream<DeploymentStreamMessage>(live ? socketUrl(`/deployments/${deploymentId}/events`) : null, (message) => {
+  const streamState = useDeploymentEvents<DeploymentStreamMessage>(live ? deploymentId : null, (message) => {
     if (message.type === "snapshot") {
       setCached(key, { ...(detail.data ?? { config: null }), deployment: message.deployment })
       if (!inFlight(message.deployment.state)) void invalidate(`/resources/${resource.id}`)
@@ -291,18 +292,30 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
 
 // The panel's Deployments tab: the resource's deployments in this environment, and under them the one
 // picked (the deploy in flight, else the current release) with its stages and live log.
+const PANEL_ROWS = 8
+
 export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: string | null; onSelect: (id: string) => void }) {
   const { resource, deployments } = useResource()
+  const links = useResourceLinks()
   if (resource.kind === "volume") return <p className={styles.later}>Volumes aren’t deployed; apps that mount them are.</p>
-  const selected =
-    deployments.find((item) => item.id === selectedId) ?? deployments.find((item) => inFlight(item.state)) ?? deployments.find((item) => item.current) ?? deployments[0]
+  // A deploy named in the URL is shown by its ID even when it's older than the list (or not this resource's,
+  // which says so); without one, the deploy in flight, else the current release.
+  const pickedId = selectedId ?? (deployments.find((item) => inFlight(item.state)) ?? deployments.find((item) => item.current) ?? deployments[0])?.id ?? null
+  const rows = deployments.slice(0, PANEL_ROWS)
   return (
     <PanelDeploymentsView
       requests={<ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
-      rows={deployments.slice(0, 8)}
-      selectedId={selected?.id ?? null}
+      rows={rows}
+      selectedId={pickedId}
       onSelect={onSelect}
-      detail={selected ? <PanelDeployment key={selected.id} deploymentId={selected.id} /> : null}
+      more={
+        deployments.length > rows.length ? (
+          <Link href={links.fullPage(resource.id, "deployments")} className="link muted">
+            All deployments of {resource.name}
+          </Link>
+        ) : undefined
+      }
+      detail={pickedId ? <PanelDeployment key={pickedId} deploymentId={pickedId} /> : null}
     />
   )
 }
@@ -314,24 +327,36 @@ export function PanelDeploymentsView({
   selectedId,
   onSelect,
   detail,
+  more,
 }: {
   requests?: ReactNode
   rows: readonly Deployment[]
   selectedId: string | null
   onSelect: (id: string) => void
   detail: ReactNode
+  // A link to the whole history when the list is cut short.
+  more?: ReactNode
 }) {
   return (
     <div className={styles.panelDeployments}>
       {requests}
-      <DeploymentTable rows={rows} selectedId={selectedId} onSelect={(row) => onSelect(row.id)} compact />
+      <DeploymentTable rows={rows} selectedId={selectedId} onSelect={(row) => onSelect(row.id)} compact footer={more} />
       {detail}
     </div>
   )
 }
 
 function PanelDeployment({ deploymentId }: { deploymentId: string }) {
+  const { resource } = useResource()
   const { detail, deployment, canLogs, log, streaming, progress } = useLiveDeployment(deploymentId)
+  const missing = (detail.error instanceof ApiError && detail.error.status === 404) || (deployment && deployment.resource_id !== resource.id)
+  if (missing) {
+    return (
+      <Notice tone="idle" title="Deploy not found">
+        It isn’t one of {resource.name}’s deploys, or it no longer exists.
+      </Notice>
+    )
+  }
   if (!deployment) {
     return detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="this deployment" /> : <SkeletonLines lines={5} label="Loading deployment…" />
   }
