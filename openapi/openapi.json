@@ -6750,6 +6750,20 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`name` (default) or `pushed` (latest push first).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "How a repository list is ordered.",
+              "enum": [
+                "name",
+                "pushed"
+              ]
+            }
           }
         ],
         "responses": {
@@ -31413,6 +31427,13 @@
           "private": {
             "type": "boolean",
             "description": "Private."
+          },
+          "pushed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last push to any branch (GitHub's `pushed_at`), recorded when the\nrepository list is synced and on push webhooks; `null` until known."
           },
           "repository_id": {
             "type": "integer",

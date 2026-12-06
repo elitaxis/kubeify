@@ -10210,6 +10210,11 @@ export interface components {
             /** @description Private. */
             private: boolean;
             /**
+             * @description Last push to any branch (GitHub's `pushed_at`), recorded when the
+             *     repository list is synced and on push webhooks; `null` until known.
+             */
+            pushed_at?: string | null;
+            /**
              * Format: int64
              * @description GitHub's repository ID.
              */
@@ -21994,7 +21999,10 @@ export interface operations {
     };
     listGithubRepositories: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `name` (default) or `pushed` (latest push first). */
+                sort?: "name" | "pushed";
+            };
             header?: never;
             path: {
                 /** @description Kubeify installation ID */
