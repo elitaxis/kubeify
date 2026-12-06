@@ -6,6 +6,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState } from "react"
+import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { StatusDot } from "@/components/ui/status"
 import { isPhone } from "@/lib/media"
 import { chordLabel, navItems } from "./nav-items"
@@ -23,8 +24,10 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
   const [chord, setChord] = useState(false)
   const timer = useRef<number | undefined>(undefined)
   const inbox = workspace?.approvals && workspace.approvals.count > 0 ? workspace.approvals.href : null
+  // Single-key shortcuts can be turned off in Settings → Appearance; Cmd/Ctrl+K (the search button) stays.
+  const keys = useSingleKeyShortcuts()
 
-  useShortcut("g", () => {
+  useShortcut(keys ? "g" : null, () => {
     window.clearTimeout(timer.current)
     setChord(true)
     timer.current = window.setTimeout(() => setChord(false), CHORD_MS)
@@ -52,12 +55,12 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
 
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
-  useShortcut(approvals || inbox ? "a" : null, () => {
+  useShortcut(keys && (approvals || inbox) ? "a" : null, () => {
     if (approvals) approvals.toggle()
     else if (inbox) router.push(inbox)
   }, { description: "Approvals and activity" })
 
-  useShortcut(view ? "v" : null, () => {
+  useShortcut(keys && view ? "v" : null, () => {
     if (view && !isPhone()) view.toggle()
   }, { description: "Switch between canvas and table" })
 
@@ -78,9 +81,10 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
 // leads to the inbox, and it only shows while something waits for the signed-in person.
 export function ApprovalsIndicator({ workspace }: { workspace?: Workspace }) {
   const { approvals } = useShellActions()
+  const keys = useSingleKeyShortcuts()
   if (approvals) {
     return (
-      <button type="button" className={styles.approvals} aria-pressed={approvals.open} aria-keyshortcuts="A" onClick={approvals.toggle} data-approvals-indicator="">
+      <button type="button" className={styles.approvals} aria-pressed={approvals.open} aria-keyshortcuts={keys ? "A" : undefined} onClick={approvals.toggle} data-approvals-indicator="">
         {approvals.count > 0 ? (
           <>
             <StatusDot tone="warning" />
@@ -94,19 +98,19 @@ export function ApprovalsIndicator({ workspace }: { workspace?: Workspace }) {
             <span>Activity</span>
           </>
         )}
-        <kbd aria-hidden="true">A</kbd>
+        {keys ? <kbd aria-hidden="true">A</kbd> : null}
       </button>
     )
   }
   const inbox = workspace?.approvals
   if (!inbox || inbox.count === 0) return null
   return (
-    <Link href={inbox.href as Route} className={styles.approvals} aria-keyshortcuts="A">
+    <Link href={inbox.href as Route} className={styles.approvals} aria-keyshortcuts={keys ? "A" : undefined}>
       <StatusDot tone="warning" />
       <span>
         <span className={styles.approvalsCount}>{inbox.count}</span> waiting<span className={styles.wide}> for approval</span>
       </span>
-      <kbd aria-hidden="true">A</kbd>
+      {keys ? <kbd aria-hidden="true">A</kbd> : null}
     </Link>
   )
 }

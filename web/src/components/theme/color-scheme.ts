@@ -1,4 +1,5 @@
 import { createColorScheme, createLocalStorage, preferencesScript } from "@ui-sdk/core"
+import { singleKeyShortcuts } from "./shortcut-keys"
 
 export const THEME_STORAGE_KEY = "kubeify-color-scheme"
 
@@ -24,7 +25,7 @@ export function isColorSchemeChoice(value: unknown): value is ColorSchemeChoice 
 // Runs in <head> before first paint: sets data-color-scheme on <html> from storage,
 // then points the theme-color metas at the explicit choice so browser chrome matches.
 export function themeBootScript(): string {
-  const applyScheme = preferencesScript([colorScheme]) ?? ""
+  const applyScheme = preferencesScript([colorScheme, singleKeyShortcuts]) ?? ""
   const syncMeta = `(function(){try{var v=document.documentElement.getAttribute("data-color-scheme");var c=${JSON.stringify(
     themeColors,
   )};if(v==="light"||v==="dark"){var m=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<m.length;i++)m[i].setAttribute("content",c[v])}}catch(e){}})();`

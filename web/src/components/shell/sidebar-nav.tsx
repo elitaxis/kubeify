@@ -3,6 +3,7 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
+import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { chordLabel, isCurrentPath, navItems } from "./nav-items"
 import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
@@ -10,6 +11,7 @@ import styles from "./shell.module.css"
 // The rail: the four sections as icons, each with a tooltip naming it and its G chord.
 export function RailNav({ workspace }: { workspace?: Workspace }) {
   const pathname = usePathname()
+  const keys = useSingleKeyShortcuts()
   const waiting = (workspace?.approvals?.count ?? 0) > 0
   return (
     <nav aria-label="Main" className={styles.railNav}>
@@ -30,11 +32,15 @@ export function RailNav({ workspace }: { workspace?: Workspace }) {
                 </TooltipTrigger>
                 <TooltipContent className={styles.tip} side="right" sideOffset={10}>
                   <span aria-hidden="true">{item.label}</span>
-                  <span className={styles.tipKeys} aria-hidden="true">
-                    <kbd>G</kbd>
-                    <kbd>{item.chord === "," ? "," : item.chord.toUpperCase()}</kbd>
-                  </span>
-                  <span className="visually-hidden">Shortcut: G then {chordLabel(item.chord)}</span>
+                  {keys ? (
+                    <>
+                      <span className={styles.tipKeys} aria-hidden="true">
+                        <kbd>G</kbd>
+                        <kbd>{item.chord === "," ? "," : item.chord.toUpperCase()}</kbd>
+                      </span>
+                      <span className="visually-hidden">Shortcut: G then {chordLabel(item.chord)}</span>
+                    </>
+                  ) : null}
                 </TooltipContent>
               </Tooltip>
             </li>

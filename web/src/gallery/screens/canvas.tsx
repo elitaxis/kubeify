@@ -13,6 +13,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { usePageApprovals, usePageView } from "@/components/shell/shell-actions"
+import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { TopbarPortal } from "@/components/shell/topbar-slot"
 import { ProjectCanvas } from "@/features/canvas/canvas"
 import { CanvasTable } from "@/features/canvas/canvas-table"
@@ -68,6 +69,7 @@ const projects = [
 export function CanvasMock({ initialOpen = null, initialTab = "overview", deploying = false }: { initialOpen?: string | null; initialTab?: string; deploying?: boolean }) {
   const now = useNow(60_000)
   const sample = useResourceSample()
+  const keys = useSingleKeyShortcuts()
   const [open, setOpen] = useState<string | null>(initialOpen)
   const [tab, setTab] = useState(initialTab)
   const [view, setView] = useState<"canvas" | "table">("canvas")
@@ -106,7 +108,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
             <div className={styles.header}>
               <Segmented
                 aria-label="View"
-                aria-keyshortcuts="V"
+                aria-keyshortcuts={keys ? "V" : undefined}
                 value={view}
                 onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
                 options={[
@@ -114,7 +116,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                   { value: "table", label: "Table" },
                 ]}
               />
-              <kbd aria-hidden="true">V</kbd>
+              {keys ? <kbd aria-hidden="true">V</kbd> : null}
               <span className={styles.headerFacts}>
                 <span className={styles.headerEnv}>production</span>
                 <span>5 resources</span>
