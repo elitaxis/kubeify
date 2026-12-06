@@ -6,9 +6,15 @@ import { apiFetch } from "./api/client"
 // A small read cache keyed by API path: screens share responses, and mutations
 // refresh what they touched with `invalidate("/orgs/…")`.
 
+// A useApiMany batch: its keys load in at most `concurrency` slots, under its signal.
+interface Batch {
+  signal: AbortSignal
+  enqueue: (key: string) => Promise<void>
+}
+
 interface Entry {
-  // How many of `listeners` belong to useApiMany batches (which reload their own keys).
-  batches: number
+  // The useApiMany batches that own this key; while one is live, every request for the key goes through it.
+  owners: Set<Batch>
   data?: unknown
   error?: unknown
   loading: boolean
@@ -33,7 +39,7 @@ const idle: Snapshot<never> = { data: undefined, error: undefined, loading: fals
 function entryFor(key: string): Entry {
   let entry = cache.get(key)
   if (!entry) {
-    entry = { batches: 0, loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true } }
+    entry = { owners: new Set(), loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true } }
     cache.set(key, entry)
   }
   return entry
@@ -70,17 +76,69 @@ function load(key: string, signal?: AbortSignal): Promise<void> {
       entry.loading = false
       entry.promise = undefined
       publish(entry)
-      if (!entry.stale) return
-      if (signal?.aborted) {
-        // The batch that asked is gone (its next batch, if any, reloads the key itself); only plain readers
-        // still waiting get a fresh request.
-        if (entry.listeners.size > entry.batches) void load(key)
-      } else if (entry.listeners.size > 0) {
-        // Changed while loading (an invalidate): load again under the same signal, so leaving still cancels it.
-        void load(key, signal)
-      }
+      // Still stale (changed while loading, or cancelled): ask again, through the owning batch if there is one.
+      if (entry.stale && entry.listeners.size > 0) void request(key)
     })
   return entry.promise
+}
+
+function liveOwner(entry: Entry): Batch | undefined {
+  for (const batch of entry.owners) if (!batch.signal.aborted) return batch
+  return undefined
+}
+
+// Every request for a key goes through here: a key a live useApiMany batch owns loads in that batch's slots
+// and under its signal (an invalidate, a useApi reader, polling, a reload after a change); any other directly.
+function request(key: string): Promise<void> {
+  const owner = liveOwner(entryFor(key))
+  return owner ? owner.enqueue(key) : load(key)
+}
+
+function createBatch(signal: AbortSignal, concurrency: number): Batch {
+  const queue: string[] = []
+  const waiting = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+  let running = 0
+  const run = async (key: string) => {
+    const entry = entryFor(key)
+    // A request already in flight for the key (an earlier batch's, being cancelled, or a plain reader's)
+    // takes this slot until it settles.
+    while (entry.promise && !signal.aborted) await entry.promise
+    if (!signal.aborted && entry.stale) await load(key, signal)
+  }
+  const pump = () => {
+    while (running < concurrency && queue.length > 0 && !signal.aborted) {
+      const key = queue.shift()!
+      const done = waiting.get(key)
+      waiting.delete(key)
+      running += 1
+      void run(key).finally(() => {
+        running -= 1
+        done?.resolve()
+        pump()
+      })
+    }
+  }
+  signal.addEventListener("abort", () => {
+    queue.length = 0
+    for (const { resolve } of waiting.values()) resolve()
+    waiting.clear()
+  })
+  return {
+    signal,
+    enqueue: (key) => {
+      if (signal.aborted) return load(key)
+      let wait = waiting.get(key)
+      if (!wait) {
+        let resolve: () => void = () => {}
+        const promise = new Promise<void>((done) => (resolve = done))
+        wait = { promise, resolve }
+        waiting.set(key, wait)
+        queue.push(key)
+      }
+      pump()
+      return wait.promise
+    },
+  }
 }
 
 export function apiKey(path: string, query?: Record<string, string | number | boolean | null | undefined>): string {
@@ -111,9 +169,9 @@ export function useApi<T>(key: string | null): Snapshot<T> & { reload: () => Pro
   useEffect(() => {
     if (!key) return
     const entry = entryFor(key)
-    if (entry.stale && !entry.promise) void load(key)
+    if (entry.stale && !entry.promise) void request(key)
   }, [key])
-  const reload = useCallback(() => (key ? load(key) : Promise.resolve()), [key])
+  const reload = useCallback(() => (key ? request(key) : Promise.resolve()), [key])
   return { ...snapshot, reload }
 }
 
@@ -127,32 +185,20 @@ export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { co
     const list = joined ? joined.split("\n") : []
     const bump = () => setVersion((value) => value + 1)
     const entries = list.map(entryFor)
+    const controller = new AbortController()
+    const batch = createBatch(controller.signal, concurrency)
     for (const entry of entries) {
       entry.listeners.add(bump)
-      entry.batches += 1
+      entry.owners.add(batch)
     }
-    const controller = new AbortController()
-    const { signal } = controller
-    // Every key passes through the workers, so at most `concurrency` of this batch's requests run at once.
-    // A key still loading for an earlier batch (being cancelled) is waited for in its slot, then loaded here
-    // under this batch's signal if it still needs it.
-    const queue = [...list]
-    const worker = async () => {
-      while (queue.length > 0 && !signal.aborted) {
-        const key = queue.shift()!
-        const entry = entryFor(key)
-        if (entry.promise) await entry.promise
-        if (signal.aborted) return
-        if (entry.stale && !entry.promise) await load(key, signal)
-        // A reload started while it finished (an invalidate) stays in this slot too.
-        while (entry.promise && !signal.aborted) await entry.promise
-      }
-    }
-    for (let i = 0; i < Math.min(concurrency, queue.length); i++) void worker()
+    // Stale keys queue for the batch's slots; later requests for them (invalidations) queue the same way.
+    list.forEach((key, index) => {
+      if (entries[index]!.stale) void batch.enqueue(key)
+    })
     return () => {
       for (const entry of entries) {
         entry.listeners.delete(bump)
-        entry.batches -= 1
+        entry.owners.delete(batch)
       }
       controller.abort()
     }
@@ -171,7 +217,7 @@ export function invalidate(...matches: (string | ((key: string) => boolean))[]):
     )
     if (!hit) continue
     entry.stale = true
-    if (entry.listeners.size > 0) pending.push(entry.promise ?? load(key))
+    if (entry.listeners.size > 0) pending.push(request(key))
   }
   return Promise.all(pending).then(() => undefined)
 }
@@ -195,12 +241,12 @@ export function usePolling(key: string | null, intervalMs: number): void {
     const tick = () => {
       window.clearTimeout(timer)
       timer = window.setTimeout(async () => {
-        if (document.visibilityState === "visible") await load(key)
+        if (document.visibilityState === "visible") await request(key)
         tick()
       }, intervalMs)
     }
     const onVisible = () => {
-      if (document.visibilityState === "visible") void load(key)
+      if (document.visibilityState === "visible") void request(key)
     }
     tick()
     document.addEventListener("visibilitychange", onVisible)
