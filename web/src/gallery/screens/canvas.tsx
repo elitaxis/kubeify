@@ -116,7 +116,11 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                   { value: "table", label: "Table" },
                 ]}
               />
-              {keys ? <kbd aria-hidden="true">V</kbd> : null}
+              {keys ? (
+                    <kbd aria-hidden="true" data-shortcut-hint="">
+                      V
+                    </kbd>
+                  ) : null}
               <span className={styles.headerFacts}>
                 <span className={styles.headerEnv}>production</span>
                 <span>5 resources</span>

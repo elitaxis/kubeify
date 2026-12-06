@@ -151,7 +151,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const resourceSlug = search.get("resource")
   const rawTab = search.get("tab") ?? "overview"
   const tab = (TABS as readonly string[]).includes(rawTab) ? rawTab : "overview"
-  const deploymentId = search.get("deployment")
+  // An empty ?deployment= is the same as none.
+  const deploymentId = search.get("deployment") || null
   const activityOpen = !resourceSlug && search.get("panel") === "activity"
 
   const query = useMemo<CanvasQuery>(
@@ -434,7 +435,11 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                       { value: "table", label: "Table" },
                     ]}
                   />
-                  {keys ? <kbd aria-hidden="true">V</kbd> : null}
+                  {keys ? (
+                    <kbd aria-hidden="true" data-shortcut-hint="">
+                      V
+                    </kbd>
+                  ) : null}
                   <span className={styles.headerFacts}>
                     <span className={styles.headerEnv} translate="no">
                       {selected.name}

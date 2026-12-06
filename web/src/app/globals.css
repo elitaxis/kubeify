@@ -210,3 +210,8 @@ html {
     scroll-padding-bottom: calc(3.5rem + env(safe-area-inset-bottom) + var(--space-2));
   }
 }
+
+/* Single-key shortcuts turned off (Settings > Appearance): their key hints go from first paint. */
+:root[data-single-key-shortcuts="off"] [data-shortcut-hint] {
+  display: none !important;
+}

@@ -33,8 +33,10 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
     timer.current = window.setTimeout(() => setChord(false), CHORD_MS)
   }, { description: "Go to…" })
 
+  // Turning single-key shortcuts off disarms a pending G: the next key is just a key.
+  const armed = chord && keys
   useEffect(() => {
-    if (!chord) return
+    if (!armed) return
     const onKey = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return
       const target = event.target as HTMLElement | null
@@ -51,7 +53,7 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
     }
     window.addEventListener("keydown", onKey, true)
     return () => window.removeEventListener("keydown", onKey, true)
-  }, [chord, router])
+  }, [armed, router])
 
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
@@ -64,7 +66,7 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
     if (view && !isPhone()) view.toggle()
   }, { description: "Switch between canvas and table" })
 
-  if (!chord) return null
+  if (!armed) return null
   return (
     <div className={styles.chord} role="status">
       <kbd>G</kbd> then {navItems.map((item, index) => (
@@ -98,7 +100,11 @@ export function ApprovalsIndicator({ workspace }: { workspace?: Workspace }) {
             <span>Activity</span>
           </>
         )}
-        {keys ? <kbd aria-hidden="true">A</kbd> : null}
+        {keys ? (
+          <kbd aria-hidden="true" data-shortcut-hint="">
+            A
+          </kbd>
+        ) : null}
       </button>
     )
   }
@@ -110,7 +116,11 @@ export function ApprovalsIndicator({ workspace }: { workspace?: Workspace }) {
       <span>
         <span className={styles.approvalsCount}>{inbox.count}</span> waiting<span className={styles.wide}> for approval</span>
       </span>
-      {keys ? <kbd aria-hidden="true">A</kbd> : null}
+      {keys ? (
+          <kbd aria-hidden="true" data-shortcut-hint="">
+            A
+          </kbd>
+        ) : null}
     </Link>
   )
 }

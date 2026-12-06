@@ -34,11 +34,13 @@ export function RailNav({ workspace }: { workspace?: Workspace }) {
                   <span aria-hidden="true">{item.label}</span>
                   {keys ? (
                     <>
-                      <span className={styles.tipKeys} aria-hidden="true">
+                      <span className={styles.tipKeys} aria-hidden="true" data-shortcut-hint="">
                         <kbd>G</kbd>
                         <kbd>{item.chord === "," ? "," : item.chord.toUpperCase()}</kbd>
                       </span>
-                      <span className="visually-hidden">Shortcut: G then {chordLabel(item.chord)}</span>
+                      <span className="visually-hidden" data-shortcut-hint="">
+                        Shortcut: G then {chordLabel(item.chord)}
+                      </span>
                     </>
                   ) : null}
                 </TooltipContent>
