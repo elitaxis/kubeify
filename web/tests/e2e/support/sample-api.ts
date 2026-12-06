@@ -16,6 +16,8 @@ export interface SampleOptions {
 }
 
 export interface SampleMade {
+  manifests: number
+  syncs: number
   detections: Record<string, unknown>[]
   creates: Record<string, unknown>[]
   imports: Record<string, unknown>[]
@@ -38,6 +40,14 @@ export interface CreateOptions {
   detectMs?: number
   // preview-482 has no resources.
   emptyPreview?: boolean
+  // The installation lists no repositories (syncing doesn't change that).
+  noRepos?: boolean
+  // Creating a resource takes this long (ms).
+  createMs?: number
+  // Create answers 422 with these field errors.
+  createFieldErrors?: { field: string; message: string }[]
+  // The first variables import is refused (422: a malformed .env).
+  refuseVariablesOnce?: boolean
 }
 
 const MIN = 60_000
@@ -62,7 +72,7 @@ export function envResourceId(resourceId: string, environmentId: string): string
 }
 const REQUEST = "0193b3f2-0000-7000-8000-00000000aa01"
 
-export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP, installation: "0193b3f2-0000-7000-8000-0000000c1001", app: "0193b3f2-0000-7000-8000-0000000c2001" }
+export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP, servers: SERVERS, installation: "0193b3f2-0000-7000-8000-0000000c1001", app: "0193b3f2-0000-7000-8000-0000000c2001" }
 
 const ENGINES = [
   { engine: "postgres", label: "PostgreSQL", port: 5432, backup_method: "pg_dump", versions: [{ version: "17", image: "postgres:17@sha256:aa", default: true }, { version: "16", image: "postgres:16@sha256:bb", default: false }] },
@@ -247,7 +257,7 @@ export function sampleData(now: number, options: SampleOptions = {}) {
   const deployment = (id: string, number: number, agoMin: number, patch: Record<string, unknown> = {}) => ({
     id, number, resource_id: RES.api, environment_id: ENV.production, server_id: SERVERS.ams1, release_id: RES.api, state: "succeeded", trigger: "deploy",
     current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "9c1e4b2d71a04f3b8c2e", image: "ghcr.io/larchwood/api:4.12.1",
-    image_digest: null, replicas: 3, requested_by: USER, requested_label: "tomasz", rollback_available: true, source_type: "dockerfile",
+    image_digest: null, replicas: 3, requested_by: USER, requested_label: "tomasz", rollback_available: true, source_type: "image",
     created_at: iso(-agoMin * MIN - 233_000, now), started_at: iso(-agoMin * MIN - 233_000, now), finished_at: iso(-agoMin * MIN, now), duration_seconds: 233,
     stages: stages(now, agoMin * MIN, plan), origin: null,
     ...patch,
@@ -333,6 +343,11 @@ export function sampleData(now: number, options: SampleOptions = {}) {
       release: { ...resource.release, latest: null },
     }))
     byEnv[environmentId] = environmentId === ENV.preview ? copies.slice(0, 2) : copies
+    // Each copy references the same names in its own environment, so its canvas draws the same edges.
+    for (const copy of byEnv[environmentId]!) {
+      const original = resources.find((item) => envResourceId(item.id, environmentId) === copy.id)
+      if (original) variables[copy.id] = variables[original.id] ?? []
+    }
   }
   const deletedInStaging = { ...resources[0]!, id: "0193b3f2-0000-7000-8000-0000000d0e1e", name: "old-cache", slug: "old-cache", environment_id: ENV.staging, deleted_at: iso(-86400_000, now), purge_after: iso(6 * 86400_000, now) }
 
@@ -353,10 +368,14 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
   // A Deployer may deploy to production but not approve there: the request says so, as the API would.
   if (create.deployerInProduction) data.request.actions = { can_decide: false, can_cancel: false, cannot_decide_reason: "approval_permission_required" } as typeof data.request.actions
   let installationPolls = 0
-  const githubState = () => (create.github && create.github !== "connected" && !(create.installAfterPolls !== undefined && installationPolls >= create.installAfterPolls) ? create.github : "connected")
+  // A "none"/"app" org gets its installation only once the manifest flow was started here and the installations
+  // were polled `installAfterPolls` times after that.
+  const githubState = () => (create.github && create.github !== "connected" && !(create.installAfterPolls !== undefined && made.manifests > 0 && installationPolls >= create.installAfterPolls) ? create.github : "connected")
   const githubApp = () => ({ id: sampleIds.app, org_id: ORG, state: "active", name: "Kubeify (larchwood)", slug: "kubeify-larchwood", web_url: "https://github.com", api_url: "https://api.github.com", created_at: iso(-86400_000, now), install_url: "https://github.com/apps/kubeify-larchwood/installations/new", html_url: null, owner_login: "larchwood", app_id: 1, webhook_url: null })
   const installation = () => ({ id: sampleIds.installation, app_id: sampleIds.app, installation_id: 77, account_login: "larchwood", account_type: "Organization", repository_selection: "all", suspended: false, repository_count: REPOS.length, repositories_synced_at: iso(-5 * MIN, now), account_url: null })
   const made = {
+    manifests: 0,
+    syncs: 0,
     deployments: new Map<string, Record<string, unknown>[]>(),
     databases: new Map<string, Record<string, unknown>>(),
     requests: [] as Record<string, unknown>[],
@@ -388,7 +407,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     const deployment = {
       id, number: 1, resource_id: resource.id, environment_id: resource.environment_id, server_id: null, release_id: resource.id, state: "queued", trigger: "deploy",
       current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "4f2a91c0d1e2", image: null, image_digest: null, replicas: 1,
-      requested_by: USER, requested_label: "tomasz", rollback_available: false, source_type: "dockerfile", created_at: iso(0, Date.now()), started_at: null, finished_at: null,
+      requested_by: USER, requested_label: "tomasz", rollback_available: false, source_type: String((resource.spec as { source?: { type?: string } }).source?.type ?? "image"), created_at: iso(0, Date.now()), started_at: null, finished_at: null,
       duration_seconds: null, origin: null,
       stages: ["queued", "build", "push", "roll_out", "healthy"].map((stage) => ({ stage, state: stage === "queued" ? "running" : "pending", started_at: stage === "queued" ? iso(0, Date.now()) : null, finished_at: null, message: "" })),
     }
@@ -435,7 +454,13 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       }
       return true
     }
+    if (method === "POST" && /^\/github\/installations\/[^/]+\/repositories\/sync$/.test(path)) {
+      made.syncs += 1
+      await json(route, { repositories: create.noRepos ? 0 : REPOS.length }, 202)
+      return true
+    }
     if (method === "POST" && path === `/orgs/${ORG}/github/apps/manifest`) {
+      made.manifests += 1
       await json(route, { app: { ...githubApp(), state: "pending" }, post_url: "https://github.example/settings/apps/new?state=sample", manifest: { name: "Kubeify (larchwood)" }, state: "sample", expires_at: iso(3600_000, now) }, 201)
       return true
     }
@@ -445,6 +470,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if (method === "POST" && (m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
       made.creates.push(body)
+      if (create.createMs) await new Promise((resolve) => setTimeout(resolve, create.createMs))
+      if (create.createFieldErrors) {
+        await json(route, { type: "https://kubeify.dev/problems/invalid_input", title: "Invalid input", status: 422, code: "invalid_input", detail: "Some fields are invalid.", errors: create.createFieldErrors.map((item) => ({ ...item, code: "invalid" })) }, 422)
+        return true
+      }
       const resource = newResource(m[1]!, body as never)
       await json(route, resource, 201)
       return true
@@ -466,6 +496,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables\/import$/.exec(path))) {
       made.imports.push({ resource: m[1], ...body })
+      if (create.refuseVariablesOnce && !made.variablesFailed) {
+        made.variablesFailed = true
+        await json(route, { type: "https://kubeify.dev/problems/invalid_input", title: "Invalid input", status: 422, code: "invalid_input", detail: "Line 2 isn’t NAME=value." }, 422)
+        return true
+      }
       if (create.failVariablesOnce && !made.variablesFailed) {
         made.variablesFailed = true
         await json(route, { type: "about:blank", title: "Gateway Timeout", status: 504, detail: "The API didn’t answer within 30 s." }, 504)
@@ -534,15 +569,22 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/databases/catalogue") return json(route, { engines: ENGINES })
     if (path === `/orgs/${ORG}/github/apps`) return json(route, { items: githubState() === "none" ? [] : [githubApp()] })
     if (path === `/orgs/${ORG}/github/installations`) {
-      installationPolls += 1
+      if (made.manifests > 0) installationPolls += 1
       return json(route, { items: githubState() === "connected" ? [installation()] : [] })
     }
     if (path === `/github/installations/${sampleIds.installation}/repositories`) {
+      if (create.noRepos) return json(route, { items: [] })
       return json(route, {
         items: REPOS.map(([full, ago, branch], index) => ({ repository_id: 9000 + index, full_name: full, private: index % 3 === 1, default_branch: branch, html_url: `https://github.com/${full}`, archived: false, pushed_at: ago === null ? null : iso(-ago * MIN, now) })),
       })
     }
     if ((m = /^\/databases\/([^/]+)$/.exec(path)) && made.databases.has(m[1]!)) return json(route, made.databases.get(m[1]!))
+    if ((m = /^\/resources\/([^/]+)\/git$/.exec(path)) && byId.has(m[1]!)) {
+      const source = (byId.get(m[1]!)!.spec as { source?: { type?: string; url?: string; ref?: string } }).source
+      if (source?.type !== "git" || !source.url) return json(route, { repository: null, credentials: null, host_key_state: "not_applicable", host_keys: [], hint: null })
+      const ssh = !/^https?:/.test(source.url)
+      return json(route, { repository: { url: source.url, ref: source.ref ?? "main", transport: ssh ? "ssh" : "https", host: "git.example.com", port: ssh ? 22 : 443 }, credentials: null, host_key_state: ssh ? "not_recorded" : "not_applicable", host_keys: [], hint: ssh ? "Generate a deploy key, then add it to the repository." : null })
+    }
     if (path === `/projects/${PROJECT}`) return json(route, { project: data.project, environments: data.environments })
     if (path === `/projects/${PROJECT}/activity`) return json(route, { items: data.activity, next_cursor: null })
     if ((m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {

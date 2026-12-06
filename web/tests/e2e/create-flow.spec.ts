@@ -143,6 +143,8 @@ test.describe("add a resource", () => {
     await expect(panel(page).getByRole("heading", { level: 2, name: "docs" })).toBeFocused()
     await expect(panel(page).getByText("Queued").first()).toBeVisible()
     await expect(page.locator("[data-node-id]").filter({ hasText: "docs" })).toContainText("Queued")
+    // A repository build's row says Git, not which builder (the deployment doesn't report it yet).
+    await expect(panel(page).getByRole("table").first()).toContainText("· Git")
     expect(sample.made.imports).toHaveLength(1)
     expect(sample.made.deploys).toHaveLength(1)
   })
@@ -244,10 +246,12 @@ test.describe("add a resource", () => {
     await expect(palette(page)).toBeHidden()
     await expect(image).toBeFocused()
 
-    await expect(submit(page)).toHaveAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter")
+    // While it can't run, the shortcut isn't announced (and does nothing).
+    await expect(submit(page)).not.toHaveAttribute("aria-keyshortcuts", /.+/)
     await page.keyboard.press("Control+Enter")
     expect(sample.made.creates).toHaveLength(0)
     await image.fill("ghcr.io/imgproxy/imgproxy:v3.27.2")
+    await expect(submit(page)).toHaveAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter")
     await page.keyboard.press("Control+Enter")
     await expect(panel(page).getByRole("heading", { level: 2, name: "imgproxy" })).toBeVisible()
     expect(sample.made.creates).toHaveLength(1)
@@ -366,18 +370,21 @@ test.describe("add a resource", () => {
 
   test("GitHub not connected: the app is made in a new tab and the panel moves on only when the API reports it", async ({ page, context }) => {
     await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
-    await open(page, canvas("staging", "&new=github"), { github: "none", installAfterPolls: 4 })
+    const sample = await open(page, canvas("staging", "&new=github"), { github: "none", installAfterPolls: 4 })
     await expect(panel(page).getByRole("heading", { name: "Connect GitHub first" })).toBeVisible()
     await expectAccessibleInBothThemes(page)
     const popup = page.waitForEvent("popup")
     await panel(page).getByRole("button", { name: /Create GitHub App/ }).click()
     await (await popup).close()
+    // The manifest flow really started before anything reports an installation.
+    await expect.poll(() => sample.made.manifests).toBe(1)
     await expect(panel(page).getByRole("status").filter({ hasText: "Waiting for GitHub" })).toBeVisible()
     // Coming back to the tab isn't the signal; the installation is.
     await page.bringToFront()
     await expect(page).toHaveURL(/new=github/)
+    // Installed: the repository picker, in the same place.
     await expect(search(page)).toBeVisible({ timeout: 20_000 })
-    await expect(page).toHaveURL(/[?&]new=(&|$)/)
+    await expect(page).toHaveURL(/new=github(&|$)/)
     await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
   })
 
@@ -395,18 +402,26 @@ test.describe("add a resource", () => {
     await open(page, canvas())
     await expect(page.locator("[data-node-id]").first()).toBeVisible()
     await newButton(page).click()
-    await page.waitForTimeout(500)
     const world = page.locator("[data-canvas-world]")
-    const before = await world.getAttribute("style")
-    await page.goto(canvas("staging", "&new=image"))
+    // Settled: the canvas refit beside the panel.
+    let before = ""
+    await expect
+      .poll(async () => {
+        const now = (await world.getAttribute("style")) ?? ""
+        const same = now === before
+        before = now
+        return same
+      })
+      .toBe(true)
+    await panel(page).getByRole("option", { name: /Docker image/ }).click()
     await expect(page.locator("[data-ghost-tile]")).toBeVisible()
-    await page.waitForTimeout(500)
-    const withGhost = await world.getAttribute("style")
+    await page.waitForTimeout(400)
+    expect(await world.getAttribute("style")).toBe(before)
     await panel(page).getByRole("textbox", { name: "Name" }).fill("thumbnailer")
     await expect(page.locator("[data-ghost-tile]")).toContainText("thumbnailer")
     await expect(page.locator("[data-ghost-tile]")).toBeInViewport()
-    expect(await world.getAttribute("style")).toBe(withGhost)
-    expect(withGhost).toBe(before)
+    await page.waitForTimeout(400)
+    expect(await world.getAttribute("style")).toBe(before)
   })
 })
 
@@ -453,3 +468,223 @@ test.describe("phones", () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   })
 })
+
+test.describe("council fixes", () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  test("after a reload, Resume names the variables that weren't set and asks for them again or deploys without them", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { failVariablesOnce: true })
+    await expect(submit(page)).toBeEnabled()
+    await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
+    await panel(page).getByRole("textbox", { name: "KEY=value, one per line" }).fill("API_KEY=one\nREGION=ams")
+    await submit(page).click()
+    await expect(submit(page)).toHaveText(/Resume: set 2 variables/)
+    await page.reload()
+    await hydrated(page)
+    await page.locator("[data-node-id]").filter({ hasText: "docs" }).click()
+    const strip = panel(page).locator("[data-resume]")
+    await expect(strip).toContainText("2 variables weren’t set: API_KEY, REGION")
+    await expect(strip).toContainText("weren’t kept after the page reloaded")
+    // Nothing is sent from memory: the values must be pasted again, or skipped explicitly.
+    await expect(strip.getByRole("button", { name: /Set them and deploy/ })).toBeDisabled()
+    await strip.getByRole("textbox").fill("API_KEY=two\nREGION=fra")
+    await strip.getByRole("button", { name: /Set 2 variables and deploy #1/ }).click()
+    await expect(page).toHaveURL(/tab=deployments&deployment=/)
+    expect((sample.made.imports.at(-1) as { dotenv: string }).dotenv).toBe("API_KEY=two\nREGION=fra")
+  })
+
+  test("a refused .env keeps the editor open; Resume waits for a change and never resends it", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"), { refuseVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
+    const editor = panel(page).getByRole("textbox", { name: "KEY=value, one per line" })
+    await editor.fill("A=1\nB=2")
+    await submit(page).click()
+    await expect(panel(page).getByRole("alert")).toContainText("Line 2 isn’t NAME=value.")
+    await expect(editor).toBeEditable()
+    await expect(panel(page).getByRole("textbox", { name: "Image" })).toBeDisabled()
+    await expect(submit(page)).toBeDisabled()
+    await expect(panel(page).locator("#add-foot-note")).toContainText("Correct the variables to resume.")
+    await editor.fill("A=1\nB=3")
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=nginx/)
+    expect(sample.made.imports.map((item) => (item as { dotenv: string }).dotenv)).toEqual(["A=1\nB=2", "A=1\nB=3"])
+  })
+
+  test("More options carries deploy-on-push, the server and a pasted compose file (by its own key, kept across a reload)", async ({ page }) => {
+    await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"))
+    await panel(page).getByRole("switch", { name: /Deploy on every push/ }).click()
+    await panel(page).locator("summary").filter({ hasText: "Server" }).click()
+    await panel(page).getByRole("combobox", { name: "Runs on" }).click()
+    await page.getByRole("option", { name: "ams-2" }).click()
+    await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
+    await panel(page).getByRole("textbox", { name: "KEY=value, one per line" }).fill("A=1")
+    await expect(panel(page).getByText("Pasted variables don’t carry over: add them in Environment after creating.")).toBeVisible()
+    await panel(page).getByRole("link", { name: "More options" }).click()
+    await expect(page).toHaveURL(/\/new\?/)
+    await expect(page.getByRole("switch", { name: "Deploy on every push" })).not.toBeChecked()
+    await expect(page.getByRole("combobox", { name: "Server" })).toContainText("ams-2")
+
+    await page.goto(canvas("staging", "&new=compose"))
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_OK)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await panel(page).getByRole("link", { name: "More options" }).click()
+    await expect(page).toHaveURL(/\/new\?.*prefill=[\w-]+/)
+    expect(page.url()).not.toContain("umami")
+    await expect(page.getByLabel("compose.yaml")).toHaveValue(COMPOSE_OK)
+    await page.reload()
+    await hydrated(page)
+    await expect(page.getByLabel("compose.yaml")).toHaveValue(COMPOSE_OK)
+  })
+
+  test("detection: main → dev → main keeps Deploy off until the new answer; the picked server is sent", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { detectMs: 1200 })
+    await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
+    const branch = panel(page).getByRole("textbox", { name: "Branch" })
+    await branch.fill("dev")
+    await branch.fill("main")
+    await expect(submit(page)).toBeDisabled()
+    await page.waitForTimeout(400)
+    await expect(submit(page)).toBeDisabled()
+    await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
+    await panel(page).locator("summary").filter({ hasText: "Server" }).click()
+    await panel(page).getByRole("combobox", { name: "Runs on" }).click()
+    await page.getByRole("option", { name: "ams-2" }).click()
+    await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
+    expect(sample.made.detections.at(-1)).toMatchObject({ build_server_id: sampleIds.servers.ams2 })
+  })
+
+  test("a create that finishes after the panel was closed doesn't move the view; a toast links to it", async ({ page }) => {
+    await open(page, canvas("staging", "&new=image"), { createMs: 1500 })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await submit(page).click()
+    await panel(page).getByRole("button", { name: "Close" }).click()
+    await expect(panel(page)).toHaveCount(0)
+    const toast = page.getByRole("region", { name: "Status messages" })
+    await expect(toast).toContainText("nginx created, deploy #1 queued", { timeout: 10_000 })
+    await expect(page).not.toHaveURL(/resource=/)
+    await toast.getByRole("link", { name: "Open nginx" }).click()
+    await expect(page).toHaveURL(/resource=nginx&tab=deployments/)
+  })
+
+  test("field errors from create show at their fields and by path in the footer", async ({ page }) => {
+    await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), {
+      createFieldErrors: [
+        { field: "/spec/source/context", message: "The root directory can’t leave the repository." },
+        { field: "/spec/timeout", message: "Unknown field." },
+      ],
+    })
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    const errors = panel(page).getByRole("list", { name: "Fields the server refused" })
+    await expect(errors).toContainText("spec/source/context")
+    await expect(errors).toContainText("spec/timeout")
+    await expect(panel(page).getByText("Some fields need a look.")).toHaveCount(0)
+    await panel(page).locator("summary").filter({ hasText: "Build and run" }).click()
+    await expect(panel(page).getByText("The root directory can’t leave the repository.").first()).toBeVisible()
+  })
+
+  test("an empty environment shows the ghost tile beside its notice", async ({ page }) => {
+    await open(page, canvas("preview-482", "&new=image"), { emptyPreview: true })
+    await expect(page.getByRole("heading", { name: /Nothing in preview-482 yet/ })).toBeVisible()
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/thumbs:1.0")
+    await expect(page.locator("[data-ghost-tile]")).toContainText("thumbs")
+    await expect(page.locator("[data-ghost-tile]")).toBeInViewport()
+  })
+
+  test("?new=github picks a repository; the palette lands there; an installation listing none says how to grant access", async ({ page }) => {
+    await open(page, canvas())
+    await expect(page.locator("[data-node-id]").first()).toBeVisible()
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("deploy a repository")
+    await palette(page).getByRole("option", { name: /Deploy a repository/ }).click()
+    await expect(page).toHaveURL(/new=github(&|$)/)
+    await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
+    await expect(panel(page).getByRole("option", { name: /Docker image/ })).toHaveCount(0)
+    await panel(page).getByRole("option", { name: /larchwood\/search/ }).click()
+    await expect(page).toHaveURL(/new=github&repo=larchwood%2Fsearch/)
+
+    const sample = await open(page, canvas("staging", "&new=github"), { noRepos: true })
+    await expect(panel(page).getByText("Asking GitHub which repositories the app can see")).toBeVisible()
+    await expect.poll(() => sample.made.syncs).toBeGreaterThan(0)
+    await expect(panel(page).getByText("No repositories are visible to Kubeify’s GitHub App")).toBeVisible({ timeout: 20_000 })
+    await expect(panel(page).getByRole("link", { name: /Choose repositories on GitHub/ })).toBeVisible()
+  })
+
+  test("SSH: create opens Settings on Repository access with Generate deploy key focused", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=git"))
+    await panel(page).getByRole("textbox", { name: "Repository URL" }).fill("git@git.example.com:acme/billing.git")
+    await expect(panel(page).getByText("Generate deploy key makes the").first()).toBeVisible()
+    await expect(submit(page)).toHaveText(/Create billing/)
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=billing&tab=settings/)
+    await expect(panel(page).getByRole("button", { name: "Generate deploy key" })).toBeFocused()
+    expect(sample.made.deploys).toHaveLength(0)
+    expect(sample.made.detections).toHaveLength(0)
+  })
+
+  test("compose: a repository's file is checked when the deploy starts; one bare use makes a variable required", async ({ page }) => {
+    await open(page, canvas("staging", "&new=compose"))
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(`services:\n  web:\n    image: nginx:\${TAG:-latest}\n    environment:\n      TAG: \${TAG}\n`)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await expect(panel(page).getByLabel("TAG")).toHaveAttribute("placeholder", "required")
+    await expect(submit(page)).toBeDisabled()
+
+    await panel(page).getByRole("radio", { name: "From a repository" }).click()
+    await expect(panel(page).getByText("Checked when the deploy starts")).toBeVisible()
+    await panel(page).getByRole("combobox", { name: "Repository" }).click()
+    await page.getByRole("option", { name: "larchwood/infra" }).click()
+    await panel(page).getByRole("textbox", { name: "Path in the repository" }).fill("../compose.yaml")
+    await expect(submit(page)).toBeDisabled()
+    await expect(panel(page).locator("#add-foot-note")).toContainText("The path is a YAML file inside the repository")
+    await panel(page).getByRole("textbox", { name: "Path in the repository" }).fill("deploy/compose.yaml")
+    await expect(submit(page)).toBeEnabled()
+  })
+
+  test("a role that can't add opening a step by URL runs no detection", async ({ page }) => {
+    const sample = await open(page, canvas("production", "&new=github&repo=larchwood%2Fdocs"), { deployerInProduction: true })
+    await expect(panel(page).getByText("You can’t add resources to production").first()).toBeVisible()
+    await page.waitForTimeout(1500)
+    expect(sample.made.detections).toHaveLength(0)
+    await expect(panel(page).getByText("Couldn’t run detection")).toHaveCount(0)
+  })
+
+  test("nits: no shortcut hint while the action can't run; the engine is in the URL", async ({ page }) => {
+    await open(page, canvas("staging", "&new=image"))
+    await expect(submit(page)).toBeDisabled()
+    await expect(submit(page).locator("kbd")).toHaveCount(0)
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await expect(submit(page).locator("kbd")).toHaveCount(1)
+    await page.goto(canvas("staging", "&new=database"))
+    await expect(page).toHaveURL(/new=database&engine=postgres/)
+  })
+})
+
+test.describe("council fixes on phones", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+
+  test("changing the environment inside the form replaces history: Back closes the dialog", async ({ page }) => {
+    await open(page, canvas())
+    await expect(page.locator("[data-phone-list-heading]")).toBeVisible()
+    await newButton(page).click()
+    await panel(page).getByRole("option", { name: /Docker image/ }).click()
+    await panel(page).getByRole("combobox", { name: "Environment" }).click()
+    await page.getByRole("option", { name: "preview-482" }).click()
+    await expect(page).toHaveURL(/environment=preview-482.*new=image/)
+    await page.goBack()
+    await expect(panel(page)).toHaveCount(0)
+    await expect(page).toHaveURL(/environment=staging$/)
+  })
+
+  test("closing from an empty environment returns focus to its New resource", async ({ page }) => {
+    await open(page, canvas("preview-482"), { emptyPreview: true })
+    const cta = page.getByRole("region", { name: /Nothing in preview-482 yet/ }).getByRole("button", { name: "New resource" })
+    await cta.click()
+    await expect(panel(page)).toHaveAttribute("role", "dialog")
+    await panel(page).getByRole("button", { name: "Close" }).click()
+    await expect(panel(page)).toHaveCount(0)
+    await expect(cta).toBeFocused()
+  })
+})
+

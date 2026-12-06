@@ -71,9 +71,10 @@ const resumeFlow = (name: string): FlowState => ({
   error: "The API didn’t answer within 30 s (504). Nothing was deployed.",
   fieldErrors: {},
   outcome: null,
+  refusedVariables: null,
 })
 
-const idleFlow: FlowState = { phase: "idle", bound: null, steps: [], failed: null, error: null, fieldErrors: {}, outcome: null }
+const idleFlow: FlowState = { phase: "idle", bound: null, steps: [], failed: null, error: null, fieldErrors: {}, outcome: null, refusedVariables: null }
 
 // The add panel with sample data: the ranked list, and a repository with what detection found (Railpack, a
 // Dockerfile, or nothing to build). Deploy shows the Resume state a failed step leaves.
@@ -162,6 +163,7 @@ function SampleRepoForm({ repo, onGhost }: { repo: RepoChoice; onGhost: (draft: 
             ) : undefined
           }
         />
+        <div className={styles.folds}>
         <Fold title="Build and run" summary={buildSummary("", "auto")}>
           <FormField label="Builder">
             <Segmented aria-label="Builder" defaultValue="auto" options={[{ value: "auto", label: "Auto" }, { value: "dockerfile", label: "Dockerfile" }, { value: "railpack", label: "Railpack" }]} />
@@ -173,6 +175,7 @@ function SampleRepoForm({ repo, onGhost }: { repo: RepoChoice; onGhost: (draft: 
         <Fold title="Server" summary="Automatic, most free memory">
           <p className={styles.note}>The server with the most free memory, unless you pick one.</p>
         </Fold>
+        </div>
         <div className={styles.switchRow}>
           <SwitchField label={`Deploy on every push to ${branch}`} description="Commits with [skip deploy] in the message are skipped." defaultChecked />
         </div>
