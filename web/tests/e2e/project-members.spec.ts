@@ -47,9 +47,9 @@ async function asProjectAdmin(browser: Browser): Promise<Page> {
   return context.newPage()
 }
 
-test("a project-scoped Admin manages the project's members on its page", async ({ browser }) => {
+test("a project-scoped Admin manages the project's members in its settings", async ({ browser }) => {
   const page = await asProjectAdmin(browser)
-  await page.goto(`/projects/${projectId}`)
+  await page.goto(`/projects/${projectId}/settings`)
   await settledPage(page)
   const section = page.getByRole("region", { name: "Members" })
   await expect(section.getByRole("button", { name: "Invite to project" })).toBeVisible()

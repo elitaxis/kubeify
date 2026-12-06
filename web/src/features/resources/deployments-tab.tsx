@@ -297,10 +297,35 @@ export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: str
   const selected =
     deployments.find((item) => item.id === selectedId) ?? deployments.find((item) => inFlight(item.state)) ?? deployments.find((item) => item.current) ?? deployments[0]
   return (
+    <PanelDeploymentsView
+      requests={<ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
+      rows={deployments.slice(0, 8)}
+      selectedId={selected?.id ?? null}
+      onSelect={onSelect}
+      detail={selected ? <PanelDeployment key={selected.id} deploymentId={selected.id} /> : null}
+    />
+  )
+}
+
+// The tab's layout from loaded parts, so the gallery can render it with sample data.
+export function PanelDeploymentsView({
+  requests,
+  rows,
+  selectedId,
+  onSelect,
+  detail,
+}: {
+  requests?: ReactNode
+  rows: readonly Deployment[]
+  selectedId: string | null
+  onSelect: (id: string) => void
+  detail: ReactNode
+}) {
+  return (
     <div className={styles.panelDeployments}>
-      <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />
-      <DeploymentTable rows={deployments.slice(0, 8)} selectedId={selected?.id ?? null} onSelect={(row) => onSelect(row.id)} compact />
-      {selected ? <PanelDeployment key={selected.id} deploymentId={selected.id} /> : null}
+      {requests}
+      <DeploymentTable rows={rows} selectedId={selectedId} onSelect={(row) => onSelect(row.id)} compact />
+      {detail}
     </div>
   )
 }

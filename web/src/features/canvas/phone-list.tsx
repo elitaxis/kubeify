@@ -40,6 +40,16 @@ function Row({ node, onOpen }: { node: CanvasNode; onOpen: (id: string) => void 
   )
 }
 
+export function PhoneRows({ label, nodes, onOpen }: { label: string; nodes: readonly CanvasNode[]; onOpen: (id: string) => void }) {
+  return (
+    <ul className={styles.phoneRows} aria-label={label}>
+      {nodes.map((node) => (
+        <Row key={node.id} node={node} onOpen={onOpen} />
+      ))}
+    </ul>
+  )
+}
+
 // Phones: the canvas becomes a list, with anything waiting for approval on top.
 export function PhoneList({
   project,
@@ -73,11 +83,7 @@ export function PhoneList({
           {summary.status}
         </span>
       </div>
-      <ul className={styles.phoneRows} aria-label={`Resources in ${environment.name}`}>
-        {nodes.map((node) => (
-          <Row key={node.id} node={node} onOpen={onOpen} />
-        ))}
-      </ul>
+      <PhoneRows label={`Resources in ${environment.name}`} nodes={nodes} onOpen={onOpen} />
       {canCreate ? (
         <Link href={newResourceHref(project.id, environment)} className={`${buttonClass({ variant: "secondary", block: true })} ${styles.phoneNew}`}>
           <Plus aria-hidden="true" />

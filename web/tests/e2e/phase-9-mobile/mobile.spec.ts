@@ -123,19 +123,18 @@ async function open(page: Page, url: string) {
   await settledPage(page)
 }
 
-test("the drawer navigates at 360 px and closes", async ({ page }) => {
+test("the tab bar navigates at 360 px", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 })
   await open(page, "/projects")
-  await page.getByRole("button", { name: "Open navigation" }).tap()
-  const drawer = page.getByRole("dialog", { name: "Navigation" })
-  await expect(drawer).toBeVisible()
-  const box = await drawer.boundingBox()
+  const tabs = page.getByRole("navigation", { name: "Main" })
+  await expect(tabs.getByRole("link")).toHaveText(["Projects", "Servers", "Backups", "Settings"])
+  const box = await tabs.boundingBox()
   expect(box?.width ?? 0).toBeLessThanOrEqual(360)
-  expect.soft(await smallTargets(page), "drawer targets").toEqual([])
-  await page.screenshot({ path: `${shots}drawer-light-360.png`, animations: "disabled" })
-  await drawer.getByRole("link", { name: "Servers" }).tap()
+  expect.soft(await smallTargets(page), "tab bar targets").toEqual([])
+  await page.screenshot({ path: `${shots}tab-bar-light-360.png`, animations: "disabled" })
+  await tabs.getByRole("link", { name: "Servers" }).tap()
   await expect(page).toHaveURL(/\/servers$/)
-  await expect(drawer).toBeHidden()
+  await expect(tabs.getByRole("link", { name: "Servers" })).toHaveAttribute("aria-current", "page")
 })
 
 test("projects, a project and its activity", async ({ page }) => {
@@ -174,7 +173,7 @@ test("a resource: overview, deployments, logs, terminal, environment, domains, s
 })
 
 test("dialogs open as full-width sheets", async ({ page }) => {
-  await open(page, `/projects/${projectId}`)
+  await open(page, `/projects/${projectId}/settings`)
   await page.getByRole("button", { name: "New environment" }).tap()
   const dialog = page.getByRole("dialog", { name: "New environment" })
   await expect(dialog).toBeVisible()

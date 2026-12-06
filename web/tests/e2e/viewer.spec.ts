@@ -51,7 +51,14 @@ test("a Viewer can see projects but not create or change them", async ({ browser
 
   await page.goto(`/projects/${projectId}`)
   await settledPage(page)
-  await expect(page.getByRole("heading", { level: 1, name: projectName })).toBeVisible()
+  // The canvas: nothing to add for a Viewer.
+  await expect(page.getByRole("heading", { level: 1, name: projectName })).toBeAttached()
+  await expect(page.getByRole("link", { name: "New resource" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "New resource" })).toBeDisabled()
+
+  await page.goto(`/projects/${projectId}/settings`)
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "Project settings" })).toBeVisible()
   await expect(page.getByRole("button", { name: "New environment" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Delete project" })).toHaveCount(0)

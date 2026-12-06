@@ -259,7 +259,9 @@ test("a freeze refuses the deploy, says until when, and offers the override to t
   })
   try {
     await open(page, `/projects/${projectId}?environment=staging`)
-    await expect(page.getByRole("navigation", { name: "Environments" }).getByRole("link", { name: /staging/ })).toContainText("Frozen until")
+    await page.getByRole("button", { name: /^Environment: staging/ }).click()
+    await expect(page.getByRole("menuitemradio", { name: /staging/ })).toContainText("Frozen until")
+    await page.keyboard.press("Escape")
 
     await open(page, `/resources/${workerId}`)
     await page.getByRole("button", { name: "Deploy", exact: true }).click()
@@ -308,7 +310,8 @@ test("a deploy into a protected environment waits for a second person, who appro
   const approver = await context.newPage()
   try {
     await open(approver, "/projects/approvals")
-    await expect(approver.getByRole("navigation", { name: "Main" }).getByRole("link", { name: /Approvals/ })).toContainText("1")
+    // The top bar says what waits for this person and leads to the inbox (A).
+    await expect(approver.getByRole("banner").getByRole("link", { name: /1 waiting for approval/ })).toHaveAttribute("aria-keyshortcuts", "A")
     const card = approver.getByRole("article", { name: "Deploy web to production" })
     await expect(card).toContainText("0 of 1 approval")
     await review(approver, "approvals-inbox", phaseFourShots)
@@ -332,6 +335,6 @@ test("a deploy into a protected environment waits for a second person, who appro
     await context.close()
   }
 
-  await open(page, `/projects/${projectId}`)
-  await expect(page.getByRole("region", { name: "Activity" })).toContainText(/approved/)
+  await open(page, `/projects/${projectId}?panel=activity`)
+  await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Recent" })).toContainText(/approved/)
 })

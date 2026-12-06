@@ -179,7 +179,7 @@ const cast = [
   ].map(([at, data]) => JSON.stringify([at, "o", data])),
 ].join("\n")
 
-function useSample() {
+export function useResourceSample() {
   const now = useNow(60_000)
   return useMemo(() => {
     if (!now) return null
@@ -199,7 +199,7 @@ function useSample() {
 }
 
 export function ResourceSample() {
-  const sample = useSample()
+  const sample = useResourceSample()
   const [tab, setTab] = useState("overview")
   const logs = useMemo(() => sampleLog(400), [])
   if (!sample) return <SkeletonLines lines={6} label="Loading sample…" />
@@ -224,7 +224,7 @@ export function ResourceSample() {
 }
 
 export function DeploymentSample() {
-  const sample = useSample()
+  const sample = useResourceSample()
   if (!sample) return <SkeletonLines lines={6} label="Loading sample…" />
   const { value, history } = sample
   const active = history[0]!
