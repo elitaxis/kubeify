@@ -612,6 +612,57 @@ test.describe("canvas", () => {
     await page.waitForTimeout(400)
     await expect(page).toHaveURL(/\/settings$/)
   })
+
+  test("Try again refetches a key the edge batch owns after its load failed", async ({ page }) => {
+    await installSampleApi(page)
+    const worker = `/api/v1/resources/${sampleIds.res.worker}/variables`
+    let gets = 0
+    await page.route((url) => url.pathname === worker, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback()
+      gets += 1
+      if (gets === 1) return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Broken" }) })
+      return route.fallback()
+    })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await expect.poll(() => gets).toBe(1)
+    await tile(page, "worker").click()
+    await panel(page).getByRole("tab", { name: "Environment" }).click()
+    await panel(page).getByRole("region", { name: "Variables", exact: true }).getByRole("button", { name: "Try again" }).click()
+    await expect.poll(() => gets).toBe(2)
+    // Loaded, not just the table's loading rows: worker's variable is there.
+    await expect(panel(page).getByRole("table", { name: "Variables of worker", exact: true }).getByRole("row", { name: /VAR_0/ })).toBeVisible()
+    // And no loop: the failure isn't retried on its own.
+    await page.waitForTimeout(800)
+    expect(gets).toBe(2)
+  })
+
+  test("a reader of a key still queued in the edge batch loads it when the batch goes (crossing to a phone)", async ({ page }) => {
+    await installSampleApi(page)
+    // The first four reads hold their slots; nightly-report's waits in the queue.
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const nightly = `/api/v1/resources/${sampleIds.res.nightly}/variables`
+    await page.route(/\/api\/v1\/resources\/[^/]+\/variables$/, async (route) => {
+      if (route.request().method() === "GET" && new URL(route.request().url()).pathname !== nightly) await gate
+      await route.fallback().catch(() => undefined)
+    })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await tile(page, "nightly-report").click()
+    await panel(page).getByRole("tab", { name: "Environment" }).click()
+    // The tab is up and its read is waiting in the batch's queue (its table shows only loading rows).
+    await expect(panel(page).getByRole("table", { name: "Variables of nightly-report", exact: true })).toBeVisible()
+    await page.waitForTimeout(400)
+    await expect(panel(page).getByRole("row", { name: /VAR_0/ })).toHaveCount(0)
+    // The phone layout draws no edges: the batch goes, and the Environment tab's read must not be stranded.
+    await page.setViewportSize({ width: 390, height: 844 })
+    // Loaded, not just the table's loading rows: nightly-report's variable is there.
+    await expect(panel(page).getByRole("table", { name: "Variables of nightly-report", exact: true }).getByRole("row", { name: /VAR_0/ })).toBeVisible()
+    release()
+  })
 })
 
 test.describe("phone breakpoint", () => {
