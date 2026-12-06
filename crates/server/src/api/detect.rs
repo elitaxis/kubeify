@@ -123,11 +123,13 @@ pub struct RailpackDetectionView {
 pub struct DetectProblem {
     /// Stable code: `nothing_to_build`, `dockerfile_missing`,
     /// `railpack_failed`, `railpack_config_invalid`,
+    /// `railpack_plan_too_large`, `workspace_full` (too large to check),
     /// `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
     /// `git_unreachable`, `git_repository_not_found`,
     /// `build_server_unavailable`, `build_server_not_eligible`,
     /// `build_server_busy`, `agent_outdated`, ... (agent failure codes
-    /// pass through). Warnings: `commands_ignored`.
+    /// pass through). Warnings: `commands_ignored`,
+    /// `build_variables_not_applied`.
     pub code: String,
     /// What is wrong.
     pub message: String,
@@ -156,9 +158,10 @@ pub struct DetectSourceResponse {
     pub port: Option<u16>,
     /// Problems; empty when the source builds.
     pub problems: Vec<DetectProblem>,
-    /// Things that build but not as the source asks, e.g.
-    /// `commands_ignored`: `auto` found the Dockerfile, so the build and
-    /// start commands do not apply.
+    /// Things that build but not as the source asks, or that detection
+    /// left out: `commands_ignored` (`auto` found the Dockerfile, so the
+    /// build and start commands do not apply), `build_variables_not_applied`
+    /// (the environment, the resource or the source has build variables).
     pub warnings: Vec<DetectProblem>,
     /// The builder server detection ran on.
     pub server_id: Option<Uuid>,
@@ -243,6 +246,10 @@ fn agent_problem(
         "railpack_config_invalid" => (
             format!("{message}."),
             "Make the Railpack config file a regular file inside the repository (at most 512 KiB), or remove it.".to_owned(),
+        ),
+        "workspace_full" => (
+            "The repository is too large to check: its checkout does not fit in the detection's 512 MiB workspace.".to_owned(),
+            "Create the resource and deploy it to build anyway (builds have no such limit), or point the root directory at a smaller repository.".to_owned(),
         ),
         "agent_unavailable" => (
             "The build server's agent did not take the detection (it is not connected).".to_owned(),
@@ -351,14 +358,28 @@ struct Detection {
     secrets: git::Secrets,
     build_server_id: Option<Uuid>,
     resource_id: Option<Uuid>,
+    /// Build variables (and build arguments) that apply to builds of this
+    /// source but not to detection, by name.
+    build_variables: Vec<String>,
 }
 
 impl Detection {
-    /// Identical requests (environment, source, credentials, server) share
-    /// a key.
+    /// Identical requests (environment, source, credentials and their
+    /// current values, server) share a key: a retry after rotating a
+    /// deploy key or token starts a new run.
     fn key(&self) -> String {
         use sha2::Digest as _;
+        let mut creds = sha2::Sha256::new();
+        for part in [
+            self.secrets.ssh_private_key.as_str(),
+            self.secrets.https_token.as_str(),
+            self.secrets.https_user.as_str(),
+        ] {
+            creds.update(part.as_bytes());
+            creds.update([0]);
+        }
         let v = serde_json::json!([
+            hex::encode(creds.finalize()),
             self.environment.as_uuid(),
             self.requested.as_str(),
             self.url,
@@ -527,6 +548,21 @@ pub async fn detect_source(
             )
             .await?;
     }
+    // What a build would apply that detection does not (said in the
+    // result).
+    let mut build_variables: std::collections::BTreeSet<String> =
+        b.build_args.keys().cloned().collect();
+    let mut owners = vec![kubeify_db::deploy::VarOwner::Environment(env.id)];
+    if let Some(r) = &reused {
+        owners.push(kubeify_db::deploy::VarOwner::Resource(r.id));
+    }
+    for owner in owners {
+        for v in kubeify_db::deploy::list_variables(&state.pool, owner).await? {
+            if v.build {
+                build_variables.insert(v.name);
+            }
+        }
+    }
     let detection = Detection {
         state: state.clone(),
         caller: caller.clone(),
@@ -544,6 +580,7 @@ pub async fn detect_source(
         secrets,
         build_server_id: req.build_server_id,
         resource_id: req.resource_id,
+        build_variables: build_variables.into_iter().collect(),
     };
     match start_or_join(detection).await {
         Ok(out) => Ok(respond(out)),
@@ -555,7 +592,18 @@ pub async fn detect_source(
 #[allow(clippy::too_many_lines)]
 async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
     let state = &d.state;
-    let out = DetectSourceResponse::new(d.requested);
+    let mut out = DetectSourceResponse::new(d.requested);
+    if !d.build_variables.is_empty() {
+        out.warnings.push(DetectProblem {
+            code: "build_variables_not_applied".to_owned(),
+            message: format!(
+                "Detection runs without the build variables ({}); a build applies them.",
+                d.build_variables.join(", ")
+            ),
+            hint: "Railpack settings made through RAILPACK_* variables (versions, commands, packages) show only in the build log.".to_owned(),
+        });
+    }
+
     let Some(hub) = state.agents.as_ref() else {
         return Ok(out.problem(
             "build_server_unavailable",
@@ -585,7 +633,6 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
             ));
         }
     };
-    let mut out = out;
     out.server_id = Some(server.as_uuid());
     let src = git::source_spec_with(state, d.org, &d.secrets, &d.url, &d.git_ref, None).await?;
     let request_id = Uuid::now_v7().simple().to_string();
@@ -630,13 +677,21 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
             return Ok(out.problem(&code, m, h));
         }
     };
-    match git::after_fetch(
+    // A host key recorded on first use (trusted from now on for every
+    // fetch of the org) is audited in the same transaction.
+    match git::after_fetch_audited(
         state,
         d.org,
         None,
         &d.url,
         &detected.host_keys,
         detected.host_keys_scanned,
+        Some(git::HostKeyAudit {
+            caller: &d.caller,
+            project: d.project,
+            environment: d.environment,
+            via: "source.detect",
+        }),
     )
     .await?
     {
@@ -645,37 +700,6 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
             let hint = "If the host's key really changed, forget the recorded keys (Git host keys) and try again.";
             return Ok(out.problem(p.code, p.message, hint));
         }
-    }
-    // A host key recorded on first use: trusted from now on for every
-    // fetch of the org.
-    if detected.host_keys_scanned
-        && let Ok(u) = GitUrl::parse(&d.url)
-        && u.transport == GitTransport::Ssh
-    {
-        let target = AuditTarget::org(
-            d.org,
-            "git_host",
-            u.known_hosts_name(),
-            u.known_hosts_name(),
-        )
-        .in_project(d.project)
-        .in_environment(d.environment);
-        let mut conn = state
-            .pool
-            .acquire()
-            .await
-            .map_err(kubeify_db::DbError::from)?;
-        crate::audit::record(
-            &mut conn,
-            d.caller.actor.principal(),
-            &d.caller.label,
-            &d.caller.meta,
-            AuditEntry::new("git_host_key.record", target).metadata(serde_json::json!({
-                "via": "source.detect",
-                "keys": detected.host_keys.iter().filter_map(|l| kubeify_core::deploy::build::HostKey::parse_line(l)).map(|k| k.fingerprint()).collect::<Vec<_>>(),
-            })),
-        )
-        .await?;
     }
     out.commit = Some(detected.commit.clone());
     let dockerfile = display_path(&d.dockerfile);
@@ -724,6 +748,23 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
     if let Some(w) = commands_ignored(resolved, &dockerfile, &d) {
         out.warnings.push(w);
     }
+    // The plan was too large to read back: nothing would build.
+    let resolved = if detected.railpack_plan_too_large && resolved == Some(Resolved::Railpack) {
+        out.builder = None;
+        out.port = None;
+        out.problems.push(DetectProblem {
+            code: "railpack_plan_too_large".to_owned(),
+            message: format!(
+                "Railpack's plan is too large (over {} KiB), so this code cannot be built with it.",
+                rp::MAX_OUTPUT_BYTES / 1024
+            ),
+            hint: "Simplify the Railpack configuration (railpack.json), or add a Dockerfile."
+                .to_owned(),
+        });
+        None
+    } else {
+        resolved
+    };
     for p in problems {
         out.problems.push(DetectProblem {
             code: p.code.to_owned(),
