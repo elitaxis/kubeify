@@ -431,7 +431,9 @@ pub struct RepositoryWrite<'a> {
     pub html_url: &'a str,
     /// Archived.
     pub archived: bool,
-    /// Last push, when the source reports it (`None` keeps the stored one).
+    /// Last push, when the source reports it (`None` keeps the stored one,
+    /// and so does an older one: a listing fetched before a push webhook
+    /// arrived must not move it back).
     pub pushed_at: Option<OffsetDateTime>,
 }
 
@@ -465,7 +467,7 @@ pub async fn upsert_repositories(
                    html_url = CASE WHEN EXCLUDED.html_url = '' THEN github_repositories.html_url
                                    ELSE EXCLUDED.html_url END,
                    archived = EXCLUDED.archived,
-                   pushed_at = COALESCE(EXCLUDED.pushed_at, github_repositories.pushed_at),
+                   pushed_at = GREATEST(EXCLUDED.pushed_at, github_repositories.pushed_at),
                    updated_at = now()"#,
             installation,
             r.repository_id,

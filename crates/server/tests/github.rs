@@ -708,9 +708,11 @@ async fn repositories_record_pushed_at() {
     );
 
     // A push webhook (Unix seconds, as GitHub sends them there) moves
-    // acme/api to the top; an older time never goes backwards.
+    // acme/api to the top; an older time never goes backwards. (Relative
+    // to now: GitHub's 90-day replay window refuses older events.)
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let mut payload = push_payload("develop", SHA1, "feat");
-    payload["repository"]["pushed_at"] = json!(1_796_500_000_i64);
+    payload["repository"]["pushed_at"] = json!(now - 3_600);
     let (s, ack, d) = c.hook.send("push", &payload).await;
     assert_eq!(s, 202, "{ack}");
     processed(api, &c.app, &d).await;
@@ -724,7 +726,7 @@ async fn repositories_record_pushed_at() {
     assert_eq!(names(&pushed)[0], "acme/api", "{pushed}");
     let at = pushed["items"][0]["pushed_at"].as_str().unwrap().to_owned();
     // (Within GitHub's 90-day replay window, older than the last push.)
-    payload["repository"]["pushed_at"] = json!(1_796_300_000_i64);
+    payload["repository"]["pushed_at"] = json!(now - 7_200);
     let (s, ack, d) = c.hook.send("push", &payload).await;
     assert_eq!(s, 202, "{ack}");
     processed(api, &c.app, &d).await;
@@ -736,6 +738,48 @@ async fn repositories_record_pushed_at() {
         200,
     );
     assert_eq!(again["items"][0]["pushed_at"], at.as_str());
+
+    // A listing fetched before that push (GitHub still reports the old
+    // time) synced after the webhook keeps the newer time.
+    expect(
+        &api.post(
+            &format!("/api/v1/github/installations/{inst}/repositories/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let synced = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(names(&synced)[0], "acme/api", "{synced}");
+    assert_eq!(synced["items"][0]["pushed_at"], at.as_str(), "{synced}");
+    // A newer time from a listing still moves it forward.
+    c.mock.repos.lock().unwrap()[0]["pushed_at"] = json!(
+        (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/github/installations/{inst}/repositories/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let later = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_ne!(later["items"][0]["pushed_at"], at.as_str(), "{later}");
 }
 
 fn pslug(n: i64) -> String {
