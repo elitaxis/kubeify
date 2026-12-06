@@ -2,7 +2,7 @@
 
 import { useMemo } from "react"
 import type { GithubApp, GithubInstallation, GithubRepositoryView, ItemList } from "@/lib/api/types"
-import { apiKey, useApi, useApiMany, usePolling } from "@/lib/data"
+import { apiKey, invalidate, useApi, useApiMany, usePolling } from "@/lib/data"
 import { byPushed } from "./model"
 
 export interface RepoChoice extends GithubRepositoryView {
@@ -38,9 +38,12 @@ export function useGithubRepos(orgId: string | null | undefined, poll = 0) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `lists` is a new map every render; `signature` stands for its data
   }, [active, signature])
   const reposLoading = keys.some((key) => !lists.get(key)?.data && !lists.get(key)?.error)
+  const listError = keys.map((key) => lists.get(key)?.error).find(Boolean)
   return {
     loaded: Boolean(installations.data),
-    error: installations.error,
+    // A failed request (installations, apps, or a repository list), with a way to ask again.
+    error: (installations.data ? undefined : installations.error) ?? (apps.data ? undefined : apps.error) ?? listError,
+    retry: () => Promise.all([installations.reload(), apps.reload(), ...keys.map((key) => invalidate(key))]).then(() => undefined),
     installations: installations.data?.items ?? [],
     active,
     apps: apps.data?.items ?? [],

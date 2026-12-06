@@ -16,6 +16,16 @@
   inset: 0;
 }
 
+.stageNotice[data-empty-notice] {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.stageNotice[data-empty-notice] > * {
+  pointer-events: auto;
+}
+
 .stageNotice,
 .pageNotice {
   max-width: 40rem;

@@ -9,12 +9,18 @@ import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } f
 import { stageFromState } from "./tile"
 import { composeServiceNames } from "@/features/create/model"
 
-// A stack's services: from its pasted file, else the per-service settings it has.
+// A stack's services, when they're known: from its pasted file. A repository's file is only read at deploy, so
+// its tile lists none. Parsed once per file.
+const servicesOf = new Map<string, string[] | undefined>()
 export function stackServices(resource: Resource): string[] | undefined {
   const source = resource.spec.source
-  if (source?.type !== "compose") return undefined
-  const names = source.inline ? composeServiceNames(source.inline) : Object.keys(source.services ?? {})
-  return names.length ? names : undefined
+  if (source?.type !== "compose" || !source.inline) return undefined
+  if (!servicesOf.has(source.inline)) {
+    if (servicesOf.size > 50) servicesOf.clear()
+    const names = composeServiceNames(source.inline)
+    servicesOf.set(source.inline, names.length ? names : undefined)
+  }
+  return servicesOf.get(source.inline)
 }
 
 interface VariableRefs {

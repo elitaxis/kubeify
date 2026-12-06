@@ -166,9 +166,10 @@ export function sourceTypeLabel(type: string | null | undefined): string {
   switch (type) {
     case "image":
       return "Image"
+    // Built from a repository: with its Dockerfile or with Railpack. The deployment doesn't say which yet.
     case "dockerfile":
     case "git":
-      return "Dockerfile"
+      return "Git"
     case "compose":
       return "Compose"
     default:

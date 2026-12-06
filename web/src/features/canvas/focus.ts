@@ -26,11 +26,17 @@ export function applyPendingFocus(pending: RefObject<PendingFocus>): void {
     target = findVisible("[data-canvas-panel]:not([data-kind='add']) [data-panel-heading]")
     final = target?.dataset.panelHeading !== "loading"
   } else if (want.kind === "element") {
-    target = want.element.isConnected && visible(want.element) ? want.element : null
-    if (!target) {
+    if (!want.element.isConnected) {
       pending.current = null
       return
     }
+    // Still behind a closing dialog's inert: try again once it's lifted. Hidden for good: give up.
+    if (want.element.closest("[inert]")) return
+    if (!visible(want.element)) {
+      pending.current = null
+      return
+    }
+    target = want.element
   } else if (want.kind === "node") {
     target = findVisible(`[data-node-id="${CSS.escape(want.id)}"], [data-row-key="${CSS.escape(want.id)}"]`)
   } else {

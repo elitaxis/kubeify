@@ -40,6 +40,22 @@ const engineKeywords: Record<string, string[]> = {
   valkey: ["cache", "redis", "database", "kv"],
 }
 
+export function repoRows(repos: readonly RepoChoice[], deployedIn: Readonly<Record<string, string[]>>, now: number): AddItem[] {
+  return repos.map((repo) => ({
+    value: `repo:${repo.full_name}`,
+    step: "github",
+    group: "github",
+    label: repo.full_name,
+    names: [repoName(repo.full_name), repo.full_name],
+    keywords: ["github", "repository", "deploy"],
+    icon: FolderGit2,
+    mono: true,
+    meta: pushedAgo(repo.pushed_at, now) ?? (repo.private ? "private" : "public"),
+    tag: deployedIn[repo.full_name]?.length ? deployedIn[repo.full_name]!.join(", ") : undefined,
+    repo,
+  }))
+}
+
 export function buildItems({
   repos,
   connected,
@@ -57,19 +73,7 @@ export function buildItems({
   showAllRepos: boolean
   now: number
 }): { all: AddItem[]; visible: AddItem[] } {
-  const repoItems: AddItem[] = repos.map((repo) => ({
-    value: `repo:${repo.full_name}`,
-    step: "github",
-    group: "github",
-    label: repo.full_name,
-    names: [repoName(repo.full_name), repo.full_name],
-    keywords: ["github", "repository", "deploy"],
-    icon: FolderGit2,
-    mono: true,
-    meta: pushedAgo(repo.pushed_at, now) ?? (repo.private ? "private" : "public"),
-    tag: deployedIn[repo.full_name]?.length ? deployedIn[repo.full_name]!.join(", ") : undefined,
-    repo,
-  }))
+  const repoItems = repoRows(repos, deployedIn, now)
   const connect: AddItem[] = connected
     ? []
     : [{ value: "connect", step: "github", group: "github", label: "Connect GitHub", names: ["Connect GitHub", "GitHub"], keywords: ["repository", "deploy", "app", "install"], icon: FolderGit2, meta: "deploy on every push" }]

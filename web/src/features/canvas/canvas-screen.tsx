@@ -24,7 +24,7 @@ import { environmentSettingsHref, formatWhen, projectPolicyHref } from "@/featur
 import { ProjectRequests, projectRequestsKey } from "@/features/deploy-controls/requests"
 import { notify } from "@/components/ui/toast"
 import { AddPanel } from "@/features/create/add-panel"
-import type { Bound, Outcome } from "@/features/create/flow"
+import type { AwayResult, Bound, Outcome } from "@/features/create/flow"
 import { readAddQuery, writeAddQuery, type AddQuery } from "@/features/create/model"
 import type { GhostDraft } from "@/features/create/parts"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
@@ -274,7 +274,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const restoreAddOpener = useCallback(() => {
     const opener = addOpener.current
     addOpener.current = null
-    const target = opener && opener.isConnected && visible(opener) ? opener : findVisible("[data-new-resource]")
+    // The opener may still sit behind the phone dialog's inert; the pending focus waits for it to lift.
+    const target = opener && opener.isConnected ? opener : document.querySelector<HTMLElement>("[data-new-resource], section[aria-labelledby='resources-empty-title'] button")
     if (target) pendingFocus.current = { kind: "element", element: target }
   }, [])
   const openAdd = useCallback(
@@ -304,6 +305,26 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     }
     wasAdd.current = addOpen
   }, [addOpen, resourceSlug, restoreAddOpener])
+  // The panel was left while its flow ran: say how it ended, with a link, instead of moving the view.
+  const finishAddAway = useCallback(
+    (bound: Bound, result: AwayResult) => {
+      const env = environments.find((item) => item.id === bound.environmentId) ?? selected
+      const outcome = "outcome" in result ? result.outcome : null
+      const href = canvasHref(project.id, {
+        environment: env.slug,
+        resource: bound.slug,
+        tab: outcome && outcome.kind !== "created" ? "deployments" : "overview",
+        deployment: outcome?.kind === "deployment" ? outcome.deployment.id : null,
+      })
+      const action = { label: `Open ${bound.name}`, href }
+      if (!outcome) notify.error(`${bound.name} was created, but a step failed`, { description: `${result && "error" in result ? result.error : ""} Open it to resume.`, action })
+      else if (outcome.kind === "deployment") notify.success(`${bound.name} created, deploy #${outcome.deployment.number} queued`, { description: `In ${env.name}.`, action })
+      else if (outcome.kind === "request") notify.success(`${bound.name} created, its deploy waits for approval`, { description: `${env.name} is protected.`, action })
+      else if (outcome.kind === "refused") notify.warning(`${bound.name} created, not deployed`, { description: outcome.refusal.detail, action })
+      else notify.success(`${bound.name} created`, { description: `In ${env.name}.`, action })
+    },
+    [environments, selected, project.id],
+  )
   const finishAdd = useCallback(
     (bound: Bound, outcome: Outcome, options: { tab?: string; hash?: string } = {}) => {
       if (outcome.kind === "refused") return
@@ -317,8 +338,12 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         deployment: outcome.kind === "deployment" ? outcome.deployment.id : null,
       })
       if (outcome.kind === "request") notify.success(`Deploy of ${bound.name} requested`, { description: `${env.name} is protected: it starts once approved.` })
-      pendingFocus.current = { kind: "heading" }
-      router.replace(`${target}${options.hash ? `#${options.hash}` : ""}` as Route, { scroll: false })
+      // An SSH repository lands on Settings with focus on Repository access (Generate deploy key), scrolled to it.
+      pendingFocus.current =
+        options.hash === "repository"
+          ? { kind: "selector", selector: "[data-canvas-panel] section[aria-labelledby='repository-title'] button" }
+          : { kind: "heading" }
+      router.replace(target, { scroll: false })
     },
     [environments, selected, project.id, view, router],
   )
@@ -351,6 +376,14 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const switchEnvironment = useCallback(
     (slug: string) => {
       router.push(canvasHref(project.id, { ...query, environment: slug, deployment: null }), { scroll: false })
+    },
+    [project.id, query, router],
+  )
+
+  // From inside the add panel a step's environment changes in place: Back still closes the panel.
+  const replaceEnvironment = useCallback(
+    (slug: string) => {
+      router.replace(canvasHref(project.id, { ...query, environment: slug, deployment: null }), { scroll: false })
     },
     [project.id, query, router],
   )
@@ -475,7 +508,11 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     if (!modal) return
     const chrome = document.querySelectorAll<HTMLElement>("[data-shell-chrome], [data-modal-inert]")
     chrome.forEach((el) => el.setAttribute("inert", ""))
-    return () => chrome.forEach((el) => el.removeAttribute("inert"))
+    return () => {
+      chrome.forEach((el) => el.removeAttribute("inert"))
+      // Focus waiting for the page behind the dialog (the opener) can land now.
+      applyPendingFocus(pendingFocus)
+    }
   }, [modal])
 
   const heading = `${selected.name} resources`
@@ -494,11 +531,19 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               <LoadError error={list.error} onRetry={() => list.reload()} what="resources" />
             </div>
           ) : list.data && resources.length === 0 ? (
-            <div className={styles.stageNotice}>
+            <>
+            {addOpen && !phone && ghost ? (
+              // The resource being added shows on the empty canvas, beside the notice.
+              <div className={styles.desktopOnly}>
+                <ProjectCanvas label={`${heading}, canvas`} nodes={[]} edges={[]} openId={null} onOpen={() => undefined} insetRight={inset} resetKey={selected.id} ghost={ghost} />
+              </div>
+            ) : null}
+            <div className={styles.stageNotice} data-empty-notice="">
               <EmptyState id="resources-empty" title={`Nothing in ${selected.name} yet`} action={{ label: "New resource", onAction: () => openAdd({ step: "list" }) }}>
                 {canCreate || perms.loading ? "Deploy a repository, start a database or run an image." : "Apps, databases, services and volumes live here. Your role can’t add them here; the panel says who can."}
               </EmptyState>
             </div>
+            </>
           ) : !list.data ? (
             <div className={styles.stageNotice}>
               <SkeletonLines lines={5} label="Loading resources…" />
@@ -626,9 +671,10 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               keys={keys}
               setStep={setAddStep}
               close={closeAdd}
-              switchEnvironment={switchEnvironment}
+              switchEnvironment={replaceEnvironment}
               setGhost={setGhost}
               finish={finishAdd}
+              finishAway={finishAddAway}
             />
           </PanelShell>
         ) : activityOpen && !phone ? (
@@ -715,7 +761,7 @@ function useCanvasCommands({
         add("new-repository", "Deploy a repository", FolderGit2, { step: "github" }, ["github", "git", "repo", "deploy", "new"]),
         ...engines.map((engine) =>
           add(`new-database:${engine.engine}`, `Add ${engine.label}`, Database, { step: "database", engine: engine.engine }, ["database", "db", engine.engine, "new"], {
-            hint: allowed ? (engine.versions.find((version) => version.default)?.version ?? selected.name) : hint,
+            hint: allowed ? (engine.versions.find((version) => version.default)?.version ?? engine.versions[0]?.version ?? "") : hint,
           }),
         ),
         ...(engines.length ? [] : [add("new-database", "Add a database", Database, { step: "database" }, ["postgres", "mysql", "redis", "database", "new"])]),

@@ -17,10 +17,11 @@ import { ComposeStep } from "./compose-step"
 import { ConnectGithub } from "./connect-github"
 import type { StepContext } from "./context"
 import { DatabaseStep } from "./database-step"
-import { useCreateFlow, type Bound, type Outcome } from "./flow"
+import { useCreateFlow, type AwayResult, type Bound, type Outcome } from "./flow"
 import { useGithubRepos } from "./github"
 import { ImageStep, VolumeStep } from "./image-step"
-import { PREFILL_KEY, type AddQuery, type AddStep } from "./model"
+import { RepoPicker } from "./repo-picker"
+import type { AddQuery, AddStep } from "./model"
 import type { GhostDraft } from "./parts"
 import styles from "./create.module.css"
 
@@ -49,6 +50,7 @@ export interface AddPanelProps {
   switchEnvironment: (slug: string) => void
   setGhost: (draft: GhostDraft | null) => void
   finish: (bound: Bound, outcome: Outcome, options?: { tab?: string; hash?: string }) => void
+  finishAway: (bound: Bound, result: AwayResult) => void
 }
 
 function sourceTag(resource: Resource): string | null {
@@ -171,24 +173,12 @@ export function AddPanel(props: AddPanelProps) {
     switchEnvironment: props.switchEnvironment,
     setGhost: props.setGhost,
     finish: props.finish,
-    moreHref: (prefill) => {
+    finishAway: props.finishAway,
+    more: (prefill, options = {}) => {
       const params = new URLSearchParams({ environment: environment.slug })
-      const stored: Record<string, string> = {}
-      for (const [name, value] of Object.entries(prefill)) {
-        if (!value) continue
-        if (value.length > 400) stored[name] = value
-        else params.set(name, value)
-      }
-      if (Object.keys(stored).length) params.set("prefill", "session")
-      const href = `/projects/${project.id}/new?${params.toString()}` as Route
-      if (Object.keys(stored).length) {
-        try {
-          sessionStorage.setItem(PREFILL_KEY, JSON.stringify(stored))
-        } catch {
-          // Without storage the long field just starts empty.
-        }
-      }
-      return href
+      for (const [name, value] of Object.entries(prefill)) if (value) params.set(name, value)
+      const stash = Object.fromEntries(Object.entries(options.stash ?? {}).filter(([, value]) => Boolean(value))) as Record<string, string>
+      return { href: `/projects/${project.id}/new?${params.toString()}` as Route, stash: Object.keys(stash).length ? stash : null, note: options.note ?? null }
     },
     goto: (step, extra) => setStep({ step, repo: extra?.repo ?? null, engine: extra?.engine ?? null }),
   }
@@ -250,7 +240,7 @@ export function AddPanel(props: AddPanelProps) {
           keys={keys}
         />
       ) : (
-        <StepBody key={stepKey} ctx={ctx} query={query} github={github} setStep={setStep} denied={denied} onBound={setBoundEnv} />
+        <StepBody key={stepKey} ctx={ctx} query={query} github={github} setStep={setStep} denied={denied} onBound={setBoundEnv} deployedIn={deployedIn} keys={keys} />
       )}
     </div>
   )
@@ -263,6 +253,8 @@ function StepBody({
   setStep,
   denied,
   onBound,
+  deployedIn,
+  keys,
 }: {
   ctx: Omit<StepContext, "flow">
   query: AddQuery
@@ -270,24 +262,44 @@ function StepBody({
   setStep: (query: AddQuery) => void
   denied: React.ReactNode
   onBound: (environmentId: string | null) => void
+  deployedIn: Readonly<Record<string, string[]>>
+  keys: boolean
 }) {
-  const flow = useCreateFlow()
+  // Steps call `finish` once their flow ends; when this step is gone by then, `finishAway` says so in a toast.
+  const flow = useCreateFlow(base.finishAway)
   const boundId = flow.state.bound?.environmentId ?? null
   useEffect(() => {
     onBound(boundId)
   }, [onBound, boundId])
   useEffect(() => () => onBound(null), [onBound])
-  const ctx: StepContext = { ...base, flow }
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+  const baseFinish = base.finish
+  const finish = useCallback<StepContext["finish"]>(
+    (bound, outcome, options) => {
+      if (alive.current) baseFinish(bound, outcome, options)
+    },
+    [baseFinish],
+  )
+  const ctx: StepContext = { ...base, flow, finish }
   // Once created, the steps belong to that resource's environment, whatever the top bar shows now.
   const bound = flow.state.bound
-  const shown = bound ? (ctx.environments.find((env) => env.id === bound.environmentId) ?? ctx.environment) : ctx.environment
+  const shown = bound ? (base.environments.find((env) => env.id === bound.environmentId) ?? base.environment) : base.environment
   const stepCtx: StepContext = bound ? { ...ctx, environment: shown } : ctx
   const goList = useCallback(() => setStep({ step: "list" }), [setStep])
+  const goPicker = useCallback(() => setStep({ step: "github" }), [setStep])
+  const pickEngine = useCallback((engine: string) => setStep({ step: "database", engine }), [setStep])
 
   let body: React.ReactNode
   if (query.step === "github") {
     if (!github.loaded) body = <SkeletonLines lines={5} label="Loading repositories…" />
-    else if (!github.connected || !query.repo) body = <ConnectGithub ctx={stepCtx} onConnected={goList} />
+    else if (!github.connected) body = <ConnectGithub ctx={stepCtx} onConnected={goPicker} />
+    else if (!query.repo) body = <RepoPicker ctx={stepCtx} deployedIn={deployedIn} keys={keys} onChoose={(repo) => setStep({ step: "github", repo })} />
     else {
       const repo = github.repos.find((item) => item.full_name === query.repo) ?? null
       body = repo ? (
@@ -305,7 +317,7 @@ function StepBody({
   } else if (query.step === "git") body = <BuildStep ctx={stepCtx} mode="git" repo={null} />
   else if (query.step === "image") body = <ImageStep ctx={stepCtx} />
   else if (query.step === "compose") body = <ComposeStep ctx={stepCtx} />
-  else if (query.step === "database") body = <DatabaseStep ctx={stepCtx} engine={query.engine ?? null} onEngine={(engine) => setStep({ step: "database", engine })} />
+  else if (query.step === "database") body = <DatabaseStep ctx={stepCtx} engine={query.engine ?? null} onEngine={pickEngine} />
   else body = <VolumeStep ctx={stepCtx} />
   return (
     <div className={styles.stepBody}>

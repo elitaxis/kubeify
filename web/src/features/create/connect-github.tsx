@@ -44,12 +44,22 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
   const [starting, setStarting] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const app = github.apps.find((item) => item.state === "active") ?? null
-  const ready = github.connected && github.repos.length > 0
+  // Installed: the repository picker takes over (it asks GitHub again when nothing is listed yet).
+  const ready = github.connected
 
   useEffect(() => {
     if (ready) onConnected()
   }, [ready, onConnected])
 
+  if (github.error && (!github.loaded || !github.appsLoaded)) {
+    return (
+      <div className={styles.connect}>
+        <Notice tone="danger" title="Couldn’t check GitHub" action={<Button onClick={() => void github.retry()}>Try again</Button>}>
+          {errorMessage(github.error)}
+        </Notice>
+      </div>
+    )
+  }
   if (!github.loaded || !github.appsLoaded) return <SkeletonLines lines={5} label="Checking GitHub…" />
 
   const createApp = async () => {
@@ -123,7 +133,7 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
           <div>
             <p className={styles.connectStep}>Install it on repositories</p>
             <p className={styles.quiet}>All of them or a few. Pushes then deploy on their own.</p>
-            {step1Done && !installed && app?.install_url ? (
+            {step1Done && !installed && app?.install_url && ctx.can.providerManage ? (
               <a href={app.install_url} target="_blank" rel="noreferrer" className={buttonClass({ variant: "primary" })} onClick={() => setWaiting(true)}>
                 Install on GitHub
                 <ExternalLink aria-hidden="true" />
