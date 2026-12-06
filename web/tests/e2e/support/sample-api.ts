@@ -9,6 +9,8 @@ import type { Page, Route, WebSocketRoute } from "@playwright/test"
 export interface SampleOptions {
   // api: deploy #1483 at Build, streaming its log (the request was approved). Otherwise it waits for approval.
   apiDeploying?: boolean
+  // The signed-in person holds resource:delete in staging only; staging has a recently deleted resource.
+  envScopedDelete?: boolean
 }
 
 const MIN = 60_000
@@ -24,7 +26,13 @@ const RES = {
   postgres: "0193b3f2-0000-7000-8000-00000000f004",
   nightly: "0193b3f2-0000-7000-8000-00000000f005",
 }
-const DEP = { d1483: "0193b3f2-0000-7000-8000-000000001483", d1482: "0193b3f2-0000-7000-8000-000000001482", d1481: "0193b3f2-0000-7000-8000-000000001481" }
+const DEP = { d1483: "0193b3f2-0000-7000-8000-000000001483", d1482: "0193b3f2-0000-7000-8000-000000001482", d1481: "0193b3f2-0000-7000-8000-000000001481", d1300: "0193b3f2-0000-7000-8000-000000001300" }
+
+// A resource's twin in another environment gets its own ID: the environment's digit replaces one hex digit.
+export function envResourceId(resourceId: string, environmentId: string): string {
+  if (environmentId === ENV.production) return resourceId
+  return `${resourceId.slice(0, -5)}${environmentId.slice(-1)}${resourceId.slice(-4)}`
+}
 const REQUEST = "0193b3f2-0000-7000-8000-00000000aa01"
 
 export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP }
@@ -155,6 +163,19 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     ...(deploying ? [live] : []),
     deployment(DEP.d1482, 1482, 42, { current: true, rollback_available: false }),
     deployment(DEP.d1481, 1481, 26 * 60, { commit: "4b8e0aa19f2c", image: "ghcr.io/larchwood/api:4.12.0" }),
+    // Older production releases, so the panel's list (8 rows) is cut short.
+    ...[1480, 1479, 1478, 1477, 1476, 1475, 1474].map((number, index) =>
+      deployment(`0193b3f2-0000-7000-8000-00000000${number}`, number, (30 + index * 20) * 60, { commit: `${number}aa${index}0c1d2e3`, image: `ghcr.io/larchwood/api:4.11.${9 - index}` }),
+    ),
+  ]
+  // A production release older than any list the panel fetches, reachable only by its ID.
+  const ancient = deployment(DEP.d1300, 1300, 90 * 24 * 60, { commit: "13001300aa", image: "ghcr.io/larchwood/api:3.9.0" })
+  // staging's api has its own history: #212 runs, #211 is the roll-back target.
+  const stagingApi = envResourceId(RES.api, ENV.staging)
+  const stagingDeployments = [
+    deployment(`0193b3f2-0000-7000-8000-0000000a0212`, 212, 41, { resource_id: stagingApi, environment_id: ENV.staging, current: true, rollback_available: false, commit: "c212c212aa", image: "ghcr.io/larchwood/api:4.12.1", requested_label: "tomasz" }),
+    deployment(`0193b3f2-0000-7000-8000-0000000a0211`, 211, 26 * 60, { resource_id: stagingApi, environment_id: ENV.staging, commit: "c211c211aa", image: "ghcr.io/larchwood/api:4.12.0" }),
+    deployment(`0193b3f2-0000-7000-8000-0000000a0210`, 210, 50 * 60, { resource_id: stagingApi, environment_id: ENV.staging, commit: "c210c210aa", image: "ghcr.io/larchwood/api:4.11.9" }),
   ]
 
   const request = {
@@ -196,30 +217,57 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     deployment_id: DEP.d1482, exit_code: 0, started_at: iso(-42 * MIN, now),
   }))
 
-  return { environments, project, others, resources, variables, deployments, live, request, activity, servers, containers, deploying }
+  // Every environment's resources: staging has all five, preview-482 the first two, each with its own IDs.
+  const byEnv: Record<string, typeof resources> = { [ENV.production]: resources }
+  for (const environmentId of [ENV.staging, ENV.preview]) {
+    const copies = resources.map((resource) => ({
+      ...resource,
+      id: envResourceId(resource.id, environmentId),
+      environment_id: environmentId,
+      current_deployment_id: resource.id === RES.api && environmentId === ENV.staging ? stagingDeployments[0]!.id : resource.current_deployment_id,
+      status: { ...resource.status, state: "running", summary: "Running" },
+      release: { ...resource.release, latest: null },
+    }))
+    byEnv[environmentId] = environmentId === ENV.preview ? copies.slice(0, 2) : copies
+  }
+  const deletedInStaging = { ...resources[0]!, id: "0193b3f2-0000-7000-8000-0000000d0e1e", name: "old-cache", slug: "old-cache", environment_id: ENV.staging, deleted_at: iso(-86400_000, now), purge_after: iso(6 * 86400_000, now) }
+
+  return { environments, project, others, resources, byEnv, variables, deployments, stagingDeployments, ancient, live, request, activity, servers, containers, deploying, deletedInStaging }
 }
 
 function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) })
 }
 
-export async function installSampleApi(page: Page, options: SampleOptions = {}): Promise<{ unmatched: string[] }> {
+export async function installSampleApi(page: Page, options: SampleOptions = {}): Promise<{ unmatched: string[]; sockets: string[]; openSockets: () => string[] }> {
   const now = Date.now()
   const data = sampleData(now, options)
   const unmatched: string[] = []
-  const byId = new Map(data.resources.map((resource) => [resource.id, resource]))
+  const byId = new Map(Object.values(data.byEnv).flat().map((resource) => [resource.id, resource]))
+  const allDeployments = [...data.deployments, ...data.stagingDeployments, data.ancient]
 
   await page.route(/\/api\/v1\//, async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api\/v1/, "")
     const method = route.request().method()
-    if (method !== "GET") return json(route, { title: "Sample data only" }, 409)
     let m: RegExpExecArray | null
+    // Adding a variable is kept for this page, so a new reference draws its edge.
+    if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables$/.exec(path))) {
+      const body = route.request().postDataJSON() as { name: string; value?: string }
+      const value = body.value ?? ""
+      ;(data.variables[m[1]!] ??= []).push(...(value.match(/\$\{\{\s*[\w.-]+\s*\}\}/g) ?? []))
+      return json(route, { items: [{ id: `v-${body.name}`, name: body.name, value, references: [], secret: false, build: false, runtime: true, owner: { kind: "resource", id: m[1] }, created_at: iso(0, now), updated_at: iso(0, now) }], warnings: [] })
+    }
+    if (method !== "GET") return json(route, { title: "Sample data only" }, 409)
     if (path === "/auth/session") return json(route, { authenticated: true, two_factor_setup_required: false, csrf_token: "sample", session_id: "s", user: { id: USER, email: "tomasz@larchwood.example", display_name: "Tomasz Wilk", email_verified: true, instance_admin: true } })
     if (path === "/health") return json(route, { status: "ok" })
     if (path === "/orgs") return json(route, { items: [{ id: ORG, name: "Larchwood", slug: "larchwood", is_default: true, created_at: iso(-100 * 86400_000, now), updated_at: iso(-100 * 86400_000, now) }] })
     if (path === `/orgs/${ORG}/projects`) return json(route, { items: [data.project, ...data.others] })
-    if (path === "/me/permissions") return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: ALL_PERMISSIONS, held_anywhere: ALL_PERMISSIONS })
+    if (path === "/me/permissions") {
+      const scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
+      return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: scoped, held_anywhere: ALL_PERMISSIONS })
+    }
+    if (path === `/orgs/${ORG}/members` || path === `/orgs/${ORG}/roles` || path === `/projects/${PROJECT}/environments`) return json(route, { items: [] })
     if (path === "/servers") return json(route, url.searchParams.get("removed") ? [] : data.servers)
     if (path === "/clusters" || path === "/join-tokens") return json(route, [])
     if (path === `/orgs/${ORG}/deployment-requests`) {
@@ -230,15 +278,17 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === `/projects/${PROJECT}`) return json(route, { project: data.project, environments: data.environments })
     if (path === `/projects/${PROJECT}/activity`) return json(route, { items: data.activity, next_cursor: null })
     if ((m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
-      if (url.searchParams.get("deleted")) return json(route, { items: [] })
-      if (m[1] === ENV.production) return json(route, { items: data.resources })
-      const copy = data.resources.map((resource) => ({ ...resource, id: `${resource.id.slice(0, -3)}${m![1]!.slice(-3)}`, environment_id: m![1], status: { ...resource.status, state: "running", summary: "Running" }, release: { ...resource.release, latest: null } }))
-      return json(route, { items: m[1] === ENV.preview ? copy.slice(0, 2) : copy })
+      if (url.searchParams.get("deleted")) return json(route, { items: options.envScopedDelete && m[1] === ENV.staging ? [data.deletedInStaging] : [] })
+      return json(route, { items: data.byEnv[m[1]!] ?? [] })
     }
     if ((m = /^\/environments\/([^/]+)\/freeze-windows$/.exec(path))) return json(route, { items: [], frozen: null })
+    if ((m = /^\/resources\/([^/]+)\/variables\/resolved$/.exec(path))) return json(route, { items: [], errors: [] })
     if ((m = /^\/resources\/([^/]+)\/variables$/.exec(path))) return json(route, { items: (data.variables[m[1]!] ?? []).map((reference, index) => ({ id: `v${index}`, name: `VAR_${index}`, references: [reference], secret: false, build: false, runtime: true, value: reference, owner: { kind: "resource", id: m![1] }, created_at: iso(0, now), updated_at: iso(0, now) })) })
     if ((m = /^\/resources\/([^/]+)$/.exec(path)) && byId.has(m[1]!)) return json(route, byId.get(m[1]!))
-    if ((m = /^\/resources\/([^/]+)\/deployments$/.exec(path))) return json(route, { items: m[1] === RES.api ? data.deployments : [], next_before: null })
+    if ((m = /^\/resources\/([^/]+)\/deployments$/.exec(path))) {
+      const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : []
+      return json(route, { items: history.slice(0, Number(url.searchParams.get("limit") ?? 25)), next_before: null })
+    }
     if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", diff: {} })
     if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...byId.get(m[1]!)?.status, containers: m[1] === RES.api ? data.containers : [] } })
     if ((m = /^\/resources\/([^/]+)\/log-settings$/.exec(path))) return json(route, { bytes: 18_400_000, lines: 96_412, dropped: 0, effective_max_bytes: 512 * 1024 ** 2, effective_retention_days: 14, settings: {} })
@@ -248,7 +298,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs|domains)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
     if ((m = /^\/deployments\/([^/]+)$/.exec(path))) {
-      const deployment = data.deployments.find((item) => item.id === m![1])
+      const deployment = allDeployments.find((item) => item.id === m![1])
       return deployment ? json(route, { deployment, config: null }) : json(route, { title: "Not found" }, 404)
     }
     if ((m = /^\/deployments\/([^/]+)\/logs$/.exec(path))) {
@@ -264,7 +314,12 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
   })
 
   // Deploy #1483's events: a snapshot, then the rest of the build log a line at a time.
+  const sockets: string[] = []
+  const open = new Set<WebSocketRoute>()
   await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws: WebSocketRoute) => {
+    sockets.push(ws.url())
+    open.add(ws)
+    ws.onClose(() => open.delete(ws))
     ws.send(JSON.stringify({ type: "snapshot", deployment: data.live }))
     let next = 30
     const timer = setInterval(() => {
@@ -278,5 +333,5 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     ws.onClose(() => clearInterval(timer))
   })
   await page.routeWebSocket(/\/resources\/[^/]+\/logs/, () => {})
-  return { unmatched }
+  return { unmatched, sockets, openSockets: () => [...open].map((ws) => ws.url()) }
 }

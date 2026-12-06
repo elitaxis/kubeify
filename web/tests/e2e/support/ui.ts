@@ -24,6 +24,8 @@ export async function settledPage(page: Page) {
 // top bar or the phone tab bar reads as "partially obscured" (target-size). Run it with the chrome in the
 // page flow instead: the bars' own targets are still checked, at their real size, and nothing hides under them.
 export async function axeWithStaticChrome(page: Page) {
+  // From the top, where the static bars sit at the start of the page as they do on first paint.
+  await page.evaluate(() => window.scrollTo(0, 0))
   const style = await page.addStyleTag({ content: "[data-shell-chrome] { position: static !important; }" })
   try {
     return await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze()

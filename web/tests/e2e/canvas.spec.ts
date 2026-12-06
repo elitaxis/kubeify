@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 import { hydrated, palette } from "./helpers"
-import { installSampleApi, sampleIds } from "./support/sample-api"
+import { envResourceId, installSampleApi, sampleIds } from "./support/sample-api"
 import { expectAccessibleInBothThemes, settledPage } from "./support/ui"
 
 // The project canvas, its panel, table view, environment switcher, shortcuts and the phone breakpoint, on the
@@ -9,7 +9,7 @@ import { expectAccessibleInBothThemes, settledPage } from "./support/ui"
 
 const canvasPath = (query = "") => `/projects/${sampleIds.project}?environment=production${query}`
 
-async function openCanvas(page: Page, query = "", options: { apiDeploying?: boolean } = {}) {
+async function openCanvas(page: Page, query = "", options: { apiDeploying?: boolean; envScopedDelete?: boolean } = {}) {
   await installSampleApi(page, options)
   await page.goto(canvasPath(query))
   await hydrated(page)
@@ -95,7 +95,9 @@ test.describe("canvas", () => {
     await tile(page, "api").click()
     await panel(page).getByRole("tab", { name: "Deployments" }).click()
     const rows = panel(page).getByRole("table", { name: "Deployments of api" }).getByRole("row")
-    await expect(rows).toHaveCount(4)
+    // Eight of production's eleven deploys, with a way to the rest.
+    await expect(rows).toHaveCount(9)
+    await expect(panel(page).getByRole("link", { name: "All deployments of api" })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/deployments`)
     await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1483" })).toBeVisible()
     const log = panel(page).getByRole("region", { name: "Log for deploy #1483" })
     await expect(log).toContainText("Compiling api-core")
@@ -110,11 +112,17 @@ test.describe("canvas", () => {
     }
   })
 
-  test("deployments list keeps the commit up to 1200px; the selected tab stays in view", async ({ page }) => {
+  test("deployments list keeps what changed up to 1200px; the selected tab stays in view", async ({ page }) => {
     await openCanvas(page, "&resource=api&tab=deployments")
+    // The API has no commit message: the Change cell (what started it, and the commit) is what the list shows,
+    // and both of its lines stay visible and unclipped.
+    const row = panel(page).getByRole("table", { name: "Deployments of api" }).getByRole("row", { name: /#1482/ })
     for (const width of [1440, 1200, 1024]) {
       await page.setViewportSize({ width, height: 900 })
-      await expect(panel(page).getByRole("table", { name: "Deployments of api" }).getByText("9c1e4b2").first()).toBeVisible()
+      const cell = row.getByRole("cell").filter({ hasText: "9c1e4b2" })
+      await expect(cell.getByText("Deploy", { exact: true })).toBeVisible()
+      await expect(cell.getByText(/9c1e4b2/)).toBeVisible()
+      expect(await cell.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
     }
     await panel(page).getByRole("tab", { name: "Settings" }).click()
     for (const width of [1100, 390, 1440]) {
@@ -207,6 +215,172 @@ test.describe("canvas", () => {
     await expect(page.getByRole("tooltip")).toContainText("Shortcut: G then S")
     await page.keyboard.press("Control+k")
     await expect(palette(page).getByRole("option", { name: /Table view/ })).toBeVisible()
+  })
+
+  test("a deploy named in the URL is shown by its ID, even outside the list; an unknown one says so", async ({ page }) => {
+    await openCanvas(page, `&resource=api&tab=deployments&deployment=${sampleIds.dep.d1300}`)
+    await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1300" })).toBeVisible()
+    await expect(panel(page).getByRole("table", { name: "Deployments of api" }).locator("tr[data-selected]")).toHaveCount(0)
+    await page.goto(canvasPath("&resource=api&tab=deployments&deployment=0193b3f2-0000-7000-8000-00000000dead"))
+    await expect(panel(page).getByText("Deploy not found")).toBeVisible()
+    await expect(panel(page).getByRole("heading", { level: 3, name: /^Deploy #/ })).toHaveCount(0)
+    // staging's #212 isn't one of production api's deploys.
+    await page.goto(canvasPath("&resource=api&tab=deployments&deployment=0193b3f2-0000-7000-8000-0000000a0212"))
+    await expect(panel(page).getByText("Deploy not found")).toBeVisible()
+  })
+
+  test("history and the roll-back target follow the environment (staging)", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto(`/projects/${sampleIds.project}?environment=staging&resource=api&tab=deployments`)
+    await hydrated(page)
+    const stagingTile = page.getByRole("group", { name: /staging resources, canvas/ }).getByRole("button", { name: /^api\s*,/ })
+    await expect(stagingTile).toHaveAttribute("data-node-id", envResourceId(sampleIds.res.api, sampleIds.env.staging))
+    const rows = panel(page).getByRole("table", { name: "Deployments of api" }).getByRole("row")
+    await expect(rows.filter({ hasText: /#21[012]/ })).toHaveCount(3)
+    await expect(rows.filter({ hasText: "#1482" })).toHaveCount(0)
+    await expect(panel(page).getByRole("button", { name: "Roll back to #211" })).toBeVisible()
+    await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #212" })).toBeVisible()
+  })
+
+  test("one events stream per deploy: the tile and the panel share it; a finished snapshot hides the bar", async ({ page }) => {
+    const { openSockets } = await installSampleApi(page, { apiDeploying: true })
+    await page.goto(canvasPath("&resource=api&tab=deployments"))
+    await hydrated(page)
+    await expect(tile(page, "api")).toContainText(/#1483 Build/)
+    await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1483" })).toBeVisible()
+    await page.waitForTimeout(500)
+    // Open at the same time (development builds mount effects twice; the first socket closes).
+    await expect.poll(() => openSockets().filter((url) => url.includes(`/deployments/${sampleIds.dep.d1483}/events`)).length).toBe(1)
+  })
+
+  test("a snapshot saying the deploy finished takes the stage bar off the tile", async ({ page }) => {
+    await installSampleApi(page, { apiDeploying: true })
+    await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws) => {
+      ws.send(JSON.stringify({ type: "snapshot", deployment: { id: sampleIds.dep.d1483, number: 1483, state: "succeeded", stages: [], created_at: new Date().toISOString() } }))
+    })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(tile(page, "api")).toBeVisible()
+    await expect(tile(page, "api")).not.toContainText("#1483")
+  })
+
+  test("closing replaces the URL, so Back doesn't reopen the panel", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/projects")
+    await hydrated(page)
+    await page.goto(canvasPath())
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await tile(page, "api").click()
+    await expect(page).toHaveURL(/resource=api/)
+    await page.keyboard.press("Escape")
+    await expect(panel(page)).toHaveCount(0)
+    await page.keyboard.press("a")
+    await expect(page).toHaveURL(/panel=activity/)
+    await page.locator("[data-canvas-panel]").getByRole("button", { name: "Close activity" }).click()
+    await expect(page).not.toHaveURL(/panel=activity/)
+    // Back walks through the canvas without opening either panel again, then leaves for Projects.
+    for (let i = 0; i < 4 && !/\/projects$/.test(page.url()); i++) {
+      await page.goBack()
+      await expect(page).not.toHaveURL(/resource=|panel=/)
+    }
+    await expect(page).toHaveURL(/\/projects$/)
+  })
+
+  test("the palette lists the open resource's tabs once", async ({ page }) => {
+    await openCanvas(page, "&resource=api")
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("api logs")
+    await expect(palette(page).getByRole("option", { name: "api logs" })).toHaveCount(1)
+    await page.keyboard.press("Control+a")
+    await page.keyboard.type("api deployments")
+    await expect(palette(page).getByRole("option", { name: "api deployments" })).toHaveCount(1)
+  })
+
+  test("a reference added in Environment draws its edge once the panel closes", async ({ page }) => {
+    await openCanvas(page)
+    const edges = page.locator("[data-canvas-world] > svg path")
+    await expect(edges).toHaveCount(4)
+    await tile(page, "worker").click()
+    await panel(page).getByRole("tab", { name: "Environment" }).click()
+    await panel(page).getByRole("button", { name: "Add variable" }).click()
+    const dialog = page.getByRole("dialog", { name: "Add variable" })
+    await dialog.getByRole("textbox", { name: "Name" }).fill("API_URL")
+    await dialog.getByRole("textbox", { name: "Value" }).fill("${{ api.URL }}")
+    await dialog.getByRole("button", { name: "Add variable" }).click()
+    await expect(dialog).toBeHidden()
+    await page.keyboard.press("Escape")
+    await expect(panel(page)).toHaveCount(0)
+    await expect(edges).toHaveCount(5)
+  })
+
+  test("arrow selection pans a clipped tile into view", async ({ page }) => {
+    await page.setViewportSize({ width: 901, height: 640 })
+    await openCanvas(page, "&resource=web")
+    for (let i = 0; i < 8; i++) await page.getByRole("button", { name: "Zoom in" }).click()
+    await tile(page, "web").focus()
+    for (const key of ["ArrowDown", "ArrowDown", "ArrowRight"]) {
+      await page.keyboard.press(key)
+      await page.waitForTimeout(350)
+      const box = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement
+        const area = el.closest("[role=group]")!.getBoundingClientRect()
+        const side = document.querySelector("[data-canvas-panel]")!.getBoundingClientRect()
+        const r = el.getBoundingClientRect()
+        return { name: el.textContent?.slice(0, 12), r: [r.left, r.top, r.right, r.bottom].map(Math.round), area: [area.left, area.top, side.left, area.bottom].map(Math.round) }
+      })
+      const [l, t, r, b] = box.r as [number, number, number, number]
+      const [al, at, ar, ab] = box.area as [number, number, number, number]
+      expect(l >= al && r <= ar && t >= at && b <= ab, `${key} ${JSON.stringify(box)}`).toBe(true)
+    }
+  })
+
+  test("restoring deleted resources follows the environment's permission", async ({ page }) => {
+    await installSampleApi(page, { envScopedDelete: true })
+    await page.goto(`/projects/${sampleIds.project}/settings`)
+    await hydrated(page)
+    const staging = page.getByRole("region", { name: "Recently deleted in staging" })
+    await expect(staging.getByRole("button", { name: "Restore" })).toBeVisible()
+    await expect(page.getByRole("region", { name: "Recently deleted in production" })).toHaveCount(0)
+  })
+
+  test("single-key shortcuts can be turned off; Ctrl+K stays; they never fire while typing", async ({ page }) => {
+    await openCanvas(page, "&resource=api&tab=logs")
+    // While typing in a field, A, V and G then S stay text.
+    const filter = panel(page).getByPlaceholder("Filter lines")
+    await filter.click()
+    await page.keyboard.type("avgs")
+    await expect(filter).toHaveValue("avgs")
+    await expect(page).not.toHaveURL(/panel=activity|view=table|\/servers/)
+
+    await page.goto("/settings")
+    await hydrated(page)
+    const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    await expect(toggle).not.toBeChecked()
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await expect(page.locator("[data-approvals-indicator]")).not.toHaveAttribute("aria-keyshortcuts", /./)
+    await expect(page.locator("[data-approvals-indicator] kbd")).toHaveCount(0)
+    await expect(page.getByRole("radiogroup", { name: "View" })).not.toHaveAttribute("aria-keyshortcuts", /./)
+    await page.locator("body").click({ position: { x: 600, y: 700 } })
+    for (const key of ["a", "v"]) await page.keyboard.press(key)
+    await page.keyboard.press("g")
+    await page.keyboard.press("s")
+    await page.waitForTimeout(400)
+    await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production$`))
+    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).hover()
+    await expect(page.getByRole("tooltip")).not.toContainText("Shortcut")
+    await page.keyboard.press("Control+k")
+    await expect(palette(page)).toBeVisible()
+    await page.keyboard.type("approvals and")
+    await expect(palette(page).getByRole("option", { name: /Approvals and activity/ }).locator("kbd")).toHaveCount(0)
+    // Saved in this browser.
+    await page.keyboard.press("Escape")
+    await page.reload()
+    await hydrated(page)
+    await expect(page.locator("html")).toHaveAttribute("data-single-key-shortcuts", "off")
   })
 })
 
@@ -306,5 +480,51 @@ test.describe("phone breakpoint", () => {
       expect(rect && box && rect.x >= box.x && rect.x + rect.width <= box.x + box.width).toBeTruthy()
     }
     await expectAccessibleInBothThemes(page)
+  })
+
+  test("crossing into the modal panel moves focus into it, and the skip link is out of reach", async ({ page }) => {
+    await openCanvas(page, "&resource=api")
+    await page.getByRole("button", { name: /^Environment: production/ }).focus()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(panel(page)).toHaveAttribute("role", "dialog")
+    await expect(panel(page).getByRole("heading", { level: 2, name: "api" })).toBeFocused()
+    expect(await page.getByRole("link", { name: "Skip to content" }).evaluate((el) => el.closest("[inert]") !== null)).toBe(true)
+    // A deep link at 390: the first Tab lands in the dialog, never on the skip link.
+    await page.goto(canvasPath("&resource=api"))
+    await hydrated(page)
+    await expect(panel(page)).toHaveAttribute("role", "dialog")
+    await page.keyboard.press("Tab")
+    expect(await page.evaluate(() => Boolean(document.activeElement?.closest("[data-canvas-panel]")))).toBe(true)
+  })
+
+  test("the loading and error states have their way back; the loaded heading takes over focus", async ({ page }) => {
+    await installSampleApi(page)
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    await page.route(new RegExp(`/api/v1/resources/${sampleIds.res.api}$`), async (route) => {
+      await gate
+      await route.fallback()
+    })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(canvasPath("&resource=api"))
+    await hydrated(page)
+    const loading = panel(page).getByRole("heading", { level: 2, name: "Loading…" })
+    await expect(loading).toBeVisible()
+    await expect(panel(page).getByRole("button", { name: "larchwood / production" })).toBeVisible()
+    await loading.focus()
+    release()
+    await expect(panel(page).getByRole("heading", { level: 2, name: "api" })).toBeFocused()
+
+    await page.unrouteAll({ behavior: "ignoreErrors" })
+    await installSampleApi(page)
+    await page.route(new RegExp(`/api/v1/resources/${sampleIds.res.api}$`), (route) => route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Broken" }) }))
+    await page.goto(canvasPath("&resource=api"))
+    await hydrated(page)
+    await expect(panel(page).getByRole("heading", { level: 2, name: "Couldn’t load this resource" })).toBeVisible()
+    await panel(page).getByRole("button", { name: "larchwood / production" }).click()
+    await expect(panel(page)).toHaveCount(0)
+    await page.setViewportSize({ width: 1200, height: 800 })
+    await page.goto(canvasPath("&resource=api"))
+    await expect(panel(page).getByRole("button", { name: "Close panel" })).toBeVisible()
   })
 })
