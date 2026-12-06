@@ -165,7 +165,7 @@ export function ResourceFrame({
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
-      {/* In the canvas, the canvas registers every resource's tabs; the panel adds only its deploy actions. */}
+      {/* In the canvas, the canvas registers most of every resource's tabs; the panel adds the rest and its deploy actions. */}
       <ResourceCommands tabHref={panel?.tabHref} links={!panel} />
       <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} value={tab} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
         {children}
@@ -390,7 +390,13 @@ function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) =
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `href` follows tabHref, which changes with the URL
     [resource.id, resource.name, resource.slug, perms, tabHref],
   )
-  useRegisterCommands(links ? group : null)
+  // In the canvas the canvas registers every resource's logs, deployments, variables and terminal; the panel
+  // keeps the two it doesn't: open (to Overview) and settings.
+  const panelGroup = useMemo<PaletteGroup>(
+    () => ({ ...group, commands: group.commands.filter((command) => command.id === "resource:overview" || command.id === "resource:settings") }),
+    [group],
+  )
+  useRegisterCommands(links ? group : panelGroup)
   return <DeployCommands />
 }
 

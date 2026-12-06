@@ -207,7 +207,12 @@ function useDeploymentLog(deploymentId: string, live: boolean, canRead: boolean)
     setLines((current) => {
       const seen = new Set(current.map((line) => line.id))
       const fresh = incoming.filter((line) => !seen.has(line.id))
-      return fresh.length ? [...current, ...fresh] : current
+      if (!fresh.length) return current
+      // Stored pages and streamed lines can arrive in either order (a stream joined late replays what it
+      // already had): keep them in line-number order.
+      const merged = [...current, ...fresh]
+      const seq = (line: LogLine) => Number(String(line.id).replace(/^\D+/, ""))
+      return merged.every((line, index) => index === 0 || seq(merged[index - 1]!) < seq(line)) ? merged : merged.sort((a, b) => seq(a) - seq(b))
     })
   }, [])
 
@@ -293,6 +298,15 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
 // The panel's Deployments tab: the resource's deployments in this environment, and under them the one
 // picked (the deploy in flight, else the current release) with its stages and live log.
 const PANEL_ROWS = 8
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function DeployNotFound({ name }: { name: string }) {
+  return (
+    <Notice tone="idle" title="Deploy not found">
+      It isn’t one of {name}’s deploys, or it no longer exists.
+    </Notice>
+  )
+}
 
 export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: string | null; onSelect: (id: string) => void }) {
   const { resource, deployments } = useResource()
@@ -315,7 +329,7 @@ export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: str
           </Link>
         ) : undefined
       }
-      detail={pickedId ? <PanelDeployment key={pickedId} deploymentId={pickedId} /> : null}
+      detail={pickedId && !UUID.test(pickedId) ? <DeployNotFound name={resource.name} /> : pickedId ? <PanelDeployment key={pickedId} deploymentId={pickedId} /> : null}
     />
   )
 }
@@ -349,14 +363,9 @@ export function PanelDeploymentsView({
 function PanelDeployment({ deploymentId }: { deploymentId: string }) {
   const { resource } = useResource()
   const { detail, deployment, canLogs, log, streaming, progress } = useLiveDeployment(deploymentId)
-  const missing = (detail.error instanceof ApiError && detail.error.status === 404) || (deployment && deployment.resource_id !== resource.id)
-  if (missing) {
-    return (
-      <Notice tone="idle" title="Deploy not found">
-        It isn’t one of {resource.name}’s deploys, or it no longer exists.
-      </Notice>
-    )
-  }
+  // 404, or an ID the API rejects as invalid input: either way there's no such deploy to show.
+  const missing = (detail.error instanceof ApiError && [400, 404, 422].includes(detail.error.status)) || (deployment && deployment.resource_id !== resource.id)
+  if (missing) return <DeployNotFound name={resource.name} />
   if (!deployment) {
     return detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="this deployment" /> : <SkeletonLines lines={5} label="Loading deployment…" />
   }

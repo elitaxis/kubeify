@@ -75,11 +75,14 @@ interface SharedStream {
   states: Set<(state: StreamState) => void>
   // The last snapshot-type frame, replayed to listeners that join late (the server sends it on connect).
   last?: unknown
+  // Frames a late joiner still needs in full (log lines), replayed after the snapshot.
+  history: unknown[]
   // Pending close after the last listener left; a quick remount (a tab switch) keeps the socket.
   closeTimer?: number
 }
 
 const LINGER_MS = 1000
+const HISTORY_LIMIT = 5000
 
 const shared = new Map<string, SharedStream>()
 
@@ -91,20 +94,26 @@ function setShared(url: string, stream: SharedStream, state: StreamState) {
 
 // One WebSocket per URL for every component that follows it (a canvas tile and the panel's deploy view
 // follow the same deployment). The socket closes when the last listener leaves.
-export function useSharedJsonStream<T>(url: string | null, onMessage: (message: T) => void, isSnapshot: (message: T) => boolean = () => false): StreamState {
+export function useSharedJsonStream<T>(
+  url: string | null,
+  onMessage: (message: T) => void,
+  { isSnapshot = () => false, keep = () => false }: { isSnapshot?: (message: T) => boolean; keep?: (message: T) => boolean } = {},
+): StreamState {
   const [state, setState] = useState<StreamState>("idle")
   const handler = useRef(onMessage)
   const snapshot = useRef(isSnapshot)
+  const kept = useRef(keep)
   useEffect(() => {
     handler.current = onMessage
     snapshot.current = isSnapshot
+    kept.current = keep
   })
 
   useEffect(() => {
     if (!url) return
     let stream = shared.get(url)
     if (!stream) {
-      const created: SharedStream = { socket: null, state: "connecting", listeners: new Set(), states: new Set() }
+      const created: SharedStream = { socket: null, state: "connecting", listeners: new Set(), states: new Set(), history: [] }
       stream = created
       shared.set(url, created)
       const socket = new WebSocket(url)
@@ -119,6 +128,10 @@ export function useSharedJsonStream<T>(url: string | null, onMessage: (message: 
           return
         }
         if (snapshot.current(message as T)) created.last = message
+        else if (kept.current(message as T)) {
+          created.history.push(message)
+          if (created.history.length > HISTORY_LIMIT) created.history.splice(0, created.history.length - HISTORY_LIMIT)
+        }
         for (const listener of created.listeners) listener(message)
       }
       socket.onclose = (event) => {
@@ -131,12 +144,14 @@ export function useSharedJsonStream<T>(url: string | null, onMessage: (message: 
     const listener = (message: unknown) => handler.current(message as T)
     current.listeners.add(listener)
     current.states.add(setState)
-    // Joining a stream that's already open: take its state and the last snapshot after this commit.
+    // Joining a stream that's already open: take its state, the last snapshot and the kept frames (every
+    // log line so far) after this commit, so nothing that arrived before joining is missing.
     let active = true
+    const backlog = [...(current.last !== undefined ? [current.last] : []), ...current.history]
     queueMicrotask(() => {
       if (!active) return
       setState(current.state)
-      if (current.last !== undefined) listener(current.last)
+      for (const message of backlog) listener(message)
     })
     return () => {
       active = false
@@ -157,5 +172,8 @@ export function useSharedJsonStream<T>(url: string | null, onMessage: (message: 
 
 // Deploy events (`/deployments/{id}/events`), shared by everything that shows that deploy.
 export function useDeploymentEvents<T extends { type: string }>(deploymentId: string | null, onMessage: (message: T) => void): StreamState {
-  return useSharedJsonStream<T>(deploymentId ? socketUrl(`/deployments/${deploymentId}/events`) : null, onMessage, (message) => message.type === "snapshot")
+  return useSharedJsonStream<T>(deploymentId ? socketUrl(`/deployments/${deploymentId}/events`) : null, onMessage, {
+    isSnapshot: (message) => message.type === "snapshot",
+    keep: (message) => message.type === "logs",
+  })
 }
