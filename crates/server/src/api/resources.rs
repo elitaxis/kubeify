@@ -845,6 +845,9 @@ pub async fn create_resource(
     // GitHub App repositories: repository ID and clone URL from GitHub.
     let mut spec = spec;
     crate::github::source::prepare(&state, env.org_id, &mut spec).await?;
+    // Railpack apps listen on $PORT: with no port typed they get the
+    // default one (domains need a container port).
+    spec.add_default_railpack_port(req.kind);
     check_registry_images(&state, env.org_id, id, &spec).await?;
     let spec_json = serde_json::to_value(&spec).map_err(internal)?;
     let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;

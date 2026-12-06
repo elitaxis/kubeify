@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, pick_builder};
 use kubeify_core::deploy::compose::{self, ComposeStack, InterpolationVar, ParseContext};
-use kubeify_core::deploy::spec::{COMPOSE_FILE_NAMES, ResourceSpec, Source};
+use kubeify_core::deploy::spec::{Builder, COMPOSE_FILE_NAMES, ResourceSpec, Source};
 use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger, naming};
 use kubeify_core::validate::ImageRef;
 use kubeify_core::{Error as CoreError, ServerId};
@@ -234,6 +234,66 @@ struct ToBuild {
     context: String,
     args: BTreeMap<String, String>,
     target: String,
+    /// `dockerfile`, `auto` or `railpack`.
+    builder: Builder,
+    build_command: String,
+    start_command: String,
+}
+
+/// The pinned Railpack release, as the agent receives it
+/// (`kubeify_core::deploy::railpack`).
+#[must_use]
+pub fn railpack_tools() -> pb::RailpackTools {
+    use kubeify_core::deploy::railpack as rp;
+    let downloads = |tool: &str| {
+        rp::DOWNLOADS
+            .iter()
+            .filter(|d| d.tool == tool)
+            .map(|d| pb::ToolDownload {
+                arch: d.arch.to_owned(),
+                url: d.url.to_owned(),
+                sha256: d.sha256.to_owned(),
+                member: d.member.to_owned(),
+            })
+            .collect()
+    };
+    pb::RailpackTools {
+        version: rp::VERSION.to_owned(),
+        railpack: downloads("railpack"),
+        mise_version: rp::MISE_VERSION.to_owned(),
+        mise: downloads("mise"),
+        frontend_image: rp::FRONTEND_IMAGE.to_owned(),
+        image_pins: rp::IMAGE_PINS
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect(),
+    }
+}
+
+/// The port a Railpack app is told to listen on (`PORT`): the resource's
+/// first TCP container port, else [`kubeify_core::deploy::railpack::DEFAULT_PORT`].
+#[must_use]
+pub fn railpack_port(spec: &ResourceSpec) -> u16 {
+    spec.ports
+        .iter()
+        .find(|p| p.protocol == "tcp")
+        .map_or(kubeify_core::deploy::railpack::DEFAULT_PORT, |p| {
+            p.container_port
+        })
+}
+
+/// After a Railpack build: `PORT` in the release's runtime environment
+/// unless the user set it. Returns whether it was added.
+pub fn inject_port(bundle: &mut SecretBundle, spec: &ResourceSpec) -> bool {
+    use kubeify_core::deploy::railpack::PORT_VARIABLE;
+    if bundle.env.contains_key(PORT_VARIABLE) {
+        return false;
+    }
+    bundle
+        .env
+        .insert(PORT_VARIABLE.to_owned(), railpack_port(spec).to_string());
+    bundle.secret_env.retain(|n| n != PORT_VARIABLE);
+    true
 }
 
 /// Runs the build stage. `Ok(Err(end))` ends the deployment.
@@ -434,6 +494,9 @@ pub async fn run(
             context: b.context.to_owned(),
             args,
             target: b.target.unwrap_or_default().to_owned(),
+            builder: b.builder,
+            build_command: b.build_command.unwrap_or_default().to_owned(),
+            start_command: b.start_command.unwrap_or_default().to_owned(),
         });
     }
     if let Some(stack) = &prepared.stack {
@@ -447,12 +510,16 @@ pub async fn run(
                     context: b.context.clone(),
                     args,
                     target: b.target.clone().unwrap_or_default(),
+                    builder: Builder::Dockerfile,
+                    build_command: String::new(),
+                    start_command: String::new(),
                 });
             }
         }
     }
 
     let mut built: Vec<Value> = Vec::new();
+    let mut built_with_railpack = false;
     let mut pinned_by_component: BTreeMap<String, String> = BTreeMap::new();
     if builds.is_empty() {
         set_stage(
@@ -563,6 +630,15 @@ pub async fn run(
                     build_args: b.args.clone().into_iter().collect(),
                     target: b.target.clone(),
                     push_ref: format!("{}/{repo}:{tag}", target.address),
+                    // Omitted for Dockerfile builds: agents of earlier
+                    // releases build them exactly as before.
+                    builder: if b.builder.is_dockerfile() {
+                        String::new()
+                    } else {
+                        b.builder.as_str().to_owned()
+                    },
+                    build_command: b.build_command.clone(),
+                    start_command: b.start_command.clone(),
                 })
                 .collect(),
             secrets: bundle
@@ -576,6 +652,10 @@ pub async fn run(
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
+            railpack: builds
+                .iter()
+                .any(|b| b.builder.may_use_railpack())
+                .then(railpack_tools),
         }));
         set_stage(
             stages,
@@ -622,11 +702,20 @@ pub async fn run(
         prepared.commit = Some(result.commit.clone());
         for img in &result.images {
             let repo = target.repository(resource.org_id, resource.id, &img.component);
+            let used = if img.builder.is_empty() {
+                "dockerfile"
+            } else {
+                img.builder.as_str()
+            };
             built.push(json!({
                 "component": img.component, "registry": target.kind, "address": target.address,
                 "repository": repo, "tag": tag, "digest": img.digest, "pinned": img.pinned,
+                "builder": used,
             }));
             pinned_by_component.insert(img.component.clone(), img.pinned.clone());
+            if img.component.is_empty() && used == "railpack" {
+                built_with_railpack = true;
+            }
         }
         set_stage(stages, Stage::Build, StageState::Succeeded, None);
         set_stage(
@@ -651,6 +740,19 @@ pub async fn run(
     )
     .await?;
 
+    // Railpack apps listen on $PORT (see `inject_port`).
+    if built_with_railpack && inject_port(&mut bundle, &spec) {
+        log(
+            state,
+            d.id,
+            "system",
+            &format!(
+                "Railpack build: the app listens on PORT={}",
+                railpack_port(&spec)
+            ),
+        )
+        .await;
+    }
     // Pin into the snapshot.
     let mut config = d.config.clone();
     config["commit"] = prepared.commit.clone().map_or(Value::Null, Value::String);
