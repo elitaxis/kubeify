@@ -19,3 +19,11 @@ volumes:
 `
 
 export const COMPOSE_BAD = COMPOSE_OK.replace('- "3000"', '- "3000/tpc"').replace("- umami-db\n", "- umami-postgres\n")
+
+// A variable used only in an image tag (plain) and one used only in environment (a secret).
+export const COMPOSE_SPLIT = `services:
+  web:
+    image: nginx:\${TAG}
+    environment:
+      PW: \${PW}
+`

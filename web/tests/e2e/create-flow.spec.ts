@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
-import { COMPOSE_BAD, COMPOSE_OK } from "./support/compose-samples"
+import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SPLIT } from "./support/compose-samples"
 import { hydrated, palette } from "./helpers"
 import { installSampleApi, sampleIds, type CreateOptions } from "./support/sample-api"
 import { expectAccessibleInBothThemes } from "./support/ui"
@@ -403,7 +403,8 @@ test.describe("add a resource", () => {
     await expect(page.locator("[data-node-id]").first()).toBeVisible()
     await newButton(page).click()
     const world = page.locator("[data-canvas-world]")
-    // Settled: the canvas refit beside the panel.
+    // Settled: the canvas refit beside the panel (its transform stays put across a few reads).
+    await page.waitForTimeout(800)
     let before = ""
     await expect
       .poll(async () => {
@@ -411,7 +412,7 @@ test.describe("add a resource", () => {
         const same = now === before
         before = now
         return same
-      })
+      }, { intervals: [400, 400, 400] })
       .toBe(true)
     await panel(page).getByRole("option", { name: /Docker image/ }).click()
     await expect(page.locator("[data-ghost-tile]")).toBeVisible()
@@ -624,22 +625,140 @@ test.describe("council fixes", () => {
     expect(sample.made.detections).toHaveLength(0)
   })
 
-  test("compose: a repository's file is checked when the deploy starts; one bare use makes a variable required", async ({ page }) => {
-    await open(page, canvas("staging", "&new=compose"))
-    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(`services:\n  web:\n    image: nginx:\${TAG:-latest}\n    environment:\n      TAG: \${TAG}\n`)
+  test("compose: one bare use makes a variable required; one used in image is imported plain, one only in environment as a secret", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=compose"))
+    const editor = panel(page).getByRole("textbox", { name: "compose.yaml" })
+    await editor.fill(`services:\n  web:\n    image: nginx:\${TAG:-latest}\n    environment:\n      TAG: \${TAG}\n`)
     await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
     await expect(panel(page).getByLabel("TAG")).toHaveAttribute("placeholder", "required")
     await expect(submit(page)).toBeDisabled()
 
+    await editor.fill(COMPOSE_SPLIT)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await expect(panel(page).getByText("Stored as a plain variable: the file uses it outside environment.")).toBeVisible()
+    await expect(panel(page).getByText("Stored as a secret.")).toBeVisible()
+    await panel(page).getByLabel("TAG").fill("1.27")
+    await panel(page).getByLabel("PW").fill("s3cret")
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=stack/)
+    const imports = sample.made.imports as { dotenv: string; secret: boolean }[]
+    expect(imports.map((item) => [item.dotenv, item.secret])).toEqual([
+      ['PW="s3cret"', true],
+      ['TAG="1.27"', false],
+    ])
+  })
+
+  test("compose from a repository: checked when the deploy starts; any relative path the server accepts", async ({ page }) => {
+    await open(page, canvas("staging", "&new=compose"))
     await panel(page).getByRole("radio", { name: "From a repository" }).click()
     await expect(panel(page).getByText("Checked when the deploy starts")).toBeVisible()
     await panel(page).getByRole("combobox", { name: "Repository" }).click()
     await page.getByRole("option", { name: "larchwood/infra" }).click()
-    await panel(page).getByRole("textbox", { name: "Path in the repository" }).fill("../compose.yaml")
+    const path = panel(page).getByRole("textbox", { name: "Path in the repository" })
+    await path.fill("../compose.yaml")
     await expect(submit(page)).toBeDisabled()
-    await expect(panel(page).locator("#add-foot-note")).toContainText("The path is a YAML file inside the repository")
-    await panel(page).getByRole("textbox", { name: "Path in the repository" }).fill("deploy/compose.yaml")
+    await expect(panel(page).locator("#add-foot-note")).toContainText("A relative path inside the repository")
+    // No suffix needed, like the server's check.
+    await path.fill("deploy/stack")
     await expect(submit(page)).toBeEnabled()
+  })
+
+  test("GitHub failures say so with Try again: the list, ?new=github and a repository URL", async ({ page }) => {
+    await open(page, canvas("staging", "&new="), { installationsErrorOnce: true })
+    const error = panel(page).getByText("Couldn’t load the GitHub repositories")
+    await expect(error).toBeVisible()
+    await expect(panel(page).getByRole("option", { name: /Connect GitHub/ })).toHaveCount(0)
+    await panel(page).getByRole("button", { name: "Try again" }).click()
+    await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
+    await expect(error).toHaveCount(0)
+
+    await open(page, canvas("staging", "&new=github"), { installationsErrorOnce: true })
+    await expect(panel(page).getByText("Couldn’t load the GitHub repositories")).toBeVisible()
+    await expect(panel(page).getByRole("status", { name: /Loading/ })).toHaveCount(0)
+    await panel(page).getByRole("button", { name: "Try again" }).click()
+    await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
+
+    await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { reposErrorOnce: true })
+    await expect(panel(page).getByText("Couldn’t load the GitHub repositories")).toBeVisible()
+    await expect(panel(page).getByText(/isn’t in the GitHub installations/)).toHaveCount(0)
+    await panel(page).getByRole("button", { name: "Try again" }).click()
+    await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
+  })
+
+  test("More options: one handoff by its own key, carried by the keyboard too, dropped when the form is left", async ({ page }) => {
+    await open(page, canvas("staging", "&new=image"))
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/worker:2.1")
+    await panel(page).getByRole("link", { name: "More options" }).focus()
+    await page.keyboard.press("Enter")
+    await expect(page).toHaveURL(/\/new\?environment=staging&prefill=[\w-]+$/)
+    await expect(page.getByRole("textbox", { name: "Image" })).toHaveValue("ghcr.io/acme/worker:2.1")
+    const keys = () => page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.startsWith("kubeify-new-resource-prefill:")))
+    expect(await keys()).toHaveLength(1)
+    await page.goBack()
+    await expect(page).toHaveURL(/\/projects\/[^/]+\?environment=staging/)
+    await expect.poll(keys).toHaveLength(0)
+  })
+
+  test("Resume after a reload keeps each variable's secret flag", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=compose"), { failVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_SPLIT)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await panel(page).getByLabel("TAG").fill("1.27")
+    await panel(page).getByLabel("PW").fill("s3cret")
+    await submit(page).click()
+    await expect(submit(page)).toHaveText(/Resume: set 2 variables/)
+    await page.reload()
+    await hydrated(page)
+    await page.locator("[data-node-id]").filter({ hasText: "stack" }).click()
+    const strip = panel(page).locator("[data-resume]")
+    await expect(strip).toContainText("PW, TAG")
+    await strip.getByRole("textbox").fill("PW=again\nTAG=1.28")
+    await strip.getByRole("button", { name: /Set 2 variables and deploy #1/ }).click()
+    await expect(page).toHaveURL(/tab=deployments&deployment=/)
+    const imports = (sample.made.imports as { dotenv: string; secret: boolean }[]).slice(-2)
+    expect(imports.map((item) => [item.dotenv, item.secret])).toEqual([
+      ["PW=again", true],
+      ["TAG=1.28", false],
+    ])
+  })
+
+  test("Resume checks required values like Deploy does", async ({ page }) => {
+    await open(page, canvas("staging", "&new=compose"), { refuseVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_SPLIT)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await panel(page).getByLabel("TAG").fill("1.27")
+    await panel(page).getByLabel("PW").fill("s3cret")
+    await submit(page).click()
+    await expect(submit(page)).toHaveText(/Resume: set 2 variables/)
+    await panel(page).getByLabel("PW").fill("")
+    await expect(submit(page)).toBeDisabled()
+    await expect(panel(page).locator("#add-foot-note")).toContainText("Set PW to resume.")
+    await panel(page).getByLabel("PW").fill("changed")
+    await expect(submit(page)).toBeEnabled()
+  })
+
+  test("only content refusals hold Resume: a rate limit keeps it on with the same text and says so", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"), { rateLimitVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
+    await panel(page).getByRole("textbox", { name: "KEY=value, one per line" }).fill("A=1")
+    await submit(page).click()
+    await expect(panel(page).getByRole("alert")).toContainText("rate limited")
+    await expect(panel(page).getByRole("textbox", { name: "KEY=value, one per line" })).toBeDisabled()
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=nginx/)
+    expect(sample.made.imports.map((item) => (item as { dotenv: string }).dotenv)).toEqual(["A=1", "A=1"])
+  })
+
+  test("without provider:manage the picker doesn't sync or wait; it says who can", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=github"), { noRepos: true, noProviderManage: true })
+    await expect(panel(page).getByText("No repositories are visible to Kubeify’s GitHub App")).toBeVisible()
+    await expect(panel(page).getByText(/Owners and admins \(provider:manage\)/)).toBeVisible()
+    await expect(panel(page).getByText("Asking GitHub which repositories the app can see")).toHaveCount(0)
+    await expect(panel(page).getByRole("button", { name: "Ask GitHub again" })).toHaveCount(0)
+    await expect(panel(page).getByRole("link", { name: /Choose repositories on GitHub/ })).toHaveCount(0)
+    expect(sample.made.syncs).toBe(0)
   })
 
   test("a role that can't add opening a step by URL runs no detection", async ({ page }) => {

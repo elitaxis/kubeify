@@ -48,6 +48,13 @@ export interface CreateOptions {
   createFieldErrors?: { field: string; message: string }[]
   // The first variables import is refused (422: a malformed .env).
   refuseVariablesOnce?: boolean
+  // The first variables import is rate limited (429).
+  rateLimitVariablesOnce?: boolean
+  // The first request for the installations, or for a repository list, fails (500).
+  installationsErrorOnce?: boolean
+  reposErrorOnce?: boolean
+  // Nobody here holds provider:manage.
+  noProviderManage?: boolean
 }
 
 const MIN = 60_000
@@ -376,6 +383,8 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
   const made = {
     manifests: 0,
     syncs: 0,
+    installationsFailed: false,
+    reposFailed: false,
     deployments: new Map<string, Record<string, unknown>[]>(),
     databases: new Map<string, Record<string, unknown>>(),
     requests: [] as Record<string, unknown>[],
@@ -496,6 +505,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables\/import$/.exec(path))) {
       made.imports.push({ resource: m[1], ...body })
+      if (create.rateLimitVariablesOnce && !made.variablesFailed) {
+        made.variablesFailed = true
+        await json(route, { type: "https://kubeify.dev/problems/rate_limited", title: "Too Many Requests", status: 429, code: "rate_limited", detail: "Slow down." }, 429)
+        return true
+      }
       if (create.refuseVariablesOnce && !made.variablesFailed) {
         made.variablesFailed = true
         await json(route, { type: "https://kubeify.dev/problems/invalid_input", title: "Invalid input", status: 422, code: "invalid_input", detail: "Line 2 isn’t NAME=value." }, 422)
@@ -555,7 +569,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/me/permissions") {
       let scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
       if (create.deployerInProduction && url.searchParams.get("environment_id") === ENV.production) scoped = scoped.filter((permission) => !["resource:create", "deploy:approve", "provider:manage"].includes(permission))
-      else if (!create.deployerInProduction) scoped = [...scoped, "provider:manage"]
+      else if (!create.deployerInProduction && !create.noProviderManage) scoped = [...scoped, "provider:manage"]
       return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: scoped, held_anywhere: ALL_PERMISSIONS })
     }
     if (path === `/orgs/${ORG}/members` || path === `/orgs/${ORG}/roles` || path === `/projects/${PROJECT}/environments`) return json(route, { items: [] })
@@ -569,10 +583,18 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/databases/catalogue") return json(route, { engines: ENGINES })
     if (path === `/orgs/${ORG}/github/apps`) return json(route, { items: githubState() === "none" ? [] : [githubApp()] })
     if (path === `/orgs/${ORG}/github/installations`) {
+      if (create.installationsErrorOnce && !made.installationsFailed) {
+        made.installationsFailed = true
+        return json(route, { type: "about:blank", title: "Internal Server Error", status: 500, detail: "GitHub didn’t answer." }, 500)
+      }
       if (made.manifests > 0) installationPolls += 1
       return json(route, { items: githubState() === "connected" ? [installation()] : [] })
     }
     if (path === `/github/installations/${sampleIds.installation}/repositories`) {
+      if (create.reposErrorOnce && !made.reposFailed) {
+        made.reposFailed = true
+        return json(route, { type: "about:blank", title: "Internal Server Error", status: 500, detail: "GitHub didn’t answer." }, 500)
+      }
       if (create.noRepos) return json(route, { items: [] })
       return json(route, {
         items: REPOS.map(([full, ago, branch], index) => ({ repository_id: 9000 + index, full_name: full, private: index % 3 === 1, default_branch: branch, html_url: `https://github.com/${full}`, archived: false, pushed_at: ago === null ? null : iso(-ago * MIN, now) })),
