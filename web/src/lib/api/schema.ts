@@ -1786,6 +1786,7 @@ export interface paths {
          *     a builder server; nothing is saved (SSH host keys seen for the first
          *     time are recorded, as on any fetch). Problems such as "nothing to
          *     build" or "no access" are reported in the body.
+         * @description Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.
          */
         post: operations["detectSource"];
         delete?: never;
@@ -8585,6 +8586,7 @@ export interface components {
              * @description Server the images were built on.
              */
             build_server_id?: string | null;
+            builder?: components["schemas"]["DetectedBuilder"] | null;
             /** @description Images the build pushed (pinned references). */
             built_images: string[];
             /** @description Commit built (Git sources; pinned when the build fetched it). */
@@ -9092,9 +9094,12 @@ export interface components {
         DetectProblem: {
             /**
              * @description Stable code: `nothing_to_build`, `dockerfile_missing`,
-             *     `railpack_failed`, `build_context_missing`, `git_auth_failed`,
-             *     `git_ref_not_found`, `git_unreachable`, `git_repository_not_found`,
-             *     `build_server_unavailable`, ... (agent failure codes pass through).
+             *     `railpack_failed`, `railpack_config_invalid`,
+             *     `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
+             *     `git_unreachable`, `git_repository_not_found`,
+             *     `build_server_unavailable`, `build_server_not_eligible`,
+             *     `build_server_busy`, `agent_outdated`, ... (agent failure codes
+             *     pass through). Warnings: `commands_ignored`.
              */
             code: string;
             /** @description What to do about it. */
@@ -9102,12 +9107,18 @@ export interface components {
             /** @description What is wrong. */
             message: string;
         };
-        /** @description A source to detect. */
+        /**
+         * @description A source to detect. Build variables (the environment's and a
+         *     resource's) are not applied: Railpack settings made through
+         *     `RAILPACK_*` variables do not show in the result.
+         */
         DetectSourceRequest: {
             /**
              * Format: uuid
              * @description The builder server to run on. Default: the least busy online server
-             *     labelled `role=builder`.
+             *     labelled `role=builder` (any ready server when the environment
+             *     allows builds on app servers). A chosen server must qualify the same
+             *     way, and its agent must support Railpack.
              */
             build_server_id?: string | null;
             /**
@@ -9152,6 +9163,12 @@ export interface components {
              * @description The builder server detection ran on.
              */
             server_id?: string | null;
+            /**
+             * @description Things that build but not as the source asks, e.g.
+             *     `commands_ignored`: `auto` found the Dockerfile, so the build and
+             *     start commands do not apply.
+             */
+            warnings: components["schemas"]["DetectProblem"][];
         };
         /**
          * @description The builder a source resolves to.
@@ -12828,6 +12845,13 @@ export interface components {
              * @description Container port.
              */
             container_port: number;
+            /**
+             * @description Set by Kubeify, not typed: the port a resource that may build with
+             *     Railpack got because it declared none. Each build sets it from the
+             *     builder it resolved to (the Dockerfile's first `EXPOSE`d TCP port,
+             *     else Railpack's 8080). Editing the ports clears it.
+             */
+            defaulted?: boolean;
             /** @description `tcp` (default) or `udp`. */
             protocol?: string;
             publish?: components["schemas"]["Publish"] | null;
@@ -21356,7 +21380,7 @@ export interface operations {
                     "application/json": components["schemas"]["DetectSourceResponse"];
                 };
             };
-            /** @description Missing resource:create. */
+            /** @description Missing resource:create (or resource:update on resource_id). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -21365,7 +21389,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Invalid or non-Git source. */
+            /** @description Invalid or non-Git source, or a resource_id of another environment or repository. */
             422: {
                 headers: {
                     [name: string]: unknown;

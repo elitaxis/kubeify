@@ -5840,6 +5840,7 @@
           "builds"
         ],
         "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs on\na builder server; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
+        "description": "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
         "operationId": "detectSource",
         "parameters": [
           {
@@ -5875,7 +5876,7 @@
             }
           },
           "403": {
-            "description": "Missing resource:create.",
+            "description": "Missing resource:create (or resource:update on resource_id).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5885,7 +5886,7 @@
             }
           },
           "422": {
-            "description": "Invalid or non-Git source.",
+            "description": "Invalid or non-Git source, or a resource_id of another environment or repository.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -28003,6 +28004,17 @@
             "format": "uuid",
             "description": "Server the images were built on."
           },
+          "builder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DetectedBuilder",
+                "description": "The builder the release's image was built with (`dockerfile` or\n`railpack`, as the build server reported it). `null` for image and\ncompose sources and before the build ran; redeploys and rollbacks\nshow their release's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "built_images": {
             "type": "array",
             "items": {
@@ -29029,7 +29041,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `build_context_missing`, `git_auth_failed`,\n`git_ref_not_found`, `git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, ... (agent failure codes pass through)."
+            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`."
           },
           "hint": {
             "type": "string",
@@ -29043,7 +29055,7 @@
       },
       "DetectSourceRequest": {
         "type": "object",
-        "description": "A source to detect.",
+        "description": "A source to detect. Build variables (the environment's and a\nresource's) are not applied: Railpack settings made through\n`RAILPACK_*` variables do not show in the result.",
         "required": [
           "source"
         ],
@@ -29054,7 +29066,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The builder server to run on. Default: the least busy online server\nlabelled `role=builder`."
+            "description": "The builder server to run on. Default: the least busy online server\nlabelled `role=builder` (any ready server when the environment\nallows builds on app servers). A chosen server must qualify the same\nway, and its agent must support Railpack."
           },
           "resource_id": {
             "type": [
@@ -29076,7 +29088,8 @@
         "description": "How a source would build.",
         "required": [
           "requested_builder",
-          "problems"
+          "problems",
+          "warnings"
         ],
         "properties": {
           "builder": {
@@ -29142,6 +29155,13 @@
             ],
             "format": "uuid",
             "description": "The builder server detection ran on."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DetectProblem"
+            },
+            "description": "Things that build but not as the source asks, e.g.\n`commands_ignored`: `auto` found the Dockerfile, so the build and\nstart commands do not apply."
           }
         }
       },
@@ -36840,6 +36860,10 @@
             "format": "int32",
             "description": "Container port.",
             "minimum": 0
+          },
+          "defaulted": {
+            "type": "boolean",
+            "description": "Set by Kubeify, not typed: the port a resource that may build with\nRailpack got because it declared none. Each build sets it from the\nbuilder it resolved to (the Dockerfile's first `EXPOSE`d TCP port,\nelse Railpack's 8080). Editing the ports clears it."
           },
           "protocol": {
             "type": "string",
