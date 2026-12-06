@@ -703,6 +703,8 @@ pub struct SessionOpen<'a> {
     pub os_version: &'a str,
     /// Architecture.
     pub arch: &'a str,
+    /// Optional features the agent announced.
+    pub capabilities: &'a [String],
 }
 
 /// Records that `instance` now holds the server's stream (status online).
@@ -729,6 +731,7 @@ pub async fn open_session(
                               os_id = CASE WHEN $6 = '' THEN os_id ELSE $6 END,
                               os_version = CASE WHEN $7 = '' THEN os_version ELSE $7 END,
                               arch = CASE WHEN $8 = '' THEN arch ELSE $8 END,
+                              agent_capabilities = $9,
                               updated_at = now()
            WHERE id = $1"#,
         s.server_id as ServerId,
@@ -739,10 +742,26 @@ pub async fn open_session(
         s.os_id,
         s.os_version,
         s.arch,
+        s.capabilities,
     )
     .execute(conn)
     .await?;
     ServerStatus::parse(&previous).map(Some)
+}
+
+/// Servers whose agent announced `capability` when it last connected.
+pub async fn with_capability<'e>(
+    e: impl PgExecutor<'e>,
+    capability: &str,
+) -> Result<Vec<ServerId>, DbError> {
+    let ids = sqlx::query_scalar!(
+        r#"SELECT id AS "id: ServerId" FROM servers
+           WHERE removed_at IS NULL AND $1 = ANY(agent_capabilities)"#,
+        capability,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(ids)
 }
 
 /// Heartbeat: bumps `last_seen_at` if `session_id` is still the server's

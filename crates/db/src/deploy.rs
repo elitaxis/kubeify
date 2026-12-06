@@ -340,6 +340,47 @@ pub async fn set_spec<'e>(
     Ok(())
 }
 
+/// Moves a resource's Kubeify-chosen port (`ports: [{.., "defaulted":
+/// true}]`, see `PortConfig::defaulted`) from `old` to `new` after a build
+/// resolved its builder, and the domains that targeted `old` with it.
+/// Nothing changes when the user has set the ports since (the stored spec
+/// no longer has exactly that defaulted port). Returns whether it moved.
+pub async fn reconcile_default_port(
+    conn: &mut PgConnection,
+    id: ResourceId,
+    old: u16,
+    new: u16,
+) -> Result<bool, DbError> {
+    let moved = sqlx::query!(
+        r#"UPDATE resources
+           SET spec = jsonb_set(spec, '{ports,0,container_port}', to_jsonb($3::int)),
+               updated_at = now()
+           WHERE id = $1 AND deleted_at IS NULL
+             AND jsonb_typeof(spec->'ports') = 'array'
+             AND jsonb_array_length(spec->'ports') = 1
+             AND spec->'ports'->0->'defaulted' = 'true'::jsonb
+             AND (spec->'ports'->0->>'container_port')::int = $2"#,
+        id as ResourceId,
+        i32::from(old),
+        i32::from(new),
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1;
+    if moved {
+        sqlx::query!(
+            "UPDATE domains SET target_port = $3, updated_at = now() WHERE resource_id = $1 AND target_port = $2",
+            id as ResourceId,
+            i32::from(old),
+            i32::from(new),
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(moved)
+}
+
 /// Points the resource at its new current release.
 pub async fn set_current_deployment<'e>(
     e: impl PgExecutor<'e>,
