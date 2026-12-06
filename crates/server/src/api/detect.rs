@@ -5,21 +5,33 @@
 //! never fetches user repositories itself. The agent clones shallowly into
 //! a scratch container, checks the Dockerfile path and, when Railpack would
 //! be used, runs `railpack prepare` (no build). Bounded by
-//! `deploy.git_timeout` plus time for Railpack, outputs capped at 512 KiB,
-//! output scrubbed of credentials; nothing is kept on the server. Failures
-//! (unreachable host, no access, nothing to build) are answered as
-//! `problems` in plain language with what to do, not as errors.
+//! `deploy.git_timeout` plus time for Railpack (at most
+//! [`MAX_DETECT_TIME`], within the route's own request timeout
+//! [`crate::http::DETECT_REQUEST_TIMEOUT`]), outputs capped at 512 KiB,
+//! output scrubbed of credentials, the scratch container limited in
+//! memory, CPU and processes; at most
+//! [`kubeify_core::deploy::build::MAX_DETECTIONS_PER_SERVER`] per server,
+//! counted like builds when choosing the least busy one. A repeated
+//! identical request while one runs waits for that one instead of
+//! starting another. Nothing is kept on the server. Failures (unreachable
+//! host, no access, nothing to build) are answered as `problems` in plain
+//! language with what to do, not as errors.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
 
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use kubeify_core::authz::Permission;
-use kubeify_core::deploy::build::{BuilderCandidate, GitTransport, GitUrl, pick_builder};
+use kubeify_core::deploy::build::{DetectCandidate, GitTransport, GitUrl, pick_detect_server};
 use kubeify_core::deploy::railpack::{self as rp, Resolved};
 use kubeify_core::deploy::spec::{Builder, ResourceKind, ResourceSpec, Source};
-use kubeify_core::{EnvironmentId, Error as CoreError, ResourceId, ServerId};
+use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ResourceId, ServerId};
 use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
 use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -29,8 +41,8 @@ use uuid::Uuid;
 use super::common::{environment_target, load_environment};
 use super::resources::load_authorized;
 use crate::actor::Caller;
-use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions, MAX_COMMAND_TIMEOUT};
-use crate::audit::AuditExempt;
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::audit::{AuditEntry, AuditExempt, AuditTarget, Mutation};
 use crate::deploy::{build as dbuild, git};
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
 use crate::state::AppState;
@@ -38,8 +50,24 @@ use crate::state::AppState;
 /// Extra time Railpack gets on top of `deploy.git_timeout` (tool download
 /// on first use, version lookups).
 const RAILPACK_TIME: Duration = Duration::from_secs(180);
+/// How long the agent has to take the command.
+const DELIVER_WITHIN: Duration = Duration::from_secs(30);
+/// Most time a detection runs on the agent: its request (bounded by
+/// [`crate::http::DETECT_REQUEST_TIMEOUT`]) must still answer after
+/// delivery and the work.
+pub const MAX_DETECT_TIME: Duration = Duration::from_secs(
+    crate::http::DETECT_REQUEST_TIMEOUT.as_secs() - DELIVER_WITHIN.as_secs() - 10,
+);
 
-/// A source to detect.
+/// The time a detection may run on the agent for `deploy.git_timeout`.
+#[must_use]
+pub fn detect_time(git_timeout: Duration) -> Duration {
+    (git_timeout + RAILPACK_TIME).min(MAX_DETECT_TIME)
+}
+
+/// A source to detect. Build variables (the environment's and a
+/// resource's) are not applied: Railpack settings made through
+/// `RAILPACK_*` variables do not show in the result.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DetectSourceRequest {
@@ -54,7 +82,9 @@ pub struct DetectSourceRequest {
     #[serde(default)]
     pub resource_id: Option<Uuid>,
     /// The builder server to run on. Default: the least busy online server
-    /// labelled `role=builder`.
+    /// labelled `role=builder` (any ready server when the environment
+    /// allows builds on app servers). A chosen server must qualify the same
+    /// way, and its agent must support Railpack.
     #[serde(default)]
     pub build_server_id: Option<Uuid>,
 }
@@ -92,9 +122,12 @@ pub struct RailpackDetectionView {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DetectProblem {
     /// Stable code: `nothing_to_build`, `dockerfile_missing`,
-    /// `railpack_failed`, `build_context_missing`, `git_auth_failed`,
-    /// `git_ref_not_found`, `git_unreachable`, `git_repository_not_found`,
-    /// `build_server_unavailable`, ... (agent failure codes pass through).
+    /// `railpack_failed`, `railpack_config_invalid`,
+    /// `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
+    /// `git_unreachable`, `git_repository_not_found`,
+    /// `build_server_unavailable`, `build_server_not_eligible`,
+    /// `build_server_busy`, `agent_outdated`, ... (agent failure codes
+    /// pass through). Warnings: `commands_ignored`.
     pub code: String,
     /// What is wrong.
     pub message: String,
@@ -123,6 +156,10 @@ pub struct DetectSourceResponse {
     pub port: Option<u16>,
     /// Problems; empty when the source builds.
     pub problems: Vec<DetectProblem>,
+    /// Things that build but not as the source asks, e.g.
+    /// `commands_ignored`: `auto` found the Dockerfile, so the build and
+    /// start commands do not apply.
+    pub warnings: Vec<DetectProblem>,
     /// The builder server detection ran on.
     pub server_id: Option<Uuid>,
 }
@@ -137,6 +174,7 @@ impl DetectSourceResponse {
             railpack: None,
             port: None,
             problems: Vec::new(),
+            warnings: Vec::new(),
             server_id: None,
         }
     }
@@ -202,6 +240,22 @@ fn agent_problem(
             format!("Railpack could not be prepared on the build server: {message}"),
             "Check that the build server can download from github.com, then try again.".to_owned(),
         ),
+        "railpack_config_invalid" => (
+            format!("{message}."),
+            "Make the Railpack config file a regular file inside the repository (at most 512 KiB), or remove it.".to_owned(),
+        ),
+        "agent_unavailable" => (
+            "The build server's agent did not take the detection (it is not connected).".to_owned(),
+            "Check the server's status (Servers), or choose another build server.".to_owned(),
+        ),
+        "build_server_busy" => (
+            format!("{message}."),
+            "Wait for the running detections to finish and try again.".to_owned(),
+        ),
+        "unsupported" | "agent_outdated" => (
+            "The build server's agent is too old to detect sources.".to_owned(),
+            "Update the agent on the build server (Servers, Update agent), then try again.".to_owned(),
+        ),
         "cancelled" | "timed_out" => (
             "Detection took too long and was stopped.".to_owned(),
             "Try again; a very large repository or a slow Git host can cause this.".to_owned(),
@@ -213,55 +267,139 @@ fn agent_problem(
     }
 }
 
-/// The builder server detection runs on: `chosen`, else the least busy
-/// online `role=builder` server (a server dedicated to another org is
-/// never used); with none, any ready server when the environment allows
-/// builds on app servers.
+/// The server detection runs on ([`pick_detect_server`]): the chosen one
+/// when it qualifies, else the least busy (builds plus detections) online
+/// `role=builder` server whose agent supports Railpack (a server dedicated
+/// to another org is never used); any ready server qualifies when the
+/// environment allows builds on app servers.
 async fn detect_server(
     state: &AppState,
-    org: kubeify_core::OrgId,
+    org: OrgId,
     environment: EnvironmentId,
     chosen: Option<Uuid>,
-) -> Result<Result<ServerId, String>, ApiError> {
+) -> Result<Result<ServerId, (&'static str, String)>, ApiError> {
     let servers = servers_db::list_servers(&state.pool, false).await?;
-    let busy: std::collections::BTreeMap<ServerId, i64> =
+    let builds: std::collections::BTreeMap<ServerId, i64> =
         kubeify_db::builds::running_builds(&state.pool)
             .await?
             .into_iter()
             .collect();
+    let detections: std::collections::BTreeMap<ServerId, i64> =
+        kubeify_db::builds::running_detections(&state.pool)
+            .await?
+            .into_iter()
+            .collect();
+    let capable: std::collections::BTreeSet<ServerId> =
+        servers_db::with_capability(&state.pool, rp::CAPABILITY)
+            .await?
+            .into_iter()
+            .collect();
+    let on_app_servers =
+        kubeify_db::builds::builds_on_app_servers(&state.pool, environment).await?;
     let (k, v) = kubeify_core::deploy::build::BUILDER_LABEL;
-    let candidates: Vec<BuilderCandidate> = servers
+    let count = |m: &std::collections::BTreeMap<ServerId, i64>, id: &ServerId| {
+        u32::try_from(m.get(id).copied().unwrap_or(0)).unwrap_or(u32::MAX)
+    };
+    let candidates: Vec<DetectCandidate> = servers
         .iter()
         .map(|s| {
             let facts = s.facts.clone().unwrap_or_default();
             let labels: std::collections::BTreeMap<String, String> =
                 serde_json::from_value(s.labels.clone()).unwrap_or_default();
-            BuilderCandidate {
+            DetectCandidate {
                 id: s.id.as_uuid(),
                 ready: s.status == ServerStatus::Online
                     && facts["docker"]["state"] == "running"
                     && s.dedicated_org_id.is_none_or(|o| o == org),
                 builder_label: labels.get(k).is_some_and(|x| x == v),
-                running_builds: u32::try_from(busy.get(&s.id).copied().unwrap_or(0))
-                    .unwrap_or(u32::MAX),
+                capable: capable.contains(&s.id),
+                busy: count(&builds, &s.id).saturating_add(count(&detections, &s.id)),
+                detections: count(&detections, &s.id),
             }
         })
         .collect();
-    match pick_builder(&candidates, chosen, Uuid::nil(), false) {
-        Ok(id) => Ok(Ok(ServerId::from_uuid(id))),
-        Err(e) => {
-            if chosen.is_none()
-                && kubeify_db::builds::builds_on_app_servers(&state.pool, environment).await?
-                && let Some(c) = candidates
-                    .iter()
-                    .filter(|c| c.ready)
-                    .min_by_key(|c| (c.running_builds, c.id))
-            {
-                return Ok(Ok(ServerId::from_uuid(c.id)));
-            }
-            Ok(Err(e.to_string()))
-        }
+    Ok(pick_detect_server(&candidates, chosen, on_app_servers)
+        .map(ServerId::from_uuid)
+        .map_err(|e| (e.code(), e.to_string())))
+}
+
+/// A detection waited for by every identical request that arrives while
+/// it runs.
+type Running = Shared<BoxFuture<'static, Result<DetectSourceResponse, String>>>;
+
+/// Detections running in this instance, by [`Detection::key`].
+static RUNNING: LazyLock<Mutex<HashMap<String, Running>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One detection's input, owned (it runs in its own task, so a request
+/// that times out or is abandoned does not stop it, and a repeated one
+/// joins it).
+struct Detection {
+    state: AppState,
+    caller: Caller,
+    org: OrgId,
+    project: kubeify_core::ProjectId,
+    environment: EnvironmentId,
+    requested: Builder,
+    url: String,
+    git_ref: String,
+    context: String,
+    dockerfile: String,
+    target: Option<String>,
+    build_command: Option<String>,
+    start_command: Option<String>,
+    secrets: git::Secrets,
+    build_server_id: Option<Uuid>,
+    resource_id: Option<Uuid>,
+}
+
+impl Detection {
+    /// Identical requests (environment, source, credentials, server) share
+    /// a key.
+    fn key(&self) -> String {
+        use sha2::Digest as _;
+        let v = serde_json::json!([
+            self.environment.as_uuid(),
+            self.requested.as_str(),
+            self.url,
+            self.git_ref,
+            self.context,
+            self.dockerfile,
+            self.target,
+            self.build_command,
+            self.start_command,
+            self.build_server_id,
+            self.resource_id,
+        ]);
+        hex::encode(sha2::Sha256::digest(v.to_string().as_bytes()))
     }
+}
+
+/// Starts `d`, or joins the identical detection already running.
+fn start_or_join(d: Detection) -> Running {
+    let key = d.key();
+    let mut running = RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(r) = running.get(&key) {
+        return r.clone();
+    }
+    let k = key.clone();
+    let task = tokio::spawn(async move {
+        let out = run_detection(d)
+            .await
+            .map_err(|e| format!("source detection failed: {e:?}"));
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&k);
+        out
+    });
+    let shared = async move { task.await.unwrap_or_else(|e| Err(e.to_string())) }
+        .boxed()
+        .shared();
+    running.insert(key, shared.clone());
+    shared
 }
 
 /// Detects how a Git or GitHub source would build, before the resource
@@ -272,12 +410,13 @@ async fn detect_server(
 /// build" or "no access" are reported in the body.
 #[utoipa::path(
     post, path = "/api/v1/environments/{environment_id}/source/detect", tag = "builds", operation_id = "detectSource",
+    description = "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
     request_body = DetectSourceRequest,
     responses(
         (status = 200, description = "The result (also when nothing would build).", body = DetectSourceResponse),
-        (status = 403, description = "Missing resource:create.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Invalid or non-Git source.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing resource:create (or resource:update on resource_id).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid or non-Git source, or a resource_id of another environment or repository.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 #[allow(clippy::too_many_lines)]
@@ -322,12 +461,13 @@ pub async fn detect_source(
         return Err(CoreError::Conflict("the source has no repository to fetch".into()).into());
     };
     let (url, git_ref) = (b.url.to_owned(), b.git_ref.to_owned());
-    let mut out = DetectSourceResponse::new(requested);
+    let out = DetectSourceResponse::new(requested);
     if let Ok(parsed) = GitUrl::parse(&url) {
         git::check_host_literal(&state, "source/url", &parsed.host, parsed.port).await?;
     }
     // Credentials: a GitHub installation token, or (with `resource_id`)
     // the stored credentials of a resource whose repository this is.
+    let mut reused = None;
     let secrets = if let Some(g) = source.github() {
         match crate::github::source::repository_credentials(&state, env.org_id, g).await {
             Ok(s) => s,
@@ -361,54 +501,118 @@ pub async fn detect_source(
             }])
             .into());
         }
-        git::secrets(&state, env.org_id, r.id).await?
+        let s = git::secrets(&state, env.org_id, r.id).await?;
+        reused = Some(r);
+        s
     } else {
         git::Secrets::default()
     };
-    let Some(hub) = state.agents.as_ref() else {
+    if state.agents.is_none() {
         return Ok(respond(out.problem(
             "build_server_unavailable",
             "Agents are disabled on this control plane, so there is no build server to detect with.",
             "Enable agents and add a build server.",
         )));
+    }
+    // A resource's stored deploy key or token is about to leave the vault.
+    if let Some(r) = &reused {
+        let target = AuditTarget::org(env.org_id, "resource", r.id, r.slug.clone())
+            .in_project(r.project_id)
+            .in_environment(r.environment_id);
+        Mutation::begin(&state.pool, &caller)
+            .await?
+            .commit(
+                AuditEntry::new("source.detect_with_credentials", target)
+                    .metadata(serde_json::json!({"url": url, "ref": git_ref})),
+            )
+            .await?;
+    }
+    let detection = Detection {
+        state: state.clone(),
+        caller: caller.clone(),
+        org: env.org_id,
+        project: env.project_id,
+        environment: env.id,
+        requested,
+        url,
+        git_ref,
+        context: b.context.to_owned(),
+        dockerfile: b.dockerfile.to_owned(),
+        target: b.target.map(str::to_owned),
+        build_command: b.build_command.map(str::to_owned),
+        start_command: b.start_command.map(str::to_owned),
+        secrets,
+        build_server_id: req.build_server_id,
+        resource_id: req.resource_id,
     };
-    let server = match detect_server(&state, env.org_id, env.id, req.build_server_id).await? {
+    match start_or_join(detection).await {
+        Ok(out) => Ok(respond(out)),
+        Err(m) => Err(ApiError::internal(std::io::Error::other(m))),
+    }
+}
+
+/// Runs one detection to its result.
+#[allow(clippy::too_many_lines)]
+async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
+    let state = &d.state;
+    let out = DetectSourceResponse::new(d.requested);
+    let Some(hub) = state.agents.as_ref() else {
+        return Ok(out.problem(
+            "build_server_unavailable",
+            "Agents are disabled on this control plane, so there is no build server to detect with.",
+            "Enable agents and add a build server.",
+        ));
+    };
+    let server = match detect_server(state, d.org, d.environment, d.build_server_id).await? {
         Ok(s) => s,
-        Err(why) => {
-            return Ok(respond(out.problem(
-                "build_server_unavailable",
+        Err((code, why)) => {
+            let hint = match code {
+                "agent_outdated" => {
+                    "Update the agent on the build server (Servers, Update agent), then try again."
+                }
+                "build_server_busy" => "Wait for the running detections to finish and try again.",
+                "build_server_not_eligible" => {
+                    "Choose a server labelled role=builder, or allow builds on app servers in this environment."
+                }
+                _ => {
+                    "Add a server with the label role=builder (Servers), or bring the chosen one online."
+                }
+            };
+            return Ok(out.problem(
+                code,
                 format!("No build server can run detection: {why}."),
-                "Add a server with the label role=builder (Servers), or bring the chosen one online.",
-            )));
+                hint,
+            ));
         }
     };
+    let mut out = out;
     out.server_id = Some(server.as_uuid());
-    let src = git::source_spec_with(&state, env.org_id, &secrets, &url, &git_ref, None).await?;
+    let src = git::source_spec_with(state, d.org, &d.secrets, &d.url, &d.git_ref, None).await?;
     let request_id = Uuid::now_v7().simple().to_string();
     let cmd = AgentCommand::SourceDetect(Box::new(pb::SourceDetect {
         source: Some(src),
-        context: b.context.to_owned(),
-        dockerfile: b.dockerfile.to_owned(),
-        builder: requested.as_str().to_owned(),
-        build_command: b.build_command.unwrap_or_default().to_owned(),
-        start_command: b.start_command.unwrap_or_default().to_owned(),
+        context: d.context.clone(),
+        dockerfile: d.dockerfile.clone(),
+        builder: d.requested.as_str().to_owned(),
+        build_command: d.build_command.clone().unwrap_or_default(),
+        start_command: d.start_command.clone().unwrap_or_default(),
         railpack: Some(dbuild::railpack_tools()),
         request_id: request_id[..24].to_owned(),
     }));
     let opts = DispatchOptions {
-        deliver_within: Duration::from_secs(30),
-        timeout: Some((state.config.deploy.git_timeout + RAILPACK_TIME).min(MAX_COMMAND_TIMEOUT)),
+        deliver_within: DELIVER_WITHIN,
+        timeout: Some(detect_time(state.config.deploy.git_timeout)),
         idempotency_key: None,
-        requested_by: format!("environment:{}", env.id),
+        requested_by: format!("environment:{}", d.environment),
     };
     let outcome = match hub.run(server, &cmd, &opts).await {
         Ok(o) => o,
         Err(e) => {
-            return Ok(respond(out.problem(
+            return Ok(out.problem(
                 "build_server_unavailable",
                 format!("The build server did not take the detection: {e}"),
                 "Try again, or choose another build server.",
-            )));
+            ));
         }
     };
     let detected = match (&outcome.state, outcome.output) {
@@ -422,15 +626,15 @@ pub async fn detect_source(
                 .error_message
                 .clone()
                 .unwrap_or_else(|| format!("detection ended {}", st.as_str()));
-            let (m, h) = agent_problem(&code, &message, &url, &git_ref, b.context);
-            return Ok(respond(out.problem(&code, m, h)));
+            let (m, h) = agent_problem(&code, &message, &d.url, &d.git_ref, &d.context);
+            return Ok(out.problem(&code, m, h));
         }
     };
     match git::after_fetch(
-        &state,
-        env.org_id,
+        state,
+        d.org,
         None,
-        &url,
+        &d.url,
         &detected.host_keys,
         detected.host_keys_scanned,
     )
@@ -439,11 +643,42 @@ pub async fn detect_source(
         Ok(()) => {}
         Err(p) => {
             let hint = "If the host's key really changed, forget the recorded keys (Git host keys) and try again.";
-            return Ok(respond(out.problem(p.code, p.message, hint)));
+            return Ok(out.problem(p.code, p.message, hint));
         }
     }
+    // A host key recorded on first use: trusted from now on for every
+    // fetch of the org.
+    if detected.host_keys_scanned
+        && let Ok(u) = GitUrl::parse(&d.url)
+        && u.transport == GitTransport::Ssh
+    {
+        let target = AuditTarget::org(
+            d.org,
+            "git_host",
+            u.known_hosts_name(),
+            u.known_hosts_name(),
+        )
+        .in_project(d.project)
+        .in_environment(d.environment);
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::audit::record(
+            &mut conn,
+            d.caller.actor.principal(),
+            &d.caller.label,
+            &d.caller.meta,
+            AuditEntry::new("git_host_key.record", target).metadata(serde_json::json!({
+                "via": "source.detect",
+                "keys": detected.host_keys.iter().filter_map(|l| kubeify_core::deploy::build::HostKey::parse_line(l)).map(|k| k.fingerprint()).collect::<Vec<_>>(),
+            })),
+        )
+        .await?;
+    }
     out.commit = Some(detected.commit.clone());
-    let dockerfile = display_path(b.dockerfile);
+    let dockerfile = display_path(&d.dockerfile);
     let outcome_rp = if detected.railpack_ran && !detected.railpack_info.is_empty() {
         rp::parse_prepare(
             &detected.railpack_info,
@@ -454,23 +689,23 @@ pub async fn detect_source(
         None
     };
     let (resolved, problems) = rp::summarize(
-        requested,
+        d.requested,
         &dockerfile,
         detected.dockerfile_found,
         outcome_rp.as_ref(),
     );
     if detected.dockerfile_found {
-        out.dockerfile_path = Some(dockerfile);
+        out.dockerfile_path = Some(dockerfile.clone());
     }
     if let Some(o) = &outcome_rp {
-        let d = &o.detected;
+        let det = &o.detected;
         out.railpack = Some(RailpackDetectionView {
-            providers: d.providers.clone(),
-            framework: d.framework.clone(),
-            language_version: d.language_version.clone(),
-            package_manager: d.package_manager.clone(),
-            build_command: d.build_command.clone(),
-            start_command: d.start_command.clone(),
+            providers: det.providers.clone(),
+            framework: det.framework.clone(),
+            language_version: det.language_version.clone(),
+            package_manager: det.package_manager.clone(),
+            build_command: det.build_command.clone(),
+            start_command: det.start_command.clone(),
             version: rp::VERSION.to_owned(),
         });
     }
@@ -481,11 +716,14 @@ pub async fn detect_source(
     out.port = match resolved {
         Some(Resolved::Dockerfile) => rp::dockerfile_port(
             &String::from_utf8_lossy(&detected.dockerfile_content),
-            b.target,
+            d.target.as_deref(),
         ),
         Some(Resolved::Railpack) => Some(rp::DEFAULT_PORT),
         None => None,
     };
+    if let Some(w) = commands_ignored(resolved, &dockerfile, &d) {
+        out.warnings.push(w);
+    }
     for p in problems {
         out.problems.push(DetectProblem {
             code: p.code.to_owned(),
@@ -515,12 +753,38 @@ pub async fn detect_source(
             );
         }
     }
-    Ok(respond(out))
+    Ok(out)
+}
+
+/// The `commands_ignored` warning: `auto` resolved to the Dockerfile while
+/// build or start commands are set (they only apply to Railpack).
+fn commands_ignored(
+    resolved: Option<Resolved>,
+    dockerfile: &str,
+    d: &Detection,
+) -> Option<DetectProblem> {
+    let set: Vec<&str> = [
+        ("build command", d.build_command.as_deref()),
+        ("start command", d.start_command.as_deref()),
+    ]
+    .iter()
+    .filter(|(_, c)| c.is_some_and(|c| !c.is_empty()))
+    .map(|(n, _)| *n)
+    .collect();
+    (resolved == Some(Resolved::Dockerfile) && !set.is_empty()).then(|| DetectProblem {
+        code: "commands_ignored".to_owned(),
+        message: format!(
+            "The repository has a Dockerfile at {dockerfile}, so it builds with that and the {} {} ignored.",
+            set.join(" and "),
+            if set.len() == 1 { "is" } else { "are" }
+        ),
+        hint: "Remove the commands (the Dockerfile sets its own), or set the builder to railpack to build without the Dockerfile.".to_owned(),
+    })
 }
 
 fn respond(out: DetectSourceResponse) -> Response {
     let mut resp = Json(out).into_response();
-    // A dry run: nothing is saved.
+    // A dry run: nothing is saved (credential use is audited on its own).
     resp.extensions_mut().insert(AuditExempt);
     resp
 }
