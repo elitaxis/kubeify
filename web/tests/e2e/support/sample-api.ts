@@ -11,6 +11,33 @@ export interface SampleOptions {
   apiDeploying?: boolean
   // The signed-in person holds resource:delete in staging only; staging has a recently deleted resource.
   envScopedDelete?: boolean
+  // The add-a-resource flow: GitHub, detection, compose checks, databases and what create and deploy answer.
+  create?: CreateOptions
+}
+
+export interface SampleMade {
+  detections: Record<string, unknown>[]
+  creates: Record<string, unknown>[]
+  imports: Record<string, unknown>[]
+  deploys: string[]
+  requests: Record<string, unknown>[]
+}
+
+export interface CreateOptions {
+  // "none": no GitHub App yet; "app": an app without installations; "connected" (default): one installation.
+  github?: "connected" | "none" | "app"
+  // After this many polls of the installations, a "none"/"app" org reports one (the tab finished on GitHub).
+  installAfterPolls?: number
+  // The first variables import answers 504 (the resource is still created).
+  failVariablesOnce?: boolean
+  // What deploying the new resource answers: queued (default), a request (protected), or a freeze refusal.
+  deploy?: "queued" | "request" | "frozen"
+  // In production the person is a Deployer: no resource:create, no deploy:approve.
+  deployerInProduction?: boolean
+  // Milliseconds detection takes (default 400); branches named "slow" take this times six.
+  detectMs?: number
+  // preview-482 has no resources.
+  emptyPreview?: boolean
 }
 
 const MIN = 60_000
@@ -35,7 +62,84 @@ export function envResourceId(resourceId: string, environmentId: string): string
 }
 const REQUEST = "0193b3f2-0000-7000-8000-00000000aa01"
 
-export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP }
+export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP, installation: "0193b3f2-0000-7000-8000-0000000c1001", app: "0193b3f2-0000-7000-8000-0000000c2001" }
+
+const ENGINES = [
+  { engine: "postgres", label: "PostgreSQL", port: 5432, backup_method: "pg_dump", versions: [{ version: "17", image: "postgres:17@sha256:aa", default: true }, { version: "16", image: "postgres:16@sha256:bb", default: false }] },
+  { engine: "mysql", label: "MySQL", port: 3306, backup_method: "mysqldump", versions: [{ version: "8.4", image: "mysql:8.4@sha256:cc", default: true }] },
+  { engine: "mariadb", label: "MariaDB", port: 3306, backup_method: "mariadb-dump", versions: [{ version: "11.8", image: "mariadb:11.8@sha256:dd", default: true }] },
+  { engine: "mongodb", label: "MongoDB", port: 27017, backup_method: "mongodump", versions: [{ version: "8.0", image: "mongo:8.0@sha256:ee", default: true }] },
+  { engine: "redis", label: "Redis", port: 6379, backup_method: "redis_rdb", versions: [{ version: "8", image: "redis:8@sha256:ff", default: true }, { version: "7.4", image: "redis:7.4@sha256:gg", default: false }] },
+  { engine: "valkey", label: "Valkey", port: 6379, backup_method: "redis_rdb", versions: [{ version: "8", image: "valkey:8@sha256:hh", default: true }] },
+]
+
+const REPOS: [string, number | null, string][] = [
+  ["larchwood/docs", 12, "main"],
+  ["larchwood/api", 48, "main"],
+  ["larchwood/search", 120, "main"],
+  ["larchwood/platform", 5 * 60, "main"],
+  ["larchwood/web", 26 * 60, "main"],
+  ["larchwood/worker", 3 * 1440, "main"],
+  ["larchwood/infra", 9 * 1440, "main"],
+  ["larchwood/design", 40 * 1440, "main"],
+  ["larchwood/old-site", null, "master"],
+]
+
+// Line-free checks shaped like the server's: a bad port protocol and a depends_on naming no service.
+function validateCompose(text: string) {
+  const services: string[] = []
+  const lines = text.split("\n")
+  const start = lines.findIndex((line) => /^services\s*:/.test(line))
+  for (const line of start >= 0 ? lines.slice(start + 1) : []) {
+    const match = /^ {2}([\w.-]+)\s*:/.exec(line)
+    if (match) services.push(match[1]!)
+    else if (/^\S/.test(line)) break
+  }
+  const errors: { field: string; code: string; message: string }[] = []
+  let service = ""
+  let block = ""
+  let index = 0
+  for (const line of lines) {
+    const svc = /^ {2}([\w.-]+)\s*:/.exec(line)
+    if (svc) service = svc[1]!
+    const key = /^ {4}([\w_]+)\s*:/.exec(line)
+    if (key) {
+      block = key[1]!
+      index = 0
+    }
+    const item = /^ {6}-\s*"?([^"]+)"?\s*$/.exec(line)
+    if (item) {
+      if (block === "ports" && /\/(?!tcp$|udp$)\w+$/.test(item[1]!)) errors.push({ field: `compose/services/${service}/ports/${index}`, code: "invalid_port", message: `“${item[1]}” isn’t a port. Write 3000, 8080:3000 or 3000/tcp.` })
+      if (block === "depends_on" && !services.includes(item[1]!)) errors.push({ field: `compose/services/${service}/depends_on/${index}`, code: "unknown_service", message: `“${item[1]}” isn’t a service in this file. Services: ${services.join(", ")}.` })
+      index += 1
+    }
+  }
+  const unknown = [...new Set([...text.matchAll(/\$\{([A-Z_][A-Z0-9_]*)(:?-[^}]*)?\}/g)].map((match) => match[1]!))]
+  const valid = errors.length === 0 && services.length > 0
+  const ordered = [...services].sort((a, b) => (text.includes(`- ${a}`) ? -1 : 0) - (text.includes(`- ${b}`) ? -1 : 0))
+  return {
+    valid,
+    errors: services.length ? errors : [{ field: "compose/services", code: "required", message: "The file has no services." }],
+    unknown_variables: unknown,
+    volumes: /^volumes\s*:/m.test(text) ? ["data"] : [],
+    services: valid
+      ? ordered.map((name) => {
+          const body = text.split(new RegExp(`^ {2}${name}\\s*:`, "m"))[1]?.split(/^ {2}\S/m)[0] ?? ""
+          return {
+            name,
+            image: /image:\s*(\S+)/.exec(body)?.[1] ?? null,
+            build: null,
+            replicas: 1,
+            ports: [...body.matchAll(/^ {6}-\s*"(\d+)"/gm)].map((match) => match[1]!),
+            volumes: [],
+            health_check: false,
+            depends_on: [...body.matchAll(/depends_on:\s*\n((?: {6}-.*\n?)+)/g)].flatMap((match) => [...match[1]!.matchAll(/-\s*(\S+)/g)].map((dep) => dep[1]!)),
+            environment: [],
+          }
+        })
+      : [],
+  }
+}
 
 const ALL_PERMISSIONS = [
   "project:read", "project:update", "project:delete", "environment:create", "environment:update", "environment:delete",
@@ -239,11 +343,160 @@ function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) })
 }
 
-export async function installSampleApi(page: Page, options: SampleOptions = {}): Promise<{ unmatched: string[]; sockets: string[]; openSockets: () => string[] }> {
+export async function installSampleApi(page: Page, options: SampleOptions = {}): Promise<{ unmatched: string[]; sockets: string[]; openSockets: () => string[]; made: SampleMade }> {
   const now = Date.now()
   const data = sampleData(now, options)
   const unmatched: string[] = []
-  const byId = new Map(Object.values(data.byEnv).flat().map((resource) => [resource.id, resource]))
+  const byId = new Map<string, Record<string, unknown>>(Object.values(data.byEnv).flat().map((resource) => [resource.id, resource]))
+  const create = options.create ?? {}
+  if (create.emptyPreview) data.byEnv[ENV.preview] = []
+  // A Deployer may deploy to production but not approve there: the request says so, as the API would.
+  if (create.deployerInProduction) data.request.actions = { can_decide: false, can_cancel: false, cannot_decide_reason: "approval_permission_required" } as typeof data.request.actions
+  let installationPolls = 0
+  const githubState = () => (create.github && create.github !== "connected" && !(create.installAfterPolls !== undefined && installationPolls >= create.installAfterPolls) ? create.github : "connected")
+  const githubApp = () => ({ id: sampleIds.app, org_id: ORG, state: "active", name: "Kubeify (larchwood)", slug: "kubeify-larchwood", web_url: "https://github.com", api_url: "https://api.github.com", created_at: iso(-86400_000, now), install_url: "https://github.com/apps/kubeify-larchwood/installations/new", html_url: null, owner_login: "larchwood", app_id: 1, webhook_url: null })
+  const installation = () => ({ id: sampleIds.installation, app_id: sampleIds.app, installation_id: 77, account_login: "larchwood", account_type: "Organization", repository_selection: "all", suspended: false, repository_count: REPOS.length, repositories_synced_at: iso(-5 * MIN, now), account_url: null })
+  const made = {
+    deployments: new Map<string, Record<string, unknown>[]>(),
+    databases: new Map<string, Record<string, unknown>>(),
+    requests: [] as Record<string, unknown>[],
+    detections: [] as Record<string, unknown>[],
+    creates: [] as Record<string, unknown>[],
+    imports: [] as Record<string, unknown>[],
+    deploys: [] as string[],
+    variablesFailed: false,
+    count: 0,
+  }
+  const newId = () => `0193b3f2-0000-7000-8000-0000000b${String(++made.count).padStart(4, "0")}`
+  const envName = (id: string) => data.environments.find((env) => env.id === id)?.name ?? "staging"
+
+  function newResource(environmentId: string, body: { kind: string; name: string; spec?: Record<string, unknown> }) {
+    const id = newId()
+    const slug = body.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+    const resource = {
+      id, name: body.name, slug, kind: body.kind, org_id: ORG, project_id: PROJECT, environment_id: environmentId, server_id: null, description: "", desired_state: "running",
+      created_at: iso(0, now), updated_at: iso(0, now), status_at: null, status: null, current_deployment_id: null, files: [], ports: [], placement: {},
+      spec: body.spec ?? {}, release: { current: null, latest: null },
+    }
+    ;(data.byEnv[environmentId] ??= []).push(resource as never)
+    byId.set(id, resource)
+    return resource
+  }
+
+  function startDeploy(resource: Record<string, unknown>) {
+    const id = newId()
+    const deployment = {
+      id, number: 1, resource_id: resource.id, environment_id: resource.environment_id, server_id: null, release_id: resource.id, state: "queued", trigger: "deploy",
+      current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "4f2a91c0d1e2", image: null, image_digest: null, replicas: 1,
+      requested_by: USER, requested_label: "tomasz", rollback_available: false, source_type: "dockerfile", created_at: iso(0, Date.now()), started_at: null, finished_at: null,
+      duration_seconds: null, origin: null,
+      stages: ["queued", "build", "push", "roll_out", "healthy"].map((stage) => ({ stage, state: stage === "queued" ? "running" : "pending", started_at: stage === "queued" ? iso(0, Date.now()) : null, finished_at: null, message: "" })),
+    }
+    made.deployments.set(String(resource.id), [deployment])
+    resource.release = { current: null, latest: { deployment_id: id, number: 1, state: "queued", trigger: "deploy", created_at: deployment.created_at } }
+    return deployment
+  }
+
+  async function createRoutes(route: Route, method: string, path: string): Promise<boolean> {
+    let m: RegExpExecArray | null
+    const body = (() => {
+      try {
+        return route.request().postDataJSON() as Record<string, unknown>
+      } catch {
+        return {}
+      }
+    })()
+    if (method === "POST" && (m = /^\/environments\/([^/]+)\/source\/detect$/.exec(path))) {
+      made.detections.push(body)
+      const source = body.source as { type: string; url?: string; ref?: string; context?: string; builder?: string; repository?: { repository?: string; ref?: string }; build_command?: string; start_command?: string }
+      if (source.type === "image" || source.type === "compose") {
+        await json(route, { type: "about:blank", title: "Not detectable", status: 422, code: "source_not_detectable", detail: "Only Git sources can be detected." }, 422)
+        return true
+      }
+      const repo = source.repository?.repository ?? source.url ?? ""
+      const ref = source.repository?.ref ?? source.ref ?? "main"
+      await new Promise((resolve) => setTimeout(resolve, (create.detectMs ?? 400) * (ref === "slow" ? 6 : 1)))
+      const context = source.context ?? "."
+      const base = { requested_builder: source.builder ?? "dockerfile", commit: "4f2a91c0d1e2f3a4b5c6", server_id: SERVERS.ams1 }
+      const railpack = (framework: string) => ({
+        ...base, builder: "railpack", dockerfile_path: null, port: 8080, problems: [],
+        railpack: { providers: ["node"], framework, language_version: "22.23.5", package_manager: "pnpm", build_command: source.build_command ?? "pnpm build", start_command: source.start_command ?? "pnpm start", version: "0.43.1" },
+      })
+      if (ref === "slow") {
+        await json(route, { ...base, builder: null, commit: null, dockerfile_path: null, port: null, railpack: null, problems: [{ code: "git_ref_not_found", message: "There’s no branch called slow.", hint: "Check the branch name." }] })
+      } else if (/platform/.test(repo) && context === ".") {
+        await json(route, { ...base, builder: null, dockerfile_path: null, port: null, railpack: null, problems: [{ code: "nothing_to_build", message: "Nothing to build at the repository root.", hint: "There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set its root directory." }] })
+      } else if (/search/.test(repo) && source.builder !== "railpack") {
+        await json(route, { ...base, builder: "dockerfile", dockerfile_path: "Dockerfile", port: 8080, railpack: null, problems: [] })
+      } else if (/private/.test(repo)) {
+        await json(route, { ...base, builder: null, commit: null, dockerfile_path: null, port: null, railpack: null, problems: [{ code: "git_auth_failed", message: "The repository refused access.", hint: "Private HTTPS repositories need a token: use More options." }] })
+      } else {
+        await json(route, railpack(/platform/.test(repo) ? "vite" : "next"))
+      }
+      return true
+    }
+    if (method === "POST" && path === `/orgs/${ORG}/github/apps/manifest`) {
+      await json(route, { app: { ...githubApp(), state: "pending" }, post_url: "https://github.example/settings/apps/new?state=sample", manifest: { name: "Kubeify (larchwood)" }, state: "sample", expires_at: iso(3600_000, now) }, 201)
+      return true
+    }
+    if (method === "POST" && (m = /^\/environments\/([^/]+)\/compose\/validate$/.exec(path))) {
+      await json(route, validateCompose(String(body.compose ?? "")))
+      return true
+    }
+    if (method === "POST" && (m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
+      made.creates.push(body)
+      const resource = newResource(m[1]!, body as never)
+      await json(route, resource, 201)
+      return true
+    }
+    if (method === "POST" && (m = /^\/environments\/([^/]+)\/databases$/.exec(path))) {
+      made.creates.push(body)
+      const engine = ENGINES.find((item) => item.engine === body.engine)!
+      const resource = newResource(m[1]!, { kind: "database", name: String(body.name), spec: { source: { type: "image", image: `${engine.engine}:${body.version ?? engine.versions[0]!.version}` } } })
+      if (body.deploy) startDeploy(resource)
+      const slug = String(resource.slug)
+      const view = {
+        id: resource.id, environment_id: m[1], name: resource.name, slug, engine: engine.engine, version: body.version ?? engine.versions[0]!.version, image: engine.versions[0]!.image, public: false, server_id: null, status: null, created_at: iso(0, now),
+        backup: { method: engine.backup_method }, deploy_refused: null,
+        connection: { host: slug, port: engine.port, user: engine.engine.startsWith("redis") || engine.engine === "valkey" ? "" : "app", database: engine.engine.startsWith("redis") || engine.engine === "valkey" ? "" : "app", password: "****", url: `${engine.engine}://app:****@${slug}:${engine.port}/app`, reference: `\${{ ${slug}.DATABASE_URL }}`, public_host: null, public_port: null, public_url: null },
+      }
+      made.databases.set(String(resource.id), view)
+      await json(route, view, 201)
+      return true
+    }
+    if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables\/import$/.exec(path))) {
+      made.imports.push({ resource: m[1], ...body })
+      if (create.failVariablesOnce && !made.variablesFailed) {
+        made.variablesFailed = true
+        await json(route, { type: "about:blank", title: "Gateway Timeout", status: 504, detail: "The API didn’t answer within 30 s." }, 504)
+        return true
+      }
+      await json(route, { items: [], warnings: [] })
+      return true
+    }
+    if (method === "POST" && (m = /^\/resources\/([^/]+)\/deploy$/.exec(path)) && byId.has(m[1]!) && !Object.values(RES).includes(m[1]!)) {
+      made.deploys.push(m[1]!)
+      const resource = byId.get(m[1]!)!
+      const outcome = create.deploy ?? "queued"
+      if (outcome === "frozen") {
+        await json(route, { type: "https://kubeify.dev/problems/frozen", title: "Frozen", status: 412, code: "frozen", reason: "frozen", detail: "Deploys are frozen for the release.", freeze_window: { name: "Release freeze", reason: "4.13 goes out Monday" }, frozen_until: iso(2 * 86400_000, now) }, 412)
+        return true
+      }
+      if (outcome === "request") {
+        const request = {
+          ...data.request, id: newId(), number: 32, environment_id: resource.environment_id, environment_name: envName(String(resource.environment_id)), resource_id: resource.id, resource_name: resource.name, resource_slug: resource.slug,
+          requested_by: USER, requested_label: "tomasz", created_at: iso(0, now), base_deployment_id: null, diff: {}, image: null, commit: "4f2a91c0d1e2",
+          actions: { can_decide: false, can_cancel: true, cannot_decide_reason: "self_approval" },
+        }
+        made.requests.push(request)
+        await json(route, request, 201)
+        return true
+      }
+      await json(route, startDeploy(resource), 202)
+      return true
+    }
+    return false
+  }
   const allDeployments = [...data.deployments, ...data.stagingDeployments, data.ancient]
 
   await page.route(/\/api\/v1\//, async (route) => {
@@ -258,13 +511,16 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       ;(data.variables[m[1]!] ??= []).push(...(value.match(/\$\{\{\s*[\w.-]+\s*\}\}/g) ?? []))
       return json(route, { items: [{ id: `v-${body.name}`, name: body.name, value, references: [], secret: false, build: false, runtime: true, owner: { kind: "resource", id: m[1] }, created_at: iso(0, now), updated_at: iso(0, now) }], warnings: [] })
     }
+    if (method !== "GET" && (await createRoutes(route, method, path))) return
     if (method !== "GET") return json(route, { title: "Sample data only" }, 409)
     if (path === "/auth/session") return json(route, { authenticated: true, two_factor_setup_required: false, csrf_token: "sample", session_id: "s", user: { id: USER, email: "tomasz@larchwood.example", display_name: "Tomasz Wilk", email_verified: true, instance_admin: true } })
     if (path === "/health") return json(route, { status: "ok" })
     if (path === "/orgs") return json(route, { items: [{ id: ORG, name: "Larchwood", slug: "larchwood", is_default: true, created_at: iso(-100 * 86400_000, now), updated_at: iso(-100 * 86400_000, now) }] })
     if (path === `/orgs/${ORG}/projects`) return json(route, { items: [data.project, ...data.others] })
     if (path === "/me/permissions") {
-      const scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
+      let scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
+      if (create.deployerInProduction && url.searchParams.get("environment_id") === ENV.production) scoped = scoped.filter((permission) => !["resource:create", "deploy:approve", "provider:manage"].includes(permission))
+      else if (!create.deployerInProduction) scoped = [...scoped, "provider:manage"]
       return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: scoped, held_anywhere: ALL_PERMISSIONS })
     }
     if (path === `/orgs/${ORG}/members` || path === `/orgs/${ORG}/roles` || path === `/projects/${PROJECT}/environments`) return json(route, { items: [] })
@@ -272,9 +528,21 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/clusters" || path === "/join-tokens") return json(route, [])
     if (path === `/orgs/${ORG}/deployment-requests`) {
       const resourceId = url.searchParams.get("resource_id")
-      const pending = data.deploying ? [] : [data.request]
-      return json(route, { items: resourceId && resourceId !== RES.api ? [] : pending })
+      const pending = [...(data.deploying ? [] : [data.request]), ...made.requests]
+      return json(route, { items: resourceId ? pending.filter((item) => item.resource_id === resourceId) : pending })
     }
+    if (path === "/databases/catalogue") return json(route, { engines: ENGINES })
+    if (path === `/orgs/${ORG}/github/apps`) return json(route, { items: githubState() === "none" ? [] : [githubApp()] })
+    if (path === `/orgs/${ORG}/github/installations`) {
+      installationPolls += 1
+      return json(route, { items: githubState() === "connected" ? [installation()] : [] })
+    }
+    if (path === `/github/installations/${sampleIds.installation}/repositories`) {
+      return json(route, {
+        items: REPOS.map(([full, ago, branch], index) => ({ repository_id: 9000 + index, full_name: full, private: index % 3 === 1, default_branch: branch, html_url: `https://github.com/${full}`, archived: false, pushed_at: ago === null ? null : iso(-ago * MIN, now) })),
+      })
+    }
+    if ((m = /^\/databases\/([^/]+)$/.exec(path)) && made.databases.has(m[1]!)) return json(route, made.databases.get(m[1]!))
     if (path === `/projects/${PROJECT}`) return json(route, { project: data.project, environments: data.environments })
     if (path === `/projects/${PROJECT}/activity`) return json(route, { items: data.activity, next_cursor: null })
     if ((m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
@@ -286,11 +554,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if ((m = /^\/resources\/([^/]+)\/variables$/.exec(path))) return json(route, { items: (data.variables[m[1]!] ?? []).map((reference, index) => ({ id: `v${index}`, name: `VAR_${index}`, references: [reference], secret: false, build: false, runtime: true, value: reference, owner: { kind: "resource", id: m![1] }, created_at: iso(0, now), updated_at: iso(0, now) })) })
     if ((m = /^\/resources\/([^/]+)$/.exec(path)) && byId.has(m[1]!)) return json(route, byId.get(m[1]!))
     if ((m = /^\/resources\/([^/]+)\/deployments$/.exec(path))) {
-      const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : []
+      const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : (made.deployments.get(m[1]!) ?? [])
       return json(route, { items: history.slice(0, Number(url.searchParams.get("limit") ?? 25)), next_before: null })
     }
     if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", diff: {} })
-    if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...byId.get(m[1]!)?.status, containers: m[1] === RES.api ? data.containers : [] } })
+    if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...(byId.get(m[1]!)?.status as object | undefined), containers: m[1] === RES.api ? data.containers : [] } })
     if ((m = /^\/resources\/([^/]+)\/log-settings$/.exec(path))) return json(route, { bytes: 18_400_000, lines: 96_412, dropped: 0, effective_max_bytes: 512 * 1024 ** 2, effective_retention_days: 14, settings: {} })
     if ((m = /^\/resources\/([^/]+)\/logs$/.exec(path))) {
       const lines = ["GET /healthz 200 0.4ms", "GET /v1/tenants/acme/invoices 200 12.8ms", "tenant cache hit ratio 0.94", "GET /v1/tenants/umbra/usage 200 9.1ms", "POST /v1/events 202 3.3ms", "slow query: tenants_by_domain 212ms"]
@@ -298,12 +566,13 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs|domains)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
     if ((m = /^\/deployments\/([^/]+)$/.exec(path))) {
-      const deployment = allDeployments.find((item) => item.id === m![1])
+      const deployment = [...allDeployments, ...[...made.deployments.values()].flat()].find((item) => item.id === m![1])
       return deployment ? json(route, { deployment, config: null }) : json(route, { title: "Not found" }, 404)
     }
     if ((m = /^\/deployments\/([^/]+)\/logs$/.exec(path))) {
       const after = Number(url.searchParams.get("after") ?? 0)
-      const lines = m[1] === DEP.d1483 ? LOG.slice(0, 30) : LOG
+      const fresh = [...made.deployments.values()].flat().some((item) => item.id === m![1])
+      const lines = fresh ? [] : m[1] === DEP.d1483 ? LOG.slice(0, 30) : LOG
       const items = after > 0 ? [] : lines.map((line, index) => ({ seq: index + 1, at: iso(-72_000 + index * 1500, now), line, stream: "stdout" }))
       return json(route, { items, next_after: items.length ? items.length : after })
     }
@@ -313,12 +582,19 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     return json(route, { title: "Not in the sample" }, 404)
   })
 
-  // Deploy #1483's events: a snapshot, then the rest of the build log a line at a time.
+  // Deploy #1483's events: a snapshot, then the rest of the build log a line at a time. A deploy the create flow
+  // started stays queued.
   const sockets: string[] = []
   const open = new Set<WebSocketRoute>()
   await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws: WebSocketRoute) => {
     sockets.push(ws.url())
     open.add(ws)
+    const fresh = [...made.deployments.values()].flat().find((item) => ws.url().includes(`/deployments/${item.id}/`))
+    if (fresh) {
+      ws.send(JSON.stringify({ type: "snapshot", deployment: fresh }))
+      ws.onClose(() => open.delete(ws))
+      return
+    }
     ws.send(JSON.stringify({ type: "snapshot", deployment: data.live }))
     let next = 30
     const timer = setInterval(() => {
@@ -336,5 +612,5 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     })
   })
   await page.routeWebSocket(/\/resources\/[^/]+\/logs/, () => {})
-  return { unmatched, sockets, openSockets: () => [...open].map((ws) => ws.url()) }
+  return { unmatched, sockets, openSockets: () => [...open].map((ws) => ws.url()), made }
 }

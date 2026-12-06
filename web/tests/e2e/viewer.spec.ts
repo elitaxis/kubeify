@@ -51,10 +51,14 @@ test("a Viewer can see projects but not create or change them", async ({ browser
 
   await page.goto(`/projects/${projectId}`)
   await settledPage(page)
-  // The canvas: nothing to add for a Viewer.
+  // The canvas: a Viewer can open the add panel, which says they can't add here and who can.
   await expect(page.getByRole("heading", { level: 1, name: projectName })).toBeAttached()
   await expect(page.getByRole("link", { name: "New resource" })).toHaveCount(0)
-  await expect(page.getByRole("button", { name: "New resource" })).toBeDisabled()
+  await page.getByRole("button", { name: "New resource" }).first().click()
+  await expect(page.locator("[data-canvas-panel]").getByText(/You can’t add resources to/)).toBeVisible()
+  await expect(page.locator("[data-canvas-panel]").getByRole("option").first()).toHaveAttribute("aria-disabled", "true")
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-canvas-panel]")).toHaveCount(0)
 
   await page.goto(`/projects/${projectId}/settings`)
   await settledPage(page)

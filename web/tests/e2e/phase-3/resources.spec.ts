@@ -60,7 +60,11 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(empty).toBeVisible()
   await review(page, "project-empty", phaseThreeShots)
 
+  // New resource opens the add panel beside the canvas; the full form (its More options) has every setting.
   await empty.getByRole("button", { name: "New resource" }).click()
+  await expect(page).toHaveURL(/[?&]new=/)
+  await expect(page.locator("[data-canvas-panel]").getByRole("combobox", { name: /Search repositories/ })).toBeVisible()
+  await signedIn(page, `/projects/${projectId}/new?environment=production`)
   await expect(page).toHaveURL(/\/new\?environment=production/)
   await settledPage(page)
   await review(page, "new-resource-app", phaseThreeShots)

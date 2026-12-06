@@ -18,6 +18,7 @@ export const galleryPages = [
   { path: "/_gallery/screens/sign-in", label: "Sign-in mock", slug: "mock-sign-in" },
   { path: "/_gallery/screens/projects", label: "Projects list mock", slug: "mock-projects" },
   { path: "/_gallery/screens/project", label: "Project overview mock", slug: "mock-project" },
+  { path: "/_gallery/screens/create", label: "Add a resource mock", slug: "mock-create" },
   { path: "/_gallery/screens/app", label: "App resource mock", slug: "mock-app" },
   { path: "/_gallery/screens/deploy-log", label: "Deploy log mock", slug: "mock-deploy-log" },
   { path: "/_gallery/screens/servers", label: "Servers list mock", slug: "mock-servers" },
