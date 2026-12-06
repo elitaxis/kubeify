@@ -91,6 +91,11 @@ pub struct DeploymentView {
     pub origin: Option<kubeify_core::deploy::DeployOrigin>,
     /// Source type (`image`, `dockerfile`, `git`, `compose`).
     pub source_type: Option<String>,
+    /// The builder the release's image was built with (`dockerfile` or
+    /// `railpack`, as the build server reported it). `null` for image and
+    /// compose sources and before the build ran; redeploys and rollbacks
+    /// show their release's.
+    pub builder: Option<crate::api::detect::DetectedBuilder>,
     /// Server the images were built on.
     pub build_server_id: Option<Uuid>,
     /// Images the build pushed (pinned references).
@@ -152,6 +157,7 @@ fn view(
         commit: d.config["commit"].as_str().map(str::to_owned),
         origin: serde_json::from_value(d.config["origin"].clone()).ok(),
         source_type: d.config["source"]["type"].as_str().map(str::to_owned),
+        builder: built_with(&d.config),
         // Only deploys build; redeploys and rollbacks reuse a release.
         build_server_id: (d.trigger == "deploy")
             .then(|| d.config["build"]["server_id"].as_str())
@@ -185,6 +191,28 @@ fn view(
             _ => None,
         },
     })
+}
+
+/// The builder of a snapshot's single built image (`config.build.images`,
+/// the entry without a component). Builds from before Railpack recorded
+/// none: they were Dockerfile builds.
+fn built_with(config: &Value) -> Option<crate::api::detect::DetectedBuilder> {
+    use crate::api::detect::DetectedBuilder;
+    if !matches!(
+        config["source"]["type"].as_str(),
+        Some("git" | "dockerfile")
+    ) {
+        return None;
+    }
+    let main = config["build"]["images"]
+        .as_array()?
+        .iter()
+        .find(|i| i["component"].as_str().is_none_or(str::is_empty))?;
+    match main["builder"].as_str() {
+        Some("railpack") => Some(DetectedBuilder::Railpack),
+        Some("dockerfile") | None => Some(DetectedBuilder::Dockerfile),
+        Some(_) => None,
+    }
 }
 
 /// Options of a trigger.
@@ -1209,4 +1237,44 @@ async fn stream(
             reason: "deployment finished".into(),
         })))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::built_with;
+    use crate::api::detect::DetectedBuilder;
+    use serde_json::json;
+
+    #[test]
+    fn the_builder_comes_from_the_build() {
+        let built = |source: &str, images: serde_json::Value| {
+            built_with(&json!({"source": {"type": source}, "build": {"images": images}}))
+        };
+        assert_eq!(
+            built("git", json!([{"component": "", "builder": "railpack"}])),
+            Some(DetectedBuilder::Railpack)
+        );
+        assert_eq!(
+            built(
+                "dockerfile",
+                json!([{"component": "", "builder": "dockerfile"}])
+            ),
+            Some(DetectedBuilder::Dockerfile)
+        );
+        // Built before builders were recorded: a Dockerfile build.
+        assert_eq!(
+            built("git", json!([{"component": "", "pinned": "r/x@sha256:1"}])),
+            Some(DetectedBuilder::Dockerfile)
+        );
+        // Not built yet, compose stacks and images: none.
+        assert_eq!(built_with(&json!({"source": {"type": "git"}})), None);
+        assert_eq!(
+            built(
+                "compose",
+                json!([{"component": "web", "builder": "dockerfile"}])
+            ),
+            None
+        );
+        assert_eq!(built("image", json!([])), None);
+    }
 }
