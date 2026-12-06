@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type Request } from "@playwright/test"
 import { hydrated, palette } from "./helpers"
 import { envResourceId, installSampleApi, sampleIds } from "./support/sample-api"
 import { expectAccessibleInBothThemes, settledPage } from "./support/ui"
@@ -249,7 +249,7 @@ test.describe("canvas", () => {
     await expect(tile(page, "api")).toContainText(/#1483 Build/)
     await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1483" })).toBeVisible()
     await page.waitForTimeout(500)
-    // Open at the same time (development builds mount effects twice; the first socket closes).
+    // Open at the same time (development builds mount effects twice; a closed socket doesn't count).
     await expect.poll(() => openSockets().filter((url) => url.includes(`/deployments/${sampleIds.dep.d1483}/events`)).length).toBe(1)
   })
 
@@ -381,6 +381,137 @@ test.describe("canvas", () => {
     await page.reload()
     await hydrated(page)
     await expect(page.locator("html")).toHaveAttribute("data-single-key-shortcuts", "off")
+  })
+
+  test("edge requests stay at four at a time across an environment switch, and none outlive the canvas", async ({ page }) => {
+    await installSampleApi(page)
+    // In flight as the browser sees it: a request leaves the set when it's answered or cancelled.
+    const active = new Set<Request>()
+    let peak = 0
+    let left = false
+    let finishedAfterLeaving = 0
+    const variables = (request: Request) => /\/api\/v1\/resources\/[^/]+\/variables$/.test(request.url())
+    page.on("request", (request) => {
+      if (!variables(request)) return
+      active.add(request)
+      peak = Math.max(peak, active.size)
+    })
+    page.on("requestfailed", (request) => active.delete(request))
+    page.on("requestfinished", (request) => {
+      if (!variables(request)) return
+      active.delete(request)
+      if (left) finishedAfterLeaving += 1
+    })
+    await page.route(/\/api\/v1\/resources\/[^/]+\/variables$/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      await route.fallback().catch(() => undefined)
+    })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    // Switch while production's batch is still loading: staging's keys start under the same cap.
+    await page.getByRole("button", { name: /^Environment: production/ }).click()
+    await page.getByRole("menuitemradio", { name: /staging/ }).click()
+    await expect(page).toHaveURL(/environment=staging/)
+    await page.waitForTimeout(300)
+    // Leave in the app (no page unload): whatever the canvas still had in flight is cancelled.
+    left = true
+    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).click()
+    await expect(page).toHaveURL(/\/servers$/)
+    await page.waitForTimeout(1500)
+    expect(peak).toBeLessThanOrEqual(4)
+    expect(finishedAfterLeaving).toBe(0)
+    expect(active.size).toBe(0)
+  })
+
+  test("a malformed or empty ?deployment= behaves: not found, or no parameter", async ({ page }) => {
+    await openCanvas(page, "&resource=api&tab=deployments&deployment=not-a-uuid")
+    await expect(panel(page).getByText("Deploy not found")).toBeVisible()
+    await expect(panel(page).getByRole("button", { name: "Try again" })).toHaveCount(0)
+    await page.goto(canvasPath("&resource=api&tab=deployments&deployment="))
+    await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1482" })).toBeVisible()
+  })
+
+  test("the panel is one history entry: tab changes and closing replace it", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/projects")
+    await hydrated(page)
+    await page.goto(canvasPath())
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await tile(page, "api").click()
+    await panel(page).getByRole("tab", { name: "Logs" }).click()
+    await expect(page).toHaveURL(/tab=logs/)
+    await panel(page).getByRole("tab", { name: "Deployments" }).click()
+    await expect(page).toHaveURL(/tab=deployments/)
+    await page.keyboard.press("Escape")
+    await expect(panel(page)).toHaveCount(0)
+    // History: Projects, the canvas, then the panel's one entry (now the closed canvas). Back lands on the
+    // canvas without reopening any tab, and once more on Projects.
+    await page.goBack()
+    await expect(page).not.toHaveURL(/resource=|tab=/)
+    await expect(panel(page)).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/\/projects$/)
+  })
+
+  test("the panel's log joining a stream the tile opened gets every line so far", async ({ page }) => {
+    await installSampleApi(page, { apiDeploying: true })
+    await page.goto(canvasPath())
+    await hydrated(page)
+    await expect(tile(page, "api")).toContainText(/#1483 Build/)
+    // Lines 31 onwards arrive on the tile's socket (one every 400 ms) before the panel opens.
+    await page.waitForTimeout(2600)
+    await tile(page, "api").click()
+    await panel(page).getByRole("tab", { name: "Deployments" }).click()
+    const log = panel(page).getByRole("region", { name: "Log for deploy #1483" })
+    // The REST log has the first 30 lines; the last ones came over the socket before the panel joined it.
+    // Follow keeps the end in view (the log is virtualized), in line order, with nothing missing.
+    for (const line of ["generated 1 warning", "Compiling api-http", "Linking api (release, lto=thin)"]) await expect(log).toContainText(line, { timeout: 1500 })
+    const text = await log.innerText()
+    expect(text.indexOf("Compiling api-http")).toBeLessThan(text.indexOf("Linking api"))
+  })
+
+  test("turning single-key shortcuts off disarms a pending G", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/settings")
+    await hydrated(page)
+    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.keyboard.press("g")
+    await page.getByRole("switch", { name: "Single-key shortcuts" }).click()
+    await page.keyboard.press("s")
+    await page.waitForTimeout(400)
+    await expect(page).toHaveURL(/\/settings$/)
+  })
+
+  test("no hydration mismatch on reload with single-key shortcuts off", async ({ page }) => {
+    await installSampleApi(page)
+    const problems: string[] = []
+    page.on("console", (message) => {
+      if (message.type() === "error" && /hydrat|#418|#423|did not match/i.test(message.text())) problems.push(message.text())
+    })
+    page.on("pageerror", (error) => {
+      if (/hydrat|#418|#423/i.test(error.message)) problems.push(error.message)
+    })
+    await page.goto("/projects")
+    await page.evaluate(() => localStorage.setItem("kubeify-single-key-shortcuts", "off"))
+    for (const path of ["/_gallery/screens/project", canvasPath(), "/settings"]) {
+      await page.goto(path)
+      await hydrated(page)
+      await page.waitForTimeout(500)
+      await expect(page.locator("html")).toHaveAttribute("data-single-key-shortcuts", "off")
+      await expect(page.locator("[data-shortcut-hint]:visible")).toHaveCount(0)
+    }
+    expect(problems).toEqual([])
+  })
+
+  test("with the panel open, the palette still opens the resource and its settings", async ({ page }) => {
+    await openCanvas(page, "&resource=api")
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("open api")
+    await expect(palette(page).getByRole("option", { name: "Open api" })).toHaveCount(1)
+    await page.keyboard.press("Control+a")
+    await page.keyboard.type("api settings")
+    await expect(palette(page).getByRole("option", { name: "api settings" })).toHaveCount(1)
   })
 })
 

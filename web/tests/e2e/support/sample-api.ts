@@ -319,7 +319,6 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
   await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws: WebSocketRoute) => {
     sockets.push(ws.url())
     open.add(ws)
-    ws.onClose(() => open.delete(ws))
     ws.send(JSON.stringify({ type: "snapshot", deployment: data.live }))
     let next = 30
     const timer = setInterval(() => {
@@ -330,7 +329,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       ws.send(JSON.stringify({ type: "logs", lines: [{ seq: next + 1, at: new Date().toISOString(), line: LOG[next], stream: "stdout" }] }))
       next += 1
     }, 400)
-    ws.onClose(() => clearInterval(timer))
+    // One onClose: a second registration would replace the first.
+    ws.onClose(() => {
+      clearInterval(timer)
+      open.delete(ws)
+    })
   })
   await page.routeWebSocket(/\/resources\/[^/]+\/logs/, () => {})
   return { unmatched, sockets, openSockets: () => [...open].map((ws) => ws.url()) }
