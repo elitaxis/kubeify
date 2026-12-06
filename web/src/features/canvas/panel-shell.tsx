@@ -1,6 +1,7 @@
 "use client"
 
 import { forwardRef, type KeyboardEvent, type ReactNode } from "react"
+import { useReplacingLinks } from "@/lib/navigation"
 import styles from "./canvas.module.css"
 
 const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]"
@@ -11,6 +12,8 @@ const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), selec
 // breakpoint, so focus and state inside it survive a resize.
 export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity"; labelledBy: string; modal: boolean; children: ReactNode }>(
   function PanelShell({ kind, labelledBy, modal, children }, ref) {
+    // Links inside the panel that stay in it (tabs, deploys, "All deployments") replace the history entry.
+    const onClickCapture = useReplacingLinks()
     const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
       if (!modal || event.key !== "Tab") return
       const panel = event.currentTarget
@@ -37,6 +40,7 @@ export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity
         role={modal ? "dialog" : undefined}
         aria-modal={modal ? true : undefined}
         onKeyDown={onKeyDown}
+        onClickCapture={onClickCapture}
       >
         {children}
       </section>

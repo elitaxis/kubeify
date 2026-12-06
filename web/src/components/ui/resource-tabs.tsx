@@ -73,8 +73,7 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
             key={tab.value}
             value={tab.value}
             className={styles.tab}
-            // In the canvas's panel the panel is one history entry: switching tabs replaces it.
-            render={tab.href ? <Link href={tab.href} replace={variant === "panel"} scroll={variant === "panel" ? false : undefined} /> : undefined}
+            render={tab.href ? <Link href={tab.href} /> : undefined}
           >
             {tab.label}
             {tab.count !== undefined ? <span className={styles.count}>{tab.count}</span> : null}

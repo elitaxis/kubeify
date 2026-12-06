@@ -30,6 +30,7 @@ import type { DeploymentRequestList, DeploymentState, Environment, ItemList, Pro
 import { useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
+import { navigate, useReplaceWhen } from "@/lib/navigation"
 import { usePermissions } from "@/lib/workspace"
 import { ProjectCanvas } from "./canvas"
 import { CanvasTable } from "./canvas-table"
@@ -190,6 +191,17 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const open = useMemo(() => (resourceSlug ? resources.find((item) => item.slug === resourceSlug) : undefined), [resourceSlug, resources])
   const openId = useMemo(() => open?.id ?? null, [open])
 
+  // While a resource is open, any navigation that stays in its panel (same project, environment and
+  // resource; only the tab or deploy changes) replaces the history entry instead of adding one.
+  useReplaceWhen(
+    resourceSlug
+      ? (target: string) => {
+          const url = new URL(target, window.location.href)
+          return url.pathname === `/projects/${project.id}` && url.searchParams.get("environment") === selected.slug && url.searchParams.get("resource") === resourceSlug
+        }
+      : null,
+  )
+
   // A resource slug that doesn't exist in this environment (another environment was chosen): drop the panel.
   useEffect(() => {
     if (resourceSlug && list.data && !open) router.replace(href({ resource: null, tab: null, deployment: null }))
@@ -226,7 +238,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         return
       }
       pendingFocus.current = options.focus ?? { kind: "heading" }
-      router.push(target, { scroll: false })
+      // Opening pushes; another tab of the resource already open stays in its entry (the policy below).
+      navigate(router, target, { scroll: false })
     },
     [resources, href, resourceSlug, tab, router],
   )

@@ -3,6 +3,7 @@
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useResourceLinks } from "@/features/resources/links"
+import { navigate } from "@/lib/navigation"
 import { useState, type ReactNode } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
@@ -141,7 +142,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
             return false
           }
           notify.success(started(outcome.deployment))
-          router.push(links.deployment(resource.id, outcome.deployment.id))
+          navigate(router, links.deployment(resource.id, outcome.deployment.id))
         } catch (caught) {
           const refusal = controlRefusal(caught)
           if (!refusal) throw caught

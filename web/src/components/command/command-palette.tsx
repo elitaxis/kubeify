@@ -26,6 +26,7 @@ import { Check, ChevronRight, Search } from "lucide-react"
 import { useRouter } from "next/navigation"
 import { useMemo, useState, type ReactNode } from "react"
 import { colorScheme } from "@/components/theme/color-scheme"
+import { navigate } from "@/lib/navigation"
 import { useCommandGroups, usePaletteController, type PaletteCommand, type PaletteContext } from "./registry"
 import styles from "./command-palette.module.css"
 
@@ -119,7 +120,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const currentPage = pages.at(-1)
   const currentPageLabel = currentPage ? byId.get(currentPage)?.label.replace(/…$/, "") : undefined
 
-  const context: PaletteContext = { navigate: (href) => router.push(href) }
+  // Through the page's navigation policy: in the canvas, "api settings" with api open replaces, not pushes.
+  const context: PaletteContext = { navigate: (href) => navigate(router, href) }
 
   const runCommand = async (value: string) => {
     const command = byId.get(value)
