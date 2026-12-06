@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE resources\n           SET spec = jsonb_set(spec, '{ports,0,container_port}', to_jsonb($2::int)),\n               updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2bf47522d1d6e15a0dbbc3d575ae7290f3841ee5c30fc65a495f475a3a3d8ce"
+}

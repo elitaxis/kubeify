@@ -223,10 +223,47 @@ async fn finish(
     };
     log(state, d.id, "system", &summary).await;
     if end.state == DeploymentState::Succeeded && d.trigger()?.creates_release() {
-        db::set_current_deployment(&state.pool, d.resource_id, d.id).await?;
+        let moved = go_live(state, d).await?;
+        if let Some((old, new)) = moved {
+            log(
+                state,
+                d.id,
+                "system",
+                &format!(
+                    "container port {new} is live (was {old}): the resource and its domains follow"
+                ),
+            )
+            .await;
+            crate::routing::kick(state, d.server_id);
+        }
         retire_images(state, d).await;
     }
     Ok(())
+}
+
+/// Makes `d` the resource's current release and, when the release runs on
+/// a port Kubeify chose, moves the resource's default port and the
+/// domains on the old one to it, in one transaction: traffic switches to
+/// a release's port only once that release is live (a rollback or
+/// redeploy brings its own back). Returns `(old, new)` when it moved.
+async fn go_live(state: &AppState, d: &Deployment) -> Result<Option<(u16, u16)>, JobError> {
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    db::set_current_deployment(&mut *tx, d.resource_id, d.id).await?;
+    let moved = match snapshot::spec_of(&d.config)
+        .ok()
+        .and_then(|s| s.default_port())
+    {
+        Some(port) => db::apply_release_port(&mut tx, d.resource_id, port)
+            .await?
+            .map(|old| (old, port)),
+        None => None,
+    };
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(moved)
 }
 
 /// The audit event of a finished deployment (succeeded or failed; a

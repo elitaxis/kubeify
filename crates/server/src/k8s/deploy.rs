@@ -257,6 +257,18 @@ impl Context {
                 }
             }
         }
+        // A release on another port Kubeify chose than the live one: its
+        // routes target its own port (the stored domains follow once it is
+        // live, `job::go_live`).
+        if let (Some(stored), Some(release)) = (
+            kubeify_db::deploy::default_port(&state.pool, resource.id).await?,
+            spec.default_port(),
+        ) && stored != release
+        {
+            for r in routes.iter_mut().filter(|r| r.target_port == stored) {
+                r.target_port = release;
+            }
+        }
         let tls = certificates(state, resource, &routes).await?;
         let mut shared = Vec::new();
         if spec.volumes.iter().any(|v| v.shared) {
