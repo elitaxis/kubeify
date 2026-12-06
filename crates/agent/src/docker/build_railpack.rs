@@ -6,13 +6,20 @@
 //!  build container  /usr/local/bin/railpack the CLI (from the archive)
 //!                   /tmp/railpack/mise/     the mise binary it shells out to
 //!                   /run/kubeify/railpack-vars/<NAME>  build variable values (tmpfs)
+//!                   /run/kubeify/railpack-env/<NAME>   the ones the planner may see
 //!                   /tmp/kubeify-railpack/<n>/         plan and info of image n
 //! ```
 //!
 //! `railpack prepare` reads the checkout (no repository code runs: mise runs
-//! in safe mode) and receives build variables by name, their values in its
-//! process environment only. The build itself runs through the pinned
-//! BuildKit frontend with every variable as a BuildKit secret.
+//! in safe mode). It runs by absolute path under `env -i` with a fixed
+//! environment ([`PLANNER_ENV`]); build variables reach it by name
+//! (`--env NAME`), their values in its process environment only, except
+//! names that would change how it runs (`PATH`, `LD_*`, `MISE_*`, ...; see
+//! `kubeify_core::deploy::railpack::reaches_planner`), which it sees with a
+//! placeholder value. The build itself runs through the pinned BuildKit
+//! frontend with every variable (real value) as a BuildKit secret.
+//! Secrets are scrubbed from what is logged or reported, never from the
+//! plan BuildKit receives.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,6 +37,15 @@ use super::{Ran, RuntimeError, Workspace, quiet, run, write_secrets};
 /// Where build variable values are written (tmpfs, relative to
 /// `/run/kubeify`).
 const VARS_SUBDIR: &str = "railpack-vars";
+/// Where the values `railpack prepare` may see are written.
+const ENV_SUBDIR: &str = "railpack-env";
+/// The whole environment `railpack prepare` starts with (plus the build
+/// variables [`write_vars`] lets it see).
+const PLANNER_ENV: &[&str] = &[
+    "PATH=/usr/local/bin:/usr/bin:/bin",
+    "HOME=/root",
+    "NO_COLOR=1",
+];
 /// Where plans and info files are written in the build container.
 pub(super) const PLAN_ROOT: &str = "/tmp/kubeify-railpack";
 /// Most bytes of a tool archive.
@@ -217,7 +233,7 @@ mkdir -p "$3"
 tar -xzf "$d/mise.tar.gz" -O "$2" > "$3/mise-$4"
 chmod 0755 "$3/mise-$4"
 rm -rf "$d"
-railpack --version
+/usr/local/bin/railpack --version
 "#;
 
 /// Installs the pinned Railpack CLI and mise into the build container.
@@ -302,19 +318,43 @@ pub(super) struct Prepared {
     pub(super) plan: Vec<u8>,
     /// Last lines of its output (already scrubbed).
     pub(super) tail: String,
+    /// The plan exceeded [`core_rp::MAX_OUTPUT_BYTES`] (`plan` is empty).
+    pub(super) plan_too_large: bool,
 }
 
+/// Runs under `env -i` ([`PLANNER_ENV`]): exports the values the planner
+/// may see (never `PATH` and the like, see [`write_vars`]) and starts the
+/// pinned CLI by absolute path.
 const PREPARE_SCRIPT: &str = r#"set -eu
 out=$1; ctx=$2; shift 2
-rm -rf "$out"; mkdir -p "$out"
-for f in /run/kubeify/railpack-vars/*; do
+/bin/rm -rf "$out"; /bin/mkdir -p "$out"
+for f in /run/kubeify/railpack-env/*; do
   [ -f "$f" ] || continue
-  export "${f##*/}=$(cat "$f")"
+  export "${f##*/}=$(/bin/cat "$f")"
 done
-exec railpack prepare "$ctx" --plan-out "$out/railpack-plan.json" --info-out "$out/railpack-info.json" "$@"
+exec /usr/local/bin/railpack prepare "$ctx" --plan-out "$out/railpack-plan.json" --info-out "$out/railpack-info.json" "$@"
 "#;
 
-/// Writes build variable values to the tmpfs (one file per name).
+/// The `--env` arguments of `railpack prepare` for build variables
+/// `names`: `--env NAME` (value from its environment) when the value may
+/// reach the planner, else `--env NAME=<placeholder>` (declared in the
+/// plan; the build gets the real value as a secret).
+fn env_args(names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in names {
+        out.push("--env".to_owned());
+        if core_rp::reaches_planner(n) {
+            out.push(n.clone());
+        } else {
+            out.push(format!("{n}={}", core_rp::PLACEHOLDER_VALUE));
+        }
+    }
+    out
+}
+
+/// Writes build variable values to the tmpfs (one file per name): all of
+/// them as BuildKit secret sources, the ones that may reach the planner
+/// ([`core_rp::reaches_planner`]) once more for its environment.
 pub(super) async fn write_vars(
     docker: &Docker,
     ws: &Workspace,
@@ -328,16 +368,84 @@ pub(super) async fn write_vars(
             "rm",
             "-rf",
             &format!("{}/{VARS_SUBDIR}", super::SECRETS_DIR),
+            &format!("{}/{ENV_SUBDIR}", super::SECRETS_DIR),
         ],
         cancel,
         &Scrubber::default(),
     )
     .await;
-    let files: Vec<(String, Vec<u8>)> = vars
+    let mut files: Vec<(String, Vec<u8>)> = vars
         .iter()
         .map(|(k, v)| (format!("{VARS_SUBDIR}/{k}"), v.clone().into_bytes()))
         .collect();
+    files.extend(
+        vars.iter()
+            .filter(|(k, _)| core_rp::reaches_planner(k))
+            .map(|(k, v)| (format!("{ENV_SUBDIR}/{k}"), v.clone().into_bytes())),
+    );
     write_secrets(docker, ws, &files, cancel).await
+}
+
+/// `check_config`'s test: `$1` root directory, `$2` config path, `$3` most
+/// bytes, `$4` the checkout. Exit 3 with the reason on stdout.
+const CONFIG_SCRIPT: &str = r#"p="$1/$2"
+[ -e "$p" ] || [ -L "$p" ] || exit 0
+[ -e "$p" ] || { echo "it is a symbolic link that leads nowhere"; exit 3; }
+r=$(realpath "$p" 2>/dev/null) || { echo "its path cannot be resolved"; exit 3; }
+case "$r" in "$4"/*) ;; *) echo "it resolves outside the repository (a symbolic link?)"; exit 3;; esac
+[ -f "$r" ] || { echo "it is not a regular file"; exit 3; }
+n=$(wc -c < "$r")
+[ "$n" -le "$3" ] || { echo "it is larger than $3 bytes"; exit 3; }
+"#;
+
+/// Refuses a Railpack config file `railpack prepare` must not read: one
+/// that resolves outside the checkout (a symbolic link to `/dev/zero`, to
+/// the credentials in `/run/kubeify`, ...), is not a regular file, or is
+/// larger than [`core_rp::MAX_CONFIG_BYTES`]. `config` is the path
+/// relative to the root directory `ctx` (default `railpack.json`, or the
+/// `RAILPACK_CONFIG_FILE` build variable).
+pub(super) async fn check_config(
+    docker: &Docker,
+    ws: &Workspace,
+    ctx: &str,
+    config: &str,
+    cancel: &CancellationToken,
+) -> Result<(), RuntimeError> {
+    let invalid = |why: &str| {
+        RuntimeError::new(
+            "railpack_config_invalid",
+            format!("Railpack's config file {config} cannot be used: {why}"),
+        )
+    };
+    if kubeify_core::deploy::build::check_repo_path(config).is_err() {
+        return Err(invalid(
+            "it must be a path inside the repository, relative to the root directory",
+        ));
+    }
+    let r = quiet(
+        docker,
+        &ws.container,
+        &[
+            "/bin/sh",
+            "-c",
+            CONFIG_SCRIPT,
+            "config",
+            ctx,
+            config,
+            &core_rp::MAX_CONFIG_BYTES.to_string(),
+            "/workspace",
+        ],
+        cancel,
+        &Scrubber::default(),
+    )
+    .await?;
+    match r.code {
+        0 => Ok(()),
+        3 => Err(invalid(
+            &r.stdout.trim().chars().take(200).collect::<String>(),
+        )),
+        _ => Err(invalid("it cannot be read")),
+    }
 }
 
 /// The path of a build variable's value (a BuildKit secret source).
@@ -345,15 +453,44 @@ pub(super) fn var_path(name: &str) -> String {
     format!("{}/{VARS_SUBDIR}/{name}", super::SECRETS_DIR)
 }
 
-/// Reads a file of at most [`core_rp::MAX_OUTPUT_BYTES`] (empty when
-/// missing or too large).
-async fn read_small(
+/// A file `railpack prepare` wrote.
+#[derive(Debug, PartialEq, Eq)]
+enum Output {
+    /// Missing or unreadable.
+    Missing,
+    /// Larger than [`core_rp::MAX_OUTPUT_BYTES`].
+    TooLarge,
+    /// Its bytes.
+    Data(Vec<u8>),
+}
+
+impl Output {
+    fn of(code: i64, stdout: String) -> Self {
+        match code {
+            0 if stdout.len() > core_rp::MAX_OUTPUT_BYTES => Self::TooLarge,
+            0 => Self::Data(stdout.into_bytes()),
+            _ => Self::Missing,
+        }
+    }
+
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            Self::Data(d) => d,
+            Self::Missing | Self::TooLarge => Vec::new(),
+        }
+    }
+}
+
+/// Reads a file of at most [`core_rp::MAX_OUTPUT_BYTES`]. `scrub` masks
+/// secrets: pass an empty scrubber for what goes to BuildKit (the plan),
+/// whose content must not change.
+async fn read_output(
     docker: &Docker,
     ws: &Workspace,
     path: &str,
     cancel: &CancellationToken,
     scrub: &Scrubber,
-) -> Vec<u8> {
+) -> Output {
     let cap = (core_rp::MAX_OUTPUT_BYTES + 1).to_string();
     match quiet(
         docker,
@@ -371,10 +508,8 @@ async fn read_small(
     )
     .await
     {
-        Ok(Ran {
-            code: 0, stdout, ..
-        }) if stdout.len() <= core_rp::MAX_OUTPUT_BYTES => stdout.into_bytes(),
-        _ => Vec::new(),
+        Ok(Ran { code, stdout, .. }) => Output::of(code, stdout),
+        Err(_) => Output::Missing,
     }
 }
 
@@ -399,17 +534,17 @@ pub(super) async fn prepare(
     scrub: &Scrubber,
     on_line: &mut (dyn FnMut(pb::log_chunk::Stream, &str) + Send),
 ) -> Result<Prepared, RuntimeError> {
-    let mut args: Vec<String> = vec![
+    let mut args: Vec<String> = vec!["/usr/bin/env".into(), "-i".into()];
+    args.extend(PLANNER_ENV.iter().map(|e| (*e).to_owned()));
+    args.extend([
         "/bin/sh".into(),
         "-c".into(),
         PREPARE_SCRIPT.into(),
         "prepare".into(),
         out.to_owned(),
         ctx.to_owned(),
-    ];
-    for n in names {
-        args.extend(["--env".into(), n.clone()]);
-    }
+    ]);
+    args.extend(env_args(names));
     if !build_command.is_empty() {
         args.extend(["--build-cmd".into(), build_command.to_owned()]);
     }
@@ -427,7 +562,7 @@ pub(super) async fn prepare(
             docker,
             &ws.container,
             args.clone(),
-            vec!["NO_COLOR=1".into()],
+            Vec::new(),
             None,
             cancel,
             scrub,
@@ -451,28 +586,34 @@ pub(super) async fn prepare(
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
-        return Ok(Prepared {
-            exit_code: r.code,
-            info: read_small(
+        let info = read_output(
+            docker,
+            ws,
+            &format!("{out}/railpack-info.json"),
+            cancel,
+            scrub,
+        )
+        .await
+        .bytes();
+        // Unscrubbed: BuildKit builds exactly this plan. A secret whose
+        // value also appears in it (`node`, a version) must not rewrite it.
+        let plan = if r.code == 0 {
+            read_output(
                 docker,
                 ws,
-                &format!("{out}/railpack-info.json"),
+                &format!("{out}/railpack-plan.json"),
                 cancel,
-                scrub,
+                &Scrubber::default(),
             )
-            .await,
-            plan: if r.code == 0 {
-                read_small(
-                    docker,
-                    ws,
-                    &format!("{out}/railpack-plan.json"),
-                    cancel,
-                    scrub,
-                )
-                .await
-            } else {
-                Vec::new()
-            },
+            .await
+        } else {
+            Output::Missing
+        };
+        return Ok(Prepared {
+            exit_code: r.code,
+            info,
+            plan_too_large: plan == Output::TooLarge,
+            plan: plan.bytes(),
             tail: tail.join("\n"),
         });
     }
@@ -488,12 +629,7 @@ pub(super) async fn pin_plan(
     pins: &std::collections::HashMap<String, String>,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, RuntimeError> {
-    let mut v: serde_json::Value = serde_json::from_slice(plan).map_err(|e| {
-        RuntimeError::new(
-            "railpack_failed",
-            format!("Railpack wrote a plan Kubeify cannot read: {e}"),
-        )
-    })?;
+    let mut v = parse_plan(plan)?;
     let left = rewrite_images(&mut v, pins);
     let text = serde_json::to_vec_pretty(&v)
         .map_err(|e| RuntimeError::new("railpack_failed", e.to_string()))?;
@@ -506,6 +642,27 @@ pub(super) async fn pin_plan(
     )
     .await?;
     Ok(left)
+}
+
+/// Reads a plan `railpack prepare` wrote.
+pub(super) fn parse_plan(plan: &[u8]) -> Result<serde_json::Value, RuntimeError> {
+    serde_json::from_slice(plan).map_err(|e| {
+        RuntimeError::new(
+            "railpack_failed",
+            format!("Railpack wrote a plan Kubeify cannot read: {e}"),
+        )
+    })
+}
+
+/// The error of a plan over [`core_rp::MAX_OUTPUT_BYTES`].
+pub(super) fn plan_too_large() -> RuntimeError {
+    RuntimeError::new(
+        "railpack_plan_too_large",
+        format!(
+            "Railpack's plan is too large (over {} KiB); simplify the build configuration (railpack.json, build variables)",
+            core_rp::MAX_OUTPUT_BYTES / 1024
+        ),
+    )
 }
 
 /// [`core_rp::rewrite_plan_images`] with the pins the control plane sent.
@@ -613,6 +770,90 @@ mod tests {
         assert!(pick(&ok, "x").is_ok());
         ok[0].arch = "riscv-none".into();
         assert_eq!(pick(&ok, "x").unwrap_err().code, "railpack_unavailable");
+    }
+
+    #[test]
+    fn planner_env_and_arguments() {
+        // A fixed environment: nothing of the container's or the build's.
+        assert_eq!(PLANNER_ENV.len(), 3);
+        assert!(PLANNER_ENV.iter().all(|e| !e.contains("/workspace")));
+        assert!(PREPARE_SCRIPT.contains("exec /usr/local/bin/railpack prepare"));
+        assert!(PREPARE_SCRIPT.contains("/run/kubeify/railpack-env/"));
+        assert!(!PREPARE_SCRIPT.contains("railpack-vars"));
+        assert!(INSTALL_SCRIPT.contains("\n/usr/local/bin/railpack --version"));
+        let names: Vec<String> = ["PATH", "NODE_ENV", "LD_PRELOAD", "API_TOKEN"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            env_args(&names),
+            [
+                "--env",
+                "PATH=kubeify-build-variable",
+                "--env",
+                "NODE_ENV",
+                "--env",
+                "LD_PRELOAD=kubeify-build-variable",
+                "--env",
+                "API_TOKEN"
+            ]
+        );
+    }
+
+    #[test]
+    fn config_files_leading_outside_are_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let check = |cfg: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", CONFIG_SCRIPT, "config"])
+                .arg(&app)
+                .arg(cfg)
+                .arg("64")
+                .arg(&root)
+                .output()
+                .unwrap();
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            )
+        };
+        // None at all, or a small regular file: fine.
+        assert_eq!(check("railpack.json").0, 0);
+        std::fs::write(app.join("railpack.json"), "{}").unwrap();
+        assert_eq!(check("railpack.json").0, 0);
+        // A link inside the checkout is fine too.
+        std::fs::write(root.join("shared.json"), "{}").unwrap();
+        symlink(root.join("shared.json"), app.join("inside.json")).unwrap();
+        assert_eq!(check("inside.json").0, 0);
+        // Out of the checkout, a device, a directory, too large, nowhere.
+        symlink("/dev/zero", app.join("zero.json")).unwrap();
+        let (code, why) = check("zero.json");
+        assert_eq!(code, 3);
+        assert!(why.contains("outside the repository"), "{why}");
+        symlink(dir.path(), app.join("up.json")).unwrap();
+        assert_eq!(check("up.json").0, 3);
+        std::fs::create_dir(app.join("dir.json")).unwrap();
+        assert!(check("dir.json").1.contains("not a regular file"));
+        std::fs::write(app.join("big.json"), "x".repeat(65)).unwrap();
+        assert!(check("big.json").1.contains("larger than 64 bytes"));
+        symlink(root.join("missing"), app.join("dangling.json")).unwrap();
+        assert!(check("dangling.json").1.contains("leads nowhere"));
+    }
+
+    #[test]
+    fn outputs_over_the_cap_are_too_large() {
+        let big = "x".repeat(core_rp::MAX_OUTPUT_BYTES + 1);
+        assert_eq!(Output::of(0, big), Output::TooLarge);
+        assert_eq!(Output::of(1, String::new()), Output::Missing);
+        assert_eq!(Output::of(0, "{}".into()), Output::Data(b"{}".to_vec()));
+        let e = plan_too_large();
+        assert_eq!(e.code, "railpack_plan_too_large");
+        assert!(e.message.starts_with("Railpack's plan is too large"));
+        assert_eq!(parse_plan(b"{").unwrap_err().code, "railpack_failed");
     }
 
     #[test]

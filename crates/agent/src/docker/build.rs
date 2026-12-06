@@ -719,7 +719,23 @@ struct Mounts {
     cache: Option<(String, String)>,
     /// The org builder whose socket it uses.
     builder: Option<Builder>,
+    /// Bounded memory, CPU and processes ([`SCRATCH_LIMITS`]): a scratch
+    /// container that runs `railpack prepare` on a repository nobody has
+    /// built yet (source detection).
+    limited: bool,
 }
+
+/// Memory (bytes, no swap), CPU (nano CPUs) and processes of a limited
+/// scratch container. Its disk is the workspace volume (Docker volumes
+/// have no size limit; the checkout is shallow).
+const SCRATCH_LIMITS: (i64, i64, i64) = (1024 * 1024 * 1024, 2_000_000_000, 512);
+
+/// Most source detections this agent runs at once (the control plane
+/// already spreads them, `MAX_DETECTIONS_PER_SERVER`; this bounds a
+/// server whatever the control planes do).
+static DETECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
+    kubeify_core::deploy::build::MAX_DETECTIONS_PER_SERVER as usize,
+);
 
 /// A build container with its workspace; removed (with the workspace) by
 /// [`Workspace::close`].
@@ -748,6 +764,26 @@ impl Workspace {
             own.push((naming::LABEL_BUILD_ORG, o));
         }
         ensure_volume(docker, &volume, &own).await?;
+        // Every failure from here on (network, image pull, create, start)
+        // removes the container and the workspace volume again.
+        match Self::start(docker, image, &container, &volume, &own, with).await {
+            Ok(()) => Ok(Self { container, volume }),
+            Err(e) => {
+                force_remove(docker, &container).await;
+                remove_volume(docker, &volume).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start(
+        docker: &Docker,
+        image: &str,
+        container: &str,
+        volume: &str,
+        own: &[(&str, &str)],
+        with: Mounts,
+    ) -> Result<(), RuntimeError> {
         // The org's own build network; helpers of no org (Git lookups,
         // cache clean-up) use the system build network.
         let network = match &with.builder {
@@ -768,7 +804,7 @@ impl Workspace {
         let mut mounts = vec![
             Mount {
                 target: Some("/workspace".into()),
-                source: Some(volume.clone()),
+                source: Some(volume.to_owned()),
                 typ: Some(MountTypeEnum::VOLUME),
                 ..Default::default()
             },
@@ -809,6 +845,8 @@ impl Workspace {
             });
         }
         super::pull(docker, image, None, &super::ops::Quiet).await?;
+        let (memory, nano_cpus, pids) = SCRATCH_LIMITS;
+        let limited = with.limited;
         let body = ContainerCreateBody {
             image: Some(image.to_owned()),
             entrypoint: Some(vec!["/bin/sh".into(), "-c".into()]),
@@ -816,11 +854,15 @@ impl Workspace {
                 "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done".into(),
             ]),
             working_dir: Some("/workspace".into()),
-            labels: Some(labels(&own)),
+            labels: Some(labels(own)),
             host_config: Some(HostConfig {
                 network_mode: Some(network),
                 mounts: Some(mounts),
                 log_config: Some(log_config()),
+                memory: limited.then_some(memory),
+                memory_swap: limited.then_some(memory),
+                nano_cpus: limited.then_some(nano_cpus),
+                pids_limit: limited.then_some(pids),
                 ..Default::default()
             }),
             ..Default::default()
@@ -828,7 +870,7 @@ impl Workspace {
         docker
             .create_container(
                 Some(bollard::query_parameters::CreateContainerOptions {
-                    name: Some(container.clone()),
+                    name: Some(container.to_owned()),
                     platform: String::new(),
                 }),
                 body,
@@ -839,14 +881,14 @@ impl Workspace {
             })?;
         docker
             .start_container(
-                &container,
+                container,
                 None::<bollard::query_parameters::StartContainerOptions>,
             )
             .await
             .map_err(|e| {
                 RuntimeError::docker("build_failed", "starting the build container", &e)
             })?;
-        Ok(Self { container, volume })
+        Ok(())
     }
 
     async fn close(self, docker: &Docker) {
@@ -1422,6 +1464,17 @@ pub async fn detect(
     )
     .await?;
     let docker = rt.client()?;
+    // Bounded per server: each detection is a scratch container and a
+    // checkout.
+    let Ok(_slot) = DETECTIONS.try_acquire() else {
+        return Err(RuntimeError::new(
+            "build_server_busy",
+            format!(
+                "the build server is already running {} source detections",
+                kubeify_core::deploy::build::MAX_DETECTIONS_PER_SERVER
+            ),
+        ));
+    };
     let scrub = Scrubber::new(git_scrubber(src));
     let id: String = (if cmd.request_id.is_empty() {
         request_id
@@ -1436,7 +1489,10 @@ pub async fn detect(
         &docker,
         &src.helper_image,
         &format!("d{id}"),
-        Mounts::default(),
+        Mounts {
+            limited: true,
+            ..Mounts::default()
+        },
     )
     .await?;
     let out = async {
@@ -1476,6 +1532,14 @@ pub async fn detect(
         }
         let run_railpack = builder == SourceBuilder::Railpack || !res.dockerfile_found;
         if let (true, Some(tools)) = (run_railpack, cmd.railpack.as_ref()) {
+            railpack::check_config(
+                &docker,
+                &ws,
+                &context,
+                kubeify_core::deploy::railpack::CONFIG_FILE,
+                cancel,
+            )
+            .await?;
             railpack::install(&docker, &ws, rt.state_dir(), tools, cancel, report).await?;
             railpack::write_vars(&docker, &ws, &BTreeMap::new(), cancel).await?;
             let p = railpack::prepare(
@@ -1498,7 +1562,12 @@ pub async fn detect(
                 res.railpack_output = p.tail.chars().take(4000).collect();
             }
             res.railpack_info = p.info;
-            res.railpack_plan = p.plan;
+            // Reported, not built: scrubbed of the Git credentials.
+            res.railpack_plan = if scrub.is_empty() {
+                p.plan
+            } else {
+                scrub.scrub(&String::from_utf8_lossy(&p.plan)).into_bytes()
+            };
         }
         Ok(res)
     }
@@ -1821,6 +1890,7 @@ pub async fn build(
         Mounts {
             cache: cache.as_ref().map(|(v, r, _)| (v.clone(), r.clone())),
             builder: Some(builder.clone()),
+            limited: false,
         },
     )
     .await?;
@@ -2011,6 +2081,56 @@ async fn find_dockerfile(
     }
 }
 
+/// The build log's warning when `auto` builds the Dockerfile although
+/// Railpack commands are set (they only apply to Railpack builds).
+fn commands_ignored(dockerfile: &str, build_command: &str, start_command: &str) -> Option<String> {
+    let set: Vec<&str> = [
+        ("build_command", build_command),
+        ("start_command", start_command),
+    ]
+    .iter()
+    .filter(|(_, c)| !c.is_empty())
+    .map(|(n, _)| *n)
+    .collect();
+    (!set.is_empty()).then(|| {
+        format!(
+            "[build] warning: building with the Dockerfile at {dockerfile}, so {} {} ignored (they apply to Railpack builds only; the Dockerfile sets its own commands)",
+            set.join(" and "),
+            if set.len() == 1 { "is" } else { "are" }
+        )
+    })
+}
+
+/// The first TCP port the built stage of a Dockerfile `EXPOSE`s (0:
+/// none or unreadable).
+async fn exposed(
+    docker: &Docker,
+    ws: &Workspace,
+    dir: &str,
+    name: &str,
+    target: &str,
+    cancel: &CancellationToken,
+    scrub: &Scrubber,
+) -> u32 {
+    let path = format!("{dir}/{name}");
+    match quiet(
+        docker,
+        &ws.container,
+        &["head", "-c", &MAX_FILE.to_string(), &path],
+        cancel,
+        scrub,
+    )
+    .await
+    {
+        Ok(r) if r.code == 0 => kubeify_core::deploy::railpack::dockerfile_port(
+            &r.stdout,
+            (!target.is_empty()).then_some(target),
+        )
+        .map_or(0, u32::from),
+        _ => 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_in(
     docker: &Docker,
@@ -2101,6 +2221,10 @@ async fn build_in(
                             img.dockerfile
                         ),
                     );
+                } else if let Some(w) =
+                    commands_ignored(&img.dockerfile, &img.build_command, &img.start_command)
+                {
+                    report.log(pb::log_chunk::Stream::System, &w);
                 }
                 found
             }
@@ -2112,7 +2236,9 @@ async fn build_in(
             "build".into(),
             "--progress=plain".into(),
         ];
+        let mut exposed_port = 0;
         let used = if let Some((context, df_dir, df_name)) = dockerfile {
+            exposed_port = exposed(docker, ws, &df_dir, &df_name, &img.target, cancel, scrub).await;
             args.extend([
                 "--frontend=dockerfile.v0".into(),
                 "--local".into(),
@@ -2150,6 +2276,16 @@ async fn build_in(
                     "the Railpack frontend image is not pinned by digest",
                 ));
             }
+            if cmd.platforms.len() > 1 {
+                return Err(RuntimeError::new(
+                    "railpack_single_platform",
+                    format!(
+                        "Railpack builds for one platform at a time, and this build lists {}: list one platform, or add a Dockerfile at {}",
+                        cmd.platforms.join(", "),
+                        img.dockerfile
+                    ),
+                ));
+            }
             let context = resolve_context(docker, ws, &img.context, cancel, scrub).await?;
             stage(report, pct, "build", &format!("preparing Railpack{label}"));
             if !railpack_ready {
@@ -2166,6 +2302,11 @@ async fn build_in(
             for (k, v) in &cmd.secrets {
                 vars.insert(k.clone(), v.clone());
             }
+            let config = vars
+                .get(kubeify_core::deploy::railpack::CONFIG_FILE_VARIABLE)
+                .filter(|c| !c.is_empty())
+                .map_or(kubeify_core::deploy::railpack::CONFIG_FILE, String::as_str);
+            railpack::check_config(docker, ws, &context, config, cancel).await?;
             railpack::write_vars(docker, ws, &vars, cancel).await?;
             let names: Vec<String> = vars.keys().cloned().collect();
             let out = railpack::plan_dir(i);
@@ -2186,11 +2327,16 @@ async fn build_in(
             if p.exit_code != 0 {
                 return Err(railpack::prepare_error(&p, builder, &img.dockerfile));
             }
+            if p.plan_too_large {
+                return Err(railpack::plan_too_large());
+            }
+            let plan = railpack::parse_plan(&p.plan)?;
             if let Ok(o) = kubeify_core::deploy::railpack::parse_prepare(&p.info, Some(&p.plan)) {
                 let d = &o.detected;
+                // The plan is unscrubbed; what is logged of it is not.
                 report.log(
                     pb::log_chunk::Stream::System,
-                    &format!(
+                    &scrub.scrub(&format!(
                         "[railpack] detected {}{}{}; start: {}",
                         d.providers.join(" + "),
                         d.framework
@@ -2202,7 +2348,13 @@ async fn build_in(
                             .map(|v| format!(" {v}"))
                             .unwrap_or_default(),
                         d.start_command.as_deref().unwrap_or("(none)")
-                    ),
+                    )),
+                );
+            }
+            if kubeify_core::deploy::railpack::uses_partial_secrets(&plan) {
+                report.log(
+                    pb::log_chunk::Stream::System,
+                    "[railpack] a step of the plan uses only some build variables: Railpack's frontend hashes them in an alpine:latest container, an image Kubeify cannot pin",
                 );
             }
             for img_ref in
@@ -2379,6 +2531,7 @@ async fn build_in(
             digest,
             pinned,
             builder: used.as_str().to_owned(),
+            exposed_port,
         });
         if let Some(key) = cache {
             let comp = if img.component.is_empty() {
@@ -2471,6 +2624,7 @@ pub async fn clear_cache(
         Mounts {
             cache: Some((volume, resource.to_string())),
             builder: None,
+            limited: false,
         },
     )
     .await?;
@@ -2626,6 +2780,30 @@ mod tests {
             "remote: <h1>Internal admin</h1>\nremote: build 1.2\nfatal: repository 'x' not found\n",
         );
         assert_eq!(e.message, "git: fatal: repository 'x' not found");
+    }
+
+    #[test]
+    fn ignored_commands_are_reported() {
+        assert_eq!(commands_ignored("Dockerfile", "", ""), None);
+        let w = commands_ignored("web/Dockerfile", "npm run build", "").unwrap();
+        assert!(w.contains("web/Dockerfile"), "{w}");
+        assert!(w.contains("build_command is ignored"), "{w}");
+        let w = commands_ignored("Dockerfile", "make", "./run").unwrap();
+        assert!(
+            w.contains("build_command and start_command are ignored"),
+            "{w}"
+        );
+    }
+
+    #[test]
+    fn scratch_limits_are_bounded() {
+        let (memory, cpus, pids) = SCRATCH_LIMITS;
+        assert!(memory > 0 && memory <= 4 * 1024 * 1024 * 1024);
+        assert!(cpus > 0 && pids > 0);
+        assert_eq!(
+            DETECTIONS.available_permits(),
+            kubeify_core::deploy::build::MAX_DETECTIONS_PER_SERVER as usize
+        );
     }
 
     #[test]

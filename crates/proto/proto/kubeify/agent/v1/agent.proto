@@ -1226,8 +1226,12 @@ message BuiltImage {
   string digest = 2;
   // push_ref pinned by digest.
   string pinned = 3;
-  // The builder used: "dockerfile" or "railpack".
+  // The builder used: "dockerfile" or "railpack". Agents of earlier
+  // releases leave it empty (they only build Dockerfiles).
   string builder = 4;
+  // Dockerfile builds: the first TCP port the built stage `EXPOSE`s (0:
+  // none), for a resource whose port Kubeify chose.
+  uint32 exposed_port = 5;
 }
 
 // Fetches `source` (shallow) into a scratch container and reports what a
