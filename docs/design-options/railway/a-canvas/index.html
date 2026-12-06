@@ -161,7 +161,7 @@ body.page .app { height: auto; min-height: 100dvh; }
 
 /* Environment menu */
 .menu {
-  position: absolute; z-index: 60; min-width: 300px; padding: 4px; margin: 0;
+  position: fixed; z-index: 60; min-width: 300px; padding: 4px; margin: 0;
   background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-lg); box-shadow: var(--shadow-float);
 }
 .menu .mlabel { padding: 6px 8px 4px; color: var(--text-3); font-size: 12px; }
@@ -235,15 +235,6 @@ body.canvasview .stage { overflow: hidden; }
 .p-acts, .p-win { display: inline-flex; gap: 8px; }
 .p-title:focus-visible { outline-offset: 4px; }
 .panel.svc { container-type: inline-size; }
-@container (max-width: 560px) {
-  .p-head .p-row { flex-wrap: wrap; }
-  .p-acts { order: 3; flex-basis: 100%; margin-top: 10px; }
-  .p-win .vsep { display: none; }
-  .p-meta .mono { display: none; }
-  .stages > div { flex: 1 1 0 !important; }
-  .dep { grid-template-columns: 52px 112px minmax(0, 1fr) 64px; }
-  .dep .when { display: none; }
-}
 .p-title { margin: 0; display: flex; align-items: center; gap: 10px; font-size: 15px; line-height: 24px; font-weight: 600; letter-spacing: -0.01em; }
 .p-title .ico { width: 28px; height: 28px; border-radius: var(--r-sm); display: grid; place-items: center; background: var(--hover); border: 1px solid var(--border); color: var(--text-2); }
 .p-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 0; margin: 8px 0 0; color: var(--text-2); }
@@ -321,6 +312,19 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .dep .when { text-align: right; color: var(--text-3); }
 .dep-head { padding: 16px 24px 0; border-top: 1px solid var(--border); margin-top: 12px; }
 .dep-head h3 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
+.dep-head .p-row { flex-wrap: wrap; }
+/* Narrow panel (container query). Kept after the base panel rules so it wins the cascade. */
+@container (max-width: 560px) {
+  .p-head .p-row { flex-wrap: wrap; }
+  .p-acts { order: 3; flex-basis: 100%; margin-top: 10px; }
+  .p-win .vsep { display: none; }
+  .p-head .p-meta .mono { display: none; }
+  .stages > div { flex: 1 1 0 !important; }
+  .dep { grid-template-columns: 48px 108px minmax(0, 1fr) 56px; }
+  .dep .when { display: none; }
+  .dep-head .p-meta { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .dep-head .p-meta > * + *::before { content: none; }
+}
 .steps { display: grid; grid-template-columns: repeat(5, 1fr); margin: 14px 24px 0; }
 .steps > div { padding: 6px 0 10px; border-top: 2px solid var(--border); }
 .steps > div + div { padding-left: 10px; }
@@ -427,8 +431,7 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .seg button:hover { color: var(--text); }
 .seg button[aria-pressed="true"] { background: var(--hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
 .cv-top > kbd { margin-left: -6px; }
-.tview { position: absolute; inset: 0; overflow: auto; padding: 60px 24px 32px; }
-@media (min-width: 1280px) { .tview { padding-right: calc(var(--panel-w, 0px) + 24px); } }
+.tview { position: absolute; top: 0; bottom: 0; left: 0; right: var(--panel-w, 0px); overflow: auto; padding: 60px 24px 32px; }
 .tview table { min-width: 640px; }
 .tview tr.row { cursor: pointer; }
 .tview tr.row:hover td, .tview tr.sel td { background: var(--hover); }
@@ -458,6 +461,23 @@ table.tbl { width: 100%; border-collapse: collapse; }
 @media (max-width: 1199px) { .search-btn { width: 132px; } .search-btn .wide { display: none; } .act-btn .wide { display: none; } .cv-hint { display: none; } }
 .search-btn .short { display: none; }
 @media (max-width: 1199px) { .search-btn .short { display: inline; } }
+@media (max-width: 899px) {
+  .pbody .ps { flex-wrap: wrap; row-gap: 2px; }
+  .pbody .ps > * { white-space: nowrap; }
+  .pbody .ps .status { flex-basis: 100%; }
+  .pbody .ps .status + *::before { content: none; }
+  .srv td:nth-child(2) { white-space: normal; }
+  .srv .cm { grid-template-columns: 32px 40px; gap: 8px; }
+  .srv th, .srv td { padding-right: 8px; }
+  .srv .chev { width: 16px; padding-right: 0; }
+  .page-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 16px; }
+  .page-head > div:first-child { display: contents; }
+  .page-head h1 { grid-column: 1; grid-row: 1; }
+  .page-head .actions { grid-column: 2; grid-row: 1; margin-left: 0; }
+  .page-head .meta { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; }
+  .page-head .meta > * { white-space: nowrap; }
+  .page-head .meta > .ph { white-space: normal; }
+}
 .tabbar, .mlist, .m-only { display: none; }
 @media (min-width: 900px) { .m-only { display: none !important; } }
 @media (max-width: 899px) {
@@ -491,7 +511,7 @@ table.tbl { width: 100%; border-collapse: collapse; }
   .notice { flex-wrap: wrap; }
   .palette { top: 12px; }
   .tbl .opt { display: none; }
-  .p-meta .mono { display: none; }
+  .p-head .p-meta .mono { display: none; }
   .stages > div { flex: 1 1 0 !important; }
 }
 
@@ -905,7 +925,7 @@ function applyTransform(animate = true) {
 }
 
 function mobileList(list) {
-  const approval = pendingApprovals() ? `<div class="approval m-approval">${approvalInner(true)}</div>` : '';
+  const approval = pendingApprovals() ? `<div class="approval m-approval" tabindex="-1" role="region" aria-label="Waiting for approval">${approvalInner(true)}</div>` : '';
   const env = ENV_DATA[S.env];
   return `<div class="mlist">
     ${approval}
@@ -968,23 +988,43 @@ const PODS = {
   api: [['api-7f9c4-2xk8q', 'ams-1', 'ok', 'Ready', 0, '312 MB'], ['api-7f9c4-9wmtn', 'ams-2', 'ok', 'Ready', 0, '298 MB'], ['api-7f9c4-r4j1d', 'ams-2', 'ok', 'Ready', 1, '305 MB']],
   worker: [['worker-5d8b7-hq2lp', 'ams-1', 'ok', 'Ready', 0, '412 MB'], ['worker-5d8b7-xm9vf', 'ams-2', 'warn', 'Failing health check', 6, '498 MB']],
 };
+// Deploy history per environment and resource; numbers count per resource in each environment.
 const DEPLOYS = {
-  api: [['#1482', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '42 min ago', '3m 53s'], ['#1481', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '4m 02s'], ['#1480', 'idle', 'Replaced', '0f3a9d2', 'Add tenant id to request logs', 'ade', '2 days ago', '3m 47s']],
-  web: [['#612', 'ok', 'Active', 'a41c9e0', 'Move pricing page to static render', 'ade', '3 h ago', '41s'], ['#611', 'bad', 'Failed at build', '7b3e5d1', 'Upgrade to Next 16', 'lin', 'Yesterday', '2m 06s'], ['#610', 'idle', 'Replaced', 'a41c9e0', 'Move pricing page to static render', 'lin', '2 days ago', '2m 31s']],
-  worker: [['#903', 'warn', 'Active, degraded', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '42 min ago', '2m 41s'], ['#902', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '2m 38s'], ['#901', 'idle', 'Replaced', '0f3a9d2', 'Add tenant id to request logs', 'ade', '2 days ago', '2m 44s']],
-  postgres: [['#38', 'ok', 'Active', '', 'Upgrade to PostgreSQL 17.2', 'tomasz', '14 days ago', '2m 10s'], ['#37', 'idle', 'Replaced', '', 'Raise max_connections to 200', 'ade', '1 month ago', '1m 52s']],
-  'nightly-report': [['#57', 'ok', 'Active', 'd92b6e1', 'Add churn section to the report', 'lin', '6 days ago', '1m 09s'], ['#56', 'idle', 'Replaced', '3ae07c4', 'Send report as CSV attachment', 'lin', '3 weeks ago', '1m 12s']],
+  production: {
+    api: [['#1482', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '42 min ago', '3m 53s'], ['#1481', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '4m 02s'], ['#1480', 'idle', 'Replaced', '0f3a9d2', 'Add tenant id to request logs', 'ade', '2 days ago', '3m 47s']],
+    web: [['#612', 'ok', 'Active', 'a41c9e0', 'Move pricing page to static render', 'ade', '3 h ago', '41s'], ['#611', 'bad', 'Failed at build', '7b3e5d1', 'Upgrade to Next 16', 'lin', 'Yesterday', '2m 06s'], ['#610', 'idle', 'Replaced', 'a41c9e0', 'Move pricing page to static render', 'lin', '2 days ago', '2m 31s']],
+    worker: [['#903', 'warn', 'Active, degraded', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '42 min ago', '2m 41s'], ['#902', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '2m 38s'], ['#901', 'idle', 'Replaced', '0f3a9d2', 'Add tenant id to request logs', 'ade', '2 days ago', '2m 44s']],
+    postgres: [['#38', 'ok', 'Active', '', 'Upgrade to PostgreSQL 17.2', 'tomasz', '14 days ago', '2m 10s'], ['#37', 'idle', 'Replaced', '', 'Raise max_connections to 200', 'ade', '1 month ago', '1m 52s']],
+    'nightly-report': [['#57', 'ok', 'Active', 'd92b6e1', 'Add churn section to the report', 'lin', '6 days ago', '1m 09s'], ['#56', 'idle', 'Replaced', '3ae07c4', 'Send report as CSV attachment', 'lin', '3 weeks ago', '1m 12s']],
+  },
+  staging: {
+    api: [['#214', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '48 min ago', '3m 53s'], ['#213', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '3m 58s']],
+    web: [['#188', 'ok', 'Active', 'a41c9e0', 'Move pricing page to static render', 'ade', '3 h ago', '41s'], ['#187', 'idle', 'Replaced', '7b3e5d1', 'Upgrade to Next 16', 'lin', 'Yesterday', '2m 14s']],
+    worker: [['#176', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'tomasz', '48 min ago', '2m 41s'], ['#175', 'idle', 'Replaced', '4b8e0aa', 'Batch audit log writes', 'tomasz', 'Yesterday', '2m 36s']],
+    postgres: [['#12', 'ok', 'Active', '', 'Upgrade to PostgreSQL 17.2', 'tomasz', '15 days ago', '2m 10s']],
+    'nightly-report': [['#31', 'ok', 'Active', 'd92b6e1', 'Add churn section to the report', 'lin', '6 days ago', '1m 09s'], ['#30', 'idle', 'Replaced', '3ae07c4', 'Send report as CSV attachment', 'lin', '3 weeks ago', '1m 12s']],
+  },
+  'preview-482': {
+    api: [['#1', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'ade', '2 h ago', '3m 53s']],
+    web: [['#3', 'idle', 'Replaced', '8d61f02', 'Show plan limits on the billing page (#482)', 'ade', '2 h ago', '2m 12s']],
+    worker: [['#1', 'ok', 'Active', '9c1e4b2', 'Cache tenant lookups for 30 s', 'ade', '2 h ago', '2m 41s']],
+    postgres: [['#1', 'ok', 'Active', '', 'Create preview database', 'ade', '2 h ago', '2m 10s']],
+  },
 };
+const deploysFor = (s, env = S.env) => DEPLOYS[env][s.id] || [];
+// Primary action by type; roll back targets the previous good deploy of this resource in this environment.
+function actionsFor(s, env = S.env) {
+  if (s.type === 'db') return [null, 'Back up now'];
+  if (s.type === 'cron') return [null, 'Run now'];
+  const prev = deploysFor(s, env).find((r, i) => i > 0 && r[1] !== 'bad');
+  return [prev ? `Roll back to ${prev[0]}` : null, 'Redeploy'];
+}
 const STAGES = {
   api: [['Queued', '0:02', 2], ['Build', '1:48', 108], ['Push', '0:21', 21], ['Roll out', '1:12', 72], ['Healthy', '0:30', 30]],
   web: [['Queued', '0:01', 1], ['Build', 'reused', 0], ['Roll out', '0:28', 28], ['Healthy', '0:12', 12]],
   worker: [['Queued', '0:02', 2], ['Build', '1:21', 81], ['Push', '0:14', 14], ['Roll out', '0:52', 52], ['Healthy', '0:12', 12]],
   postgres: [['Queued', '0:01', 1], ['Pull', '0:09', 9], ['Roll out', '1:40', 100], ['Healthy', '0:20', 20]],
   'nightly-report': [['Queued', '0:01', 1], ['Build', '0:58', 58], ['Push', '0:09', 9], ['Scheduled', '0:01', 1]],
-};
-const ACTIONS = {
-  api: ['Roll back to #1481', 'Redeploy'], web: ['Roll back to #610', 'Redeploy'], worker: ['Roll back to #902', 'Redeploy'],
-  postgres: [null, 'Back up now'], 'nightly-report': [null, 'Run now'],
 };
 
 const sec = (title, aside, end, body) => `<section class="sec"><div class="sec-h"><h3>${title}</h3>${aside ? `<span class="aside">${aside}</span>` : ''}${end ? `<span class="end">${end}</span>` : ''}</div>${body}</section>`;
@@ -1003,7 +1043,7 @@ function replicasTable(s) {
     ${rows.map(([n, srv, t, l, rs, m]) => `<tr><td class="mono">${n}</td><td>${srv}</td><td>${st(t, l)}</td><td class="r opt">${rs}</td><td class="r">${m}</td></tr>`).join('')}</tbody></table>`);
 }
 function currentDeploy(s, extraRow) {
-  const d = DEPLOYS[s.id][0];
+  const d = deploysFor(s)[0];
   const rows = [
     ['Deploy', `<span><b style="font-weight:500">${d[0]}</b> <span class="t2">by ${d[5]} · ${d[6]}</span></span>`],
     d[3] ? ['Commit', `<span class="mono">${d[3]}</span><span>${d[4]}</span>`] : ['Change', d[4]],
@@ -1045,7 +1085,7 @@ function overviewBody(s) {
     const inst = prod ? [['postgres-0', 'Primary', 'ams-1', '—'], ['postgres-1', 'Replica', 'ams-2', '0.2 s']] : [['postgres-0', 'Primary', 'ams-1', '—']];
     return sec('Instances', prod ? 'primary + 1 replica' : 'primary only', '', `<table class="tbl"><thead><tr><th>Name</th><th>Role</th><th>Server</th><th>State</th><th class="r">Replication lag</th></tr></thead><tbody>
         ${inst.map(([n, r, srv, lag]) => `<tr><td class="mono">${n}</td><td>${r}</td><td>${srv}</td><td>${st('ok', 'Ready')}</td><td class="r">${lag}</td></tr>`).join('')}</tbody></table>`)
-      + sec('Database', '', '', dl([['Version', 'PostgreSQL 17.2'], ['Image', `<span class="mono">${s.image}</span>${copyBtn('image')}`], ['Changed', `<span><b style="font-weight:500">#38</b> <span class="t2">by tomasz · 14 days ago</span></span>`],
+      + sec('Database', '', '', dl([['Version', 'PostgreSQL 17.2'], ['Image', `<span class="mono">${s.image}</span>${copyBtn('image')}`], ['Changed', `<span><b style="font-weight:500">${deploysFor(s)[0][0]}</b> <span class="t2">by ${deploysFor(s)[0][5]} · ${deploysFor(s)[0][6]}</span></span>`],
         ['Last backup', prod ? '<span>Today 02:00</span><span class="t2">1.2 GB, verified</span>' : env === 'staging' ? '<span>Restored from production 02:14</span><span class="t2">verified</span>' : '<span class="t2">None, preview environment</span>']]))
       + sec('Usage', 'last 5 min', '', `<div class="meters">${meter('Storage', '18.4', 'of 50 GB', 37)}${meter('Connections', prod ? '42' : '9', 'of 200', prod ? 21 : 5)}</div>`)
       + sec('Networking', '', '', dl([['Internal', `<span class="mono">postgres://${host('postgres', env)}:5432</span>${copyBtn('connection address')}`], ['Public', '<span class="t2">Not exposed</span>']]));
@@ -1067,7 +1107,7 @@ function headMeta(s) {
 const TABS = ['Overview', 'Deployments', 'Logs', 'Terminal', 'Environment', 'Domains', 'Settings'];
 function servicePanel() {
   const s = svc(S.sel);
-  const [sec2, prim] = ACTIONS[s.id];
+  const [sec2, prim] = actionsFor(s);
   const body = S.tab === 'overview' ? `<div class="p-body">${overviewBody(s)}</div>` : S.tab === 'deployments' ? deploymentsTab(s) : otherTab();
   const key = 'svc:' + s.id;
   const enter = !lastPanelKey.startsWith('svc');
@@ -1096,9 +1136,9 @@ function servicePanel() {
 }
 
 function deployRows(s) {
-  let rows = DEPLOYS[s.id].map(r => r.slice());
+  let rows = deploysFor(s).map(r => r.slice());
   if (s.build && s.id === 'api') rows.unshift(['#1483', 'busy', 'Building', 'e71d0c3', 'Retry tenant cache misses once', 'mira', '1m 12s', '', true]);
-  if (s.build && s.id === 'web') rows = [['#4', 'busy', 'Building', 'c4f1a9e', 'Add annual billing toggle (#482)', 'ade', '0:38', '', true], ['#3', 'idle', 'Replaced', '8d61f02', 'Show plan limits on the billing page (#482)', 'ade', '2 h ago', '2m 12s']];
+  if (s.build && s.id === 'web') rows.unshift(['#4', 'busy', 'Building', 'c4f1a9e', 'Add annual billing toggle (#482)', 'ade', '0:38', '', true]);
   return rows;
 }
 
@@ -1187,7 +1227,7 @@ function serversView() {
   </div>`;
 }
 function placeholderView() {
-  return `<div class="page-wrap"><div class="page-head"><div><h1>${S.title}</h1><div class="meta"><span>${S.line}</span></div></div></div></div>`;
+  return `<div class="page-wrap"><div class="page-head"><div><h1>${S.title}</h1><div class="meta"><span class="ph">${S.line}</span></div></div></div></div>`;
 }
 
 /* ================= Command palette ================= */
@@ -1198,7 +1238,7 @@ function commands() {
     add('Resources', ICON[s.type], s.id, `larchwood · ${env}`, () => openService(s.id, { env, view: 'canvas' }))));
   PROJECTS.forEach(p => add('Resources', 'i-projects', p.name, 'Project', () => navigate(p.name === 'larchwood' ? 'canvas' : 'projects')));
   envServices().forEach(s => {
-    const [sec2, prim] = ACTIONS[s.id];
+    const [sec2, prim] = actionsFor(s);
     add('Actions', s.type === 'db' ? 'i-archive' : s.type === 'cron' ? 'i-cron' : 'i-redeploy', `${prim} ${s.id}…`, S.env, () => openService(s.id, { focus: '[data-act="primary"]' }));
     if (sec2) add('Actions', 'i-undo', `${sec2.replace('Roll back', `Roll back ${s.id}`)}…`, S.env, () => openService(s.id, { focus: '[data-act="secondary"]' }));
     if (s.type !== 'cron') add('Actions', 'i-terminal', `Open a terminal on ${s.id}`, S.env, () => openService(s.id, { tab: 'terminal' }));
@@ -1208,8 +1248,8 @@ function commands() {
     add('Go to', 'i-rocket', `${s.id} deployments`, '', () => openService(s.id, { tab: 'deployments' }));
   });
   NAV.forEach(([k, l, i, key]) => add('Go to', i, l, '', () => navigate(k), ['G', key]));
-  add('Go to', 'i-history', 'Approvals and activity', 'larchwood', () => (S.view !== 'canvas' ? navigate('canvas') : go({ panel: 'activity' }, { focus: '#actTitle' })), ['A']);
-  add('Go to', 'i-logs', S.mode === 'table' ? 'Canvas view' : 'Table view', 'larchwood', () => (S.view !== 'canvas' ? navigate('table') : go({ mode: S.mode === 'table' ? 'canvas' : 'table' })), ['V']);
+  add('Go to', 'i-history', 'Approvals and activity', 'larchwood', () => (S.view !== 'canvas' ? navigate('canvas') : showApproval()), ['A']);
+  if (!isPhone()) add('Go to', 'i-logs', S.mode === 'table' ? 'Canvas view' : 'Table view', 'larchwood', () => (S.view !== 'canvas' ? navigate('table') : go({ mode: S.mode === 'table' ? 'canvas' : 'table' })), ['V']);
   ENV_NAMES.filter(e => e !== S.env).forEach(e => add('Go to', 'i-env', `Switch to ${e}`, 'Environment', () => setEnv(e)));
   return out;
 }
@@ -1256,6 +1296,9 @@ function focusKey(el) {
   if (!el || el === document.body) return null;
   if (el.id) return '#' + el.id;
   if (el.dataset.node) return `${el.classList.contains('rowbtn') ? '.rowbtn' : el.classList.contains('m-row') ? '.m-row' : '.node'}[data-node="${el.dataset.node}"]`;
+  for (const a of ['tab', 'mode', 'zoom', 'act']) if (el.dataset[a]) return `${el.classList.contains('tab') ? '.tab' : ''}[data-${a}="${el.dataset[a]}"]`;
+  if (el.closest('.panel.svc')) return '#svcTitle';
+  if (el.closest('.panel.act')) return '#actTitle';
   return null;
 }
 function openPalette() {
@@ -1280,9 +1323,26 @@ function renderOverlay() {
 }
 
 /* ================= Actions ================= */
+const isPhone = () => matchMedia('(max-width: 899px)').matches;
+// Canvas tiles keep preventScroll so focusing one never scrolls the transformed canvas; everything else scrolls into view.
 function focusSel(sel) {
   const el = sel && $(sel);
-  if (el) el.focus({ preventScroll: true });
+  if (!el) return;
+  el.focus({ preventScroll: true });
+  if (!el.closest('#canvas')) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+// On phones the service panel is full screen: everything behind it is inert, so Tab stays inside.
+function applyPhoneModal() {
+  const panel = $('.panel.svc');
+  const modal = !!panel && isPhone();
+  $$('#app > .rail, #app > .topbar, #app > .tabbar, .stage > *:not(.panel)').forEach(el => { el.inert = modal; });
+  if (!panel) return;
+  if (modal) { panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-modal', 'true'); }
+  else { panel.removeAttribute('role'); panel.removeAttribute('aria-modal'); }
+}
+function showApproval() {
+  if (isPhone()) return go({ panel: null }, { focus: '.m-approval' });
+  go({ panel: 'activity' }, { focus: '#actTitle' });
 }
 function nodeSelector(id) {
   if (matchMedia('(max-width: 899px)').matches) return `.m-row[data-node="${id}"]`;
@@ -1338,6 +1398,7 @@ function render() {
   const stg = $('.stage'); if (stg) { stg.style.setProperty('--panel-w', panelWidth() + 'px'); stg.classList.toggle('narrow', stg.clientWidth - panelWidth() < 680); }
   $$('.proto a').forEach(a => { if (a.getAttribute('href') === '#' + S.hash) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); });
   if (S.view === 'canvas') { layoutCanvas(); renderLog(); }
+  applyPhoneModal();
   if (!$('#overlay').firstChild && S.palette) renderOverlay();
 }
 
@@ -1357,7 +1418,7 @@ document.addEventListener('click', e => {
   if (node) return openService(node.dataset.node, { tab: S.panel === 'service' ? S.tab : 'overview' });
   if (t.closest('[data-close]')) return closePanel();
   if (t.closest('#actBtn')) return S.panel === 'activity' ? closePanel() : go({ panel: 'activity' }, { focus: '#actTitle' });
-  if (t.closest('[data-review]')) return go({ panel: 'activity' }, { focus: '#actTitle' });
+  if (t.closest('[data-review]')) return showApproval();
   const tab = t.closest('[data-tab]');
   if (tab) { e.preventDefault(); return go({ tab: tab.dataset.tab }, { focus: `.tab[data-tab="${tab.dataset.tab}"]` }); }
   const mode = t.closest('[data-mode]');
@@ -1441,9 +1502,22 @@ document.addEventListener('keydown', e => {
     return;
   }
   if ($('.menu')) return menuKey(e);
+  if (k === 'Tab' && isPhone() && $('.panel.svc')) {
+    // Phone panel is modal: Tab and Shift+Tab wrap inside it.
+    const f = $$('.panel.svc button, .panel.svc input, .panel.svc [tabindex="0"], .panel.svc a[href]').filter(el => !el.disabled && el.getClientRects().length);
+    const i = f.indexOf(document.activeElement);
+    if (i === -1 || (!e.shiftKey && i === f.length - 1) || (e.shiftKey && i === 0)) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'k') { e.preventDefault(); return openPalette(); }
   if ((k === 'ArrowDown' || k === 'ArrowUp') && document.activeElement.id === 'envBtn') { e.preventDefault(); return openEnvMenu(); }
-  if (e.target.matches('input, textarea, select')) { if (k === 'Escape') e.target.blur(); return; }
+  if (e.target.matches('input, textarea, select')) {
+    if (k === 'Escape' && e.target.id === 'logq') {
+      // First Esc leaves the log search (clearing it) and lands on the log; the next Esc closes the panel.
+      e.preventDefault(); e.target.value = ''; logQuery = ''; follow = true; $('#follow').setAttribute('aria-checked', 'true'); renderLog(); $('#log').focus();
+    } else if (k === 'Escape') { const t = e.target.closest('.panel') ? $('.panel .p-title') : null; if (t) t.focus(); else e.target.blur(); }
+    return;
+  }
   if (k === 'Escape' && S.panel) { e.preventDefault(); return closePanel(); }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (chordTimer) {
@@ -1488,8 +1562,8 @@ function openEnvMenu() {
   btn.setAttribute('aria-expanded', 'true');
   btn.setAttribute('aria-controls', 'envMenu');
   m.addEventListener('click', e => { const it = e.target.closest('[data-env]'); if (it) { closeEnvMenu(); setEnv(it.dataset.env); } });
-  m.addEventListener('mousemove', e => { const it = e.target.closest('[data-env]'); if (it && document.activeElement !== it) it.focus(); });
-  ($('.mi[aria-checked="true"]', m) || $('.mi', m)).focus();
+  m.addEventListener('mousemove', e => { const it = e.target.closest('[data-env]'); if (it && document.activeElement !== it) it.focus({ preventScroll: true }); });
+  ($('.mi[aria-checked="true"]', m) || $('.mi', m)).focus({ preventScroll: true });
 }
 function closeEnvMenu(returnFocus) {
   const m = $('#envMenu'); if (!m) return;
@@ -1500,8 +1574,8 @@ function menuKey(e) {
   const items = $$('#envMenu .mi');
   const i = items.indexOf(document.activeElement);
   const k = e.key;
-  if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); items[(i + (k === 'ArrowDown' ? 1 : items.length - 1) + items.length) % items.length].focus(); }
-  else if (k === 'Home' || k === 'End') { e.preventDefault(); items[k === 'Home' ? 0 : items.length - 1].focus(); }
+  if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); items[(i + (k === 'ArrowDown' ? 1 : items.length - 1) + items.length) % items.length].focus({ preventScroll: true }); }
+  else if (k === 'Home' || k === 'End') { e.preventDefault(); items[k === 'Home' ? 0 : items.length - 1].focus({ preventScroll: true }); }
   else if (k === 'Enter' || k === ' ') { e.preventDefault(); if (i >= 0) { const env = items[i].dataset.env; closeEnvMenu(); setEnv(env); } }
   else if (k === 'Escape') { e.preventDefault(); closeEnvMenu(true); }
   else if (k === 'Tab') { closeEnvMenu(true); }
