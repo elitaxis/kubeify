@@ -4,19 +4,22 @@ import { RotateCw } from "lucide-react"
 import { useRouter } from "next/navigation"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { FormField } from "@/components/ui/forms"
+import type { Refusal } from "@/features/deploy-controls/model"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
 import { useResourceLinks } from "@/features/resources/links"
 import { useResource } from "@/features/resources/resource-screen"
-import { apiKey, useApi } from "@/lib/data"
 import type { DeploymentRequestList } from "@/lib/api/types"
-import { navigate } from "@/lib/navigation"
-import { continueSteps, usePendingSteps, type Bound, type StepKey } from "./flow"
-import type { Refusal } from "@/features/deploy-controls/model"
+import { apiKey, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
+import { navigate } from "@/lib/navigation"
+import { continueSteps, usePendingSteps, type Bound, type StepKey, type Variables } from "./flow"
+import { dotenvNames } from "./model"
 import styles from "./create.module.css"
 
-// A resource that was created but never deployed, opened again: Resume continues where the add panel stopped
-// (variables still to set this session, then deploy #1), bound to this resource and its environment.
+// A resource that was created but never deployed, opened again: Resume continues where the add panel stopped,
+// bound to this resource and its environment. Variables still to set are known by name only after a reload (their
+// values were never stored): then it says which, and offers to paste them again or to deploy without them.
 export function ResumeStrip() {
   const { resource, environment, perms } = useResource()
   const router = useRouter()
@@ -25,6 +28,7 @@ export function ResumeStrip() {
   const requestsKey = apiKey(`/orgs/${resource.org_id}/deployment-requests`, { resource_id: resource.id, state: "pending,approved", limit: 10 })
   const requests = useApi<DeploymentRequestList>(requestsKey)
   const [state, setState] = useState<{ running: boolean; error: string | null; refusal: Refusal | null }>({ running: false, error: null, refusal: null })
+  const [pasted, setPasted] = useState<string | null>(null)
   const neverDeployed = !resource.current_deployment_id && !resource.release?.latest
   const bound = useMemo<Bound>(
     () => ({ id: resource.id, slug: resource.slug, name: resource.name, orgId: resource.org_id, environmentId: resource.environment_id, environmentName: environment?.name ?? "" }),
@@ -33,11 +37,15 @@ export function ResumeStrip() {
   if (resource.kind === "volume" || !resource.spec.source || !neverDeployed || !perms.can("deploy:create")) return null
   if (!requests.data || requests.data.items.length > 0) return null
 
-  const from: StepKey = pending?.failed === "variables" && pending.variables ? "variables" : "deploy"
-  const label = from === "variables" && pending?.variables ? `Resume: set ${plural(pending.variables.count, "variable")}` : "Resume: start deploy #1"
-  const run = async () => {
+  const variablesLeft = pending?.failed === "variables" ? pending.names : []
+  // Paste again: the values are gone (a reload), or the server refused them as they were.
+  const lostValues = variablesLeft.length > 0 && (!pending?.variables || pending.permanent)
+  const refusedText = pending?.permanent ? (pending.variables?.text ?? null) : null
+  const canWrite = perms.can("env:write")
+
+  const run = async (from: StepKey, variables: Variables | null) => {
     setState({ running: true, error: null, refusal: null })
-    const result = await continueSteps(bound, from, from === "variables" ? (pending?.variables ?? null) : null, true, () => {})
+    const result = await continueSteps(bound, from, variables, true, () => {})
     if ("failed" in result) {
       setState({ running: false, error: result.error, refusal: null })
       return
@@ -51,16 +59,55 @@ export function ResumeStrip() {
     else navigate(router, links.tab(resource.id, "deployments"))
   }
 
+  const text = pasted ?? refusedText ?? ""
+  const repasted = { text, count: dotenvNames(text).length }
+  const unchanged = refusedText !== null && text === refusedText
   return (
     <div className={styles.resume} data-resume="">
-      <p className={styles.resumeText}>
-        <strong>{resource.name} hasn’t been deployed yet.</strong>{" "}
-        {from === "variables" ? "Setting its variables failed; Resume sets them, then starts deploy #1." : `Resume starts deploy #1${environment?.protected ? ", which waits for approval" : ""}.`}
-      </p>
-      <Button variant="secondary" onClick={run} disabled={state.running} aria-busy={state.running || undefined} data-resume-button="">
-        <RotateCw aria-hidden="true" />
-        {label}
-      </Button>
+      {lostValues ? (
+        <>
+          <p className={styles.resumeText}>
+            <strong>
+              {resource.name} hasn’t been deployed yet, and {plural(variablesLeft.length, "variable")} {variablesLeft.length === 1 ? "wasn’t" : "weren’t"} set:
+            </strong>{" "}
+            <span className="mono">{variablesLeft.join(", ")}</span>.{" "}
+            {pending?.permanent ? "The server refused them as they were; correct them below." : "Their values weren’t kept after the page reloaded."}
+          </p>
+          {canWrite ? (
+            <FormField label="Paste them again (KEY=value, one per line)">
+              <textarea className={styles.code} value={text} onChange={(event) => setPasted(event.target.value)} spellCheck={false} name="resume-variables" rows={3} placeholder={variablesLeft.map((name) => `${name}=`).join("\n")} />
+            </FormField>
+          ) : null}
+          <div className={styles.resumeActions}>
+            {canWrite ? (
+              <Button variant="secondary" onClick={() => run("variables", repasted)} disabled={state.running || repasted.count === 0 || unchanged} aria-busy={state.running || undefined} data-resume-button="">
+                <RotateCw aria-hidden="true" />
+                Set {repasted.count ? plural(repasted.count, "variable") : "them"} and deploy #1
+              </Button>
+            ) : null}
+            <Button variant="ghost" onClick={() => run("deploy", null)} disabled={state.running}>
+              Deploy without them
+            </Button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className={styles.resumeText}>
+            <strong>{resource.name} hasn’t been deployed yet.</strong>{" "}
+            {variablesLeft.length ? "Setting its variables failed; Resume sets them, then starts deploy #1." : `Resume starts deploy #1${environment?.protected ? ", which waits for approval" : ""}.`}
+          </p>
+          <Button
+            variant="secondary"
+            onClick={() => run(variablesLeft.length ? "variables" : "deploy", variablesLeft.length ? (pending?.variables ?? null) : null)}
+            disabled={state.running}
+            aria-busy={state.running || undefined}
+            data-resume-button=""
+          >
+            <RotateCw aria-hidden="true" />
+            {variablesLeft.length ? `Resume: set ${plural(variablesLeft.length, "variable")}` : "Resume: start deploy #1"}
+          </Button>
+        </>
+      )}
       {state.error ? (
         <p className={styles.dangerText} role="alert">
           {state.error}

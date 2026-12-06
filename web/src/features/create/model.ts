@@ -85,9 +85,16 @@ export function pushedAgo(iso: string | null | undefined, now: number): string |
   const hours = Math.round(minutes / 60)
   if (hours < 24) return `pushed ${hours} ${hours === 1 ? "hour" : "hours"} ago`
   const days = Math.round(hours / 24)
-  if (days < 60) return `pushed ${days} ${days === 1 ? "day" : "days"} ago`
-  const months = Math.round(days / 30)
-  return `pushed ${months} months ago`
+  if (days < 45) return `pushed ${days} ${days === 1 ? "day" : "days"} ago`
+  // Whole calendar months between the push and now (Oct 6 → Dec 5 is one month, Dec 6 two).
+  const then = new Date(Date.parse(iso))
+  const at = new Date(now)
+  let months = (at.getUTCFullYear() - then.getUTCFullYear()) * 12 + at.getUTCMonth() - then.getUTCMonth()
+  if (at.getUTCDate() < then.getUTCDate()) months -= 1
+  months = Math.max(1, months)
+  if (months < 12) return `pushed ${months} ${months === 1 ? "month" : "months"} ago`
+  const years = Math.floor(months / 12)
+  return `pushed ${years} ${years === 1 ? "year" : "years"} ago`
 }
 
 // ---- Names ----
@@ -135,11 +142,17 @@ export function dotenvNames(text: string): string[] {
   return out
 }
 
-// Compose variables that have a default in the file (`${NAME:-x}`, `${NAME-x}`) don't need a value.
+// Compose variables that don't need a value: every place the file uses them has a default (`${NAME:-x}` or
+// `${NAME-x}`). One bare `${NAME}`, `$NAME` or `${NAME:?error}` anywhere makes it required. `$$` is a literal dollar.
 export function composeDefaults(text: string): Set<string> {
-  const out = new Set<string>()
-  for (const match of text.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*):?-[^}]*\}/g)) out.add(match[1]!)
-  return out
+  const allDefaulted = new Map<string, boolean>()
+  for (const match of text.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g)) {
+    if (match.index > 0 && text[match.index - 1] === "$") continue
+    const name = (match[1] ?? match[3])!
+    const defaulted = /^:?-/.test(match[2] ?? "")
+    allDefaulted.set(name, (allDefaulted.get(name) ?? true) && defaulted)
+  }
+  return new Set([...allDefaulted].filter(([, defaulted]) => defaulted).map(([name]) => name))
 }
 
 // ---- Compose field paths to lines ----

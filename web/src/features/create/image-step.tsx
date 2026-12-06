@@ -51,12 +51,14 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           ? "Give it a name to deploy."
           : null
   const vars = { text: variables, count: dotenvNames(variables).length }
+  const varsEditable = flow.state.refusedVariables !== null
+  const resumeBlocked = varsEditable && variables === flow.state.refusedVariables ? "Correct the variables to resume." : null
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (flow.state.phase === "running") return
     if (flow.state.phase === "failed" && flow.state.bound) {
-      const done = await flow.resume()
+      const done = await flow.resume(flow.state.failed === "variables" ? { variables: vars.count ? vars : null } : {})
       if (done) ctx.finish(done.bound, done.outcome)
       return
     }
@@ -85,8 +87,9 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
 
   return (
     <form className={styles.form} data-add-form="" noValidate onSubmit={submit}>
-      <div className={styles.formScroll} {...readOnlyScroll(created)}>
-        <fieldset className={styles.formBody} disabled={created}>
+      <div className={styles.formScroll} {...readOnlyScroll(created && !varsEditable)}>
+        <div className={styles.formBody}>
+        <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">Run a Docker image</legend>
         <StepHead
           icon={Box}
@@ -120,6 +123,9 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
             <TextInput mono inputMode="numeric" value={port} onValueChange={(value: string) => setPort(value)} placeholder="8080" name="port" />
           </FormField>
         </div>
+        </fieldset>
+        <div className={styles.folds}>
+        <fieldset className={styles.group} disabled={created}>
         <Fold title="Registry sign-in" summary={registry.username.trim() ? registry.username.trim() : "Only for private images"}>
           <div className={styles.pair}>
             <FormField label="Registry" description="Empty: the image’s registry.">
@@ -133,15 +139,34 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
             <TextInput type="password" value={registry.password} onValueChange={(value: string) => setRegistry({ ...registry, password: value })} autoComplete="new-password" />
           </FormField>
         </Fold>
-        <VariablesFold value={variables} onChange={setVariables} canWrite={ctx.can.envWrite} />
-        <ServerFold value={server} onChange={setServer} />
-      </fieldset>
+        </fieldset>
+        <fieldset className={styles.group} disabled={created && !varsEditable}>
+          <VariablesFold value={variables} onChange={setVariables} canWrite={ctx.can.envWrite} open={varsEditable} />
+        </fieldset>
+        <fieldset className={styles.group} disabled={created}>
+          <ServerFold value={server} onChange={setServer} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
+        </fieldset>
+        </div>
+        </div>
       </div>
       <FlowFooter
         flow={flow.state}
         action={{ label: summary.label, blocked, summary: summary.summary }}
-        moreHref={ctx.moreHref({ kind: portNumber ? "app" : "service", source: "image", image: image.trim(), name: name.trim(), port: port.trim() })}
+        more={ctx.more(
+          { kind: portNumber ? "app" : "service", source: "image", image: image.trim(), name: name.trim(), port: port.trim(), server: server === "auto" ? null : server, registry_server: registry.server.trim(), registry_user: registry.username.trim() },
+          {
+            note:
+              vars.count && registry.password
+                ? "Pasted variables and the registry password don’t carry over: add them after creating."
+                : vars.count
+                  ? "Pasted variables don’t carry over: add them in Environment after creating."
+                  : registry.password
+                    ? "The registry password doesn’t carry over: enter it again there."
+                    : null,
+          },
+        )}
         environment={environment.name}
+        resumeBlocked={resumeBlocked}
       />
     </form>
   )
@@ -185,7 +210,7 @@ export function VolumeStep({ ctx }: { ctx: StepContext }) {
         <p className={styles.note}>Storage that several apps in {environment.name} can mount. Nothing runs; mount it from an app’s Settings.</p>
       </fieldset>
       </div>
-      <FlowFooter flow={flow.state} action={{ label: `Create ${name.trim() || "volume"}`, icon: "create", blocked, summary: `Creates ${name.trim() || "it"} in ${environment.name}.` }} moreHref={ctx.moreHref({ kind: "volume", name: name.trim() })} environment={environment.name} />
+      <FlowFooter flow={flow.state} action={{ label: `Create ${name.trim() || "volume"}`, icon: "create", blocked, summary: `Creates ${name.trim() || "it"} in ${environment.name}.` }} more={ctx.more({ kind: "volume", name: name.trim() })} environment={environment.name} />
     </form>
   )
 }

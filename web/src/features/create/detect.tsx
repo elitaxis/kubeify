@@ -13,6 +13,8 @@ export interface DetectInput {
   environmentId: string
   source: ResourceSource
   resourceId?: string | null
+  // The server the Server fold picked; empty lets Kubeify choose a builder.
+  buildServerId?: string | null
 }
 
 export type Detection =
@@ -25,31 +27,35 @@ interface Answer {
   detection: Exclude<Detection, { status: "detecting" }>
 }
 
-// Detection for the current inputs (repository, branch, root, builder, environment). Every change asks again
-// after a short pause; an answer for inputs that have changed since is dropped, never shown.
+// Detection for the current inputs (repository, branch, root, builder, server, environment). Every change asks
+// again after a short pause. Only the answer to the latest request counts: a change clears the shown answer, and
+// answers to earlier requests (main → dev → main before the new answer) are dropped.
 export function useDetection(input: DetectInput | null, delay = 450): { key: string | null; detection: Detection | null; retry: () => void } {
   const key = input ? JSON.stringify(input) : null
   const [answer, setAnswer] = useState<Answer | null>(null)
   const [attempt, setAttempt] = useState(0)
-  const latest = useRef<string | null>(key)
-  useEffect(() => {
-    latest.current = key
-  })
+  const [seen, setSeen] = useState({ key, attempt })
+  if (seen.key !== key || seen.attempt !== attempt) {
+    setSeen({ key, attempt })
+    setAnswer(null)
+  }
+  const generation = useRef(0)
 
   useEffect(() => {
     if (!key) return
+    const mine = ++generation.current
     const body = JSON.parse(key) as DetectInput
     const controller = new AbortController()
     const timer = window.setTimeout(async () => {
       try {
         const result = await api.post<DetectSourceResponse>(
           `/environments/${body.environmentId}/source/detect`,
-          { source: body.source, ...(body.resourceId ? { resource_id: body.resourceId } : {}) },
+          { source: body.source, ...(body.resourceId ? { resource_id: body.resourceId } : {}), ...(body.buildServerId ? { build_server_id: body.buildServerId } : {}) },
           { signal: controller.signal },
         )
-        if (latest.current === key) setAnswer({ key, detection: { status: "done", result } })
+        if (generation.current === mine) setAnswer({ key, detection: { status: "done", result } })
       } catch (caught) {
-        if (controller.signal.aborted || latest.current !== key) return
+        if (controller.signal.aborted || generation.current !== mine) return
         setAnswer({ key, detection: { status: "failed", error: errorMessage(caught) } })
       }
     }, delay)
@@ -59,10 +65,7 @@ export function useDetection(input: DetectInput | null, delay = 450): { key: str
     }
   }, [key, delay, attempt])
 
-  const retry = useCallback(() => {
-    setAnswer(null)
-    setAttempt((value) => value + 1)
-  }, [])
+  const retry = useCallback(() => setAttempt((value) => value + 1), [])
 
   if (!key) return { key, detection: null, retry }
   return { key, detection: answer && answer.key === key ? answer.detection : { status: "detecting" }, retry }

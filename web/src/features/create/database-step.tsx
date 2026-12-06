@@ -26,6 +26,10 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
   const engines = useMemo(() => catalogue.data?.engines ?? [], [catalogue.data])
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
   const engine = engines.find((item) => item.engine === wanted) ?? engines[0]
+  // The engine shown is always the one in the URL, so a reload or a shared link shows the same.
+  useEffect(() => {
+    if (engines[0] && !engines.some((item) => item.engine === wanted)) onEngine(engines[0].engine)
+  }, [engines, wanted, onEngine])
   const defaultVersion = engine?.versions.find((item) => item.default)?.version ?? engine?.versions[0]?.version ?? null
   const [version, setVersion] = useState<{ engine: string; value: string } | null>(null)
   const chosenVersion = version && version.engine === engine?.engine ? version.value : defaultVersion
@@ -157,7 +161,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
         )}
       </fieldset>
       </div>
-      <FlowFooter flow={flow.state} action={{ label, icon: "create", blocked, summary }} moreHref={ctx.moreHref({ kind: "database", name: currentName.trim(), engine: engine?.engine, version: chosenVersion })} environment={environment.name} />
+      <FlowFooter flow={flow.state} action={{ label, icon: "create", blocked, summary }} more={ctx.more({ kind: "database", name: currentName.trim(), engine: engine?.engine, version: chosenVersion })} environment={environment.name} />
     </form>
   )
 }

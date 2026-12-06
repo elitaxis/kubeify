@@ -79,8 +79,10 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   const ssh = mode === "git" && gitUrlKind(draft.url) === "ssh"
 
   const detectSource = sourceOf(mode, draft, repo, true)
-  // SSH repositories are read with the resource's deploy key, which exists only once it's created.
-  const input: DetectInput | null = detectSource && !ssh ? { environmentId: environment.id, source: detectSource } : null
+  // SSH repositories are read with the resource's deploy key, which is generated in its Settings once it exists.
+  // Nothing is detected for someone who can't add a resource here.
+  const input: DetectInput | null =
+    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, buildServerId: draft.server === "auto" ? null : draft.server } : null
   const { detection, retry } = useDetection(input)
   const what = mode === "github" && repo ? `${repo.full_name}@${draft.branch.trim() || "?"}` : `${nameFromUrl(draft.url) || "the repository"}@${draft.branch.trim() || "?"}`
 
@@ -92,6 +94,9 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   useEffect(() => () => setGhost(null), [setGhost])
 
   const variables = { text: draft.variables, count: dotenvNames(draft.variables).length }
+  // The server refused the variables as sent: the editor opens again, and Resume waits for a change.
+  const varsEditable = flow.state.refusedVariables !== null
+  const resumeBlocked = varsEditable && draft.variables === flow.state.refusedVariables ? "Correct the variables to resume." : null
   const names = deploySummary(draft.name.trim(), ctx)
   const blocked = !ctx.can.create
     ? `You can’t add resources to ${environment.name}.`
@@ -106,14 +111,14 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             : detectionBlock(detection, what)
 
   const action = ssh
-    ? { label: `Create ${draft.name.trim() || "it"}`, icon: "create" as const, blocked, summary: "SSH repositories need a deploy key first: this creates it without deploying, then shows the key to add." }
+    ? { label: `Create ${draft.name.trim() || "it"}`, icon: "create" as const, blocked, summary: "Creates it without deploying and opens its Settings, where Generate deploy key makes the key to add to the repository." }
     : { label: names.label, icon: "deploy" as const, blocked, summary: names.summary }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (flow.state.phase === "running") return
     if (flow.state.phase === "failed" && flow.state.bound) {
-      const done = await flow.resume()
+      const done = await flow.resume(flow.state.failed === "variables" ? { variables: variables.count ? variables : null } : {})
       if (done) ctx.finish(done.bound, done.outcome)
       return
     }
@@ -143,7 +148,8 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   }
 
   const nameError = errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")
-  const moreHref = ctx.moreHref({
+  const more = ctx.more(
+    {
     kind: "app",
     name: draft.name.trim(),
     source: mode === "github" ? "github" : "dockerfile",
@@ -156,10 +162,14 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     builder: draft.builder,
     build_command: draft.buildCommand.trim(),
     start_command: draft.startCommand.trim(),
-  })
+    server: draft.server === "auto" ? null : draft.server,
+    auto_deploy: mode === "github" ? String(draft.autoDeploy) : null,
+    },
+    { note: variables.count ? "Pasted variables don’t carry over: add them in Environment after creating." : null },
+  )
 
   const rootField = (
-    <FormField label="Root directory" description="The folder with the app, from the repository root.">
+    <FormField label="Root directory" description="The folder with the app, from the repository root." error={errorAt(flow.state.fieldErrors, "source/context")}>
       <TextInput mono value={draft.root} onValueChange={(value: string) => set({ root: value })} placeholder="/" spellCheck={false} autoCapitalize="off" name="root-directory" />
     </FormField>
   )
@@ -168,8 +178,9 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
 
   return (
     <form className={styles.form} data-add-form="" noValidate onSubmit={submit}>
-      <div className={styles.formScroll} {...readOnlyScroll(created)}>
-        <fieldset className={styles.formBody} disabled={created}>
+      <div className={styles.formScroll} {...readOnlyScroll(created && !varsEditable)}>
+        <div className={styles.formBody}>
+        <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">{mode === "github" ? `Deploy ${repo?.full_name ?? "a repository"}` : "Deploy from a Git URL"}</legend>
         <StepHead
           icon={mode === "github" ? FolderGit2 : GitBranch}
@@ -195,7 +206,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
         </StepHead>
 
         {mode === "git" ? (
-          <FormField label="Repository URL" description="HTTPS repositories are read right away. SSH ones need a deploy key, added after creating it.">
+          <FormField label="Repository URL" description="HTTPS repositories are read right away. SSH ones need a deploy key, generated in its Settings after creating it." error={errorAt(flow.state.fieldErrors, "source/url")}>
             <TextInput
               mono
               value={draft.url}
@@ -223,18 +234,21 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
                 <span>SSH repository: detected once it can be read</span>
               </p>
               <p className={styles.detectText}>
-                Kubeify reads SSH repositories with the resource’s own deploy key, which it makes when the resource is created. Create it, add the key to the repository, then deploy; a
-                private HTTPS repository with a token works from More options.
+                Kubeify reads SSH repositories with the resource’s own deploy key. Create it here; its Settings open on Repository access, where Generate deploy key makes the
+                key to add to the repository. Then deploy. A private HTTPS repository with a token works from More options.
               </p>
             </div>
           </section>
         ) : (
           <DetectCard detection={detection} branch={draft.branch.trim()} onRetry={retry} fix={rootProblem ? rootField : undefined} />
         )}
+        </fieldset>
 
+        <div className={styles.folds}>
+        <fieldset className={styles.group} disabled={created}>
         <Fold title="Build and run" summary={buildSummary(draft.root, draft.builder)}>
           {rootField}
-          <FormField label="Builder" description="Auto: the Dockerfile when there is one, else Railpack.">
+          <FormField label="Builder" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
             <Segmented
               aria-label="Builder"
               value={draft.builder}
@@ -247,7 +261,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             />
           </FormField>
           {draft.builder !== "railpack" ? (
-            <FormField label="Dockerfile" description="Path from the root directory.">
+            <FormField label="Dockerfile" description="Path from the root directory." error={errorAt(flow.state.fieldErrors, "source/dockerfile")}>
               <TextInput mono value={draft.dockerfile} onValueChange={(value: string) => set({ dockerfile: value })} spellCheck={false} autoCapitalize="off" name="dockerfile" />
             </FormField>
           ) : null}
@@ -262,8 +276,15 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             </div>
           ) : null}
         </Fold>
-        <VariablesFold value={draft.variables} onChange={(value) => set({ variables: value })} canWrite={ctx.can.envWrite} />
-        <ServerFold value={draft.server} onChange={(value) => set({ server: value })} />
+        </fieldset>
+        <fieldset className={styles.group} disabled={created && !varsEditable}>
+          <VariablesFold value={draft.variables} onChange={(value) => set({ variables: value })} canWrite={ctx.can.envWrite} open={varsEditable} />
+        </fieldset>
+        <fieldset className={styles.group} disabled={created}>
+          <ServerFold value={draft.server} onChange={(value) => set({ server: value })} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
+        </fieldset>
+        </div>
+        <fieldset className={styles.group} disabled={created}>
         {mode === "github" ? (
           <div className={styles.switchRow}>
             <SwitchField
@@ -274,9 +295,10 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             />
           </div>
         ) : null}
-      </fieldset>
+        </fieldset>
+        </div>
       </div>
-      <FlowFooter flow={flow.state} action={action} moreHref={moreHref} environment={environment.name} />
+      <FlowFooter flow={flow.state} action={action} more={more} environment={environment.name} resumeBlocked={resumeBlocked} />
     </form>
   )
 }

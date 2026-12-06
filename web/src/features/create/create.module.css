@@ -28,14 +28,9 @@
   white-space: nowrap;
 }
 
+/* Focused only by the panel (tabindex -1), to start reading there: no ring, like the resource panel's heading. */
 .panelTitle:focus {
   outline: none;
-}
-
-.panelTitle:focus-visible {
-  border-radius: var(--radius-xs);
-  outline: 2px solid var(--color-focus);
-  outline-offset: 2px;
 }
 
 .panelWhere {
@@ -154,9 +149,11 @@
   margin: var(--space-4) var(--panel-gutter) 0;
 }
 
+/* Inside a Notice, whose hanging indent would pull each item left. */
 .deniedActions {
   display: flex;
   margin-top: var(--space-3);
+  text-indent: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-4);
@@ -468,17 +465,19 @@
   resize: vertical;
 }
 
-/* Folded sections: one row each, with what's inside summed up on the right. */
-.fold {
-  border-top: 1px solid var(--color-border);
+/* Groups of fields that are disabled together (Variables opens again on its own after the server refused it). */
+.group {
+  display: contents;
 }
 
-.fold:last-of-type {
+/* Folded sections: one row each, with what's inside summed up on the right. */
+.folds {
+  display: grid;
   border-bottom: 1px solid var(--color-border);
 }
 
-.fold + .fold {
-  margin-top: calc(var(--space-5) * -1);
+.fold {
+  border-top: 1px solid var(--color-border);
 }
 
 .fold summary {
@@ -703,6 +702,10 @@
   margin: 0;
 }
 
+.failure > div {
+  min-width: 0;
+}
+
 .footRow {
   display: flex;
   align-items: center;
@@ -775,8 +778,31 @@
 }
 
 .more {
+  display: grid;
   flex: none;
+  justify-items: end;
+  gap: var(--space-1);
+  max-width: 14rem;
   font-size: var(--text-sm);
+  text-align: end;
+}
+
+.moreNote {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}
+
+.fieldErrors {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fieldErrors code {
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
 }
 
 /* ---- Database ---- */
@@ -1111,6 +1137,17 @@
   margin: 0;
   color: var(--color-text-2);
   font-size: var(--text-sm);
+}
+
+.resumeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.resume > [data-slot="field"],
+.resume > div:has(> textarea) {
+  justify-self: stretch;
 }
 
 .resumeText strong {

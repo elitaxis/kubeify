@@ -3,13 +3,14 @@
 import { Check, ChevronRight, CircleAlert, CornerDownLeft, LoaderCircle, Plus, RotateCw, type LucideIcon } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
+import { useRouter } from "next/navigation"
 import { useMemo, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
 import type { Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { dotenvNames } from "./model"
+import { dotenvNames, PREFILL_KEY } from "./model"
 import type { FlowState, StepView } from "./flow"
 import styles from "./create.module.css"
 
@@ -77,10 +78,10 @@ export function Fold({ title, summary, children, defaultOpen = false, id }: { ti
   )
 }
 
-export function VariablesFold({ value, onChange, canWrite, hint }: { value: string; onChange: (value: string) => void; canWrite: boolean; hint?: ReactNode }) {
+export function VariablesFold({ value, onChange, canWrite, hint, open = false }: { value: string; onChange: (value: string) => void; canWrite: boolean; hint?: ReactNode; open?: boolean }) {
   const count = useMemo(() => dotenvNames(value).length, [value])
   return (
-    <Fold title="Variables" summary={!canWrite ? "Needs env:write" : count ? `${count} to set` : "None yet · paste a .env"}>
+    <Fold title="Variables" summary={!canWrite ? "Needs env:write" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
       {canWrite ? (
         <FormField label="KEY=value, one per line" description={hint ?? <>References like <span className="mono">{"${{ postgres.DATABASE_URL }}"}</span> resolve at deploy time.</>}>
           <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
@@ -92,13 +93,13 @@ export function VariablesFold({ value, onChange, canWrite, hint }: { value: stri
   )
 }
 
-export function ServerFold({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+export function ServerFold({ value, onChange, error }: { value: string; onChange: (value: string) => void; error?: string }) {
   const servers = useApi<Server[]>("/servers")
   const list = (servers.data ?? []).filter((server) => !server.removed_at)
   const chosen = list.find((server) => server.id === value)
   return (
-    <Fold title="Server" summary={chosen ? chosen.name : "Automatic, most free memory"}>
-      <FormField label="Runs on" description="Each resource runs on one server; its replicas share it.">
+    <Fold title="Server" summary={chosen ? chosen.name : "Automatic, most free memory"} defaultOpen={Boolean(error)}>
+      <FormField label="Runs on" description="Each resource runs on one server; its replicas share it. Detection and builds use it too." error={error}>
         <SelectInput
           value={value}
           onValueChange={(next) => onChange(next ?? "auto")}
@@ -131,65 +132,116 @@ export interface FooterAction {
   icon?: "deploy" | "create"
 }
 
+// "More options": the full form, with what was entered. Values that can't go in a URL (a pasted compose file) are
+// handed over in this tab's session storage under a key of their own, written on the click.
+export interface MoreOptions {
+  href: Route
+  stash: Record<string, string> | null
+  // What won't carry over, said next to the link.
+  note?: string | null
+}
+
+function MoreLink({ more }: { more: MoreOptions }) {
+  const router = useRouter()
+  return (
+    <span className={styles.more}>
+      <Link
+        href={more.href}
+        className="link"
+        onClick={(event) => {
+          if (!more.stash || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+          event.preventDefault()
+          const id = crypto.randomUUID()
+          try {
+            sessionStorage.setItem(`${PREFILL_KEY}:${id}`, JSON.stringify(more.stash))
+          } catch {
+            // Without storage the long fields start empty in the full form.
+          }
+          router.push(`${more.href}&prefill=${id}` as Route)
+        }}
+      >
+        More options
+      </Link>
+      {more.note ? <span className={styles.moreNote}>{more.note}</span> : null}
+    </span>
+  )
+}
+
 // The one primary action, its reason or summary, the steps once it runs, and Resume after a later step failed.
-export function FlowFooter({ flow, action, moreHref, environment }: { flow: FlowState; action: FooterAction; moreHref?: Route; environment: string }) {
+// `resumeBlocked` holds Resume back with a reason (the server refused the variables as they are).
+export function FlowFooter({ flow, action, more, environment, resumeBlocked = null }: { flow: FlowState; action: FooterAction; more?: MoreOptions; environment: string; resumeBlocked?: string | null }) {
   const mod = useModKey()
   const created = Boolean(flow.bound)
   const resumable = flow.phase === "failed" && created && flow.failed !== null && flow.failed !== "create"
   const failedStep = flow.steps.find((step) => step.key === flow.failed)
   const label = resumable && failedStep ? `Resume: ${failedStep.label.charAt(0).toLowerCase()}${failedStep.label.slice(1)}` : action.label
   const running = flow.phase === "running"
-  const disabled = running || (!resumable && (created || Boolean(action.blocked)))
+  const blocked = resumable ? resumeBlocked : action.blocked
+  const disabled = running || (resumable ? Boolean(resumeBlocked) : created || Boolean(action.blocked))
   const Icon = action.icon === "create" ? Plus : RotateCw
+  const fieldErrors = flow.phase === "failed" && flow.failed === "create" ? Object.entries(flow.fieldErrors) : []
   return (
     <footer className={styles.foot}>
       {flow.outcome?.kind === "refused" ? <RefusalNotice refusal={flow.outcome.refusal} environment={environment} /> : null}
       {flow.error && flow.phase === "failed" ? (
         <div className={styles.failure} role="alert">
           <CircleAlert aria-hidden="true" />
-          <p>
-            {created && flow.bound ? (
-              <>
-                <strong>
-                  {flow.bound.name} was created, but “{failedStep?.label}” failed.
-                </strong>{" "}
-                {flow.error} Resume picks up from that step; nothing is created twice.
-              </>
-            ) : (
-              <>
-                <strong>Couldn’t create it.</strong> {flow.error}
-              </>
-            )}
-          </p>
+          <div>
+            <p>
+              {created && flow.bound ? (
+                <>
+                  <strong>
+                    {flow.bound.name} was created, but “{failedStep?.label}” failed.
+                  </strong>{" "}
+                  {flow.error}{" "}
+                  {flow.refusedVariables !== null ? "Correct the variables above, then Resume; nothing is created twice." : "Resume picks up from that step; nothing is created twice."}
+                </>
+              ) : (
+                <>
+                  <strong>Couldn’t create it.</strong> {fieldErrors.length ? "The server refused these fields:" : flow.error}
+                </>
+              )}
+            </p>
+            {fieldErrors.length ? (
+              <ul className={styles.fieldErrors} aria-label="Fields the server refused">
+                {fieldErrors.map(([field, message]) => (
+                  <li key={field}>
+                    <code>{field}</code> {message}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
         </div>
       ) : null}
       <div className={styles.footRow}>
-        <Button type="submit" variant="primary" disabled={disabled} aria-busy={running || undefined} aria-keyshortcuts="Control+Enter Meta+Enter" aria-describedby="add-foot-note" data-add-submit="">
+        <Button type="submit" variant="primary" disabled={disabled} aria-busy={running || undefined} aria-keyshortcuts={disabled ? undefined : "Control+Enter Meta+Enter"} aria-describedby="add-foot-note" data-add-submit="">
           <Icon aria-hidden="true" />
           {label}
-          <kbd aria-hidden="true" className={styles.submitKbd}>
-            {mod === "⌘" ? "⌘" : "Ctrl+"}
-            <CornerDownLeft />
-          </kbd>
+          {disabled ? null : (
+            <kbd aria-hidden="true" className={styles.submitKbd}>
+              {mod === "⌘" ? "⌘" : "Ctrl+"}
+              <CornerDownLeft />
+            </kbd>
+          )}
         </Button>
         <div id="add-foot-note" className={styles.footNote} aria-live="polite">
           {flow.steps.length > 0 && (running || flow.phase === "failed" || flow.phase === "done") ? (
-            <ol className={styles.steps} aria-label="Steps">
-              {flow.steps.map((step) => (
-                <StepItem key={step.key} step={step} />
-              ))}
-            </ol>
-          ) : action.blocked ? (
-            <p className={styles.blocked}>{action.blocked}</p>
+            <>
+              <ol className={styles.steps} aria-label="Steps">
+                {flow.steps.map((step) => (
+                  <StepItem key={step.key} step={step} />
+                ))}
+              </ol>
+              {resumable && blocked ? <p className={styles.blocked}>{blocked}</p> : null}
+            </>
+          ) : blocked ? (
+            <p className={styles.blocked}>{blocked}</p>
           ) : (
             <p className={styles.summary}>{action.summary}</p>
           )}
         </div>
-        {moreHref && !created ? (
-          <Link href={moreHref} className={`link ${styles.more}`}>
-            More options
-          </Link>
-        ) : null}
+        {more && !created ? <MoreLink more={more} /> : null}
       </div>
     </footer>
   )

@@ -3,7 +3,7 @@
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useMemo, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -28,20 +28,27 @@ import styles from "./resources.module.css"
 
 type Kind = "app" | "service" | "database" | "volume"
 
-// The add panel's "More options" carries what was entered so far in the query (long values, like a pasted
-// compose file, in this tab's session storage).
+// The add panel's "More options" carries what was entered so far in the query. A pasted compose file waits in
+// this tab's session storage under its own key (`?prefill=<id>`); it's read after the form mounts and kept until
+// the resource is created or the form is left with Cancel, so a reload keeps it.
+const stashKey = (query: URLSearchParams) => {
+  const id = query.get("prefill")
+  return id && /^[\w-]+$/.test(id) ? `${PREFILL_KEY}:${id}` : null
+}
 
-function readPrefill(query: URLSearchParams): { name: string; source: SourceDraft; ports: PortConfig[]; engine: Engine | null; version: string | null } {
-  let stored: Record<string, string> = {}
-  if (query.get("prefill") === "session") {
-    try {
-      stored = JSON.parse(sessionStorage.getItem(PREFILL_KEY) ?? "{}") as Record<string, string>
-      sessionStorage.removeItem(PREFILL_KEY)
-    } catch {
-      stored = {}
-    }
+const noSubscribe = () => () => {}
+
+function readStash(key: string | null): string | null {
+  if (!key) return null
+  try {
+    return (JSON.parse(sessionStorage.getItem(key) ?? "null") as { inline?: string } | null)?.inline ?? null
+  } catch {
+    return null
   }
-  const get = (name: string) => stored[name] ?? query.get(name) ?? ""
+}
+
+function readPrefill(query: URLSearchParams) {
+  const get = (name: string) => query.get(name) ?? ""
   const builders: readonly string[] = ["auto", "dockerfile", "railpack"]
   const build = {
     dockerfile: get("dockerfile") || "Dockerfile",
@@ -50,7 +57,7 @@ function readPrefill(query: URLSearchParams): { name: string; source: SourceDraf
     buildCommand: get("build_command"),
     startCommand: get("start_command"),
   }
-  const github = { installationId: get("installation"), repository: get("repository"), ref: get("ref") || "main", autoDeploy: true }
+  const github = { installationId: get("installation"), repository: get("repository"), ref: get("ref") || "main", autoDeploy: get("auto_deploy") !== "false" }
   let source: SourceDraft = emptySource
   switch (get("source")) {
     case "image":
@@ -66,7 +73,7 @@ function readPrefill(query: URLSearchParams): { name: string; source: SourceDraf
       source = { ...emptySource, type: "github", githubBuild: "compose", github, composePath: get("path") }
       break
     case "compose":
-      source = { ...emptySource, type: "compose", composeFrom: "inline", composeInline: get("inline") }
+      source = { ...emptySource, type: "compose", composeFrom: "inline" }
       break
     case "compose-repository":
       source = { ...emptySource, type: "compose", composeFrom: "repository", url: get("url"), ref: get("ref") || "main", composePath: get("path") }
@@ -78,6 +85,8 @@ function readPrefill(query: URLSearchParams): { name: string; source: SourceDraf
     source,
     ports: Number.isInteger(port) && port > 0 && port < 65536 ? [{ container_port: port }] : [],
     engine: (get("engine") || null) as Engine | null,
+    server: get("server") || "auto",
+    registry: { use: Boolean(get("registry_user")), server: get("registry_server"), username: get("registry_user"), password: "" },
     version: get("version") || null,
   }
 }
@@ -165,8 +174,25 @@ function NewResourceForm({
   const [name, setName] = useState(initial.name)
   const [slug, setSlug] = useState("")
   const [source, setSource] = useState<SourceDraft>(initial.source)
-  const [registry, setRegistry] = useState({ use: false, server: "", username: "", password: "" })
-  const [serverId, setServerId] = useState<string>("auto")
+  const [registry, setRegistry] = useState(initial.registry)
+  const [serverId, setServerId] = useState<string>(initial.server)
+  const stash = useMemo(() => stashKey(prefill), [prefill])
+  // The pasted compose file, from session storage: read as an external store (the same answer however often React
+  // asks), applied once to the editor.
+  const stored = useSyncExternalStore(noSubscribe, () => readStash(stash), () => null)
+  const [applied, setApplied] = useState(false)
+  if (!applied && stored) {
+    setApplied(true)
+    setSource((current) => (current.type === "compose" && !current.composeInline ? { ...current, composeInline: stored } : current))
+  }
+  const dropStash = () => {
+    if (!stash) return
+    try {
+      sessionStorage.removeItem(stash)
+    } catch {
+      // Nothing to clear.
+    }
+  }
   const [ports, setPorts] = useState<PortConfig[]>(initial.ports)
   const [health, setHealth] = useState<HealthCheck | null>(null)
   const [limits, setLimits] = useState<RuntimeLimits>({ replicas: 1, cpu_millicores: null, memory_mb: null, restart: "unless_stopped" })
@@ -259,6 +285,7 @@ function NewResourceForm({
       }
       await invalidate(`/environments/${environmentId}/resources`)
       const needsAccess = kind !== "database" && kind !== "volume" && (source.type === "dockerfile" || (source.type === "compose" && source.composeFrom === "repository"))
+      dropStash()
       router.push(needsAccess ? (`${resourceHref(created.id, "settings")}#repository` as Route) : resourceHref(created.id))
     } catch (caught) {
       const byPath = pathErrors(caught)
@@ -403,7 +430,7 @@ function NewResourceForm({
           <Button type="submit" variant="primary" disabled={pending || !name.trim()} aria-busy={pending || undefined}>
             Create {label}
           </Button>
-          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
+          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted" onClick={dropStash}>
             Cancel
           </Link>
           {failure ? (
