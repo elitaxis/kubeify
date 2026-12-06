@@ -175,13 +175,20 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     { id: "a5", kind: "backups", action: "restore.succeeded", actor: { type: "system", label: "kubeify" }, environment_id: ENV.staging, occurred_at: iso(-32 * 60 * MIN, now), target: { type: "resource", id: "y", label: "postgres" }, metadata: {} },
   ]
 
-  const server = (id: string, name: string, address: string, cpu: number, mem: number, disk: number) => ({
+  const GB = 1024 ** 3
+  const server = (id: string, name: string, address: string, cores: number, memGb: number, cpu: number, mem: number, disk: number) => ({
     id, name, hostname: name, agent_version: "1.0.0", arch: "x86_64", os_id: "debian", os_version: "13", enrolled_at: iso(-100 * 86400_000, now), enrolled_from: address,
-    connected_since: iso(-3 * 86400_000, now), last_seen_at: iso(-5000, now), is_control_plane: false, labels: { zone: "ams" }, status: "online",
-    facts: { cpu_count: 4, memory_bytes: 16 * 1024 ** 3, docker_version: "29.9.3", addresses: [address] }, facts_at: iso(-60_000, now),
-    metrics: { cpu_percent: cpu, memory_used_bytes: mem * 16 * 1024 ** 3 / 100, memory_total_bytes: 16 * 1024 ** 3, disk_used_bytes: disk * 200 * 1024 ** 3 / 100, disk_total_bytes: 200 * 1024 ** 3, at: iso(-8000, now) },
+    connected_since: iso(-3 * 86400_000, now), last_seen_at: iso(-5000, now), is_control_plane: false, labels: { zone: name.slice(0, 3) }, status: "online", cert_not_after: iso(300 * 86400_000, now),
+    facts: {
+      agent_version: "1.0.0", cpu_cores: cores, cpu_model: "AMD EPYC", hostname: name, memory_total_bytes: memGb * GB, memory_available_bytes: memGb * GB * (1 - mem / 100),
+      disk_total_bytes: 200 * GB, disk_available_bytes: 200 * GB * (1 - disk / 100), uptime_seconds: 3 * 86400, time_sync: "synchronized", time_sync_service: "systemd-timesyncd",
+      os: { arch: "x86_64", cgroup_version: 2, id: "debian", kernel: "6.12", pretty_name: "Debian GNU/Linux 13", version: "13" },
+      docker: { api_version: "1.48", containerd_version: "2.1", containers_running: 10, containers_total: 12, error: "", images: 30, root_dir: "/var/lib/docker", state: "running", storage_driver: "overlay2", version: "29.9.3" },
+    },
+    facts_at: iso(-60_000, now),
+    metrics: { cpu_percent: cpu, memory_total_bytes: memGb * GB, memory_available_bytes: memGb * GB * (1 - mem / 100), disk_total_bytes: 200 * GB, disk_available_bytes: 200 * GB * (1 - disk / 100), at: iso(-8000, now) },
   })
-  const servers = [server(SERVERS.ams1, "ams-1", "203.0.113.11", 31, 58, 41), server(SERVERS.ams2, "ams-2", "203.0.113.12", 47, 71, 63), server(SERVERS.fra1, "fra-1", "198.51.100.7", 12, 34, 88)]
+  const servers = [server(SERVERS.ams1, "ams-1", "203.0.113.11", 4, 16, 31, 58, 41), server(SERVERS.ams2, "ams-2", "203.0.113.12", 4, 16, 47, 71, 63), server(SERVERS.fra1, "fra-1", "198.51.100.7", 2, 8, 12, 34, 88)]
 
   const containers = ["2xk8q", "9wmtn", "r4j1d"].map((suffix, index) => ({
     id: `c${index}`, name: `api-7f9c4-${suffix}`, replica: index + 1, state: "running", health: "healthy", restart_count: index === 2 ? 1 : 0,
@@ -213,7 +220,8 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/orgs") return json(route, { items: [{ id: ORG, name: "Larchwood", slug: "larchwood", is_default: true, created_at: iso(-100 * 86400_000, now), updated_at: iso(-100 * 86400_000, now) }] })
     if (path === `/orgs/${ORG}/projects`) return json(route, { items: [data.project, ...data.others] })
     if (path === "/me/permissions") return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: ALL_PERMISSIONS, held_anywhere: ALL_PERMISSIONS })
-    if (path === "/servers") return json(route, data.servers)
+    if (path === "/servers") return json(route, url.searchParams.get("removed") ? [] : data.servers)
+    if (path === "/clusters" || path === "/join-tokens") return json(route, [])
     if (path === `/orgs/${ORG}/deployment-requests`) {
       const resourceId = url.searchParams.get("resource_id")
       const pending = data.deploying ? [] : [data.request]

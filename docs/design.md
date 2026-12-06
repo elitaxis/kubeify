@@ -2,7 +2,7 @@
 
 Kubeify is where people check on and change production running on servers they own. This file is the design authority for the dashboard: the principles, the tokens in `web/src/styles/tokens.css`, the shell, and the component kit in `web/src/components/ui/`. When this file and the tokens disagree, the tokens win; fix this file.
 
-The direction is option 01, "Swiss monochrome" (`docs/design-options/01-mono/`), chosen by the owner. Every component is rendered with sample data at `/_gallery` (development builds, or any build with `KUBEIFY_GALLERY=1`).
+The direction is option 01, "Swiss monochrome" (`docs/design-options/01-mono/`), chosen by the owner, with the Railway-style structure of variation A (`docs/design-options/railway/a-canvas/`): a rail and a top bar instead of the labeled sidebar, and each project as a canvas with the open resource in a panel beside it. Every component is rendered with sample data at `/_gallery` (development builds, or any build with `KUBEIFY_GALLERY=1`).
 
 ## Principles
 
@@ -30,7 +30,7 @@ Every color token is defined once as `light-dark(light, dark)` and resolved by `
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--color-bg` | `#FCFCFB` | `#0F0F0E` | Page |
-| `--color-bg-sunken` | `#F5F5F3` | `#141413` | Sidebar, phone bar, frame toolbars, approval and dialog footers |
+| `--color-bg-sunken` | `#F5F5F3` | `#141413` | Rail, top bar, tab bar, frame toolbars, approval and dialog footers |
 | `--color-surface` | `#FFFFFF` | `#171716` | Inputs, buttons, frames, popups, dialogs |
 | `--color-fill-hover` | `#F0F0EE` | `#1B1B1A` | Hover, current nav item, highlighted option, selected segment |
 | `--color-selection` | `#E2E2DE` | `#34342F` | Text selection |
@@ -48,12 +48,15 @@ Every color token is defined once as `light-dark(light, dark)` and resolved by `
 | `--color-busy` | `#2B62D9` | `#6E9DF7` | Dot: in progress (pulses unless reduced motion); running stage |
 | `--color-idle` | `#A3A39E` | `#6A6A66` | Dot: idle or stopped (decorative; the label carries it) |
 | `--color-danger` / `-hover` / `-text` | `#B3261B` / `#962017` / `#FFFFFF` | `#EF6A5C` / `#F28477` / `#0F0F0E` | The destructive confirm button, only inside a confirm dialog |
+| `--color-canvas-dot` | `#DCDCD8` | `#2A2A28` | The project canvas's dotted grid (decoration) |
+| `--color-edge` | `#8A8A85` | `#6A6A66` | Edges between canvas tiles (same values as `control-edge`, ≥3:1) |
+| `--color-edge-active` | `#52524E` | `#ACACA7` | Edges of the open resource (same values as `text-2`) |
 
 Two deliberate changes from option 01, both for WCAG: `--color-text-3` is `#6B6B66` instead of `#6E6E69` (01's value is 4.49:1 on the hover fill), and text inputs and the switch track use `--color-control-edge` instead of `#D3D3CF`, because an input's edge is what identifies it (WCAG 1.4.11, 3:1). Buttons keep the light 01 edge: their label identifies them.
 
 ### Contrast (WCAG 2.2 AA)
 
-`pnpm check:contrast` checks 34 pairs in both themes (text 4.5:1, control edges, focus and status dots 3:1) and fails the build below AA. Results on this palette, lowest first:
+`pnpm check:contrast` checks 40 pairs in both themes (including the canvas edges on the page and the status dots and stage bar on a tile) (text 4.5:1, control edges, focus and status dots 3:1) and fails the build below AA. Results on this palette, lowest first:
 
 | Pair | Light | Dark |
 |---|---|---|
@@ -66,6 +69,8 @@ Two deliberate changes from option 01, both for WCAG: `--color-text-3` is `#6B6B
 | `bad-text` on `surface` (error text) | 6.54 | 7.13 |
 | `warn-text` on `surface` | 5.74 | 8.93 |
 | `control-edge` on `bg-sunken` (log search) | 3.18 | 3.39 |
+| `edge` on `bg` (canvas edge) | 3.38 | 3.53 |
+| `edge-active` on `bg` (open resource's edges) | 7.65 | 8.41 |
 | `warn` on `bg-sunken` (dot) | 3.65 | 8.31 |
 
 Run `pnpm check:contrast --markdown` for every pair. Log and diff tints are 8% mixes of the status color, which keep line numbers and timestamps above 4.5:1 in both themes.
@@ -92,7 +97,7 @@ One scale:
 - **Radius:** 3 for tags and kbd (`--radius-xs`), 4 for controls (`--radius-sm`), 6 for frames (`--radius-md`), 8 for popups, dialogs and the palette (`--radius-lg`).
 - **Elevation:** none in the page. `--shadow-float` only on things that float.
 - **Motion:** 120–220ms, `--ease-out`, on color, opacity and small translations. The busy dot pulses; the skeleton breathes. `prefers-reduced-motion` turns all of it off.
-- **Layout:** sidebar 232px, topbar 48px (40 on phones), content capped at 1264px, a 360px aside column beside the main column (stacks below 1180px). The shell collapses to a phone bar and drawer below 900px.
+- **Layout:** rail 56px, top bar 48px, content capped at 1264px, a 360px aside column beside the main column (stacks below 1180px). The project canvas fills the area under the top bar; the resource panel takes 45% of it (420–680px). Below 900px the rail becomes a bottom tab bar.
 
 ## Theme
 
@@ -100,10 +105,29 @@ Light, dark and system. The choice is stored in `localStorage` (`kubeify-color-s
 
 ## Shell
 
-- **Sidebar** (`--color-bg-sunken`, hairline right edge): the org (a plain link with the mark while the person belongs to one org; a ui-sdk Menu switcher once there are two or more, per D4), the search button that opens the command palette (Cmd/Ctrl+K), the four sections (Projects, Servers, Backups, Settings) with 16px icons, Projects' nested project list from the API with a dot only on projects that need a look, a server count, and the signed-in account at the bottom as a menu (Account, Security, Sign out).
-- **Topbar:** rendered by `PageHeader` as the first thing in `main`: breadcrumbs on the left (protected environments carry a lock), optional `topbarEnd` on the right.
-- **Phones (<900px):** a sticky 48px bar with the mark and org, a search button and a menu button that opens the sidebar as a drawer. Page head actions go full width; optional table columns and meta drop.
-- The shell takes an optional `workspace` (org, orgs, projects, server count, account, `onSelectOrg`, `onSignOut`) and `commands` (palette registrations). The real app's `AppFrame` checks the session, loads the org, permissions and projects, and passes them in through `LiveShell`; the gallery's screen mocks pass sample data through `app/(mock)/layout.gallery.tsx`, and the kit page renders the bare shell.
+Spec §12 asks for a sidebar; the rail is that sidebar, deliberately slimmer (the owner approved variation A).
+
+- **Rail** (56px, `--color-bg-sunken`, hairline right edge, `aside` named "Sidebar"): the org at the top (the mark; a ui-sdk Menu switcher once the person belongs to two or more orgs, per D4), the four sections (Projects, Servers, Backups, Settings) as 18px icons with the current one marked by an ink bar, and the signed-in account at the bottom as a menu (Account, Security, Sign out). Each section's tooltip names it and shows its chord (`G` then `P`, `S`, `B`, `,`). A dot on Projects says something waits for the person's approval.
+- **Top bar** (48px, `<header>`): `org / crumbs` on the left, then the page's own controls, the approvals indicator and search (⌘/Ctrl+K). `PageHeader` renders its breadcrumbs and `topbarEnd` into it (`TopbarPortal`, `components/shell/topbar-slot.tsx`), so pages keep using `trail`. On a project the crumb is a project switcher (it replaced the sidebar's nested project list) followed by the environment switcher. The approvals indicator reads "1 waiting for approval" (A): on a project it opens the approvals and activity panel, elsewhere it links to the inbox and shows only while something waits for the person.
+- **Shortcuts** (`components/shell/shell-shortcuts.tsx`): only ones that work are registered and shown: `G` then `P/S/B/,`, `A` while the indicator shows, `V` while a page has a Canvas/Table switch (not on phones), and ⌘/Ctrl+K. Pages lend the shell their approvals and view handlers with `usePageApprovals` and `usePageView` (`shell-actions.tsx`).
+- **Phones (≤900px):** no rail; the top bar carries the mark, the crumbs, search (icon) and the account; a bottom tab bar has the same four destinations. Page head actions go full width; optional table columns and meta drop.
+- The shell takes an optional `workspace` (org, orgs, projects, server count, approvals, account, `onSelectOrg`, `onSignOut`) and `commands` (palette registrations). The real app's `AppFrame` checks the session, loads the org, permissions and projects, and passes them in through `LiveShell`; the gallery's screen mocks pass sample data through `app/(mock)/layout.gallery.tsx`, and the kit page renders the bare shell.
+
+## Project canvas
+
+The project page (`/projects/{id}?environment=…`, `features/canvas/`) is the environment's resources as a canvas.
+
+- **Tiles:** name, type icon, what's running in mono (the image's tag or the commit), when the running release finished deploying, and the status dot with its sentence. A warm strip says "Deploy waiting for approval" while a request is pending for the resource. While a deploy runs, a stage bar (Queued, Build, Push, Roll out, Healthy) with its elapsed time replaces any spinner; it follows the deploy's events stream (`/deployments/{id}/events`) and falls back to the state the resource list reports.
+- **Layout** is deterministic and never stored: apps and cron jobs in columns by dependency depth, a database (or volume) in the column of its right-most dependent, below the apps there and level with them; without edges, a plain grid. No dragging.
+- **Edges** come from variable references: an edge A → B when one of A's variables references B (`${{ postgres.DATABASE_URL }}`). They're read from each resource's `/variables` (one small request per resource, refreshed when the environment's resources change). The API doesn't report references inside secret values, so those draw nothing; people without `env:read` see no edges. Compose `depends_on` is between services inside one stack, which is one tile, so it draws nothing between tiles. Edges use `--color-edge`; the open resource's use `--color-edge-active`.
+- **Moving around:** drag the background or scroll to pan, Ctrl/⌘+scroll to zoom, the zoom bar's −, + and Fit (Fit uses the area the panel leaves). Arrows move the selection to the nearest tile in that direction; Enter opens; Esc closes.
+- **Canvas / Table** (`V`, the segmented control in the canvas header): the same resources in a `DataTable` (name and image, type, status, depends on, deployed), ending at the panel's edge and scrolling sideways when narrow. ↑/↓ move between rows, Enter opens.
+- **Resource panel:** clicking a tile opens the resource in a non-modal panel on the right (45% of the area, 420–680px) with the seven tabs and their usual content; the canvas stays visible and refits. The header holds the name, status, type and image, Roll back (secondary) and Redeploy (the one primary), More actions, Expand (the resource's full page) and Close. Opening focuses the heading; Esc returns focus to the tile. Every tab has a URL: `?environment=production&resource=api&tab=logs` (and `&deployment=…` on Deployments, where the list sits above the picked deploy's stages and live log). `/resources/{id}/…` keep rendering the full page; links and new deploys inside the panel stay in the panel (`features/resources/links.tsx`). Tab content inside the panel uses container queries (`@container resource-panel`): optional table columns drop, settings rows and the overview's two columns stack.
+- **Approvals and activity** share the right-hand slot (`A` or the indicator): the project's pending requests as `RequestCard`s (Approve lives here and on the request pages) and the latest events.
+- **Phones:** the canvas becomes a list with the approvals on top; the resource panel is a full-screen modal dialog (the rest inert, Tab wraps, Back or the "‹ project / environment" button closes it). Crossing 900px with something open keeps focus on the same control or its counterpart (a tile ↔ its row, otherwise the panel heading), switches the panel's dialog semantics, and folds an open activity panel into the list's approvals.
+- **Palette:** the canvas registers its resources (open), actions (Redeploy and Roll back open the panel with focus on that button, so the dry run is never skipped; Open a terminal), tabs (logs, deployments, variables), environment switches, "Approvals and activity" (A) and "Table view"/"Canvas view" (V, not on phones). The palette keeps the highlighted command by identity: when a command disappears (a resize drops the view toggle) the highlight clears instead of moving.
+- **Project settings** (`/projects/{id}/settings`, from the project switcher or the palette): environments, recently deleted environments and resources, runtime policy and notifications links, members, details and delete.
+
 - **Settings and Account** pages put their own navigation in the page body, under the page head: a 200px list on the left (groups: Organization, Instance for instance admins only, This browser), content on the right (`SubnavBody`). On phones the list shows only on the section's index page; deeper pages lead back through the breadcrumb.
 - **Auth screens** (setup, sign-in, second factor, sign-up, reset, verify, invite) use the centered 360px column from the sign-in mock, `--text-xl` titles and `lg` controls, with the version in the footer.
 
@@ -116,8 +140,8 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `PageHeader` | `page-header.tsx` | Every page. Topbar breadcrumbs (`trail`, `crumb`, `topbarEnd`), title, `status` first in the meta line, `meta` items (separated by dots automatically), `actions` at the right (one primary). `description` exists but most pages shouldn't need it. |
 | `Section` | `section.tsx` | A titled region. `description` is a short aside after the title ("5", "last 5 min"); `actions` sits at the end (often a `link muted` "View all"). `layout="aside"` makes ruled settings rows: title and a line on the left, controls on the right. |
 | `EnvironmentBand`, `Tag` | `environment-band.tsx` | A project's environments side by side, current one marked in ink along the top. `Tag` is a small outlined label for fixed properties like Protected; never status. |
-| `ResourceTabs` | `resource-tabs.tsx` | The fixed resource tabs (Overview, Deployments, Logs, Terminal, Environment, Domains, Settings) and server tabs. Ink underline on the current tab. |
-| `DataTable`, `StackedCell` | `data-table.tsx` | Every list. Ruled rows, 12px headers, sortable from the header, virtualized past 50 rows. `rowHref` makes the first cell a link that covers the row and adds a chevron; `dense` for small detail tables; `hideOnNarrow` per column; `StackedCell` for a name with a quieter line under it. |
+| `ResourceTabs` | `resource-tabs.tsx` | The fixed resource tabs (Overview, Deployments, Logs, Terminal, Environment, Domains, Settings) and server tabs. Ink underline on the current tab; the strip scrolls the selected tab into view after every render and resize. `variant="panel"` for the resource panel. |
+| `DataTable`, `StackedCell` | `data-table.tsx` | Every list. Ruled rows, 12px headers, sortable from the header, virtualized past 50 rows. `rowHref` makes the first cell a link that covers the row and adds a chevron; `onRowSelect` a button; `selectedKey` marks the row whose details are open; `dense` for small detail tables; `hideOnNarrow` per column; `StackedCell` for a name with a quieter line under it. |
 | `DetailList` | `detail-list.tsx` | Facts about one thing as ruled term/value rows. `termWidth`, `columns={2}`. |
 | `Status`, `StatusDot`, `Tone` | `status.tsx` | Any state: dot plus sentence. Tones: `success`, `warning`, `danger`, `progress`, `pending`, `idle`. Never use a dot without words. |
 | `UsageMeter` | `meter.tsx` | Usage against capacity: label, reading, 2px track filled in ink, warning or failing color once high. `capacity` for "of 1.5 cores"; `variant="compact"` for table cells. |
@@ -204,6 +228,16 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - Overlays (`DialogContent`, `AlertDialogContent`, `DrawerContent` and their backdrops) carry `data-layer`; the shell's page rules (`.main > :not([data-topbar], [data-layer])`) leave them alone, so a dialog rendered as a direct child of `main` no longer picks up the page gutter and top margin.
 - The toast region is labelled "Status messages" (ui-sdk's default, "Notifications", clashed with the Notifications section on a project page).
 
+### API changes in the canvas redesign
+
+- `AppShell`: a rail and a top bar replace the sidebar; `MobileNav` (the drawer) is gone, phones get a tab bar. `SidebarNav` is now `RailNav` and `TabBar`. `CommandPaletteTrigger` has one variant (`topbar`).
+- `PageHeader` renders its crumbs and `topbarEnd` into the shell's top bar (`TopbarPortal`), or its own bar outside the shell.
+- `PaletteCommand`: new `hint` (a quieter word after the label) and `keys` (shortcut keys to show).
+- `DataTable`: new `selectedKey`; row links carry `data-row-key`.
+- `ResourceFrame`: new `panel` (`PanelChrome`) renders the resource as the canvas's panel. `DeploymentView`: new `variant="panel"`; `DeploymentTable`: `selectedId`, `onSelect`, `compact`; new `PanelDeploymentsTab` and `PanelDeploymentsView`.
+- `ActivityPreview`: `title`, `id`, `limit`. `ProjectRequests`: `id`; `projectRequestsKey()`.
+- New: `features/canvas/` (canvas, tiles, layout, table, switchers, phone list, panel), `features/resources/links.tsx`, `lib/media.ts` (`useIsPhone`).
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -217,8 +251,10 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ## Design gallery (development only)
 
-`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, project overview, app resource, deploy log, servers list and server overview. `/_gallery/screens/resource-sample` and `/_gallery/screens/deployment-sample` render the real Phase 3 resource tabs and deploy page with sample data (release timeline, replicas, deployments, logs, a replayed terminal session, a deploy in progress with its build log and config diff). Two more pages, `/_gallery/screens/server-pool` and `/_gallery/screens/server-host`, render the real Phase 2 server components (`src/features/servers/`) with sample servers, so populated states can be reviewed before an agent joins. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
+`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, the project canvas, the canvas with api open on Overview, api on Deployments with a deploy in progress and its log, servers list and server overview. `/_gallery/screens/resource-sample` and `/_gallery/screens/deployment-sample` render the real Phase 3 resource tabs and deploy page with sample data (release timeline, replicas, deployments, logs, a replayed terminal session, a deploy in progress with its build log and config diff). Two more pages, `/_gallery/screens/server-pool` and `/_gallery/screens/server-host`, render the real Phase 2 server components (`src/features/servers/`) with sample servers, so populated states can be reviewed before an agent joins. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
 
 ## Screenshots
+
+The canvas redesign's screens are in `docs/screenshots/railway/` (`tests/e2e/railway-screenshots.spec.ts`): the running app with the sample larchwood API from `tests/e2e/support/sample-api.ts` (the agentless e2e backend can't produce running resources or a deploy in flight), dark and light at 1440×900, plus the canvas and the panel at 390.
 
 `pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` and the Phase 3 resource, deploy, variable, settings and server operations screens to `docs/screenshots/phase-3/` (populated states from the sample-data pages carry `sample` in the file name), the Phase 4 GitHub, deploy controls and approval screens to `docs/screenshots/phase-4/`, the Phase 9 notification and Activity screens (org channels, rules and delivery log, a project's notifications, account notifications, the project feed and a filtered feed) to `docs/screenshots/phase-9/` and every main screen on a phone (375px, light and dark; the drawer at 360px) to `docs/screenshots/phase-9/mobile/`, the Phase 7 backup screens to `docs/screenshots/phase-7/` (populated history from `/_gallery/screens/backups-sample`, `backup-sample`, `resource-backups-sample` and `self-backup-sample`, files named `sample-*`), and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.

@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, CornerDownLeft, Database, FileText, History, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2, Workflow } from "lucide-react"
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, CornerDownLeft, Database, FileText, History, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2 } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -39,6 +39,7 @@ import { PanelShell } from "./panel-shell"
 import { PhoneList } from "./phone-list"
 import { ResourcePanel } from "./resource-panel"
 import { EnvironmentSwitcher, ProjectSwitcher, type EnvironmentChoice } from "./switchers"
+import { kindIcon } from "./tile"
 import styles from "./canvas.module.css"
 
 const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "settings"] as const
@@ -558,7 +559,7 @@ function useCanvasCommands({
               id: `open:${resource.id}`,
               label: resource.name,
               hint: where,
-              icon: resource.kind === "database" ? Database : Workflow,
+              icon: kindIcon[resource.kind],
               keywords: [resource.slug, resource.kind, "open", "resource"],
               run: () => openResource(resource.id, "keyboard"),
             })),
