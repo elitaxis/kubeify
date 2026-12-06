@@ -14,6 +14,8 @@ export interface CanvasNode {
   ago?: string
   tone: Tone
   status: string
+  // A compose stack's services, listed on its one tile.
+  services?: string[]
   // A deploy request waits for approval ("7 min" since it was asked for).
   pending?: { age: string }
   // A deploy in flight: its ID drives the stage bar from the events stream; `progress` is a fixed

@@ -1,12 +1,10 @@
 "use client"
 
 import { ChevronRight, Plus } from "lucide-react"
-import Link from "next/link"
 import { buttonClass } from "@/components/ui/button-class"
 import { StatusDot, type Tone } from "@/components/ui/status"
 import { ActivityPreview } from "@/features/activity/project-activity"
 import { ProjectRequests } from "@/features/deploy-controls/requests"
-import { newResourceHref } from "@/features/projects/project-overview"
 import type { Environment, Project } from "@/lib/api/types"
 import type { CanvasNode } from "./model"
 import { kindIcon, StageBar, useDeployProgress } from "./tile"
@@ -58,7 +56,7 @@ export function PhoneList({
   nodes,
   summary,
   onOpen,
-  canCreate,
+  onNew,
 }: {
   project: Project
   environment: Environment
@@ -66,7 +64,7 @@ export function PhoneList({
   nodes: readonly CanvasNode[]
   summary: { tone: Tone; status: string }
   onOpen: (id: string) => void
-  canCreate: boolean
+  onNew: () => void
 }) {
   return (
     <div className={styles.phoneList}>
@@ -84,12 +82,10 @@ export function PhoneList({
         </span>
       </div>
       <PhoneRows label={`Resources in ${environment.name}`} nodes={nodes} onOpen={onOpen} />
-      {canCreate ? (
-        <Link href={newResourceHref(project.id, environment)} className={`${buttonClass({ variant: "secondary", block: true })} ${styles.phoneNew}`}>
-          <Plus aria-hidden="true" />
-          New resource
-        </Link>
-      ) : null}
+      <button type="button" className={`${buttonClass({ variant: "secondary", block: true })} ${styles.phoneNew}`} onClick={onNew} data-new-resource="">
+        <Plus aria-hidden="true" />
+        New resource
+      </button>
       <ActivityPreview project={project} environments={environments} id="phone-activity" limit={5} />
     </div>
   )

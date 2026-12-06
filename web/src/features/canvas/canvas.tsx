@@ -2,8 +2,9 @@
 
 import { Maximize, Minus, Plus } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
-import { autoLayout, type CanvasNode, type Edge } from "./model"
-import { Tile } from "./tile"
+import type { GhostDraft } from "@/features/create/parts"
+import { autoLayout, NODE_WIDTH, type CanvasNode, type Edge } from "./model"
+import { GhostTile, Tile } from "./tile"
 import styles from "./canvas.module.css"
 
 const MIN_ZOOM = 0.4
@@ -33,9 +34,12 @@ export interface ProjectCanvasProps {
   insetRight: number
   // A new value (another environment) fits again.
   resetKey?: string
+  // The resource being added, as a dashed tile right of the others. It's left out of the layout and of Fit, so
+  // typing its name never moves or rescales the canvas.
+  ghost?: GhostDraft | null
 }
 
-export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight, resetKey }: ProjectCanvasProps) {
+export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight, resetKey, ghost }: ProjectCanvasProps) {
   const area = useRef<HTMLDivElement>(null)
   const tiles = useRef(new Map<string, HTMLButtonElement>())
   const [heights, setHeights] = useState<Record<string, number>>({})
@@ -203,6 +207,24 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
 
   const hot = openId ?? null
 
+  // Where the ghost tile goes: right of the tiles, else below them, wherever the current view already shows it.
+  // The view itself never moves for it.
+  const ghostAt = (() => {
+    const h = 110
+    const left = (PAD_X / 2 - offsetX) / zoom
+    const right = (size.w - insetRight - PAD_X / 2 - offsetX) / zoom
+    const top = (PAD_TOP - offsetY) / zoom
+    const bottom = (size.h - PAD_BOTTOM - offsetY) / zoom
+    const candidates = layout.width
+      ? [
+          { x: layout.width + 80, y: 0 },
+          { x: 0, y: layout.height + 56 },
+          { x: Math.max(0, layout.width - NODE_WIDTH), y: layout.height + 56 },
+        ]
+      : [{ x: 0, y: 0 }]
+    return candidates.find((at) => at.x >= left && at.x + NODE_WIDTH <= right && at.y >= top && at.y + h <= bottom) ?? candidates[1] ?? candidates[0]!
+  })()
+
   return (
     <>
       <div
@@ -250,6 +272,7 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
               />
             )
           })}
+          {ghost ? <GhostTile draft={ghost} style={{ left: ghostAt.x, top: ghostAt.y, width: NODE_WIDTH }} /> : null}
         </div>
       </div>
       <div className={styles.zoom} role="toolbar" aria-label="Canvas zoom">

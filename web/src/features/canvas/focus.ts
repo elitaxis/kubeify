@@ -4,7 +4,7 @@ import type { RefObject } from "react"
 
 // Focus that has to wait for something to render: the panel heading after opening (the panel loads its
 // resource first), a tile after closing, a button a palette command pointed at.
-export type PendingFocus = { kind: "heading" } | { kind: "node"; id: string } | { kind: "selector"; selector: string } | null
+export type PendingFocus = { kind: "heading" } | { kind: "node"; id: string } | { kind: "selector"; selector: string } | { kind: "element"; element: HTMLElement } | null
 
 export function visible(element: Element | null): element is HTMLElement {
   return element instanceof HTMLElement && element.getClientRects().length > 0 && !element.closest("[inert]")
@@ -22,8 +22,15 @@ export function applyPendingFocus(pending: RefObject<PendingFocus>): void {
   let target: HTMLElement | null = null
   let final = true
   if (want.kind === "heading") {
-    target = findVisible("[data-canvas-panel] [data-panel-heading]")
+    // A resource's heading: the add panel places its own focus and may still be on its way out.
+    target = findVisible("[data-canvas-panel]:not([data-kind='add']) [data-panel-heading]")
     final = target?.dataset.panelHeading !== "loading"
+  } else if (want.kind === "element") {
+    target = want.element.isConnected && visible(want.element) ? want.element : null
+    if (!target) {
+      pending.current = null
+      return
+    }
   } else if (want.kind === "node") {
     target = findVisible(`[data-node-id="${CSS.escape(want.id)}"], [data-row-key="${CSS.escape(want.id)}"]`)
   } else {

@@ -1,7 +1,8 @@
 "use client"
 
 import { Box, Clock, Cog, Database, HardDrive, type LucideIcon } from "lucide-react"
-import { forwardRef, useState, type ButtonHTMLAttributes } from "react"
+import { forwardRef, useState, type ButtonHTMLAttributes, type CSSProperties } from "react"
+import type { GhostDraft } from "@/features/create/parts"
 import { StatusDot } from "@/components/ui/status"
 import { clock, inFlight } from "@/features/resources/model"
 import type { DeploymentStreamMessage, ResourceKind } from "@/lib/api/types"
@@ -108,6 +109,14 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
         </span>
         <span className={styles.tileMeta}>{node.meta}</span>
       </span>
+      {node.services ? (
+        <span className={styles.ghostServices}>
+          <span className="visually-hidden">Services:</span>
+          {node.services.map((service) => (
+            <span key={service}>{service}</span>
+          ))}
+        </span>
+      ) : null}
       <span className={styles.tileFoot}>
         <StatusDot tone={node.tone} />
         <span className={styles.tileStatus}>{node.status}</span>
@@ -123,3 +132,37 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
     </button>
   )
 })
+
+const ghostIcon: Record<GhostDraft["kind"], LucideIcon> = { app: Box, service: Cog, database: Database, volume: HardDrive }
+
+// The resource the add panel is filling in, mirrored as a dashed tile. Decorative: the panel is the real thing.
+export function GhostTile({ draft, style }: { draft: GhostDraft; style?: CSSProperties }) {
+  const Icon = ghostIcon[draft.kind]
+  return (
+    <div className={`${styles.tile} ${styles.ghost}`} style={style} aria-hidden="true" data-ghost-tile="">
+      <span className={styles.tileHead}>
+        <span className={styles.tileIcon}>
+          <Icon />
+        </span>
+        <span className={styles.tileName}>
+          <span translate="no">{draft.name}</span>
+          <span className={styles.tileAgo}>new</span>
+        </span>
+        <span className={styles.tileMeta}>{draft.meta}</span>
+      </span>
+      {draft.services?.length ? (
+        <span className={styles.ghostServices}>
+          {draft.services.map((service) => (
+            <span key={service}>
+              <StatusDot tone="idle" />
+              {service}
+            </span>
+          ))}
+        </span>
+      ) : null}
+      <span className={styles.tileFoot}>
+        <span className={styles.tileStatus}>{draft.status}</span>
+      </span>
+    </div>
+  )
+}

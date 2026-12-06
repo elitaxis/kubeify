@@ -24,7 +24,7 @@ import {
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
 import { useRouter } from "next/navigation"
-import { useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { colorScheme } from "@/components/theme/color-scheme"
 import { navigate } from "@/lib/navigation"
 import { useCommandGroups, usePaletteController, type PaletteCommand, type PaletteContext } from "./registry"
@@ -117,6 +117,17 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   // The highlighted command, by identity. When the commands change under it (a resize past the phone
   // breakpoint drops "Table view"), the highlight clears instead of jumping to another command.
   const [highlight, setHighlight] = useState<string | null>(null)
+  // Where focus was before the palette opened (a field, say, when Cmd/Ctrl+K was pressed in it): closing
+  // returns there instead of to the search button.
+  const before = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    const onFocus = (event: FocusEvent) => {
+      const target = event.target
+      if (target instanceof HTMLElement && target !== document.body && !target.closest("[data-palette-content]")) before.current = target
+    }
+    document.addEventListener("focusin", onFocus)
+    return () => document.removeEventListener("focusin", onFocus)
+  }, [])
 
   const allCommands = useMemo(() => groups.flatMap((group) => group.commands), [groups])
   const byId = useMemo(() => flatten(allCommands, new Map()), [allCommands])
@@ -151,7 +162,15 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     >
       {children}
       <DialogBackdrop className={styles.backdrop} data-layer="" />
-      <DialogContent className={styles.content} data-layer="">
+      <DialogContent
+        className={styles.content}
+        data-layer=""
+        data-palette-content=""
+        finalFocus={() => {
+          const target = before.current
+          return target && target.isConnected && target.getClientRects().length > 0 && !target.closest("[inert]") ? target : undefined
+        }}
+      >
         <DialogTitle className="visually-hidden">Command palette</DialogTitle>
         <Command
           className={styles.command}

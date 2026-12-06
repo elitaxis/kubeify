@@ -4,13 +4,13 @@ import { forwardRef, type KeyboardEvent, type ReactNode } from "react"
 import { useReplacingLinks } from "@/lib/navigation"
 import styles from "./canvas.module.css"
 
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]"
+const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]"
 
 // The right-hand slot beside the canvas: a resource, or approvals and activity. On desktop it's a
 // non-modal region and the canvas stays usable; on phones the resource panel is a full-screen modal
 // dialog (the rest is inert, Tab wraps inside, Back closes it). The element stays the same across the
 // breakpoint, so focus and state inside it survive a resize.
-export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity"; labelledBy: string; modal: boolean; children: ReactNode }>(
+export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity" | "add"; labelledBy: string; modal: boolean; children: ReactNode }>(
   function PanelShell({ kind, labelledBy, modal, children }, ref) {
     // Links inside the panel that stay in it (tabs, deploys, "All deployments") replace the history entry.
     const onClickCapture = useReplacingLinks()
@@ -32,7 +32,7 @@ export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity
     return (
       <section
         ref={ref}
-        id={kind === "resource" ? "resource-panel" : "activity-panel"}
+        id={`${kind}-panel`}
         className={styles.panel}
         data-kind={kind}
         data-canvas-panel=""

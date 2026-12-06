@@ -7,6 +7,15 @@ import type { DeploymentRequest, DeploymentState, Resource } from "@/lib/api/typ
 import { formatRelative } from "@/lib/format"
 import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
 import { stageFromState } from "./tile"
+import { composeServiceNames } from "@/features/create/model"
+
+// A stack's services: from its pasted file, else the per-service settings it has.
+export function stackServices(resource: Resource): string[] | undefined {
+  const source = resource.spec.source
+  if (source?.type !== "compose") return undefined
+  const names = source.inline ? composeServiceNames(source.inline) : Object.keys(source.services ?? {})
+  return names.length ? names : undefined
+}
 
 interface VariableRefs {
   items: { references: string[] }[]
@@ -40,7 +49,11 @@ export function tileMeta(resource: Resource): string {
   const source = resource.spec.source
   if (!source) return resource.kind === "volume" ? `${resource.spec.storage_mb ?? "—"} MB` : "No source"
   if (source.type === "compose") return "Compose stack"
-  return source.type === "git" ? source.url.replace(/^https?:\/\//, "") : "Dockerfile"
+  if (source.type === "image") return shortImage(source.image)
+  if (source.type === "git") return `${source.url.replace(/^https?:\/\//, "").replace(/\.git$/, "")}@${source.ref ?? "main"}`
+  const repo = source.repository
+  if (repo.type === "github") return `${repo.repository}@${repo.ref ?? "main"}`
+  return `${repo.url.replace(/^https?:\/\//, "").replace(/\.git$/, "")}@${repo.ref ?? "main"}`
 }
 
 export function shortAge(iso: string, now = Date.now()): string {
@@ -72,6 +85,7 @@ export function toNode(resource: Resource, request: DeploymentRequest | undefine
     ago: resource.release?.current?.deployed_at ? formatRelative(resource.release.current.deployed_at, now || undefined) : undefined,
     tone: status.tone,
     status: status.label,
+    services: stackServices(resource),
     pending: request ? { age: shortAge(request.created_at, now || Date.now()) } : undefined,
     deploymentId: flying?.deployment_id,
     progress: flying

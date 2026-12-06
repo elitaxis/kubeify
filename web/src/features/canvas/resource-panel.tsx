@@ -4,6 +4,7 @@ import { ChevronLeft, X } from "lucide-react"
 import { useLayoutEffect, useRef, type RefObject } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { ResumeStrip } from "@/features/create/resume"
 import { PanelDeploymentsTab } from "@/features/resources/deployments-tab"
 import { DomainsTab } from "@/features/resources/domains-tab"
 import { EnvironmentTab } from "@/features/resources/environment-tab"
@@ -85,7 +86,12 @@ export function ResourcePanel({
 function PanelTab({ tab, deploymentId, onSelectDeployment }: { tab: string; deploymentId: string | null; onSelectDeployment: (id: string) => void }) {
   switch (tab) {
     case "deployments":
-      return <PanelDeploymentsTab selectedId={deploymentId} onSelect={onSelectDeployment} />
+      return (
+        <>
+          <ResumeStrip />
+          <PanelDeploymentsTab selectedId={deploymentId} onSelect={onSelectDeployment} />
+        </>
+      )
     case "logs":
       return <LogsTab />
     case "terminal":
@@ -97,6 +103,11 @@ function PanelTab({ tab, deploymentId, onSelectDeployment }: { tab: string; depl
     case "settings":
       return <SettingsTab />
     default:
-      return <OverviewTab />
+      return (
+        <>
+          <ResumeStrip />
+          <OverviewTab />
+        </>
+      )
   }
 }

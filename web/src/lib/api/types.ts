@@ -249,3 +249,11 @@ export type NotificationRuleInput = S["NotificationRuleInput"]
 export type PersonalNotificationSettings = S["PersonalNotificationSettings"]
 export type NotificationDelivery = S["NotificationDelivery"]
 export type NotificationDeliveryList = S["NotificationDeliveryList"]
+
+// Railpack builds and source detection.
+export type Builder = S["Builder"]
+export type DetectSourceRequest = S["DetectSourceRequest"]
+export type DetectSourceResponse = S["DetectSourceResponse"]
+export type DetectProblem = S["DetectProblem"]
+export type RailpackDetection = S["RailpackDetectionView"]
+export type CreateDatabaseRequest = S["CreateDatabaseRequest"]
