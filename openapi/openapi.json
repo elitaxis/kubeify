@@ -28967,7 +28967,7 @@
           },
           "status": {
             "type": "string",
-            "description": "`ok` (points at the server), `mismatch` (resolves elsewhere: behind\na proxy or wrong record), `unresolved` (no record yet) or `unknown`\n(the server's address is not known)."
+            "description": "`ok` (points at the server), `proxied` (resolves to a known proxy\nsuch as Cloudflare, which hides the origin; for the panel domain: a\nproxy confirmed to reach this installation), `mismatch` (resolves\nelsewhere: another proxy or load balancer, or a wrong record),\n`unresolved` (no record yet) or `unknown` (the server's address is\nnot known)."
           }
         }
       },

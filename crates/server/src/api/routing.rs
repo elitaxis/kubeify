@@ -741,7 +741,7 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
             expected.extend(crate::routing::public_address(state, s).await);
         }
     }
-    let dns = dns::check(panel, &expected).await;
+    let mut dns = dns::check(panel, &expected).await;
     // Valid for the switch: a valid (or expiring) certificate that every
     // control-plane Traefik confirmed it serves.
     let (certificate, delivered) =
@@ -803,6 +803,9 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
     .await
     .unwrap_or((false, false));
     let _ = db::delete_panel_probe(&state.pool, &nonce).await;
+    if instance {
+        dns::confirm_proxied(&mut dns);
+    }
     let cert_ok = matches!(certificate.as_str(), "valid" | "expiring") && delivered;
     let ready = cert_ok && https && instance;
     let message = if ready {

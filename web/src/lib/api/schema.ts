@@ -9070,9 +9070,12 @@ export interface components {
             /** @description Addresses it resolves to. */
             resolved: string[];
             /**
-             * @description `ok` (points at the server), `mismatch` (resolves elsewhere: behind
-             *     a proxy or wrong record), `unresolved` (no record yet) or `unknown`
-             *     (the server's address is not known).
+             * @description `ok` (points at the server), `proxied` (resolves to a known proxy
+             *     such as Cloudflare, which hides the origin; for the panel domain: a
+             *     proxy confirmed to reach this installation), `mismatch` (resolves
+             *     elsewhere: another proxy or load balancer, or a wrong record),
+             *     `unresolved` (no record yet) or `unknown` (the server's address is
+             *     not known).
              */
             status: string;
         };
