@@ -9095,11 +9095,13 @@ export interface components {
             /**
              * @description Stable code: `nothing_to_build`, `dockerfile_missing`,
              *     `railpack_failed`, `railpack_config_invalid`,
+             *     `railpack_plan_too_large`, `workspace_full` (too large to check),
              *     `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
              *     `git_unreachable`, `git_repository_not_found`,
              *     `build_server_unavailable`, `build_server_not_eligible`,
              *     `build_server_busy`, `agent_outdated`, ... (agent failure codes
-             *     pass through). Warnings: `commands_ignored`.
+             *     pass through). Warnings: `commands_ignored`,
+             *     `build_variables_not_applied`.
              */
             code: string;
             /** @description What to do about it. */
@@ -9164,9 +9166,10 @@ export interface components {
              */
             server_id?: string | null;
             /**
-             * @description Things that build but not as the source asks, e.g.
-             *     `commands_ignored`: `auto` found the Dockerfile, so the build and
-             *     start commands do not apply.
+             * @description Things that build but not as the source asks, or that detection
+             *     left out: `commands_ignored` (`auto` found the Dockerfile, so the
+             *     build and start commands do not apply), `build_variables_not_applied`
+             *     (the environment, the resource or the source has build variables).
              */
             warnings: components["schemas"]["DetectProblem"][];
         };

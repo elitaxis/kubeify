@@ -1778,21 +1778,26 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   repository therefore needs the resource (and its deploy key) first.
   *Why not detect on the control plane*: it has no Git tooling, and
   fetching there would expose it to user-chosen hosts.
-  (5) *Hardening (council round)*: the planner runs as
+  (5) *Hardening (council rounds)*: the planner runs as
   `/usr/local/bin/railpack` under `env -i` with a fixed environment;
-  build variables whose names change how it runs (`PATH`, `LD_*`,
-  `MISE_*`, proxies, CA bundles, ...) reach it only as a placeholder
-  (declared in the plan, real value as the BuildKit secret), so a `PATH`
-  build variable cannot make it run a checkout binary next to the Git
-  credentials and the BuildKit socket. Secrets are scrubbed from logs and
+  only `RAILPACK_*` build variables reach it with their value (an
+  allowlist: verified on v0.43.1 that placeholders for every other name
+  leave the plan and resolved versions byte-identical); the others are
+  declared with a placeholder (real value as the BuildKit secret), so no
+  build variable (`PATH`, `NODE_OPTIONS`, ...) can make it run a checkout
+  binary next to the Git credentials and the BuildKit socket. Secrets are scrubbed from logs and
   reported output, never from the plan BuildKit builds. A config file
   leading out of the checkout is refused. Detection: scratch container
-  limited (1 GiB, 2 CPUs, 512 processes; volume removed on any failure;
-  no disk limit, Docker volumes take none), at most 2 per server (counted
-  with builds for least-busy choice), an explicit server must qualify
-  like an automatic one, its own 360 s request timeout (agent time capped
-  at 320 s), identical requests share one run, build variables not
-  applied, credential reuse and first-use host keys audited. *Mixed
+  limited (1 GiB, 2 CPUs, 512 processes) with a 512 MiB tmpfs workspace
+  (a larger checkout is "too large to check"), labelled and swept on
+  agent start and periodically, at most 2 per server (counted with
+  builds for least-busy choice), an explicit server must qualify like an
+  automatic one, its own 360 s request timeout (agent time capped at
+  320 s), identical requests share one run per instance (the key covers
+  the credentials' values; across instances a duplicate is wasted work
+  bounded by the agent cap), build variables not applied (a warning
+  says so), credential reuse and first-use host keys audited (the host
+  key in the same transaction as its trust). *Mixed
   versions*: agents announce the `railpack` capability (stored per
   server); `auto`/`railpack` builds and detection need it ("update the
   agent" otherwise), and a result that ignored the requested builder is
@@ -1801,9 +1806,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   with `builder` or `ports[].defaulted` (`deny_unknown_fields`), so during
   a rolling control-plane update such resources should not be created or
   edited until every instance runs this release (upgrade notes in
-  `docs/install.md`). *Port*: the default port is marked `defaulted` and
-  reconciled per build (Dockerfile: first `EXPOSE`d TCP port; Railpack:
-  8080), with the domains on it. `auto` that finds the Dockerfile with
+  `docs/install.md`). *Port*: the default port is marked `defaulted`; a
+  build sets it in its release's snapshot (Dockerfile: first `EXPOSE`d
+  TCP port; Railpack: 8080) unless the user set ports meanwhile, and the
+  stored port with the domains on it move only when that release goes
+  live, in the transaction that makes it current (a failed rollout keeps
+  traffic on the old port; a rollback restores its own). `auto` that finds the Dockerfile with
   Railpack commands set warns (build log, detection `warnings`);
   `railpack` with several platforms is refused. *Not pinned*: Railpack
   v0.43.1's frontend hashes the secrets of a step listing only some of

@@ -29041,7 +29041,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`."
+            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
           },
           "hint": {
             "type": "string",
@@ -29161,7 +29161,7 @@
             "items": {
               "$ref": "#/components/schemas/DetectProblem"
             },
-            "description": "Things that build but not as the source asks, e.g.\n`commands_ignored`: `auto` found the Dockerfile, so the build and\nstart commands do not apply."
+            "description": "Things that build but not as the source asks, or that detection\nleft out: `commands_ignored` (`auto` found the Dockerfile, so the\nbuild and start commands do not apply), `build_variables_not_applied`\n(the environment, the resource or the source has build variables)."
           }
         }
       },

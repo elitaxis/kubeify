@@ -17,12 +17,16 @@ in production"). On the builder agent, inside the existing build container
 2. `/usr/local/bin/railpack prepare <context> --plan-out … --info-out …`
    (absolute path, under `env -i` with a fixed `PATH`/`HOME`/`NO_COLOR`),
    overrides as `--build-cmd` / `--start-cmd`; build variables are passed
-   by name (`--env NAME`, values in the process environment, never argv).
-   Names that would change how the planner, mise or a program they start
-   runs (`PATH`, `HOME`, `LD_*`, `MISE_*`, `GO*`, `*_PROXY`, `SSL_*`,
-   `TMPDIR`, ...; `railpack::reaches_planner`) are passed as `--env
-   NAME=kubeify-build-variable` instead: declared in the plan, real value
-   only as the BuildKit secret. A `railpack.json` (or `RAILPACK_CONFIG_FILE`)
+   by name. An allowlist (`railpack::reaches_planner`): only Railpack's
+   own settings (`RAILPACK_*`, what planning reads) get their real value
+   (`--env NAME`, the value in the process environment, never argv);
+   every other variable is passed as `--env NAME=kubeify-build-variable`:
+   declared in the plan, real value only as the BuildKit secret, so no
+   build variable (`PATH`, `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, ...)
+   changes how the planner, mise or a program they start runs. Checked
+   against v0.43.1: with placeholders for every other name the plan and
+   resolved versions are byte-identical (an empty value would drop the
+   variable from the plan). A `railpack.json` (or `RAILPACK_CONFIG_FILE`)
    that resolves outside the checkout, is not a regular file or exceeds
    512 KiB is refused before Railpack runs.
 3. The plan's `railpack-builder` / `railpack-runtime` images are rewritten to
@@ -57,17 +61,28 @@ Shallow fetch (depth 1, existing fetch code), command timeout
 `deploy.git_timeout` + 3 min (at most 320 s; the route has its own 360 s
 request timeout instead of the instance's 30 s), outputs capped at 512 KiB,
 output scrubbed of credentials. The scratch container has 1 GiB of memory
-(no swap), 2 CPUs and 512 processes; its workspace volume is removed on
-every failure path (Docker volumes take no size limit, the checkout is
-shallow). At most 2 detections per server (counted with builds when
-choosing the least busy server; the agent refuses a third). An explicit
+(no swap), 2 CPUs and 512 processes; its workspace is a 512 MiB tmpfs
+(counted against that memory, no volume), and a repository whose
+checkout does not fit is a `workspace_full` problem ("too large to
+check"). Detection containers are labelled `kubeify.scratch=detect` and
+swept on agent start (all from before it started) and every 5 minutes
+(older than 15 minutes), so a stalled Docker cannot leak them. At most 2
+detections per server (counted with builds when choosing the least busy
+server; the agent refuses a third). An explicit
 `build_server_id` must qualify like an automatic choice (labelled
 `role=builder`, or the environment builds on app servers; ready; agent
 capable). A repeated identical request while one runs waits for that
-one's result. Build variables are **not** applied during detection.
+one's result (its key includes the credentials' current values, so a
+retry after rotating a deploy key or token starts anew); this is per
+control-plane instance: identical requests on two instances run twice,
+wasted work bounded by the agent's cap. Build variables are **not**
+applied during detection; when the environment, the resource or the
+source has any, the result carries a `build_variables_not_applied`
+warning. A plan over 512 KiB is a `railpack_plan_too_large` problem.
 Using a resource's stored credentials (`resource_id`) and recording an SSH
 host key on first use are audited (`source.detect_with_credentials`,
-`git_host_key.record`).
+`git_host_key.record`, the latter in the transaction that trusts the
+key).
 
 ```
 POST /api/v1/environments/{environment_id}/source/detect   (resource:create)
@@ -89,8 +104,16 @@ with a non-Dockerfile builder and no ports gets `ports: [{container_port:
 cannot set it, editing the ports clears it, sending back what was read
 keeps it. Each build sets a defaulted port from the builder it resolved
 to (the Dockerfile's first `EXPOSE`d TCP port, unchanged when it exposes
-none; Railpack: 8080) in the release, the stored spec and the domains
-that targeted the old port. After a Railpack build, the release's runtime
+none; Railpack: 8080) in that release's snapshot only, and only while the
+stored spec still has that defaulted port (a port the user sets during
+the build wins). When a release goes live (it becomes current, after a
+healthy rollout) the stored defaulted port and the domains on the old
+port move to the release's, in the transaction that makes it current; a
+failed rollout changes nothing, a rollback or redeploy brings its
+release's port back. Kubernetes renders a release's routes on its own
+port. During a Docker rolling update that changes the port, routes
+switch when the release goes live (a short window while old and new
+replicas listen on different ports). After a Railpack build, the release's runtime
 environment gets `PORT=<first TCP container port>` unless the user set
 `PORT`. Dockerfile builds are otherwise unchanged. Deployments expose the
 builder the build used (`builder: dockerfile | railpack | null`, from
