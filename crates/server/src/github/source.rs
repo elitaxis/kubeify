@@ -47,6 +47,7 @@ pub async fn sync_repositories(
             clone_url: &r.clone_url,
             html_url: &r.html_url,
             archived: r.archived,
+            pushed_at: r.pushed_at,
         })
         .collect();
     let mut tx = state

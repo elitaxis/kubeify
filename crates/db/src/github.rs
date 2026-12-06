@@ -409,6 +409,9 @@ pub struct Repository {
     pub archived: bool,
     /// Updated.
     pub updated_at: OffsetDateTime,
+    /// Last push (GitHub's `pushed_at`; unknown until a listing or push
+    /// reports it).
+    pub pushed_at: Option<OffsetDateTime>,
 }
 
 /// A repository to record.
@@ -428,6 +431,18 @@ pub struct RepositoryWrite<'a> {
     pub html_url: &'a str,
     /// Archived.
     pub archived: bool,
+    /// Last push, when the source reports it (`None` keeps the stored one).
+    pub pushed_at: Option<OffsetDateTime>,
+}
+
+/// How [`list_repositories`] orders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RepositoryOrder {
+    /// By `owner/name`, case-insensitive.
+    #[default]
+    Name,
+    /// Latest push first (never-pushed last, then by name).
+    Pushed,
 }
 
 /// Records (upserts) repositories of an installation.
@@ -439,8 +454,9 @@ pub async fn upsert_repositories(
     for r in repos {
         sqlx::query!(
             r#"INSERT INTO github_repositories (installation_ref, repository_id, full_name, private,
-                                                default_branch, clone_url, html_url, archived)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                                default_branch, clone_url, html_url, archived,
+                                                pushed_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                ON CONFLICT (installation_ref, repository_id) DO UPDATE
                SET full_name = EXCLUDED.full_name, private = EXCLUDED.private,
                    default_branch = EXCLUDED.default_branch,
@@ -448,7 +464,9 @@ pub async fn upsert_repositories(
                                     ELSE EXCLUDED.clone_url END,
                    html_url = CASE WHEN EXCLUDED.html_url = '' THEN github_repositories.html_url
                                    ELSE EXCLUDED.html_url END,
-                   archived = EXCLUDED.archived, updated_at = now()"#,
+                   archived = EXCLUDED.archived,
+                   pushed_at = COALESCE(EXCLUDED.pushed_at, github_repositories.pushed_at),
+                   updated_at = now()"#,
             installation,
             r.repository_id,
             r.full_name,
@@ -457,6 +475,7 @@ pub async fn upsert_repositories(
             r.clone_url,
             r.html_url,
             r.archived,
+            r.pushed_at,
         )
         .execute(&mut *conn)
         .await?;
@@ -508,16 +527,39 @@ pub async fn remove_repositories<'e>(
 pub async fn list_repositories<'e>(
     e: impl PgExecutor<'e>,
     installation: Uuid,
+    order: RepositoryOrder,
 ) -> Result<Vec<Repository>, DbError> {
     Ok(sqlx::query_as!(
         Repository,
         r#"SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,
-                  html_url, archived, updated_at
-           FROM github_repositories WHERE installation_ref = $1 ORDER BY lower(full_name)"#,
+                  html_url, archived, updated_at, pushed_at
+           FROM github_repositories WHERE installation_ref = $1
+           ORDER BY CASE WHEN $2 THEN pushed_at END DESC NULLS LAST, lower(full_name)"#,
         installation,
+        order == RepositoryOrder::Pushed,
     )
     .fetch_all(e)
     .await?)
+}
+
+/// Records a push to a repository (a later `pushed_at` only).
+pub async fn record_push<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    pushed_at: OffsetDateTime,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "UPDATE github_repositories SET pushed_at = $3
+         WHERE installation_ref = $1 AND repository_id = $2
+           AND (pushed_at IS NULL OR pushed_at < $3)",
+        installation,
+        repository_id,
+        pushed_at,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }
 
 /// A repository of an installation by `owner/name` (case-insensitive).
@@ -529,7 +571,7 @@ pub async fn repository_by_name<'e>(
     Ok(sqlx::query_as!(
         Repository,
         r#"SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,
-                  html_url, archived, updated_at
+                  html_url, archived, updated_at, pushed_at
            FROM github_repositories WHERE installation_ref = $1 AND lower(full_name) = lower($2)"#,
         installation,
         full_name,
