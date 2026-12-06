@@ -16,7 +16,7 @@ const shots = [
   ['01-entry', 'entry'], ['02-picker', 'picker'], ['03-repo-search', 'repos'], ['04-detected-railpack', 'detected'],
   ['05-detected-dockerfile', 'dockerfile'], ['06-deploying', 'deploying'], ['07-database', 'database'], ['08-database-ready', 'database-ready'],
   ['09-compose', 'compose'], ['10-compose-errors', 'compose-errors'], ['11-image', 'image'], ['12-nothing-to-build', 'nothing'],
-  ['13-github-connect', 'connect'], ['14-empty-environment', 'empty'], ['15-no-permission', 'denied'], ['16-protected', 'protected'],
+  ['13-github-connect', 'connect'], ['14-empty-environment', 'empty'], ['15-no-permission', 'denied'], ['16-protected', 'protected'], ['17-resume', 'resume'],
 ];
 const phone = ['02-picker', '04-detected-railpack', '06-deploying'];
 const only = process.argv[2];

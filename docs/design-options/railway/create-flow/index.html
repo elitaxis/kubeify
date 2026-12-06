@@ -587,7 +587,7 @@ textarea.txt { height: auto; min-height: 76px; padding: 7px 10px; line-height: 1
 .toggle-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .toggle-row .txtc { flex: 1; min-width: 0; }
 .toggle-row .txtc b { font-weight: 500; display: block; }
-.toggle-row .txtc span { color: var(--text-3); font-size: 12px; }
+.toggle-row .txtc > span { color: var(--text-3); font-size: 12px; }
 
 /* Sticky action bar: one primary action, what it will do, nothing else */
 .a-submit { flex: none; display: flex; align-items: center; gap: 14px; padding: 12px 24px; border-top: 1px solid var(--border); background: var(--surface); }
@@ -618,7 +618,7 @@ textarea.txt { height: auto; min-height: 76px; padding: 7px 10px; line-height: 1
 
 /* Compose editor: line numbers, problem lines marked in the gutter */
 .ed { position: relative; display: grid; grid-template-columns: 44px minmax(0, 1fr); border: 1px solid var(--control-edge); border-radius: var(--r-sm); background: var(--bg); max-height: 280px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 20px; }
-.ed:focus-within { outline: 2px solid var(--ink); outline-offset: 1px; }
+.ed:has(textarea:focus-visible) { outline: 2px solid var(--ink); outline-offset: 1px; }
 .ed .gut { padding: 8px 0; text-align: right; color: var(--text-3); user-select: none; border-right: 1px solid var(--border); background: var(--sunken); }
 .ed .gut div { padding-right: 10px; position: relative; }
 .ed .gut div.err { color: var(--bad-text); font-weight: 500; }
@@ -716,6 +716,72 @@ textarea.txt { height: auto; min-height: 76px; padding: 7px 10px; line-height: 1
   .ln { grid-template-columns: 32px max-content; }
   .ln .ts { display: none; }
 }
+
+/* ---------- Revision 2 ---------- */
+/* Shortcut chips that hold a modifier and a key, like the real app's single "Ctrl+K" */
+.opt .tag { gap: 0; }
+kbd.kc { display: inline-flex; align-items: center; gap: 1px; width: auto; padding: 0 5px; }
+kbd.kc .i, .btn kbd.kc .i { width: 10px; height: 10px; }
+.rowbtn { border: 0; background: none; padding: 0; font: inherit; font-weight: 500; color: var(--text); cursor: pointer; }
+span.crumb { cursor: default; } span.crumb:hover { background: none; }
+span.rail-item { cursor: default; }
+
+/* Editor: the gutter stays put while long lines scroll */
+.ed { display: flex; align-items: stretch; }
+.ed .gut { position: sticky; left: 0; z-index: 1; flex: none; width: 44px; }
+.ed .code { flex: 1 0 auto; min-width: calc(100% - 44px); }
+.ed textarea { width: auto; min-width: 100%; }
+
+/* Above-list bar: counts and actions that are not options */
+.a-bar { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 16px 0 18px; border-bottom: 1px solid var(--border); color: var(--text-3); font-size: 12px; flex: none; }
+.a-bar .end { margin-left: auto; display: inline-flex; align-items: center; gap: 12px; }
+.a-bar button { border: 0; background: none; padding: 2px 4px; margin: 0 -4px; border-radius: var(--r-xs); color: var(--text-2); font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+.a-bar button:hover { color: var(--text); background: var(--hover); }
+.a-bar button:disabled { color: var(--text-3); cursor: default; background: none; }
+.denied { margin: 12px 16px 4px; flex: none; }
+.denied .who { margin: 8px 0 0; padding: 0; list-style: none; color: var(--text-2); }
+.denied .who li { padding: 2px 0; }
+
+/* Branch: an inline field that looks like the other chips */
+label.chip { cursor: text; }
+.chip input { width: 8ch; min-width: 4ch; border: 0; outline: 0; padding: 0; background: none; color: inherit; font: inherit; }
+.chip:focus-within { outline: 2px solid var(--ink); outline-offset: 1px; }
+.chip:disabled, .name-in:disabled { color: var(--text-2); cursor: default; }
+.name-in:disabled:hover { border-color: transparent; }
+
+/* Deploy coordination: create → variables → deploy, each step visible */
+.chain { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; color: var(--text-3); font-size: 12px; min-width: 0; }
+.chain > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.chain .done { color: var(--text-2); } .chain .done .i { color: var(--ok); width: 12px; height: 12px; }
+.chain .now { color: var(--text); }
+.chain .fail { color: var(--bad-text); } .chain .fail .i { width: 12px; height: 12px; }
+.a-gate.bad { background: color-mix(in srgb, var(--bad) 8%, var(--surface)); }
+.a-gate.bad .i { color: var(--bad-text); }
+.a-gate.info { background: var(--sunken); }
+.a-gate.info .i { color: var(--text-2); }
+.a-submit .what.muted { color: var(--text-3); }
+.more { margin-left: auto; white-space: nowrap; font-size: 12px; }
+
+/* Resource states after Deploy */
+.state { border: 1px solid var(--border-strong); border-radius: var(--r-md); padding: 12px 14px; display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 10px; }
+.state .i { margin-top: 2px; color: var(--text-2); }
+.state b { font-weight: 500; }
+.state p { margin: 2px 0 0; color: var(--text-2); }
+.state .acts { margin-top: 10px; display: flex; gap: 8px; }
+.env-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+
+/* Table view (V) */
+.tview { position: absolute; top: 0; bottom: 0; left: 0; right: var(--panel-w, 0px); overflow: auto; padding: 60px 24px 32px; }
+.tview table { min-width: 560px; }
+.tview td { padding-top: 10px; padding-bottom: 10px; vertical-align: middle; }
+.tview td:first-child, .tview th:first-child { padding-left: 8px; }
+.tview tr.sel td { background: var(--hover); }
+.tview tr.sel td:first-child { box-shadow: inset 2px 0 0 var(--ink); }
+.tview .sub { color: var(--text-3); font-family: var(--mono); font-size: 12px; line-height: 16px; }
+.cv-hint { pointer-events: none; }
+.menu .mi[aria-disabled="true"] { color: var(--text-3); cursor: default; }
+.on-server { margin: 6px 24px 0; font-size: 12px; }
+@media (max-width: 899px) { .tview, .toast { display: none !important; } .denied { margin: 12px 12px 4px; } .on-server { margin: 6px 16px 0; } }
 </style>
 </head>
 <body class="canvasview">
@@ -756,6 +822,10 @@ textarea.txt { height: auto; min-height: 76px; padding: 7px 10px; line-height: 1
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+  <symbol id="i-dn" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
+  <symbol id="i-lf" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+  <symbol id="i-rt" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></symbol>
 </svg>
 
 <div class="app" id="app"></div>
@@ -770,14 +840,17 @@ textarea.txt { height: auto; min-height: 76px; padding: 7px 10px; line-height: 1
 <script>
 /* ================= Sample content (docs/design-options/BRIEF.md, larchwood) ================= */
 const SHOT = new URLSearchParams(location.search).has('shot');
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = MAC ? '⌘' : 'Ctrl+';
 const ICON = { app: 'i-app', db: 'i-db', cron: 'i-cron', stack: 'i-layers', volume: 'i-disk' };
 const TYPE = { app: 'App', db: 'Database', cron: 'Cron job', stack: 'Compose stack', volume: 'Volume' };
 const REF = slug => '$' + '{{ ' + slug + '.DATABASE_URL }}';
+const STAGES = ['Queued', 'Build', 'Push', 'Roll out', 'Healthy'];
 
 const ENVS = {
   production: { tone: 'warn', summary: '1 degraded', locked: true },
   staging: { tone: 'ok', summary: 'All healthy' },
-  qa: { tone: 'idle', summary: 'Nothing deployed' },
+  qa: { tone: 'idle', summary: 'Nothing deployed', frozen: 'Mon 09:00' },
 };
 const TILES = {
   staging: [
@@ -789,7 +862,7 @@ const TILES = {
   ],
   production: [
     { key: 'web', type: 'app', meta: 'web:2.8.0', tone: 'ok', status: 'Running, 2 of 2 healthy', ago: '3 hours ago' },
-    { key: 'api', type: 'app', meta: 'api:4.12.1', tone: 'ok', status: 'Running, 3 of 3 healthy', ago: '42 minutes ago', pending: true },
+    { key: 'api', type: 'app', meta: 'api:4.12.1', tone: 'ok', status: 'Running, 3 of 3 healthy', ago: '42 minutes ago' },
     { key: 'worker', type: 'app', meta: 'worker:4.12.1', tone: 'warn', status: 'Degraded, 1 of 2 healthy', ago: '42 minutes ago' },
     { key: 'nightly-report', type: 'cron', meta: 'report:1.4.0', tone: 'idle', status: 'Idle, next run 02:00 UTC', ago: '9 hours ago' },
     { key: 'postgres', type: 'db', meta: 'postgres:17.2', tone: 'ok', status: 'Running, primary + 1 replica', ago: '14 days ago' },
@@ -797,73 +870,58 @@ const TILES = {
   qa: [],
 };
 const EDGES = [['web', 'api'], ['api', 'postgres'], ['worker', 'postgres'], ['nightly-report', 'postgres']];
+// Each existing resource's source repository: the "in staging: api, worker" tags correlate these (no extra API).
+const SOURCE_OF = { web: 'web', api: 'api', worker: 'api', 'nightly-report': 'report' };
+const MEMBERS_WHO_CAN_CREATE = [['tomasz', 'Owner'], ['ade', 'Admin'], ['mira', 'Maintainer']];
 
-// GitHub App installation "larchwood". pushed_at is not in GithubRepositoryView yet (see README).
+// GitHub installation "larchwood"; pushed_at is being added to GithubRepositoryView.
 const REPOS = [
-  { name: 'docs', priv: false, pushed: '12 min ago' },
-  { name: 'api', priv: true, pushed: '48 min ago', used: ['api', 'worker'] },
-  { name: 'search', priv: true, pushed: '2 hours ago' },
-  { name: 'web', priv: true, pushed: '3 hours ago', used: ['web'] },
-  { name: 'platform', priv: true, pushed: 'yesterday' },
-  { name: 'report', priv: true, pushed: '6 days ago', used: ['nightly-report'] },
-  { name: 'status-page', priv: false, pushed: '3 weeks ago' },
-  { name: 'infra', priv: true, pushed: '1 month ago' },
+  { name: 'docs', priv: false, pushed: '12 min ago' }, { name: 'api', priv: true, pushed: '48 min ago' },
+  { name: 'search', priv: true, pushed: '2 hours ago' }, { name: 'web', priv: true, pushed: '3 hours ago' },
+  { name: 'platform', priv: true, pushed: 'yesterday' }, { name: 'report', priv: true, pushed: '6 days ago' },
+  { name: 'status-page', priv: false, pushed: '3 weeks ago' }, { name: 'infra', priv: true, pushed: '1 month ago' },
   { name: 'brand', priv: false, pushed: '2 months ago' },
 ];
-// POST /environments/{id}/source/detect, per repository (and root directory).
+// The server's POST /environments/{id}/source/detect answers, per repository and root directory.
 const RP = (providers, framework, v, pm, b, s) => ({ builder: 'railpack', railpack: { providers, framework, language_version: v, package_manager: pm, build_command: b, start_command: s }, problems: [] });
-const NOTHING = { builder: 'railpack', railpack: { providers: [] }, problems: [{ message: 'Nothing to build at the repository root', hint: 'There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set its root directory.' }] };
+const nothingAt = root => ({ builder: 'railpack', railpack: { providers: [] }, problems: [{ message: root ? `Nothing to build in ${root}` : 'Nothing to build at the repository root', hint: 'There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set its root directory.' }] });
 const DETECT = {
   docs: RP(['node'], 'Next.js', '22', 'pnpm', 'pnpm build', 'pnpm start'),
   search: { builder: 'dockerfile', dockerfile_path: 'Dockerfile', port: 8080, problems: [] },
   api: { builder: 'dockerfile', dockerfile_path: 'Dockerfile', port: 8080, problems: [] },
   web: { builder: 'dockerfile', dockerfile_path: 'Dockerfile', port: 3000, problems: [] },
   report: { builder: 'dockerfile', dockerfile_path: 'Dockerfile', problems: [] },
-  platform: NOTHING,
   'platform:apps/docs': RP(['node'], 'Next.js', '22', 'pnpm', 'pnpm build', 'pnpm start'),
   'platform:apps/admin': RP(['node'], 'Vite', '22', 'pnpm', 'pnpm build', 'pnpm preview'),
   'status-page': RP(['golang'], null, '1.23', null, 'go build -o out .', './out'),
-  infra: NOTHING, brand: NOTHING,
 };
-const LANG = { node: 'Node', golang: 'Go', python: 'Python', rust: 'Rust', php: 'PHP', ruby: 'Ruby', java: 'Java' };
+const RAILPACK_ALT = { search: RP(['rust'], null, '1.88', 'cargo', 'cargo build --release', './target/release/search'), api: RP(['rust'], null, '1.88', 'cargo', 'cargo build --release', './target/release/api'), web: RP(['node'], 'Next.js', '22', 'pnpm', 'pnpm build', 'pnpm start') };
+const LANG = { node: 'Node', golang: 'Go', python: 'Python', rust: 'Rust' };
 
 // GET /databases/catalogue (crates/core/src/ops/database.rs)
 const ENGINES = [
-  { engine: 'postgres', label: 'PostgreSQL', versions: ['17', '16', '15'], port: 5432, backup: 'pg_dump', data: '/var/lib/postgresql/data' },
-  { engine: 'mysql', label: 'MySQL', versions: ['8.4'], port: 3306, backup: 'mysqldump', data: '/var/lib/mysql' },
-  { engine: 'mariadb', label: 'MariaDB', versions: ['11.8', '11.4'], port: 3306, backup: 'mariadb-dump', data: '/var/lib/mysql' },
-  { engine: 'mongodb', label: 'MongoDB', versions: ['8.0', '7.0'], port: 27017, backup: 'mongodump', data: '/data/db' },
-  { engine: 'redis', label: 'Redis', versions: ['8', '7.4'], port: 6379, backup: 'redis_rdb', data: '/data' },
-  { engine: 'valkey', label: 'Valkey', versions: ['8'], port: 6379, backup: 'redis_rdb', data: '/data' },
+  { engine: 'postgres', label: 'PostgreSQL', versions: ['17', '16', '15'], port: 5432, backup: 'pg_dump', data: '/var/lib/postgresql/data', image: 'docker.io/library/postgres' },
+  { engine: 'mysql', label: 'MySQL', versions: ['8.4'], port: 3306, backup: 'mysqldump', data: '/var/lib/mysql', image: 'docker.io/library/mysql' },
+  { engine: 'mariadb', label: 'MariaDB', versions: ['11.8', '11.4'], port: 3306, backup: 'mariadb-dump', data: '/var/lib/mysql', image: 'docker.io/library/mariadb' },
+  { engine: 'mongodb', label: 'MongoDB', versions: ['8.0', '7.0'], port: 27017, backup: 'mongodump', data: '/data/db', image: 'docker.io/library/mongo' },
+  { engine: 'redis', label: 'Redis', versions: ['8', '7.4'], port: 6379, backup: 'redis_rdb', data: '/data', image: 'docker.io/library/redis' },
+  { engine: 'valkey', label: 'Valkey', versions: ['8'], port: 6379, backup: 'redis_rdb', data: '/data', image: 'docker.io/valkey/valkey' },
 ];
 const URL_OF = { postgres: s => `postgresql://postgres:••••••••@${s}:5432/${s}`, mysql: s => `mysql://root:••••••••@${s}:3306/${s}`, mariadb: s => `mysql://root:••••••••@${s}:3306/${s}`, mongodb: s => `mongodb://root:••••••••@${s}:27017`, redis: s => `redis://default:••••••••@${s}:6379/0`, valkey: s => `redis://default:••••••••@${s}:6379/0` };
 
 const COMPOSE_OK = [
-  'services:',
-  '  umami:',
-  '    image: ghcr.io/umami-software/umami:postgresql-v2.15.1',
-  '    ports:',
-  '      - "3000"',
-  '    environment:',
-  '      DATABASE_URL: postgresql://umami:${UMAMI_DB_PASSWORD}@umami-db:5432/umami',
-  '      APP_SECRET: ${UMAMI_APP_SECRET}',
-  '    depends_on:',
-  '      - umami-db',
-  '  umami-db:',
-  '    image: postgres:17',
-  '    environment:',
-  '      POSTGRES_DB: umami',
-  '      POSTGRES_USER: umami',
-  '      POSTGRES_PASSWORD: ${UMAMI_DB_PASSWORD}',
-  '    volumes:',
-  '      - umami-db:/var/lib/postgresql/data',
-  'volumes:',
-  '  umami-db:',
+  'services:', '  umami:', '    image: ghcr.io/umami-software/umami:postgresql-v2.15.1', '    ports:', '      - "3000"', '    environment:',
+  '      DATABASE_URL: postgresql://umami:${UMAMI_DB_PASSWORD}@umami-db:5432/umami', '      APP_SECRET: ${UMAMI_APP_SECRET}', '    depends_on:', '      - umami-db',
+  '  umami-db:', '    image: postgres:17', '    environment:', '      POSTGRES_DB: umami', '      POSTGRES_USER: umami', '      POSTGRES_PASSWORD: ${UMAMI_DB_PASSWORD}',
+  '    volumes:', '      - umami-db:/var/lib/postgresql/data', 'volumes:', '  umami-db:',
 ].join('\n');
 const COMPOSE_BAD = COMPOSE_OK.replace('- "3000"', '- "3000/tpc"').replace('      - umami-db\n', '      - umami-postgres\n');
+// Repository compose files the mock server knows (POST compose/validate with { repository: true, path }).
+const REPO_COMPOSE = { 'infra:deploy/compose.yaml': COMPOSE_OK };
 
 const T0 = 14 * 3600 + 32 * 60 + 6;
 const ts = s => { const ms = Math.round(s * 1000) % 1000, t = T0 + Math.floor(s); return [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60].map(n => String(n).padStart(2, '0')).join(':') + '.' + String(ms).padStart(3, '0'); };
+const fmt = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 const RAILPACK_LOG = [
   [0.0, 'Cloning larchwood/docs at main (4f2a91c)', 'dim'], [1.2, 'Railpack plan', ''],
   [1.2, '  ↳ Detected Node', ''], [1.2, '  ↳ Using pnpm package manager', ''], [1.2, '  ↳ Found web framework Next.js', ''],
@@ -880,48 +938,40 @@ const RAILPACK_LOG = [
   [30.4, '#5 18.3  Compiled successfully in 16.4s', ''], [30.5, '#5 18.4  Linting and checking validity of types ...', ''],
   [36.9, '#5 24.8  Collecting page data ...', ''], [38.0, '#5 25.9  Generating static pages (0/38) ...', ''],
   [39.1, '#5 27.0  Generating static pages (19/38)', ''], [40.3, '#5 28.2  Generating static pages (38/38)', ''],
-  [40.6, '#5 28.5  Finalizing page optimization ...', 'cursor'],
+  [40.6, '#5 28.5  Finalizing page optimization ...', ''],
 ];
-const DOCKERFILE_LOG = [
-  [0.0, 'Cloning larchwood/search at main (b81e3d7)', 'dim'], [1.0, '#1 [internal] load build definition from Dockerfile', ''], [1.0, '#1 DONE 0.0s', 'cache'],
+const DOCKERFILE_LOG = repo => [
+  [0.0, `Cloning larchwood/${repo} at main (b81e3d7)`, 'dim'], [1.0, '#1 [internal] load build definition from Dockerfile', ''], [1.0, '#1 DONE 0.0s', 'cache'],
   [1.1, '#2 [internal] load metadata for docker.io/library/rust:1.88-slim', ''], [1.8, '#2 DONE 0.7s', 'cache'],
   [1.9, '#3 [builder 1/5] FROM docker.io/library/rust:1.88-slim', ''], [6.2, '#3 DONE 4.3s', 'cache'],
-  [6.3, '#4 [builder 2/5] COPY Cargo.toml Cargo.lock ./', ''], [6.4, '#4 DONE 0.1s', 'cache'],
-  [6.5, '#5 [builder 3/5] RUN cargo fetch', ''], [14.1, '#5 DONE 7.6s', 'cache'], [14.2, '#6 [builder 4/5] COPY src ./src', ''],
-  [14.3, '#7 [builder 5/5] RUN cargo build --release', ''], [16.0, '#7 1.7   Compiling search v0.3.0 (/app)', 'cursor'],
+  [6.3, '#4 [builder 2/5] COPY Cargo.toml Cargo.lock ./', ''], [6.5, '#5 [builder 3/5] RUN cargo fetch', ''], [14.1, '#5 DONE 7.6s', 'cache'],
+  [14.3, '#7 [builder 5/5] RUN cargo build --release', ''], [16.0, `#7 1.7   Compiling ${repo} v0.3.0 (/app)`, ''],
 ];
-const PULL_LOG = img => [[0.0, `Pulling ${img}`, ''], [1.4, 'Resolved to sha256:5d0c1e4b…  (linux/amd64)', 'dim'], [3.2, 'Pulled in 3.2s', 'cache'], [3.3, 'Starting 1 replica on ams-2', 'cursor']];
+const PULL_LOG = img => [[0.0, `Pulling ${img}`, ''], [1.4, 'Resolved to sha256:5d0c1e4b…', 'dim'], [3.2, 'Pulled in 3.2s', 'cache'], [3.3, 'Starting 1 replica', '']];
 
 /* ================= Steps (each reachable as #step) ================= */
 const STEPS = {
-  entry: { label: '01 Entry: ⌘K', palette: true, palQ: 'new' },
-  picker: { label: '02 Picker', panel: 'picker' },
-  repos: { label: '03 Repositories', panel: 'repos' },
-  detected: { label: '04 Detected: Railpack', panel: 'detect', repo: 'docs' },
-  dockerfile: { label: '05 Detected: Dockerfile', panel: 'detect', repo: 'search' },
-  deploying: { label: '06 Deploying', panel: 'resource', res: 'docs', tab: 'deployments', created: ['docs'] },
-  database: { label: '07 Database', panel: 'database', engine: 'redis' },
-  'database-ready': { label: '08 Database ready', panel: 'resource', res: 'redis', tab: 'overview', created: ['redis'] },
-  compose: { label: '09 Compose', panel: 'compose', compose: COMPOSE_OK },
-  'compose-errors': { label: '10 Compose errors', panel: 'compose', compose: COMPOSE_BAD },
-  image: { label: '11 Image', panel: 'image', image: 'ghcr.io/imgproxy/imgproxy:v3.27.2' },
-  nothing: { label: '12 Nothing to build', panel: 'detect', repo: 'platform' },
-  connect: { label: '13 Connect GitHub', panel: 'connect', gh: false },
-  empty: { label: '14 Empty environment', env: 'qa' },
-  denied: { label: '15 No permission', env: 'production', panel: 'picker', denied: true },
-  protected: { label: '16 Protected environment', env: 'production', panel: 'detect', repo: 'docs' },
-  git: { label: 'Git URL', panel: 'git' },
-  volume: { label: 'Volume', panel: 'volume' },
-  canvas: { label: 'Canvas, nothing open' },
+  entry: '01 Entry: search', picker: '02 Picker', repos: '03 Repositories', detected: '04 Detected: Railpack', dockerfile: '05 Detected: Dockerfile',
+  deploying: '06 Deploying', database: '07 Database', 'database-ready': '08 Database ready', compose: '09 Compose', 'compose-errors': '10 Compose errors',
+  image: '11 Image', nothing: '12 Nothing to build', connect: '13 Connect GitHub', empty: '14 Empty environment', denied: '15 No permission',
+  protected: '16 Protected: request sent', resume: '17 Resume after a failure', git: 'Git URL', volume: 'Volume', canvas: 'Canvas, nothing open',
 };
-const BLANK = { env: 'staging', panel: null, palette: false, palQ: '', palActive: 0, q: '', active: 0, repo: null, root: '', builder: 'auto', buildCmd: '', startCmd: '', port: '', vars: '', auto: true, branch: 'main', name: '', engine: 'redis', version: null, compose: COMPOSE_OK, composeMode: 'paste', composeVars: {}, image: '', gitUrl: 'https://git.sr.ht/~larchwood/changelog', res: null, tab: 'overview', created: [], denied: false, gh: true, detecting: false, from: 'picker', toast: null };
+const BLANK = () => ({
+  env: 'staging', user: 'tomasz', view: 'canvas', panel: null, palette: false, palQ: '', palActive: 0, menu: null, q: '', active: 0, stack: [], opener: '#newBtn',
+  src: null, repo: null, root: '', builder: 'auto', buildCmd: '', startCmd: '', port: '', vars: '', server: 'auto', auto: true, branch: 'main', name: '',
+  det: null, engine: 'redis', version: null, compose: COMPOSE_OK, composeMode: 'paste', composeRepo: '', composePath: '', composeVars: {},
+  image: '', gitUrl: 'https://git.sr.ht/~larchwood/changelog', res: null, tab: 'overview', made: {}, chain: null, failNext: null,
+  gh: 'ready', reqs: [{ id: 'r-api', env: 'production', res: 'api', title: 'Deploy api 4.12.1 to production', by: 'mira', ago: '7 min ago', sub: '2 variables changed' }],
+  showWho: false, synced: '3 min ago', toast: null, sel: null,
+});
 
-let S = {};
+let S = BLANK();
 let step = 'picker';
 let lastPanelKey = '';
-let logTimer = null, logShown = 0, logQuery = '', follow = true;
+let ticker = null, logShown = 99, logQuery = '', follow = true;
 let zoomState = { mode: 'fit', z: 1 };
 let curZoom = 1;
+let lastInput = 'none';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -930,140 +980,216 @@ const ic = (id, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href
 const dot = t => `<span class="dot ${t}" aria-hidden="true"></span>`;
 const st = (t, label) => `<span class="status">${dot(t)}${label}</span>`;
 const slugify = s => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-const announce = m => { $('#live').textContent = m; };
+const announce = m => { const l = $('#live'); l.textContent = ''; setTimeout(() => { l.textContent = m; }, 30); };
 const isPhone = () => matchMedia('(max-width: 899px)').matches;
-const taken = name => TILES[S.env].some(t => t.key === name) || S.created.includes(name);
+const later = (fn, ms) => (SHOT ? fn() : setTimeout(fn, ms));
+const ENTER_KBD = `<kbd class="kc" aria-hidden="true">${MAC ? '⌘' : 'Ctrl+'}${ic('i-enter')}</kbd>`;
+const madeHere = () => Object.entries(S.made).filter(([, m]) => m.env === S.env);
+const taken = name => TILES[S.env].some(t => t.key === name) || !!S.made[name];
 const freeName = base => { if (!taken(base)) return base; let i = 2; while (taken(`${base}-${i}`)) i++; return `${base}-${i}`; };
-const canCreate = () => !S.denied;
+
+// Effective permissions for the signed-in person in an environment (usePermissions in the real app).
+function perms(env = S.env) {
+  if (S.user === 'lin') return env === 'production' ? { create: false, deploy: true, provider: false, role: 'Deployer' } : { create: true, deploy: true, provider: false, role: 'Maintainer' };
+  return { create: true, deploy: true, provider: true, role: 'Owner' };
+}
 const protectedEnv = () => !!ENVS[S.env].locked;
 
+/* ================= Loading a step ================= */
 function load(name) {
   step = STEPS[name] ? name : 'picker';
-  const def = STEPS[step];
-  S = { ...BLANK, ...def, created: [...(def.created || [])], composeVars: {} };
-  if (S.panel === 'detect') prepRepo(S.repo, false);
-  if (S.panel === 'database') prepEngine(S.engine);
-  if (S.panel === 'compose') S.name = 'analytics';
-  if (S.panel === 'image') S.name = 'imgproxy', S.port = '8080';
-  if (S.panel === 'git') S.name = 'changelog';
-  if (S.panel === 'volume') S.name = 'uploads';
-  if (step === 'compose') S.composeVars = { UMAMI_APP_SECRET: '••••••••••••••••', UMAMI_DB_PASSWORD: '' };
-  if (step === 'repos') S.from = 'picker';
-  if (S.panel === 'detect') S.from = 'repos';
-  logShown = SHOT ? 99 : 18; logQuery = ''; follow = true;
-  zoomState = { mode: 'fit', z: 1 };
+  S = BLANK();
+  logShown = SHOT ? 99 : 1; logQuery = ''; follow = true; zoomState = { mode: 'fit', z: 1 };
+  const picker = { panel: 'picker', q: '', active: 0 };
+  switch (step) {
+    case 'entry': Object.assign(S, { palette: true, palQ: 'new', opener: '#searchBtn' }); break;
+    case 'picker': S.panel = 'picker'; break;
+    case 'repos': Object.assign(S, { panel: 'repos', stack: [picker] }); break;
+    case 'detected': case 'dockerfile': case 'nothing':
+      S.panel = 'detect'; S.stack = [picker, { panel: 'repos', q: '', active: 0 }]; setRepo(step === 'detected' ? 'docs' : step === 'dockerfile' ? 'search' : 'platform'); break;
+    case 'deploying':
+      makeApp('docs', { src: 'github:docs', meta: 'main · 4f2a91c', log: RAILPACK_LOG, builder: 'Railpack', sha: '4f2a91c', msg: 'Add search to the sidebar', t: 41, server: 'ams-1' });
+      Object.assign(S, { panel: 'resource', res: 'docs', tab: 'deployments' }); logShown = 99; break;
+    case 'database': Object.assign(S, { panel: 'database', stack: [picker] }); setEngine('redis'); break;
+    case 'database-ready': S.made.redis = { env: 'staging', type: 'db', engine: 'redis', version: '8', phase: 'ready', meta: 'redis:8', t: 9 }; Object.assign(S, { panel: 'resource', res: 'redis', tab: 'overview' }); break;
+    case 'compose': case 'compose-errors':
+      Object.assign(S, { panel: 'compose', stack: [picker], name: 'analytics', compose: step === 'compose' ? COMPOSE_OK : COMPOSE_BAD, composeVars: step === 'compose' ? { UMAMI_APP_SECRET: 'x7Kq2-placeholder-secret' } : {} }); break;
+    case 'image': Object.assign(S, { panel: 'image', stack: [picker], name: 'imgproxy', image: 'ghcr.io/imgproxy/imgproxy:v3.27.2' }); break;
+    case 'connect': Object.assign(S, { panel: 'connect', gh: 'none', stack: [picker] }); break;
+    case 'empty': S.env = 'qa'; break;
+    case 'denied': Object.assign(S, { env: 'production', user: 'lin', panel: 'picker' }); break;
+    case 'protected':
+      S.env = 'production';
+      makeApp('docs', { src: 'github:docs', meta: 'larchwood/docs@main', phase: 'waiting' });
+      S.reqs.push({ id: 'r-docs', env: 'production', res: 'docs', title: 'Deploy docs to production', by: 'tomasz', ago: 'just now', sub: 'First deploy', own: true });
+      Object.assign(S, { panel: 'resource', res: 'docs', tab: 'deployments' }); break;
+    case 'resume':
+      S.panel = 'detect'; S.stack = [picker]; setRepo('docs');
+      S.vars = 'NEXT_PUBLIC_SITE_URL=https://docs.staging.larchwood.example\nSEARCH_API_URL=http://search:8080';
+      S.made.docs = { env: 'staging', type: 'app', phase: 'created', meta: 'larchwood/docs@main', src: 'github:docs' };
+      S.chain = { name: 'docs', steps: ['create', 'variables', 'deploy'], at: 1, failed: 'variables', error: 'The API didn’t answer within 30 s (504). Nothing was deployed.', nvars: 2 }; break;
+    case 'git': Object.assign(S, { panel: 'git', stack: [picker], name: 'changelog' }); S.src = 'git:' + S.gitUrl; detect(); break;
+    case 'volume': Object.assign(S, { panel: 'volume', stack: [picker], name: freeName('uploads') }); break;
+  }
 }
-function prepRepo(name, detecting = !SHOT) {
-  S.repo = name; S.root = ''; S.builder = 'auto'; S.buildCmd = ''; S.startCmd = ''; S.port = ''; S.vars = ''; S.branch = 'main';
-  S.name = freeName(name); S.detecting = detecting;
+function setRepo(name) {
+  Object.assign(S, { repo: name, src: 'github:' + name, root: '', builder: 'auto', buildCmd: '', startCmd: '', port: '', vars: '', branch: 'main', name: freeName(name), chain: null });
+  detect();
 }
-function prepEngine(engine) {
-  S.engine = engine; S.version = null;
-  S.name = freeName(engine);
-}
-function detection() {
-  const key = S.root ? `${S.repo}:${S.root.replace(/^\.?\/+|\/+$/g, '')}` : S.repo;
-  return DETECT[key] || (S.root ? NOTHING : DETECT[S.repo]) || RP(['node'], null, '22', 'npm', 'npm run build', 'npm start');
-}
+function setEngine(engine) { S.engine = engine; S.version = null; S.name = freeName(engine); }
+function makeApp(name, o) { S.made[name] = { env: S.env, type: 'app', phase: 'building', t: 1, stage: 1, ago: 'just now', ...o }; }
 
-/* ================= Shell (identical to the approved canvas) ================= */
+/* ================= Detection: keyed to its inputs, stale answers discarded ================= */
+const detKey = () => [S.src, S.branch.trim(), S.root.trim().replace(/^\.?\/+|\/+$/g, ''), S.builder].join('|');
+const settled = () => !!(S.det && S.det.key === detKey() && S.det.result);
+function mockDetect() {
+  const [kind, ...rest] = S.src.split(':'); const id = rest.join(':');
+  if (kind === 'git') return id.endsWith('/changelog') ? RP(['golang'], null, '1.23', null, 'go build -o out .', './out') : { builder: 'auto', problems: [{ message: 'Couldn’t read the repository', hint: 'It needs authentication. Private repositories need a deploy key: use More options.' }] };
+  const branch = S.branch.trim();
+  if (!['main', 'develop'].includes(branch)) return { builder: S.builder, problems: [{ message: `No branch “${branch || ' '}” in larchwood/${id}`, hint: 'Its default branch is main.' }] };
+  const root = S.root.trim().replace(/^\.?\/+|\/+$/g, '');
+  const base = DETECT[root ? `${id}:${root}` : id] || nothingAt(root);
+  if (S.builder === 'dockerfile' && base.builder !== 'dockerfile') return { builder: 'dockerfile', problems: [{ message: `No Dockerfile at ./${root ? root + '/' : ''}Dockerfile`, hint: 'Set Build with to Auto or Railpack, or add a Dockerfile.' }] };
+  if (S.builder === 'railpack' && base.builder === 'dockerfile') return RAILPACK_ALT[id] || nothingAt(root);
+  return base;
+}
+function detect() {
+  if (!S.src) return;
+  const key = detKey();
+  S.det = { key, result: null };
+  const done = () => {
+    if (!S.det || S.det.key !== key) return; // inputs changed meanwhile: this answer is stale
+    const before = document.activeElement;
+    const adrift = !before || before === document.body || before.id === 'addTitle' || !!$('#buildcard')?.contains(before);
+    S.det.result = mockDetect();
+    paintDetect();
+    const d = S.det.result;
+    announce(d.problems.length ? `${d.problems[0].message}. Deploy is unavailable.` : `Detected: ${detSummary(d)}. Deploy is ready.`);
+    if (adrift) focusEl(!d.problems.length ? '#submitBtn' : $('#rootFix') ? '#rootFix' : '#addTitle');
+  };
+  if (SHOT) done(); else setTimeout(done, 650);
+}
+function detSummary(d) {
+  if (d.builder === 'dockerfile') return `Dockerfile at ./${d.dockerfile_path}`;
+  const r = d.railpack; const lang = r.providers[0] ? `${LANG[r.providers[0]] || r.providers[0]} ${r.language_version || ''}`.trim() : '';
+  return `${[r.framework, lang, r.package_manager].filter(Boolean).join(', ')}, built with Railpack`;
+}
+let detTimer;
+function inputsChanged(debounce = 350) { clearTimeout(detTimer); S.det = { key: '(typing)', result: null }; paintDetect(); detTimer = setTimeout(() => { detect(); paintDetect(); paintSubmit(); }, SHOT ? 0 : debounce); }
+
+/* ================= Shell (the real app's wording) ================= */
 const NAV = [['projects', 'Projects', 'i-projects', 'P'], ['servers', 'Servers', 'i-server', 'S'], ['backups', 'Backups', 'i-archive', 'B'], ['settings', 'Settings', 'i-sliders', ',']];
 const MARK = `<span class="mark"><svg viewBox="0 0 12 12"><path d="M3 1.75v8.5M3 6.25l5.5-4.5M5 4.6l4 5.65"/></svg></span>`;
-const who = () => S.denied ? { initials: 'LI', name: 'lin' } : { initials: 'TW', name: 'Tomasz Wilk' };
-
+const who = () => S.user === 'lin' ? { initials: 'LI', name: 'lin' } : { initials: 'TW', name: 'Tomasz Wilk' };
 function rail() {
-  return `<nav class="rail" aria-label="Main" data-chrome>
+  return `<nav class="rail" aria-label="Main">
     <a class="home" href="#canvas" aria-label="Kubeify home">${MARK}</a>
-    ${NAV.map(([k, l, i, key]) => `<a class="rail-item" href="#canvas" ${k === 'projects' ? 'aria-current="page"' : ''} aria-label="${l}" aria-description="Shortcut: G then ${key === ',' ? 'comma' : key}">
-      ${ic(i, 's18')}${k === 'projects' ? '<span class="badge" aria-hidden="true"></span>' : ''}
-      <span class="tip" aria-hidden="true">${l}<span class="kbds"><kbd>G</kbd><kbd>${key}</kbd></span></span></a>`).join('')}
+    ${NAV.map(([k, l, i, key]) => k === 'projects'
+      ? `<a class="rail-item" href="#canvas" aria-current="page" aria-label="${l}">${ic(i, 's18')}${S.reqs.length ? '<span class="badge" aria-hidden="true"></span>' : ''}<span class="tip" aria-hidden="true">${l}<span class="kbds"><kbd>G</kbd><kbd>${key}</kbd></span></span></a>`
+      : `<span class="rail-item" aria-hidden="true">${ic(i, 's18')}<span class="tip">${l} · not in this prototype</span></span>`).join('')}
     <span class="spacer"></span>
-    <button class="rail-item" aria-label="Account: ${who().name}"><span class="avatar">${who().initials}</span><span class="tip" aria-hidden="true">${who().name}</span></button>
+    <span class="rail-item" role="img" aria-label="Account: ${who().name}"><span class="avatar">${who().initials}</span></span>
   </nav>`;
 }
 function topbar() {
   const env = ENVS[S.env];
-  return `<header class="topbar" data-chrome><a class="m-only" href="#canvas" aria-label="Kubeify home">${MARK}</a>
-    <nav class="crumbs" aria-label="Breadcrumb"><button class="crumb org" aria-label="Organization: Larchwood">Larchwood</button><span class="slash org" aria-hidden="true">/</span>
-      <button class="crumb cur" aria-label="Project: larchwood">larchwood ${ic('i-updown')}</button></nav>
-    <button class="env-btn" aria-label="Environment: ${S.env}, ${env.summary}">${dot(env.tone)}${S.env}${env.locked ? ic('i-lock', 'lock') : ''}${ic('i-down', 'chev')}</button>
+  const n = S.reqs.length;
+  return `<header class="topbar"><a class="m-only" href="#canvas" aria-label="Kubeify home">${MARK}</a>
+    <nav class="crumbs" aria-label="Breadcrumb"><span class="crumb org">Larchwood</span><span class="slash org" aria-hidden="true">/</span><span class="crumb cur">larchwood</span></nav>
+    <button class="env-btn" id="envTop" data-menu="env" aria-haspopup="menu" aria-expanded="${S.menu?.anchor === '#envTop'}" aria-label="Environment: ${S.env}, ${env.summary}">${dot(env.tone)}${S.env}${env.locked ? ic('i-lock', 'lock') : ''}${ic('i-down', 'chev')}</button>
     <span class="grow"></span>
-    <button class="act-btn" aria-keyshortcuts="A">${dot('warn')}<span><span class="count">1</span> waiting<span class="wide"> for approval</span></span><kbd>A</kbd></button>
+    <button class="act-btn" id="actBtn" aria-pressed="${S.panel === 'activity'}" aria-keyshortcuts="A" data-activity>${n ? `${dot('warn')}<span><span class="count">${n}</span> waiting<span class="wide"> for approval</span></span>` : `${ic('i-history', 's14')}<span>Activity</span>`}<kbd>A</kbd></button>
     <span class="vsep d-only" aria-hidden="true"></span>
-    <button class="search-btn" id="searchBtn" aria-keyshortcuts="Meta+K Control+K" aria-haspopup="dialog">${ic('i-search', 's14')}<span><span class="wide">Search or jump to…</span><span class="short">Search</span></span><span class="kbds"><kbd>Ctrl</kbd><kbd>K</kbd></span></button>
+    <button class="search-btn" id="searchBtn" aria-keyshortcuts="Meta+K Control+K" aria-haspopup="dialog">${ic('i-search', 's14')}<span><span class="wide">Search or jump to…</span><span class="short">Search</span></span><kbd class="kc">${MOD}K</kbd></button>
     <button class="btn ghost icon m-only" id="searchBtnM" aria-label="Search" aria-haspopup="dialog">${ic('i-search')}</button>
     <span class="avatar m-only" style="margin-left:4px" role="img" aria-label="Account: ${who().name}">${who().initials}</span>
   </header>`;
 }
-function tabbar() {
-  return `<nav class="tabbar" aria-label="Main" data-chrome>${NAV.map(([k, l, i]) => `<a href="#canvas" ${k === 'projects' ? 'aria-current="page"' : ''}>${ic(i)}${l}</a>`).join('')}</nav>`;
-}
+function tabbar() { return `<nav class="tabbar" aria-label="Main">${NAV.map(([k, l, i]) => k === 'projects' ? `<a href="#canvas" aria-current="page">${ic(i)}${l}</a>` : `<span style="display:grid;place-items:center;align-content:center;gap:3px;color:var(--text-3);font-size:11px" aria-hidden="true">${ic(i)}${l}</span>`).join('')}</nav>`; }
 
 /* ================= Canvas ================= */
-function createdTile(key) {
-  if (S.made?.[key]) return { key, ...S.made[key], fresh: true };
-  if (key === 'docs') return { key, type: 'app', meta: 'main · 4f2a91c', tone: 'busy', status: 'Deploying #1, building', ago: 'just now', build: { id: '#1', stage: 1, elapsed: '0:41' }, fresh: true };
-  if (key === 'redis') return { key, type: 'db', meta: 'redis:8', tone: 'ok', status: 'Running, healthy', ago: 'just now', fresh: true };
-  const c = S.made?.[key];
-  return c ? { key, ...c, fresh: true } : { key, type: 'app', meta: '', tone: 'busy', status: 'Deploying #1', ago: 'just now' };
+function phaseTile(key, m) {
+  const t = { key, type: m.type, meta: m.meta, ago: m.ago || 'just now', svcs: m.svcs, fresh: true };
+  const p = m.phase;
+  if (p === 'building') return { ...t, tone: 'busy', status: `Deploying #1, ${m.stage === 1 ? 'building' : m.stage === 0 ? 'queued' : 'rolling out'}`, build: { id: '#1', stage: m.stage, elapsed: fmt(m.t) } };
+  if (p === 'deploying') return { ...t, tone: 'busy', status: 'Deploying #1, starting', build: { id: '#1', stage: 3, elapsed: fmt(m.t) } };
+  if (p === 'ready') return { ...t, tone: 'ok', status: 'Running, healthy' };
+  if (p === 'waiting') return { ...t, tone: 'idle', status: 'Not deployed yet', pending: true };
+  if (p === 'refused') return { ...t, tone: 'idle', status: 'Not deployed, deploy #1 refused' };
+  if (p === 'cancelled') return { ...t, tone: 'idle', status: 'Not running, deploy #1 cancelled' };
+  if (p === 'request-cancelled') return { ...t, tone: 'idle', status: 'Not deployed, request cancelled' };
+  return { ...t, tone: 'idle', status: m.type === 'volume' ? 'Not mounted yet' : 'Not deployed yet' };
 }
 function ghostTile() {
-  if (!S.panel || ['picker', 'repos', 'connect', 'resource'].includes(S.panel)) return null;
+  if (!['detect', 'database', 'compose', 'image', 'git', 'volume'].includes(S.panel)) return null;
+  if (S.made[slugify(S.name)] && S.chain) return null; // created already: the real tile is on the canvas
   const type = S.panel === 'database' ? 'db' : S.panel === 'compose' ? 'stack' : S.panel === 'volume' ? 'volume' : 'app';
-  const meta = S.panel === 'detect' ? `larchwood/${S.repo}@${S.branch}` : S.panel === 'database' ? `${S.engine}:${chosenVersion()}` : S.panel === 'image' ? S.image.split('/').pop() : S.panel === 'compose' ? `Compose · ${validateCompose(S.compose).services.length} services` : S.panel === 'git' ? S.gitUrl.replace(/^https?:\/\//, '') : 'Volume';
-  return { key: '__ghost', name: S.name || 'untitled', type, meta, ghost: true, status: S.panel === 'database' ? 'Starts when you create it' : S.panel === 'volume' ? 'Created empty' : 'Not deployed yet' };
+  const cv = S.panel === 'compose' ? composeResult() : null;
+  const meta = S.panel === 'detect' ? `larchwood/${S.repo}@${S.branch}` : S.panel === 'database' ? `${S.engine}:${chosenVersion()}` : S.panel === 'image' ? (S.image.split('/').pop() || 'image') : S.panel === 'compose' ? (cv?.valid ? `Compose · ${cv.services.length} services` : 'Compose stack') : S.panel === 'git' ? S.gitUrl.replace(/^https?:\/\//, '') : 'Volume';
+  return { key: '__ghost', name: S.name || 'untitled', type, meta, ghost: true, svcs: cv?.valid ? cv.services.map(s => s.name) : null, status: S.panel === 'database' ? 'Starts when you create it' : S.panel === 'volume' ? 'Created empty' : 'Not deployed yet' };
 }
-function tiles() {
-  const list = [...TILES[S.env], ...S.created.map(createdTile)];
-  const g = ghostTile();
+function tiles(withGhost = true) {
+  const pend = new Set(S.reqs.filter(r => r.env === S.env).map(r => r.res));
+  const list = [...TILES[S.env].map(t => ({ ...t, pending: pend.has(t.key) })), ...madeHere().map(([k, m]) => phaseTile(k, m))];
+  const g = withGhost && ghostTile();
   if (g) list.push(g);
   return list;
 }
 function progressStrip(b) {
-  const names = ['Queued', 'Build', 'Push', 'Roll out', 'Healthy'];
-  return `<div class="prog" aria-label="Deploy ${b.id}: ${names[b.stage]} in progress, ${b.elapsed} elapsed">
-    <span class="bars" aria-hidden="true">${names.map((_, i) => `<i class="${i < b.stage ? 'done' : i === b.stage ? 'run' : ''}"></i>`).join('')}</span>
-    <span><span class="mono t2">${b.id}</span> ${names[b.stage]} <span class="mono t3" data-elapsed>${b.elapsed}</span></span></div>`;
+  return `<div class="prog" aria-label="Deploy ${b.id}: ${STAGES[b.stage]} in progress, ${b.elapsed} elapsed">
+    <span class="bars" aria-hidden="true">${STAGES.map((_, i) => `<i class="${i < b.stage ? 'done' : i === b.stage ? 'run' : ''}"></i>`).join('')}</span>
+    <span><span class="mono t2">${b.id}</span> ${STAGES[b.stage]} <span class="mono t3" data-elapsed>${b.elapsed}</span></span></div>`;
 }
 function nodeHTML(s) {
   const name = s.name || s.key;
-  const open = S.panel === 'resource' && S.res === s.key;
+  const svcs = s.svcs ? `<div class="svcs">${s.svcs.map(x => `<span>${dot(s.ghost ? 'idle' : s.tone)}${esc(x)}</span>`).join('')}</div>` : '';
   if (s.ghost) return `<div class="node ghost" data-key="${s.key}" role="img" aria-label="New ${TYPE[s.type]} ${esc(name)}, not created yet">
-      <div class="head"><span class="ico">${ic(ICON[s.type])}</span><div class="nm"><span data-ghost-name>${esc(name)}</span><span class="ago">new</span></div><div class="meta" data-ghost-meta>${esc(s.meta)}</div></div>
+      <div class="head"><span class="ico">${ic(ICON[s.type])}</span><div class="nm"><span data-ghost-name>${esc(name)}</span><span class="ago">new</span></div><div class="meta">${esc(s.meta)}</div></div>${svcs}
       <div class="foot">${s.status}</div></div>`;
-  return `<button class="node ${open ? 'sel' : ''} ${s.fresh && !SHOT ? 'fresh' : ''}" data-node="${s.key}" aria-label="${esc(name)}, ${TYPE[s.type]}, ${s.status}">
-    <div class="head"><span class="ico">${ic(ICON[s.type])}</span>
-      <div class="nm"><span>${esc(name)}</span>${s.ago ? `<span class="ago">${s.ago}</span>` : ''}</div>
-      <div class="meta">${esc(s.meta)}</div></div>
-    ${s.svcs ? `<div class="svcs">${s.svcs.map(x => `<span>${dot(s.tone)}${esc(x)}</span>`).join('')}</div>` : ''}
-    <div class="foot">${st(s.tone, s.status)}</div>
-    ${s.pending ? `<div class="foot pending">${dot('warn')}Deploy waiting for approval<span class="t3">7 min</span></div>` : ''}
+  const open = S.panel === 'resource' && S.res === s.key;
+  return `<button class="node ${open ? 'sel' : ''} ${s.fresh && !SHOT ? 'fresh' : ''}" data-node="${s.key}" ${open ? 'aria-expanded="true"' : ''} aria-label="${esc(name)}, ${TYPE[s.type]}, ${s.status}${s.pending ? ', deploy waiting for approval' : ''}">
+    <div class="head"><span class="ico">${ic(ICON[s.type])}</span><div class="nm"><span>${esc(name)}</span>${s.ago ? `<span class="ago">${s.ago}</span>` : ''}</div><div class="meta">${esc(s.meta)}</div></div>
+    ${svcs}<div class="foot">${st(s.tone, s.status)}</div>
+    ${s.pending ? `<div class="foot pending">${dot('warn')}Deploy waiting for approval<span class="t3">${s.key === 'api' ? '7 min' : 'now'}</span></div>` : ''}
     ${s.build ? progressStrip(s.build) : ''}
   </button>`;
 }
-function canvasView() {
+function summaryHTML(list) {
+  const busy = list.filter(t => t.tone === 'busy').length;
+  if (!list.length) return '';
   const env = ENVS[S.env];
-  const list = tiles().filter(t => !t.ghost);
+  return busy ? `<span class="sum status">${dot('busy')}${busy} deploying</span>` : `<span class="sum status">${dot(env.tone)}${env.summary}</span>`;
+}
+function canvasView() {
+  const list = tiles(false);
   const n = list.length;
-  const empty = n === 0;
-  return `${empty ? '' : `<div class="canvas" id="canvas" aria-label="${S.env} resources, canvas">
+  const table = S.view === 'table';
+  const anyPanel = !!S.panel;
+  return `${!n ? '' : table ? tableView(list) : `<div class="canvas" id="canvas" aria-label="${S.env} resources, canvas">
       <div class="world" id="world"><svg class="edges" id="edges" width="1" height="1" aria-hidden="true"></svg>${tiles().map(nodeHTML).join('')}</div></div>`}
     <div class="cv-top">
-      <div class="seg" role="group" aria-label="View" aria-keyshortcuts="V"><button aria-pressed="true">Canvas</button><button aria-pressed="false">Table</button></div>
+      <div class="seg" role="group" aria-label="View" aria-keyshortcuts="V"><button data-view="canvas" aria-pressed="${!table}">Canvas</button><button data-view="table" aria-pressed="${table}">Table</button></div>
       <kbd class="d-only" aria-hidden="true">V</kbd>
-      <span class="sum"><b>${S.env}</b></span><span class="sum">${n} resource${n === 1 ? '' : 's'}</span>${empty ? '' : (() => { const busy = list.filter(t => t.tone === 'busy').length; return busy ? `<span class="sum status">${dot('busy')}${busy} deploying</span>` : `<span class="sum status">${dot(env.tone)}${env.summary}</span>`; })()}
+      <span class="sum"><b>${S.env}</b></span><span class="sum">${n} resource${n === 1 ? '' : 's'}</span>${summaryHTML(list)}
     </div>
     <button class="btn cv-new" id="newBtn" aria-keyshortcuts="N" aria-expanded="${['picker', 'repos', 'detect', 'database', 'compose', 'image', 'git', 'volume', 'connect'].includes(S.panel)}" aria-controls="add-panel">${ic('i-plus')}New resource<kbd aria-hidden="true">N</kbd></button>
-    ${empty ? '' : `<div class="cv-ctl" role="toolbar" aria-label="Canvas zoom">
+    ${n && !table ? `<div class="cv-ctl" role="toolbar" aria-label="Canvas zoom">
       <button aria-label="Zoom out" data-zoom="-">${ic('i-minus', 's14')}</button><span class="z" id="zoomLabel" aria-live="polite">100%</span><button aria-label="Zoom in" data-zoom="+">${ic('i-plus', 's14')}</button>
-      <span class="sep" aria-hidden="true"></span><button aria-label="Fit to screen" data-zoom="fit">${ic('i-fit', 's14')}</button></div>`}
-    ${empty && !S.panel ? emptyCard() : ''}
+      <span class="sep" aria-hidden="true"></span><button aria-label="Fit to screen" data-zoom="fit">${ic('i-fit', 's14')}</button></div>` : ''}
+    ${n ? `<div class="cv-hint" aria-hidden="true"><span><kbd>${ic('i-up')}</kbd><kbd>${ic('i-dn')}</kbd>${table ? '' : `<kbd>${ic('i-lf')}</kbd><kbd>${ic('i-rt')}</kbd>`} select</span><span><kbd>${ic('i-enter')}</kbd> open</span>${anyPanel ? '<span><kbd>esc</kbd> close</span>' : ''}</div>` : ''}
+    ${!n && !S.panel ? emptyCard() : ''}
     ${S.toast ? `<div class="toast" role="status">${S.toast}</div>` : ''}
     ${panel()}
     ${mobileList(list)}`;
 }
+function tableView(list) {
+  return `<div class="tview" id="tview"><table class="tbl"><thead><tr><th>Name</th><th>Type</th><th>Status</th><th class="r">Deployed</th></tr></thead><tbody>
+    ${list.map(s => `<tr class="${S.panel === 'resource' && S.res === s.key ? 'sel' : ''}"><td><button class="rowbtn" data-node="${s.key}">${esc(s.key)}</button><div class="sub">${esc(s.meta)}</div></td><td class="t2">${TYPE[s.type]}</td><td>${st(s.tone, s.status)}</td><td class="r t2">${s.ago}</td></tr>`).join('')}
+  </tbody></table></div>`;
+}
 
-// Deterministic layout from ../a-canvas: columns follow dependency depth; databases sit beside dependents.
+// Deterministic layout from ../a-canvas: columns follow dependency depth; databases sit beside dependents;
+// new, unconnected resources take a column of their own on the right.
 const NODE_W = 240, COL_GAP = 80, ROW_GAP = 56, STACK_GAP = 100;
 function layoutCanvas() {
   const world = $('#world'), canvas = $('#canvas');
@@ -1077,7 +1203,6 @@ function layoutCanvas() {
   const appEdges = edges.filter(([a, b]) => !isData(a) && !isData(b));
   for (let i = 0; i < list.length; i++) appEdges.forEach(([a, b]) => { col[b] = Math.max(col[b], col[a] + 1); });
   list.filter(s => isData(s.key)).forEach(d => { const from = edges.filter(([, b]) => b === d.key).map(([a]) => col[a]); col[d.key] = from.length ? Math.max(...from) : 0; });
-  // New, unconnected resources start a column of their own on the right, where the eye lands after Deploy.
   const linked = new Set(edges.flat());
   const maxCol = Math.max(0, ...list.filter(s => linked.has(s.key)).map(s => col[s.key]));
   list.forEach(s => { if (!linked.has(s.key) && TILES[S.env].length && !TILES[S.env].some(t => t.key === s.key)) col[s.key] = maxCol + 1; });
@@ -1095,10 +1220,11 @@ function layoutCanvas() {
     const below = colY[c] !== undefined ? colY[c] - ROW_GAP + STACK_GAP : 0;
     b.y = Math.round(Math.max(below, mean)); colY[c] = b.y + b.h + ROW_GAP;
   });
-  list.forEach(s => { els[s.key].style.left = box[s.key].x + 'px'; els[s.key].style.top = box[s.key].y + 'px'; });
+  list.forEach(s => { els[s.key].style.left = box[s.key].x + 'px'; els[s.key].style.top = box[s.key].y + 'px'; els[s.key]._box = box[s.key]; });
   const incoming = {};
   edges.forEach(([a, b]) => { if (col[a] !== col[b]) (incoming[b] ||= []).push(a); });
   Object.values(incoming).forEach(arr => arr.sort((p, q) => box[p].y - box[q].y));
+  const hot = S.panel === 'resource' ? S.res : null;
   $('#edges').innerHTML = edges.map(([a, b]) => {
     const A = box[a], B = box[b];
     let x1, y1, x2, y2, d;
@@ -1109,7 +1235,7 @@ function layoutCanvas() {
       y2 = ins.length === 1 ? (Math.abs(A.y - B.y) < 2 ? B.y + 32 : B.y + B.h / 2) : B.y + (B.h * (k + 1)) / (ins.length + 1);
       const c = (x2 - x1) / 2; d = `M${x1},${y1} C${x1 + c},${y1} ${x2 - c},${y2} ${x2},${y2}`;
     }
-    return `<g><path d="${d}"/><circle cx="${x1}" cy="${y1}" r="2.5"/><circle cx="${x2}" cy="${y2}" r="2.5"/></g>`;
+    return `<g class="${hot && (a === hot || b === hot) ? 'hot' : ''}"><path d="${d}"/><circle cx="${x1}" cy="${y1}" r="2.5"/><circle cx="${x2}" cy="${y2}" r="2.5"/></g>`;
   }).join('');
   const maxX = Math.max(...Object.values(box).map(b => b.x + b.w));
   const maxY = Math.max(...Object.values(box).map(b => b.y + b.h));
@@ -1117,159 +1243,189 @@ function layoutCanvas() {
   canvas._bounds = { w: maxX, h: maxY };
   applyTransform(false);
 }
-function panelWidth() {
-  const p = $('.panel');
-  return p && getComputedStyle(p).position === 'absolute' ? p.offsetWidth : 0;
+function paintCanvas() {
+  const world = $('#world');
+  if (!world) return render();
+  world.innerHTML = `<svg class="edges" id="edges" width="1" height="1" aria-hidden="true"></svg>${tiles().map(nodeHTML).join('')}`;
+  const top = $('.cv-top'); if (top) { const list = tiles(false); top.querySelectorAll('.sum')[1].textContent = `${list.length} resource${list.length === 1 ? '' : 's'}`; top.querySelector('.sum.status')?.remove(); top.insertAdjacentHTML('beforeend', summaryHTML(list)); }
+  layoutCanvas();
 }
+function panelWidth() { const p = $('.panel'); return p && getComputedStyle(p).position === 'absolute' ? p.offsetWidth : 0; }
 function applyTransform(animate = true) {
   const canvas = $('#canvas'), world = $('#world');
+  const stage = $('.stage'); if (stage) stage.style.setProperty('--panel-w', panelWidth() + 'px');
   if (!canvas || !canvas._bounds) return;
   const { w, h } = canvas._bounds;
   const pw = panelWidth();
-  $('.stage').style.setProperty('--panel-w', pw + 'px');
   const availW = canvas.clientWidth - pw - 48, availH = canvas.clientHeight - 56 - 64;
   curZoom = zoomState.mode === 'fit' ? Math.max(0.4, Math.min(1, availW / w, availH / h)) : zoomState.z;
-  const ox = Math.round(24 + (availW - w * curZoom) / 2);
-  const oy = Math.round(56 + Math.max(0, (availH - h * curZoom) / 2 - 16));
   world.style.transition = animate ? '' : 'none';
-  world.style.transform = `translate(${ox}px, ${oy}px) scale(${curZoom})`;
+  world.style.transform = `translate(${Math.round(24 + (availW - w * curZoom) / 2)}px, ${Math.round(56 + Math.max(0, (availH - h * curZoom) / 2 - 16))}px) scale(${curZoom})`;
   $('#zoomLabel').textContent = Math.round(curZoom * 100) + '%';
 }
 function mobileList(list) {
   return `<div class="mlist"><div class="m-head"><h2>Resources</h2><span class="t3">${list.length}</span></div>
-    ${list.map(s => `<button class="m-row" data-node="${s.key}"><span class="ico">${ic(ICON[s.type])}</span><span><span class="nm">${esc(s.name || s.key)}<span class="mono">${esc(s.meta)}</span></span><span>${st(s.tone, s.status)}</span></span>${ic('i-right', 'chev')}</button>`).join('')}
-    <button class="btn md" style="width:100%;margin-top:16px" data-open-picker>${ic('i-plus')}New resource</button></div>`;
+    ${list.map(s => `<button class="m-row" data-node="${s.key}"><span class="ico">${ic(ICON[s.type])}</span><span><span class="nm">${esc(s.key)}<span class="mono">${esc(s.meta)}</span></span><span>${st(s.tone, s.status)}</span></span>${ic('i-right', 'chev')}</button>`).join('')}
+    <button class="btn md" style="width:100%;margin-top:16px" id="newBtnM">${ic('i-plus')}New resource</button></div>`;
 }
 
-/* ================= What to add: one list for the panel, the empty canvas and search ================= */
+/* ================= What to add: one ranked list (panel, empty canvas) ================= */
+// Ranking: label prefix, then a word start in the label, then anywhere in the label; hidden keywords last.
+function score(label, q, kw = '') {
+  if (!q) return 1;
+  const l = label.toLowerCase();
+  if (l.startsWith(q)) return 4;
+  if (new RegExp('(^|[\\s/._-])' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).test(l)) return 3;
+  if (l.includes(q)) return 2;
+  return kw.toLowerCase().split(' ').some(w => w.startsWith(q)) ? 0.5 : 0;
+}
+function usedTag(r) {
+  const used = TILES[S.env].filter(t => SOURCE_OF[t.key] === r.name).map(t => t.key);
+  return used.length ? `<span class="tag" title="Resources in ${S.env} built from this repository">in ${S.env}<span class="tag-names">: ${used.join(', ')}</span></span>` : '';
+}
 function repoItem(r, q) {
-  const used = r.used && S.env !== 'qa' ? `<span class="tag" title="Already deployed in ${S.env}">in ${S.env}<span class="tag-names">: ${r.used.join(', ')}</span></span>` : '';
-  return { id: 'repo-' + r.name, icon: 'i-github', label: `<span class="mono">larchwood/${hl(r.name, q)}</span>`, end: `${used}<span>${S.panel === 'repos' ? (r.priv ? 'Private · ' : 'Public · ') : ''}pushed ${r.pushed}</span>`, run: () => chooseRepo(r.name), text: `larchwood/${r.name}` };
+  return { id: 'repo-' + r.name, icon: 'i-github', s: Math.max(score(r.name, q), score('larchwood/' + r.name, q) - 1), label: `<span class="mono">larchwood/${hl(r.name, q)}</span>`, end: `${usedTag(r)}<span>${S.panel === 'repos' ? (r.priv ? 'Private · ' : 'Public · ') : ''}pushed ${r.pushed}</span>`, run: () => chooseRepo(r.name) };
 }
 function hl(s, q) {
-  const ql = (q || '').trim().toLowerCase();
-  const i = ql ? s.toLowerCase().indexOf(ql) : -1;
-  return i < 0 ? esc(s) : `${esc(s.slice(0, i))}<mark>${esc(s.slice(i, i + ql.length))}</mark>${esc(s.slice(i + ql.length))}`;
+  const i = q ? s.toLowerCase().indexOf(q) : -1;
+  return i < 0 ? esc(s) : `${esc(s.slice(0, i))}<mark>${esc(s.slice(i, i + q.length))}</mark>${esc(s.slice(i + q.length))}`;
 }
-function pickerGroups(q) {
-  const ql = q.trim().toLowerCase();
-  const m = (...xs) => !ql || xs.some(x => x.toLowerCase().includes(ql));
+function pickerGroups(rawQ) {
+  const q = rawQ.trim().toLowerCase();
   const groups = [];
-  if (!S.gh) {
-    if (m('github repository repo connect')) groups.push({ label: 'GitHub', items: [{ id: 'connect', icon: 'i-github', label: 'Connect GitHub', end: '<span>to deploy from your repositories</span>', run: openConnect, text: 'Connect GitHub' }] });
+  if (S.gh !== 'ready') {
+    groups.push({ label: 'GitHub', items: [{ id: 'connect', icon: 'i-github', s: score('Connect GitHub', q, 'github repository repo'), label: hl('Connect GitHub', q), end: '<span>to deploy from your repositories</span>', run: openConnect }] });
   } else {
-    const repos = REPOS.filter(r => m(r.name, 'larchwood/' + r.name));
-    const items = (ql ? repos.slice(0, 5) : repos.slice(0, 3)).map(r => repoItem(r, ql));
-    if (!ql || m('github repositories all repos')) items.push({ id: 'all-repos', icon: 'i-right', label: 'All repositories', end: `<span>${REPOS.length}</span>`, run: openRepos, text: 'All repositories' });
-    if (items.length) groups.push({ label: 'Deploy from GitHub', aside: 'larchwood', items });
+    let items = REPOS.map(r => repoItem(r, q)).filter(i => i.s > 0);
+    items = q ? items.sort((a, b) => b.s - a.s).slice(0, 5) : items.slice(0, 3);
+    const all = { id: 'all-repos', icon: 'i-right', s: score('All repositories', q, 'github repos'), label: hl('All repositories', q), end: `<span>${REPOS.length}</span>`, run: openRepos };
+    if (all.s > 0) items.push(all);
+    groups.push({ label: 'Deploy from GitHub', aside: 'larchwood', items });
   }
-  const dbs = ENGINES.filter(e => m(e.label, e.engine, 'database db sql cache'));
-  if (dbs.length) groups.push({ label: 'Database', items: dbs.map(e => ({ id: 'db-' + e.engine, icon: 'i-db', label: `${hl(e.label, ql)}`, end: `<span class="mono">${e.versions[0]}</span>`, run: () => openDatabase(e.engine), text: `${e.label} ${e.versions[0]}` })) });
-  const other = [
-    { id: 'image', icon: 'i-box', label: hl('Docker image', ql), end: '<span>any registry</span>', run: openImage, kw: 'docker image registry ghcr container', text: 'Docker image' },
-    { id: 'compose', icon: 'i-layers', label: hl('Docker Compose', ql), end: '<span>paste or from a repository</span>', run: openCompose, kw: 'docker compose yaml stack', text: 'Docker Compose' },
-    { id: 'git', icon: 'i-git', label: hl('Git URL', ql), end: '<span>any Git host</span>', run: openGit, kw: 'git url gitlab bitbucket gitea sourcehut', text: 'Git URL' },
-    { id: 'volume', icon: 'i-disk', label: hl('Volume', ql), end: '<span>storage apps can share</span>', run: openVolume, kw: 'volume storage disk', text: 'Volume' },
-  ].filter(o => m(o.text, o.kw));
-  if (other.length) groups.push({ label: 'Other sources', items: other });
-  return groups;
+  groups.push({ label: 'Database', items: ENGINES.map(e => ({ id: 'db-' + e.engine, icon: 'i-db', s: score(e.label, q, `${e.engine} database db`), label: hl(e.label, q), end: `<span class="mono">${e.versions[0]}</span>`, run: () => openDatabase(e.engine) })) });
+  groups.push({ label: 'Other sources', items: [
+    { id: 'image', icon: 'i-box', s: score('Docker image', q, 'registry ghcr container'), label: hl('Docker image', q), end: '<span>any registry</span>', run: openImage },
+    { id: 'compose', icon: 'i-layers', s: score('Docker Compose', q, 'yaml stack'), label: hl('Docker Compose', q), end: '<span>paste or from a repository</span>', run: openCompose },
+    { id: 'git', icon: 'i-git', s: score('Git URL', q, 'gitlab bitbucket gitea sourcehut'), label: hl('Git URL', q), end: '<span>any Git host</span>', run: openGit },
+    { id: 'volume', icon: 'i-disk', s: score('Volume', q, 'storage disk'), label: hl('Volume', q), end: '<span>storage apps can share</span>', run: openVolume },
+  ] });
+  const out = groups.map(g => ({ ...g, items: g.items.filter(i => i.s > 0).sort((a, b) => b.s - a.s) })).filter(g => g.items.length);
+  return q ? out.map((g, i) => ({ g, i, top: Math.max(...g.items.map(x => x.s)) })).sort((a, b) => b.top - a.top || a.i - b.i).map(x => x.g) : out;
 }
-function flat(groups) { return groups.flatMap(g => g.items); }
+const flat = groups => groups.flatMap(g => g.items);
 function listHTML(groups, active, disabled) {
   if (!groups.length) return `<div class="a-empty">Nothing matches “${esc(S.q)}”. Try a repository name, “postgres” or “image”.</div>`;
   let i = 0;
-  return groups.map((g, gi) => `<div role="group" aria-labelledby="g${gi}"><div class="a-g" id="g${gi}" role="presentation">${g.label}${g.aside ? `<span>· ${g.aside}</span>` : ''}${g.end ? `<span class="end">${g.end}</span>` : ''}</div>
+  return groups.map((g, gi) => `<div role="group" aria-labelledby="g${gi}"><div class="a-g" id="g${gi}" role="presentation">${g.label}${g.aside ? `<span>· ${g.aside}</span>` : ''}</div>
     ${g.items.map(o => { const k = i++; return `<div class="opt ${k === active && !disabled ? 'on' : ''}" role="option" id="opt-${o.id}" data-i="${k}" aria-selected="${k === active && !disabled}" ${disabled ? 'aria-disabled="true"' : ''}>${ic(o.icon)}<span class="lbl">${o.label}</span><span class="end">${o.end}<svg class="i s14 ret" aria-hidden="true"><use href="#i-enter"/></svg></span></div>`; }).join('')}</div>`).join('');
+}
+function searchBar(placeholder, groups, scope = '') {
+  const items = flat(groups);
+  const off = !perms().create;
+  return `<div class="a-search">${ic('i-search')}<input id="aq" role="combobox" aria-expanded="true" aria-controls="alist" aria-autocomplete="list" aria-label="${placeholder}" placeholder="${placeholder}" value="${esc(S.q)}" autocomplete="off" spellcheck="false" ${items[S.active] && !off ? `aria-activedescendant="opt-${items[S.active].id}"` : ''}>${scope}</div>`;
 }
 function emptyCard() {
   const groups = pickerGroups(S.q);
+  const fz = ENVS[S.env].frozen;
   return `<div class="empty-wrap"><section class="empty-card" aria-labelledby="emptyTitle">
-    <div class="e-head"><h2 id="emptyTitle">Nothing in ${S.env} yet</h2><p>Deploy a repository, add a database or run an image. <kbd>N</kbd> opens this list from anywhere on the canvas.</p></div>
+    <div class="e-head"><h2 id="emptyTitle">Nothing in ${S.env} yet</h2><p>Deploy a repository, add a database or run an image. <kbd>N</kbd> opens this list from anywhere on the canvas.</p>
+      ${fz ? `<p class="t3" style="margin-top:6px">${ic('i-lock', 's12')} ${S.env} has a deploy freeze until ${fz}: you can add resources now, and their deploys are refused until then.</p>` : ''}</div>
     ${searchBar('What do you want to add?', groups)}
     <div class="a-list" id="alist" role="listbox" aria-label="What to add">${listHTML(groups, S.active)}</div>
   </section></div>`;
 }
-function searchBar(placeholder, groups, scope = '') {
-  const items = flat(groups);
-  return `<div class="a-search">${ic('i-search')}<input id="aq" role="combobox" aria-expanded="true" aria-controls="alist" aria-autocomplete="list" aria-label="${placeholder}" placeholder="${placeholder}" value="${esc(S.q)}" autocomplete="off" spellcheck="false" ${items[S.active] ? `aria-activedescendant="opt-${items[S.active].id}"` : ''} ${S.denied ? 'aria-disabled="true"' : ''}>${scope}</div>`;
-}
 
 /* ================= Panels ================= */
+const ADD_PANELS = ['picker', 'repos', 'detect', 'database', 'compose', 'image', 'git', 'volume', 'connect'];
 function panel() {
   if (!S.panel) return '';
   if (S.panel === 'resource') return resourcePanel();
-  const key = 'add';
-  const enter = lastPanelKey !== key && !SHOT;
+  if (S.panel === 'activity') return activityPanel();
+  const enter = lastPanelKey !== 'add' && !SHOT;
   const body = { picker: pickerView, repos: reposView, detect: detectView, database: databaseView, compose: composeView, image: imageView, git: gitView, volume: volumeView, connect: connectView }[S.panel]();
   return `<aside class="panel add ${enter ? 'enter' : ''}" id="add-panel" aria-labelledby="addTitle" ${isPhone() ? 'role="dialog" aria-modal="true"' : ''}>${body}</aside>`;
 }
-function head(title, opts = {}) {
-  const back = opts.back !== false && S.panel !== 'picker';
+function head(title) {
+  const back = S.stack.length > 0;
   return `<div class="a-head">
     ${back ? `<button class="btn ghost icon back" data-back aria-label="Back">${ic('i-left')}</button>` : ''}
-    <h2 id="addTitle" tabindex="-1">${title}</h2><span class="where">${opts.where ?? `in ${S.env}`}</span>
+    <h2 id="addTitle" tabindex="-1">${title}</h2><span class="where">in ${S.env}</span>
     <span class="grow"></span>
     <span class="hint" aria-hidden="true"><kbd>esc</kbd>${back ? 'back' : 'close'}</span>
     <button class="btn ghost icon" data-close aria-label="Close">${ic('i-x')}</button>
   </div>`;
 }
+function deniedNote() {
+  const p = perms();
+  if (p.create) return '';
+  return `<div class="denied" role="note">${ic('i-lock')}<div><b>You can’t add resources to ${S.env}</b>
+    <p>Your role here is ${p.role}: you can deploy and roll back. Adding a resource needs <span class="mono">resource:create</span>.</p>
+    <div class="acts"><button class="btn" data-switch-env="staging">Add to staging instead</button><button class="btn ghost" data-who aria-expanded="${S.showWho}">Who can add here${ic(S.showWho ? 'i-down' : 'i-right', 's12')}</button></div>
+    ${S.showWho ? `<ul class="who">${MEMBERS_WHO_CAN_CREATE.map(([n, r]) => `<li>${n} <span class="t3">· ${r}</span></li>`).join('')}</ul>` : ''}</div></div>`;
+}
 function pickerView() {
   const groups = pickerGroups(S.q);
-  const denied = S.denied ? `<div class="denied" role="note">${ic('i-lock')}<div><b>You can’t add resources to ${S.env}</b>
-      <p>Your role here is Deployer: you can deploy and roll back. Adding a resource needs <span class="mono">resource:create</span>, which Maintainers, Admins and Owners have.</p>
-      <div class="acts"><button class="btn" data-switch-env="staging">Add to staging instead</button><button class="btn ghost">Who can add here${ic('i-right', 's12')}</button></div></div></div>` : '';
+  const off = !perms().create;
   return `${head('New resource')}
-    ${searchBar(S.denied ? 'Adding is off in production' : 'Search repositories, databases, images…', groups)}
-    <div class="a-list" id="alist" role="listbox" aria-label="What to add">${denied}${listHTML(groups, S.active, S.denied)}</div>
-    <div class="a-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> choose</span><span><kbd>esc</kbd> close</span><span class="end">From the canvas: <kbd>N</kbd></span></div>`;
+    ${searchBar('Search repositories, databases, images…', groups)}
+    ${deniedNote()}
+    <div class="a-list" id="alist" role="listbox" aria-label="What to add" ${off ? 'aria-disabled="true"' : ''}>${listHTML(groups, S.active, off)}</div>
+    <div class="a-foot"><span><kbd>${ic('i-up')}</kbd><kbd>${ic('i-dn')}</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> choose</span><span><kbd>esc</kbd> close</span><span class="end">From the canvas: <kbd>N</kbd></span></div>`;
 }
 function reposView() {
-  const ql = S.q.trim().toLowerCase();
-  const repos = REPOS.filter(r => !ql || r.name.includes(ql));
-  const groups = repos.length ? [{ label: `${repos.length} of ${REPOS.length} repositories`, aside: 'latest push first', end: `<span>Synced 3 min ago</span><button aria-label="Refresh the list from GitHub">${ic('i-refresh', 's12')}Refresh</button>`, items: repos.map(r => repoItem(r, ql)) }] : [];
+  const q = S.q.trim().toLowerCase();
+  const items = REPOS.map(r => repoItem(r, q)).filter(i => i.s > 0).sort((a, b) => (q ? b.s - a.s : 0));
+  const groups = items.length ? [{ label: 'Latest push first', items }] : [];
   return `${head('Deploy from GitHub')}
-    ${searchBar('Search repositories', groups, `<button class="scope" aria-label="GitHub account: larchwood. Change">${ic('i-github')}larchwood${ic('i-down')}</button>`)}
+    ${searchBar('Search repositories', groups)}
+    <div class="a-bar"><span>${items.length} of ${REPOS.length} repositories · larchwood</span><span class="end"><span id="synced">Listed ${S.synced}</span>${perms().provider ? `<button data-refresh ${S.synced === 'now…' ? 'disabled' : ''}>${ic('i-refresh', 's12')}Refresh</button>` : ''}</span></div>
     <div class="a-list" id="alist" role="listbox" aria-label="Repositories">${listHTML(groups, S.active)}</div>
-    <div class="a-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> choose</span><span class="end">Missing one? <a href="#repos">Give the app access on GitHub</a></span></div>`;
+    <div class="a-foot"><span><kbd>${ic('i-up')}</kbd><kbd>${ic('i-dn')}</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> choose</span><span class="end">Missing one? <a href="https://github.com/organizations/larchwood/settings/installations" target="_blank" rel="noopener">Give the app access on GitHub</a></span></div>`;
+}
+function envChip(disabled) {
+  return `<button class="chip" id="envChip" data-menu="env" aria-haspopup="menu" aria-expanded="${S.menu?.anchor === '#envChip'}" aria-label="Environment: ${S.env}. Change" ${disabled ? 'disabled' : ''}>${dot(ENVS[S.env].tone)}${S.env}${ENVS[S.env].locked ? ic('i-lock', 'lock') : ''}${disabled ? '' : ic('i-down')}</button>`;
 }
 function ident(icon, sourceHTML, extra = '') {
+  const locked = !!(S.chain && S.made[slugify(S.name)]);
   return `<div class="ident"><span class="ico">${ic(icon)}</span>
-    <input class="name-in" id="nameIn" aria-label="Name" value="${esc(S.name)}" spellcheck="false" autocomplete="off">
-    <div class="chips">${sourceHTML}${extra}<button class="chip" aria-label="Environment: ${S.env}. Change">${dot(ENVS[S.env].tone)}${S.env}${ENVS[S.env].locked ? ic('i-lock', 'lock') : ''}${ic('i-down')}</button></div></div>`;
+    <input class="name-in" id="nameIn" aria-label="Name" value="${esc(S.name)}" spellcheck="false" autocomplete="off" ${locked ? 'disabled' : ''}>
+    <div class="chips">${sourceHTML}${extra}${envChip(locked)}</div></div>`;
 }
-function hostLine() { return `<span class="mono" data-host>${esc(slugify(S.name) || 'name')}</span>`; }
-
+function varsFold(placeholder) {
+  const n = parseVars(S.vars).length;
+  return `<details class="fold" ${S.chain?.failed === 'variables' ? 'open' : ''}><summary>${ic('i-right')}<span class="l">Variables</span><span class="v" id="varsSum">${n ? `${n} to set` : 'None yet · paste a .env'}</span></summary>
+    <div class="in"><div class="fld"><label for="varsIn">KEY=value, one per line</label><textarea class="txt mono" id="varsIn" rows="3" placeholder="${esc(placeholder)}" spellcheck="false">${esc(S.vars)}</textarea><span class="help">References like ${esc(REF('postgres'))} resolve at deploy time.</span></div></div></details>`;
+}
+function serverFold() {
+  return `<details class="fold"><summary>${ic('i-right')}<span class="l">Server</span><span class="v" id="srvSum">${S.server === 'auto' ? 'Automatic, most free memory' : S.server}</span></summary>
+    <div class="in"><div class="fld"><span class="lab" id="srvLbl">Runs on</span><div class="segs" role="radiogroup" aria-labelledby="srvLbl">${['auto', 'ams-1', 'ams-2', 'fra-1'].map(v => `<button role="radio" data-server="${v}" aria-checked="${S.server === v}">${v === 'auto' ? 'Automatic' : v}</button>`).join('')}</div></div></div></details>`;
+}
 function detectView() {
-  const d = detection();
-  const prob = !S.detecting && d.problems.length;
-  const gate = protectedEnv();
+  const locked = !!(S.chain && S.made[slugify(S.name)]);
   return `${head('Deploy from GitHub')}
     <div class="a-body">
-      ${ident('i-github', `<span class="src">${ic('i-github')}larchwood/${S.repo}</span>`, `<button class="chip mono" aria-label="Branch: ${S.branch}. Change">${ic('i-branch')}${S.branch}${ic('i-down')}</button>`)}
-      <div class="blk" id="buildcard">${buildCard(d)}</div>
+      ${ident('i-github', `<span class="src">${ic('i-github')}larchwood/${S.repo}</span>`, `<label class="chip mono" title="Branch">${ic('i-branch')}<input id="branchIn" aria-label="Branch" value="${esc(S.branch)}" spellcheck="false" autocomplete="off" ${locked ? 'disabled' : ''}></label>`)}
+      <div class="blk" id="buildcard" aria-live="off">${buildCard()}</div>
       <div class="blk"><div class="folds">
-        <details class="fold" ${S.openFold === 'build' ? 'open' : ''}><summary>${ic('i-right')}<span class="l">Build and run</span><span class="v mono">${foldSummary(d)}</span></summary>${buildFields(d)}</details>
-        <details class="fold"><summary>${ic('i-right')}<span class="l">Variables</span><span class="v">None yet · paste a .env</span></summary>
-          <div class="in"><div class="fld"><label for="varsIn">KEY=value, one per line</label><textarea class="txt mono" id="varsIn" rows="4" placeholder="NEXT_PUBLIC_SITE_URL=https://docs.larchwood.example&#10;DATABASE_URL=${esc(REF('postgres'))}" spellcheck="false"></textarea><span class="help">References like ${esc(REF('postgres'))} resolve at deploy time.</span></div></div></details>
-        <details class="fold"><summary>${ic('i-right')}<span class="l">Server</span><span class="v">Automatic, most free memory</span></summary>
-          <div class="in"><div class="fld"><label>Runs on</label><div class="segs" role="radiogroup" aria-label="Server"><button role="radio" aria-checked="true">Automatic</button><button role="radio" aria-checked="false">ams-1</button><button role="radio" aria-checked="false">ams-2</button><button role="radio" aria-checked="false">fra-1</button></div></div></div></details>
+        <details class="fold"><summary>${ic('i-right')}<span class="l">Build and run</span><span class="v mono" id="buildSum">${foldSummary()}</span></summary>${buildFields()}</details>
+        ${varsFold('NEXT_PUBLIC_SITE_URL=https://docs.larchwood.example')}
+        ${serverFold()}
       </div>
-      <div class="toggle-row"><div class="txtc"><b id="autoLbl">Deploy on every push to ${S.branch}</b><span>Commits with [skip deploy] in the message are skipped.</span></div><button class="switch" role="switch" aria-checked="${S.auto}" aria-labelledby="autoLbl" data-toggle-auto><span class="tr" aria-hidden="true"></span></button></div>
+      <div class="toggle-row"><div class="txtc"><b id="autoLbl">Deploy on every push to <span id="autoBranch">${esc(S.branch)}</span></b><span>Commits with [skip deploy] in the message are skipped.</span></div><button class="switch" role="switch" aria-checked="${S.auto}" aria-labelledby="autoLbl" data-toggle-auto><span class="tr" aria-hidden="true"></span></button></div>
       </div>
     </div>
-    ${gate ? `<div class="a-gate">${ic('i-lock')}<span><b>${S.env} is protected.</b> Deploys here need 1 Maintainer approval, and you can’t approve your own.</span></div>` : ''}
-    <div class="a-submit">
-      <button class="btn primary" id="submitBtn" data-submit ${prob || !canCreate() ? 'disabled' : ''} aria-keyshortcuts="Meta+Enter Control+Enter">${ic(gate ? 'i-lock' : 'i-redeploy')}${gate ? 'Request deploy' : 'Deploy'}<kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button>
-      <span class="what ${prob ? 'bad' : ''}" id="submitWhat">${prob ? 'Nothing to deploy yet. Set a root directory above, or add a Dockerfile.' : (gate ? `Creates <b data-what-name>${esc(S.name)}</b>; deploy #1 starts once approved.` : `Creates <b data-what-name>${esc(S.name)}</b> in ${S.env} and starts deploy #1.`)}</span>
-    </div>`;
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
-function buildCard(d) {
-  if (S.detecting) return `<div class="blk-h"><h3>Build</h3><span class="end">${dot('busy')}Reading larchwood/${S.repo}@${S.branch}…</span></div><div class="card"><div class="skel" aria-hidden="true"><i style="width:46%"></i><i style="width:72%"></i><i style="width:58%"></i></div></div>`;
+function buildCard() {
+  const branchNote = `on ${esc(S.branch.trim() || '?')}${S.root.trim() ? ` in ${esc(S.root.trim())}` : ''}`;
+  if (!settled()) return `<div class="blk-h"><h3>Build</h3><span class="end">${dot('busy')}Detecting ${esc(S.src.startsWith('git:') ? S.gitUrl.replace(/^https?:\/\//, '') : `larchwood/${S.repo}`)} ${branchNote}…</span></div><div class="card"><div class="skel" aria-hidden="true"><i style="width:46%"></i><i style="width:72%"></i><i style="width:58%"></i></div></div>`;
+  const d = S.det.result;
   if (d.problems.length) {
     const p = d.problems[0];
-    return `<div class="blk-h"><h3>Build</h3><span class="end">detected on ${S.branch}${S.root ? ` in ${esc(S.root)}` : ''}</span></div>
-      <div class="card bad" role="alert"><div class="prob">${ic('i-alert')}<div><b>${esc(p.message)}${S.root ? ` ${esc(S.root)}` : ''}</b><p>${esc(p.hint)}</p></div></div>
-        <div class="fix"><div class="fld"><label for="rootFix">Root directory</label><input class="txt mono" id="rootFix" value="${esc(S.root)}" placeholder="apps/docs" spellcheck="false" autocomplete="off"></div><button class="btn md" data-redetect>${ic('i-refresh')}Detect again</button></div></div>`;
+    const rootFix = d.railpack && !d.railpack.providers.length;
+    return `<div class="blk-h"><h3>Build</h3><span class="end">detected ${branchNote}</span></div>
+      <div class="card bad"><div class="prob">${ic('i-alert')}<div><b>${esc(p.message)}</b><p>${esc(p.hint)}</p></div></div>
+        ${rootFix ? `<div class="fix"><div class="fld"><label for="rootFix">Root directory</label><input class="txt mono" id="rootFix" value="${esc(S.root)}" placeholder="apps/docs" spellcheck="false" autocomplete="off"></div><button class="btn md" data-redetect>${ic('i-refresh')}Detect again</button></div>` : ''}</div>`;
   }
   const rp = d.builder === 'railpack';
   const r = d.railpack || {};
@@ -1277,32 +1433,119 @@ function buildCard(d) {
   const facts = rp ? [r.framework, lang, r.package_manager].filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('') : `<span class="mono">./${esc(d.dockerfile_path)}</span>`;
   const build = S.buildCmd || r.build_command, start = S.startCmd || r.start_command;
   const port = S.port || (rp ? '' : d.port);
-  return `<div class="blk-h"><h3>Build</h3><span class="end">detected on ${S.branch}${S.root ? ` in ${esc(S.root)}` : ''}</span></div>
+  return `<div class="blk-h"><h3>Build</h3><span class="end">detected ${branchNote}</span></div>
     <div class="card"><div class="card-top"><span class="tag">${rp ? 'Railpack' : 'Dockerfile'}</span><span class="facts">${facts}</span>
-      <span class="why">${rp ? 'No Dockerfile in the repository, so Railpack builds it. Nothing to configure.' : 'Built as written, with BuildKit and a layer cache. No Railpack.'}</span></div>
+      <span class="why">${rp ? (S.builder === 'railpack' ? 'Railpack builds it, as you chose.' : 'No Dockerfile in the repository, so Railpack builds it. Nothing to configure.') : 'Built as written, with BuildKit and a layer cache.'}</span></div>
       <dl class="cdl">
-        ${rp ? `<div><dt>Build</dt><dd class="mono">${esc(build)}</dd><span class="from">${S.buildCmd ? 'yours' : 'detected'}</span></div>
-        <div><dt>Start</dt><dd class="mono">${esc(start)}</dd><span class="from">${S.startCmd ? 'yours' : 'detected'}</span></div>` : ''}
-        <div><dt>Port</dt><dd class="mono">${port ? esc(port) : '$PORT'}</dd><span class="from">${S.port ? 'yours' : rp ? 'Kubeify sets it and routes to it' : 'from EXPOSE'}</span></div>
+        ${rp ? `<div><dt>Build</dt><dd class="mono">${esc(build || '—')}</dd><span class="from">${S.buildCmd ? 'yours' : 'detected'}</span></div>
+        <div><dt>Start</dt><dd class="mono">${esc(start || '—')}</dd><span class="from">${S.startCmd ? 'yours' : 'detected'}</span></div>` : ''}
+        <div><dt>Port</dt><dd class="mono">${port ? esc(port) : rp ? '$PORT' : '—'}</dd><span class="from">${S.port ? 'yours' : rp ? 'Kubeify sets it and routes to it' : port ? 'from EXPOSE' : 'none exposed'}</span></div>
       </dl></div>`;
 }
-function foldSummary(d) {
-  const parts = [S.root ? `root ${S.root}` : 'root /', S.builder === 'auto' ? `builder auto` : S.builder];
+function foldSummary() {
+  const parts = [S.root.trim() ? `root ${S.root.trim()}` : 'root /', `builder ${S.builder}`];
   if (S.buildCmd || S.startCmd || S.port) parts.push('overrides');
   return esc(parts.join(' · '));
 }
-function buildFields(d) {
+function buildFields() {
+  const d = settled() ? S.det.result : {};
   const r = d.railpack || {};
-  const rp = d.builder === 'railpack';
+  const rp = d.builder !== 'dockerfile';
   return `<div class="in">
     <div class="row2"><div class="fld"><label for="rootIn">Root directory</label><input class="txt mono" id="rootIn" value="${esc(S.root)}" placeholder="/" spellcheck="false"><span class="help">For monorepos. Detection runs again.</span></div>
       <div class="fld"><span class="lab" id="bldLbl">Build with</span><div class="segs" role="radiogroup" aria-labelledby="bldLbl">${['auto', 'dockerfile', 'railpack'].map(b => `<button role="radio" data-builder="${b}" aria-checked="${S.builder === b}">${b === 'auto' ? 'Auto' : b === 'dockerfile' ? 'Dockerfile' : 'Railpack'}</button>`).join('')}</div><span class="help">Auto: the Dockerfile if there is one, else Railpack.</span></div></div>
     <div class="row2"><div class="fld"><label for="bIn">Build command</label><input class="txt mono" id="bIn" value="${esc(S.buildCmd)}" placeholder="${esc(rp ? r.build_command || '' : 'From the Dockerfile')}" ${rp ? '' : 'disabled'} spellcheck="false"></div>
       <div class="fld"><label for="sIn">Start command</label><input class="txt mono" id="sIn" value="${esc(S.startCmd)}" placeholder="${esc(rp ? r.start_command || '' : 'CMD from the Dockerfile')}" spellcheck="false"></div></div>
-    <div class="row2"><div class="fld"><label for="pIn">Port</label><input class="txt mono" id="pIn" value="${esc(S.port)}" placeholder="${rp ? '$PORT' : esc(d.port || '')}" inputmode="numeric"><span class="help">${rp ? 'Empty: Kubeify picks one and passes it as $PORT.' : 'Empty: the port from EXPOSE.'}</span></div><div></div></div>
+    <div class="row2"><div class="fld"><label for="pIn">Port</label><input class="txt mono" id="pIn" value="${esc(S.port)}" inputmode="numeric"><span class="help">${rp ? 'Empty: Kubeify picks one and passes it as $PORT.' : 'Empty: the port from EXPOSE.'}</span></div><div></div></div>
   </div>`;
 }
+function paintDetect() {
+  const card = $('#buildcard'); if (card) card.innerHTML = buildCard();
+  const sum = $('#buildSum'); if (sum) sum.textContent = foldSummary().replace(/&amp;/g, '&');
+  paintSubmit();
+}
 
+/* ---------- Submit: one primary action, its reason when unavailable, and the steps it coordinates ---------- */
+const parseVars = text => text.split('\n').map(l => l.trim()).filter(l => /^[A-Za-z_][A-Za-z0-9_]*=/.test(l));
+const STEP_LABEL = { create: n => `Create ${n}`, variables: (n, c) => `Set ${c.nvars} variable${c.nvars > 1 ? 's' : ''}`, deploy: () => (protectedEnv() ? 'Request deploy #1' : 'Start deploy #1') };
+function submitState() {
+  const p = perms();
+  const c = S.chain;
+  if (c && !c.failed && c.at < c.steps.length) return { busy: true };
+  if (c && c.failed) return { resume: true };
+  if (!p.create) return { reason: `Your role in ${S.env} can’t add resources.` };
+  if (!slugify(S.name)) return { reason: 'Give it a name.' };
+  if (S.panel === 'detect' || S.panel === 'git') {
+    if (!settled()) return { reason: 'Detecting the build first…', muted: true };
+    const d = S.det.result; if (d.problems.length) return { reason: `${d.problems[0].message}. Fix it above to deploy.` };
+  }
+  if (S.panel === 'image' && !S.image.trim()) return { reason: 'Enter an image reference.' };
+  if (S.panel === 'compose') {
+    const v = composeResult();
+    if (!v) return { reason: S.composeMode === 'repo' ? 'Choose a repository.' : 'Paste a compose file.' };
+    if (!v.valid) return { reason: `${v.errors.length} problem${v.errors.length > 1 ? 's' : ''} in the file.` };
+    const blank = v.unknown_variables.filter(n => !S.composeVars[n]);
+    if (blank.length) return { reason: `Set ${blank.join(' and ')} to deploy.` };
+  }
+  return { ok: true };
+}
+function primaryLabel() {
+  const p = perms();
+  if (S.panel === 'database') return `Create <span data-what-name>${esc(S.name)}</span>`;
+  if (S.panel === 'volume') return 'Create volume';
+  if (!p.deploy) return 'Create';
+  if (protectedEnv()) return 'Request deploy';
+  if (S.panel === 'compose') { const v = composeResult(); return v?.valid ? `Deploy ${v.services.length} services` : 'Deploy'; }
+  return 'Deploy';
+}
+function outcomeText() {
+  const n = `<b data-what-name>${esc(S.name)}</b>`;
+  const p = perms();
+  if (S.panel === 'database') return 'Starts right away. Nothing to build: it pulls a pinned image.';
+  if (S.panel === 'volume') return 'Empty until an app mounts it.';
+  if (!p.deploy) return `Creates ${n}. Someone who can deploy starts it.`;
+  if (protectedEnv()) return `Creates ${n}; deploy #1 starts once approved.`;
+  if (ENVS[S.env].frozen) return `Creates ${n}; deploy #1 is refused until ${ENVS[S.env].frozen}.`;
+  if (S.panel === 'compose') return `One tile, ${n}, runs the stack.`;
+  if (S.panel === 'image') return `Creates ${n} in ${S.env} and pulls the image.`;
+  return `Creates ${n} in ${S.env} and starts deploy #1.`;
+}
+function chainHTML() {
+  const c = S.chain;
+  return `<span class="chain" role="status">${c.steps.map((id, i) => {
+    const label = STEP_LABEL[id](c.name, c);
+    if (i < c.at) return `<span class="done">${ic('i-check')}${id === 'create' ? `Created ${esc(c.name)}` : label}</span>`;
+    if (i === c.at && c.failed) return `<span class="fail">${ic('i-x')}${label} failed</span>`;
+    if (i === c.at) return `<span class="now">${dot('busy')}${label}…</span>`;
+    return `<span>${label}</span>`;
+  }).join('')}</span>`;
+}
+function submitHTML() {
+  const s = submitState();
+  const gates = [];
+  const p = perms();
+  if (S.chain?.failed) gates.push(`<div class="a-gate bad" role="alert">${ic('i-alert')}<span><b>${esc(S.chain.name)} was created, but “${STEP_LABEL[S.chain.failed](S.chain.name, S.chain)}” failed.</b> ${esc(S.chain.error)} Resume picks up from that step; nothing is created twice.</span></div>`);
+  else if (!p.create) gates.push(`<div class="a-gate bad">${ic('i-lock')}<span><b>You can’t add resources to ${S.env}.</b> Your role here is ${p.role}.</span></div>`);
+  else if (protectedEnv() && S.panel !== 'volume') gates.push(`<div class="a-gate">${ic('i-lock')}<span><b>${S.env} is protected.</b> Deploys here need 1 Maintainer approval, and you can’t approve your own.</span></div>`);
+  else if (ENVS[S.env].frozen && S.panel !== 'volume') gates.push(`<div class="a-gate">${ic('i-lock')}<span><b>${S.env} has a deploy freeze until ${ENVS[S.env].frozen}.</b> The resource is created; its deploy is refused until then.</span></div>`);
+  else if (!p.deploy && S.panel !== 'volume') gates.push(`<div class="a-gate info">${ic('i-lock')}<span>You can create here but not deploy, so it’s created without deploy #1.</span></div>`);
+  const icon = S.panel === 'database' || S.panel === 'volume' || !p.deploy ? 'i-plus' : protectedEnv() ? 'i-lock' : 'i-redeploy';
+  const label = s.resume ? `${ic('i-refresh')}Resume: ${STEP_LABEL[S.chain.failed](S.chain.name, S.chain).toLowerCase()}` : s.busy ? `${dot('busy')}Working…` : `${ic(icon)}${primaryLabel()}`;
+  const disabled = !(s.ok || s.resume);
+  const what = S.chain ? chainHTML() : s.ok ? `<span class="what">${outcomeText()}</span>` : `<span class="what ${s.muted ? 'muted' : 'bad'}" id="submitWhy">${esc(s.reason)}</span>`;
+  const more = ['detect', 'image', 'git', 'compose'].includes(S.panel) && !S.chain ? `<button class="link more linkbtn" data-more>More options</button>` : '';
+  return `${gates.join('')}<div class="a-submit">
+    <button class="btn primary" id="submitBtn" data-submit ${disabled ? 'disabled' : ''} ${s.busy ? 'aria-busy="true"' : ''} ${disabled && !s.busy ? 'aria-describedby="submitWhy"' : ''} aria-keyshortcuts="Meta+Enter Control+Enter">${label}${disabled ? '' : ENTER_KBD}</button>
+    ${what}${more}</div>`;
+}
+function paintSubmit() {
+  const w = $('#submitWrap'); if (!w) return;
+  const hadFocus = document.activeElement?.id === 'submitBtn';
+  w.innerHTML = submitHTML();
+  if (hadFocus) focusEl('#submitBtn');
+}
+
+/* ---------- Database ---------- */
 function chosenVersion() { const e = ENGINES.find(x => x.engine === S.engine); return S.version || e.versions[0]; }
 function databaseView() {
   const e = ENGINES.find(x => x.engine === S.engine);
@@ -1316,497 +1559,698 @@ function databaseView() {
         <div class="segs" role="radiogroup" aria-labelledby="verLbl">${e.versions.map((v, i) => `<button role="radio" data-version="${v}" aria-checked="${v === chosenVersion()}">${v}${i === 0 ? ' <span class="t3" style="font-weight:400">default</span>' : ''}</button>`).join('')}</div></div>
       <div class="blk"><div class="blk-h"><h3>What you get</h3></div>
         <dl class="dl tight">
-          <div><dt>Reference</dt><dd class="mono" data-ref>${esc(REF(slug))}</dd></div>
+          <div><dt>Reference</dt><dd><span class="mono" data-ref>${esc(REF(slug))}</span></dd></div>
           <div><dt>Host</dt><dd><span class="mono"><span data-host>${esc(slug)}</span>:${e.port}</span></dd></div>
           <div><dt>Data</dt><dd><span>A volume at <span class="mono">${e.data}</span></span></dd></div>
           <div><dt>Backups</dt><dd><span><span class="mono">${e.backup}</span> on the environment’s backup schedule</span></dd></div>
           <div><dt>Public</dt><dd>Off. Expose it later from its Settings.</dd></div>
         </dl></div>
-      <details class="fold" style="margin-top:16px;border-top:1px solid var(--border)"><summary>${ic('i-right')}<span class="l">Server and limits</span><span class="v">Automatic · no limits</span></summary><div class="in"><div class="row2"><div class="fld"><label>CPU</label><input class="txt mono" placeholder="No limit"></div><div class="fld"><label>Memory</label><input class="txt mono" placeholder="No limit"></div></div></div></details>
     </div>
-    <div class="a-submit">
-      <button class="btn primary" id="submitBtn" data-submit aria-keyshortcuts="Meta+Enter Control+Enter">${ic('i-plus')}Create <span data-what-name>${esc(S.name)}</span><kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button>
-      <span class="what">Starts right away. Nothing to build: it pulls a pinned image.</span>
-    </div>`;
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
 
-function validateCompose(text) {
+/* ---------- Compose: the server's compose/validate is the authority ---------- */
+// Mock of POST /environments/{id}/compose/validate. Errors carry field paths only (no lines); services come in start order.
+function serverValidate(text) {
   const lines = text.split('\n');
   const errors = [], services = [], volumes = [];
   let section = null, svc = null, key = null;
-  lines.forEach((ln, i) => {
+  lines.forEach(ln => {
     let m;
     if (/^services:\s*$/.test(ln)) { section = 'services'; svc = null; return; }
     if (/^volumes:\s*$/.test(ln)) { section = 'volumes'; svc = null; return; }
-    if (section === 'services' && (m = ln.match(/^ {2}([A-Za-z0-9_.-]+):\s*$/))) { svc = { name: m[1], image: null, ports: [], deps: [], vols: [], line: i + 1 }; services.push(svc); key = null; return; }
+    if (section === 'services' && (m = ln.match(/^ {2}([A-Za-z0-9_.-]+):\s*$/))) { svc = { name: m[1], image: null, ports: [], depends_on: [] }; services.push(svc); key = null; return; }
     if (section === 'volumes' && (m = ln.match(/^ {2}([A-Za-z0-9_.-]+):/))) { volumes.push(m[1]); return; }
     if (!svc) return;
     if ((m = ln.match(/^ {4}([a-z_]+):\s*(.*)$/))) { key = m[1]; if (key === 'image') svc.image = m[2].trim(); return; }
     if (key === 'ports' && (m = ln.match(/^ {6}- "?([^"]*)"?\s*$/))) {
-      const v = m[1], idx = svc.ports.length; svc.ports.push(v);
-      if (!/^(\d{1,5}:)?\d{1,5}(\/(tcp|udp))?$/.test(v)) errors.push({ line: i + 1, field: `compose/services/${svc.name}/ports/${idx}`, message: `“${v}” isn’t a port. Write 3000, 8080:3000 or 3000/udp.` });
+      const v = m[1]; svc.ports.push(v);
+      if (!/^(\d{1,5}:)?\d{1,5}(\/(tcp|udp))?$/.test(v)) errors.push({ field: `compose/services/${svc.name}/ports/${svc.ports.length - 1}`, code: 'invalid_port', message: `“${v}” isn’t a port. Write 3000, 8080:3000 or 3000/tcp.` });
       return;
     }
-    if (key === 'depends_on' && (m = ln.match(/^ {6}- ([A-Za-z0-9_.-]+)\s*$/))) { svc.deps.push({ name: m[1], line: i + 1 }); return; }
-    if (key === 'volumes' && (m = ln.match(/^ {6}- ([A-Za-z0-9_.-]+):/))) svc.vols.push(m[1]);
+    if (key === 'depends_on' && (m = ln.match(/^ {6}- ([A-Za-z0-9_.-]+)\s*$/))) svc.depends_on.push(m[1]);
   });
-  services.forEach(s => s.deps.forEach((d, k) => { if (!services.some(x => x.name === d.name)) errors.push({ line: d.line, field: `compose/services/${s.name}/depends_on/${k}`, message: `“${d.name}” isn’t a service in this file. Services: ${services.map(x => x.name).join(', ')}.` }); }));
-  services.forEach(s => { if (!s.image) errors.push({ line: s.line, field: `compose/services/${s.name}/image`, message: 'Needs an image: a pasted file can’t build. Use “From a repository” for build:.' }); });
-  if (!services.length) errors.push({ line: 1, field: 'compose/services', message: 'No services. A compose file starts with services:.' });
+  services.forEach(s => s.depends_on.forEach((d, k) => { if (!services.some(x => x.name === d)) errors.push({ field: `compose/services/${s.name}/depends_on/${k}`, code: 'unknown_service', message: `“${d}” isn’t a service in this file. Services: ${services.map(x => x.name).join(', ')}.` }); }));
+  services.forEach(s => { if (!s.image) errors.push({ field: `compose/services/${s.name}/image`, code: 'required', message: 'Needs an image: a pasted file can’t build. Use From a repository for build:.' }); });
+  if (!services.length) errors.push({ field: 'compose/services', code: 'required', message: 'No services. A compose file starts with services:.' });
+  // Start order: dependencies first.
+  const order = [], seen = new Set();
+  const visit = s => { if (seen.has(s.name)) return; seen.add(s.name); s.depends_on.forEach(d => { const x = services.find(y => y.name === d); if (x) visit(x); }); order.push(s); };
+  services.forEach(visit);
   const unknown = [...new Set([...text.matchAll(/\$\{([A-Z0-9_]+)\}/g)].map(x => x[1]))].sort();
-  errors.sort((a, b) => a.line - b.line);
-  return { valid: !errors.length, errors, services, volumes, unknown_variables: unknown };
+  return { valid: !errors.length, errors, services: errors.length ? [] : order, volumes, unknown_variables: unknown };
+}
+function composeResult() {
+  if (S.composeMode === 'paste' && !S.compose.trim()) return null;
+  if (S.composeMode === 'repo') {
+    if (!S.composeRepo) return null;
+    const file = REPO_COMPOSE[`${S.composeRepo}:${S.composePath.trim()}`];
+    if (file) return serverValidate(file);
+    return { valid: false, services: [], volumes: [], unknown_variables: [], errors: [{ field: 'compose/path', code: 'not_found', message: S.composePath.trim() ? `${S.composePath.trim()} isn’t in larchwood/${S.composeRepo} on main.` : `No compose.yaml, compose.yml, docker-compose.yml or docker-compose.yaml at the root of larchwood/${S.composeRepo}.` }] };
+  }
+  return serverValidate(S.compose);
+}
+// Paste mode only: a field path → its line, when the path points at exactly one line.
+function lineFor(field, text) {
+  const m = field.match(/^compose\/services\/([^/]+)(?:\/(ports|depends_on)\/(\d+))?$/);
+  if (!m) return null;
+  const lines = text.split('\n');
+  const start = lines.findIndex(l => l === `  ${m[1]}:`);
+  if (start < 0) return null;
+  if (!m[2]) return start + 1;
+  let inKey = false, k = -1;
+  for (let i = start + 1; i < lines.length && !/^ {0,2}\S/.test(lines[i]); i++) {
+    if (/^ {4}\S/.test(lines[i])) inKey = lines[i].trim() === `${m[2]}:`;
+    else if (inKey && /^ {6}- /.test(lines[i]) && ++k === +m[3]) return i + 1;
+  }
+  return null;
 }
 function composeView() {
-  const v = validateCompose(S.compose);
+  const repo = S.composeMode === 'repo';
   return `${head('Docker Compose')}
     <div class="a-body">
-      ${ident('i-layers', `<span class="src">${ic('i-layers')}compose file</span>`)}
-      <div class="blk"><div class="blk-h"><div class="segs" role="radiogroup" aria-label="Compose file from"><button role="radio" aria-checked="${S.composeMode === 'paste'}" data-cmode="paste">Paste</button><button role="radio" aria-checked="${S.composeMode === 'repo'}" data-cmode="repo">From a repository</button></div><span class="end">Validated as you type</span></div>
-        ${S.composeMode === 'paste' ? `<div class="ed" id="ed"><div class="gut" id="gut" aria-hidden="true"></div><div class="code"><div class="bg" id="edbg" aria-hidden="true"></div><textarea id="composeIn" aria-label="compose.yaml" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="vres">${esc(S.compose)}</textarea></div></div>`
-          : `<div class="row2"><div class="fld"><label>Repository</label><button class="chip mono" style="height:32px;justify-content:space-between">${ic('i-github')}larchwood/infra${ic('i-down')}</button></div><div class="fld"><label for="cpath">Path</label><input class="txt mono" id="cpath" placeholder="compose.yaml"><span class="help">Empty: compose.yaml, compose.yml or docker-compose.y(a)ml, the first that exists.</span></div></div>`}
-        <div id="vres">${composeResult(v)}</div></div>
+      ${ident('i-layers', `<span class="src">${ic('i-layers')}${repo ? (S.composeRepo ? `larchwood/${S.composeRepo}` : 'repository file') : 'pasted file'}</span>`)}
+      <div class="blk"><div class="blk-h"><div class="segs" role="radiogroup" aria-label="Compose file from"><button role="radio" aria-checked="${!repo}" data-cmode="paste">Paste</button><button role="radio" aria-checked="${repo}" data-cmode="repo">From a repository</button></div><span class="end">Checked by the server as you type</span></div>
+        ${!repo ? `<div class="ed" id="ed"><div class="gut" id="gut" aria-hidden="true"></div><div class="code"><div class="bg" id="edbg" aria-hidden="true"></div><textarea id="composeIn" aria-label="compose.yaml" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-describedby="vres">${esc(S.compose)}</textarea></div></div>`
+          : `<div class="row2"><div class="fld"><label for="crepo">Repository</label><select class="txt mono" id="crepo"><option value="">Choose a repository</option>${REPOS.map(r => `<option value="${r.name}" ${S.composeRepo === r.name ? 'selected' : ''}>larchwood/${r.name}</option>`).join('')}</select></div>
+              <div class="fld"><label for="cpath">Path</label><input class="txt mono" id="cpath" value="${esc(S.composePath)}" placeholder="compose.yaml" spellcheck="false" ${S.composeRepo ? '' : 'disabled'}><span class="help">Empty: compose.yaml, compose.yml or docker-compose.y(a)ml at the root.</span></div></div>`}
+        <div id="vres">${composeResultHTML()}</div></div>
     </div>
-    <div class="a-submit" id="csubmit">${composeSubmit(v)}</div>`;
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
-function composeResult(v) {
-  if (!v.valid) return `<div class="vres" role="alert">${st('bad', `${v.errors.length} problem${v.errors.length > 1 ? 's' : ''}`)}<span>Fix ${v.errors.length > 1 ? 'them' : 'it'} to deploy. Click a line to jump to it.</span></div>
-    <ul class="probs">${v.errors.map(e => `<li><button class="ln-btn" data-jump="${e.line}" aria-label="Go to line ${e.line}">line ${e.line}</button><span><span class="m">${esc(e.message)}</span><span class="p">${esc(e.field)}</span></span></li>`).join('')}</ul>`;
-  const unset = v.unknown_variables;
-  return `<div class="vres">${st('ok', 'Valid')}<span>${v.services.length} service${v.services.length > 1 ? 's' : ''}, ${v.volumes.length} volume${v.volumes.length === 1 ? '' : 's'}, started in this order</span></div>
+function composeResultHTML() {
+  const v = composeResult();
+  if (!v) return '';
+  if (!v.valid) {
+    const paste = S.composeMode === 'paste';
+    return `<div class="vres">${st('bad', `${v.errors.length} problem${v.errors.length > 1 ? 's' : ''}`)}<span>Fix ${v.errors.length > 1 ? 'them' : 'it'} to deploy.</span></div>
+    <ul class="probs">${v.errors.map(e => { const ln = paste ? lineFor(e.field, S.compose) : null; return `<li>${ln ? `<button class="ln-btn" data-jump="${ln}" aria-label="Go to line ${ln}">line ${ln}</button>` : '<span></span>'}<span><span class="m">${esc(e.message)}</span><span class="p">${esc(e.field)}</span></span></li>`; }).join('')}</ul>`;
+  }
+  const blank = v.unknown_variables.filter(n => !S.composeVars[n]);
+  return `<div class="vres">${st('ok', 'Valid')}<span>${v.services.length} services, ${v.volumes.length} volume${v.volumes.length === 1 ? '' : 's'}, in start order${S.composeMode === 'repo' ? ` · larchwood/${esc(S.composeRepo)}:${esc(S.composePath.trim())}` : ''}</span></div>
     <table class="tbl svc-tbl" style="margin-top:10px"><thead><tr><th>Service</th><th>Image</th><th>Ports</th><th>Starts after</th></tr></thead><tbody>
-      ${v.services.map(s => `<tr><td style="font-weight:500">${esc(s.name)}</td><td><span class="mono">${esc(s.image.split('/').pop())}</span></td><td class="mono">${s.ports.length ? esc(s.ports.join(', ')) : '<span class="t3">none</span>'}</td><td>${s.deps.length ? esc(s.deps.map(d => d.name).join(', ')) : '<span class="t3">—</span>'}</td></tr>`).join('')}
+      ${v.services.map(s => `<tr><td style="font-weight:500">${esc(s.name)}</td><td><span class="mono">${esc(s.image.split('/').pop())}</span></td><td class="mono">${s.ports.length ? esc(s.ports.join(', ')) : '<span class="t3">none</span>'}</td><td>${s.depends_on.length ? esc(s.depends_on.join(', ')) : '<span class="t3">—</span>'}</td></tr>`).join('')}
     </tbody></table>
-    ${unset.length ? `<div class="warnline">${ic('i-alert')}<span>${unset.length} variable${unset.length > 1 ? 's are' : ' is'} used but not set, so ${unset.length > 1 ? 'they’d' : 'it’d'} be empty. Set them now; they’re stored as secrets on the stack.</span></div>
-      <div class="vars">${unset.map(n => `<div class="vr"><code>${n}</code><input class="txt mono" type="password" data-cvar="${n}" aria-label="Value of ${n}" placeholder="value" value="${esc(S.composeVars[n] || '')}" autocomplete="new-password"></div>`).join('')}</div>` : ''}`;
+    ${v.unknown_variables.length ? `<div class="warnline">${ic('i-alert')}<span>${composeVarsLine(v)}</span></div>
+      <div class="vars">${v.unknown_variables.map(n => `<div class="vr"><code>${n}</code><input class="txt mono" type="password" data-cvar="${n}" aria-label="Value of ${n}" aria-required="true" placeholder="required" value="${esc(S.composeVars[n] || '')}" autocomplete="new-password"></div>`).join('')}</div>` : ''}`;
 }
-function composeSubmit(v) {
-  const missing = v.unknown_variables.filter(n => !S.composeVars[n]).length;
-  return `<button class="btn primary" id="submitBtn" data-submit ${v.valid ? '' : 'disabled'} aria-keyshortcuts="Meta+Enter Control+Enter">${ic('i-redeploy')}${v.valid ? `Deploy ${v.services.length} services` : 'Deploy'}<kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button>
-    <span class="what ${v.valid ? '' : 'bad'}">${v.valid ? `One tile, <b data-what-name>${esc(S.name)}</b>, runs the stack.${missing ? ` ${missing} variable${missing > 1 ? 's' : ''} still empty.` : ''}` : `${v.errors.length} problem${v.errors.length > 1 ? 's' : ''} in the file.`}</span>`;
+function composeVarsLine(v) {
+  const n = v.unknown_variables.length, blank = v.unknown_variables.filter(x => !S.composeVars[x]).length;
+  return `The file uses ${n} variable${n > 1 ? 's' : ''} with no value yet. Set ${n > 1 ? 'each' : 'it'} to deploy${blank ? ` (${blank} of ${n} still empty)` : ''}; they’re stored as secrets on the stack.`;
 }
 function paintEditor() {
   const ta = $('#composeIn'); if (!ta) return;
-  const v = validateCompose(ta.value);
-  const bad = new Set(v.errors.map(e => e.line));
-  const n = ta.value.split('\n').length;
-  ta.rows = n;
-  $('#gut').innerHTML = Array.from({ length: n }, (_, i) => `<div class="${bad.has(i + 1) ? 'err' : ''}">${i + 1}</div>`).join('');
-  $('#edbg').innerHTML = Array.from({ length: n }, (_, i) => `<div class="${bad.has(i + 1) ? 'err' : ''}"></div>`).join('');
+  const v = serverValidate(ta.value);
+  const bad = new Set(v.errors.map(e => lineFor(e.field, ta.value)).filter(Boolean));
+  const lines = ta.value.split('\n');
+  ta.rows = lines.length; ta.cols = Math.max(20, ...lines.map(l => l.length)) + 2;
+  $('#gut').innerHTML = lines.map((_, i) => `<div class="${bad.has(i + 1) ? 'err' : ''}">${i + 1}</div>`).join('');
+  $('#edbg').innerHTML = lines.map((_, i) => `<div class="${bad.has(i + 1) ? 'err' : ''}"></div>`).join('');
+}
+let valTimer;
+function revalidate() {
+  clearTimeout(valTimer);
+  valTimer = setTimeout(() => {
+    const v = composeResult();
+    $('#vres').innerHTML = composeResultHTML(); paintSubmit(); paintCanvas();
+    if (v) announce(v.valid ? `Valid: ${v.services.length} services.` : `${v.errors.length} problem${v.errors.length > 1 ? 's' : ''} in the compose file.`);
+  }, SHOT ? 0 : 250);
 }
 
+/* ---------- Image, Git, volume ---------- */
 function imageView() {
   return `${head('Docker image')}
     <div class="a-body">
       ${ident('i-box', `<span class="src">${ic('i-box')}image</span>`)}
-      <div class="blk"><div class="fld"><label for="imgIn">Image</label><input class="txt mono" id="imgIn" value="${esc(S.image)}" placeholder="ghcr.io/acme/api:1.4" spellcheck="false" autocapitalize="off" autocomplete="off"></div>
-        <div class="vres" id="imgCheck">${S.image ? `${st('ok', 'Found on ghcr.io')}<span>public · exposes <span class="mono">8080</span> · linux/amd64, linux/arm64</span>` : ''}</div></div>
-      <div class="blk"><div class="row2"><div class="fld"><label for="portIn">Port</label><input class="txt mono" id="portIn" value="${esc(S.port)}" inputmode="numeric"><span class="help">From EXPOSE in the image. Empty: no traffic, like a worker.</span></div><div></div></div></div>
+      <div class="blk"><div class="fld"><label for="imgIn">Image</label><input class="txt mono" id="imgIn" value="${esc(S.image)}" placeholder="ghcr.io/acme/api:1.4" spellcheck="false" autocapitalize="off" autocomplete="off"><span class="help">Any registry. Pin a digest to deploy exactly that build.</span></div></div>
+      <div class="blk"><div class="row2"><div class="fld"><label for="portIn">Port <span class="t3" style="font-weight:400">optional</span></label><input class="txt mono" id="portIn" value="${esc(S.port)}" inputmode="numeric"><span class="help">The port the container listens on. Empty: no traffic, like a worker.</span></div><div></div></div></div>
       <div class="blk"><div class="folds">
-        <details class="fold"><summary>${ic('i-right')}<span class="l">Registry sign-in</span><span class="v">Not needed, the image is public</span></summary><div class="in"><div class="row2"><div class="fld"><label>User</label><input class="txt"></div><div class="fld"><label>Password or token</label><input class="txt" type="password"><span class="help">Stored encrypted; never shown again.</span></div></div></div></details>
-        <details class="fold"><summary>${ic('i-right')}<span class="l">Variables</span><span class="v">None yet · paste a .env</span></summary><div class="in"><textarea class="txt mono" rows="3" aria-label="Variables" placeholder="IMGPROXY_KEY=…"></textarea></div></details>
-        <details class="fold"><summary>${ic('i-right')}<span class="l">Server</span><span class="v">Automatic, most free memory</span></summary><div class="in"></div></details>
+        <details class="fold"><summary>${ic('i-right')}<span class="l">Registry sign-in</span><span class="v">Only for private images</span></summary><div class="in"><div class="row2"><div class="fld"><label for="regU">User</label><input class="txt" id="regU"></div><div class="fld"><label for="regP">Password or token</label><input class="txt" id="regP" type="password"><span class="help">Stored encrypted; never shown again.</span></div></div></div></details>
+        ${varsFold('IMGPROXY_KEY=…')}
+        ${serverFold()}
       </div></div>
     </div>
-    <div class="a-submit">
-      <button class="btn primary" id="submitBtn" data-submit aria-keyshortcuts="Meta+Enter Control+Enter">${ic('i-redeploy')}Deploy<kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button>
-      <span class="what">Creates <b data-what-name>${esc(S.name)}</b> in ${S.env} and pulls the image. Nothing to build.</span>
-    </div>`;
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
 function gitView() {
   return `${head('Git URL')}
     <div class="a-body">
-      ${ident('i-git', `<span class="src">${ic('i-git')}git</span>`, `<button class="chip mono">${ic('i-branch')}main${ic('i-down')}</button>`)}
-      <div class="blk"><div class="fld"><label for="gitIn">Repository URL</label><input class="txt mono" id="gitIn" value="${esc(S.gitUrl)}" spellcheck="false"><span class="help">HTTPS for public repositories. Private ones over SSH get a deploy key once created: add it on your Git host, then deploy.</span></div></div>
-      <div class="blk">${(() => { const save = S.repo; S.repo = 'status-page'; const h = buildCard(detection()).replace('detected on main', 'detected on main'); S.repo = save; return h; })()}</div>
+      ${ident('i-git', `<span class="src">${ic('i-git')}git</span>`, `<label class="chip mono" title="Branch">${ic('i-branch')}<input id="branchIn" aria-label="Branch" value="${esc(S.branch)}" spellcheck="false" autocomplete="off"></label>`)}
+      <div class="blk"><div class="fld"><label for="gitIn">Repository URL</label><input class="txt mono" id="gitIn" value="${esc(S.gitUrl)}" spellcheck="false"><span class="help">HTTPS for public repositories. A private one needs a deploy key: use More options.</span></div></div>
+      <div class="blk" id="buildcard">${buildCard()}</div>
     </div>
-    <div class="a-submit"><button class="btn primary" id="submitBtn" data-submit>${ic('i-redeploy')}Deploy<kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button><span class="what">Creates <b data-what-name>${esc(S.name)}</b> in ${S.env} and starts deploy #1.</span></div>`;
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
 function volumeView() {
   return `${head('New volume')}
-    <div class="a-body">${ident('i-disk', `<span class="src">${ic('i-disk')}volume</span>`)}
-      <p class="lede">Storage that apps in ${S.env} can mount. Mount it from an app’s Settings, under Volumes.</p></div>
-    <div class="a-submit"><button class="btn primary" id="submitBtn" data-submit>${ic('i-plus')}Create volume<kbd>Ctrl</kbd><kbd>${ic('i-enter')}</kbd></button><span class="what">Empty until an app writes to it.</span></div>`;
+    <div class="a-body">${ident('i-disk', `<span class="src">${ic('i-disk')}volume</span>`)}<p class="lede">Storage that apps in ${S.env} can mount. Mount it from an app’s Settings, under Volumes.</p></div>
+    <div id="submitWrap">${submitHTML()}</div>`;
 }
+
+/* ---------- GitHub connect: the real states ---------- */
 function connectView() {
+  const can = perms().provider;
+  const g = S.gh;
+  const s1 = g === 'none' ? 'now' : 'done', s2 = ['install', 'waiting-install'].includes(g) ? 'now' : ['syncing', 'ready'].includes(g) ? 'done' : 'later';
+  const num = (n, state) => state === 'done' ? `<span class="num" style="border-color:var(--ok);color:var(--ok)">${ic('i-check', 's12')}</span>` : `<span class="num">${n}</span>`;
+  if (!can) return `${head('Deploy from GitHub')}<div class="a-body"><h3 class="h-big">GitHub isn’t connected yet</h3>
+    <p class="lede">Connecting GitHub needs <span class="mono">provider:manage</span>, which owners and admins have. Ask one of them; this list shows your repositories once they’re done.</p>${altButtons()}</div>`;
   return `${head('Deploy from GitHub')}
     <div class="a-body">
-      <h3 class="h-big">Connect GitHub first</h3>
-      <p class="lede">Kubeify uses its own GitHub App for <b>Larchwood</b>, created on your account in one step. You choose which repositories it can see. This panel stays open, and the list loads when you’re back.</p>
-      <ol class="steps2">
-        <li class="now"><span class="num">1</span><div><b>Create the app on GitHub</b><p>Opens github.com in a new tab. The app’s keys are stored encrypted.</p>
-          <div class="row2" style="margin-top:10px"><div class="fld"><label for="ghOrg">Create it under</label><input class="txt mono" id="ghOrg" placeholder="Your GitHub account" value="larchwood"><span class="help">A GitHub organization, or empty for your own account.</span></div><div></div></div>
-          <button class="btn primary md" id="submitBtn" data-submit style="margin-top:12px">${ic('i-github')}Create GitHub App${ic('i-ext', 's12')}</button></div><span></span></li>
-        <li class="later"><span class="num">2</span><div><b>Install it on repositories</b><p>All of them or a few. Pushes then deploy on their own.</p></div><span></span></li>
+      <h3 class="h-big">${g === 'syncing' ? 'Listing your repositories…' : 'Connect GitHub first'}</h3>
+      <p class="lede">Kubeify uses its own GitHub App for <b>Larchwood</b>. You create it and choose its repositories on GitHub; this panel stays open and moves on when you’re back.</p>
+      <ol class="steps2" aria-live="polite">
+        <li class="${s1 === 'now' ? 'now' : ''}">${num(1, s1)}<div><b>Create the app on GitHub</b>
+          ${g === 'none' ? `<p>Opens github.com in a new tab. The app’s keys are stored encrypted.</p>
+            <div class="row2" style="margin-top:10px"><div class="fld"><label for="ghOrg">Create it under</label><input class="txt mono" id="ghOrg" value="larchwood"><span class="help">A GitHub organization, or empty for your own account.</span></div><div></div></div>
+            <button class="btn primary md" id="submitBtn" data-gh="start" style="margin-top:12px">${ic('i-github')}Create GitHub App${ic('i-ext', 's12')}</button>`
+          : g === 'waiting-app' ? `<p>${dot('busy')} Waiting for GitHub. Finish in the tab that opened; this checks again when you come back. <button class="link linkbtn" data-gh="start">Open GitHub again</button></p>`
+          : `<p>Created “Kubeify (larchwood)”.</p>`}</div><span></span></li>
+        <li class="${s2 === 'now' ? 'now' : s2 === 'later' ? 'later' : ''}">${num(2, s2)}<div><b>Install it on repositories</b>
+          ${g === 'install' ? `<p>All of them or a few. Pushes then deploy on their own.</p><button class="btn primary md" id="submitBtn" data-gh="install" style="margin-top:12px">${ic('i-github')}Install on GitHub${ic('i-ext', 's12')}</button>`
+          : g === 'waiting-install' ? `<p>${dot('busy')} Waiting for the installation on GitHub. <button class="link linkbtn" data-gh="install">Open GitHub again</button></p>`
+          : g === 'syncing' ? `<p>${dot('busy')} Installed. Asking GitHub for the repository list…</p>`
+          : '<p>All of them or a few. Pushes then deploy on their own.</p>'}</div><span></span></li>
       </ol>
-      <div class="blk" style="margin-top:28px"><div class="blk-h"><h3>Or deploy without GitHub</h3></div>
-        <div class="alts"><button class="btn" data-pick="git">${ic('i-git')}Git URL</button><button class="btn" data-pick="image">${ic('i-box')}Docker image</button><button class="btn" data-pick="compose">${ic('i-layers')}Docker Compose</button><button class="btn" data-pick="db">${ic('i-db')}Database</button></div></div>
+      ${altButtons()}
     </div>`;
 }
+function altButtons() {
+  return `<div class="blk" style="margin-top:28px"><div class="blk-h"><h3>Or deploy without GitHub</h3></div>
+    <div class="alts"><button class="btn" data-pick="git">${ic('i-git')}Git URL</button><button class="btn" data-pick="image">${ic('i-box')}Docker image</button><button class="btn" data-pick="compose">${ic('i-layers')}Docker Compose</button><button class="btn" data-pick="db">${ic('i-db')}Database</button></div></div>`;
+}
+// Coming back to this tab is when the real app re-reads the installations (refetch on focus).
+let ghAway = false;
+addEventListener('blur', () => { if (S.gh?.startsWith('waiting')) ghAway = true; });
+addEventListener('focus', () => {
+  if (!ghAway) return; ghAway = false;
+  if (S.gh === 'waiting-app') { S.gh = 'install'; announce('GitHub App created. Next: install it on repositories.'); render(); }
+  else if (S.gh === 'waiting-install') { S.gh = 'syncing'; render(); later(() => { S.gh = 'ready'; announce('Repositories loaded.'); S.stack = []; openRepos(); }, 1200); }
+});
 
 /* ================= After Deploy / Create: the resource itself, in the same slot ================= */
 const TABS = ['Overview', 'Deployments', 'Logs', 'Terminal', 'Environment', 'Domains', 'Settings'];
-function resInfo() {
-  const k = S.res;
-  if (k === 'docs' && !S.made?.docs) return { name: 'docs', type: 'app', meta: [st('busy', 'Deploying #1, building'), '<span>App</span>', '<span class="mono">larchwood/docs@main</span>', '<span>Railpack</span>'], log: RAILPACK_LOG, sha: '4f2a91c', msg: 'Add search to the sidebar', builder: 'Railpack', elapsed: '0:41', stage: 1 };
-  if (k === 'redis' && !S.made?.redis) return { name: 'redis', type: 'db', engine: 'redis', version: '8' };
-  const c = S.made?.[k] || {};
-  if (c.type === 'db') return { name: k, type: 'db', engine: c.engine, version: c.version };
-  if (c.waiting) return { name: k, type: 'app', meta: [st('warn', 'Deploy #1 waiting for approval'), '<span>App</span>', `<span class="mono">${esc(c.meta)}</span>`], waiting: true, log: [], stage: 0 };
-  return { name: k, type: c.type || 'app', meta: [st('busy', c.status || 'Deploying #1'), `<span>${TYPE[c.type || 'app']}</span>`, `<span class="mono">${esc(c.meta || '')}</span>`], log: c.log || PULL_LOG(c.meta || ''), sha: c.sha || '', msg: c.msg || '', builder: c.builder || '', elapsed: '0:03', stage: c.stage ?? 3 };
-}
 function resourcePanel() {
-  const r = resInfo();
-  const key = 'res:' + S.res;
+  const k = S.res;
+  const m = S.made[k];
+  const tile = tiles(false).find(t => t.key === k) || {};
+  const type = m?.type || tile.type;
   const enter = !lastPanelKey.startsWith('res') && lastPanelKey !== 'add' && !SHOT;
-  const meta = r.type === 'db' ? [st('ok', 'Running, healthy'), '<span>Database</span>', `<span class="mono">${r.engine}:${r.version}</span>`, '<span>on ams-2</span>'] : r.meta;
-  const body = S.tab === 'deployments' ? deploymentsTab(r) : S.tab === 'overview' && r.type === 'db' ? dbOverview(r) : `<div class="p-body"><p class="t3" style="margin:0">This prototype covers the first deploy and a new database’s Overview.</p></div>`;
-  return `<aside class="panel svc ${enter ? 'enter' : ''}" aria-labelledby="svcTitle" data-key="${key}" ${isPhone() ? 'role="dialog" aria-modal="true"' : ''}>
+  const src = m?.src?.startsWith('github:') ? `larchwood/${m.src.slice(7)}@main` : '';
+  const meta = [st(tile.tone, tile.status), `<span>${TYPE[type]}</span>`, `<span class="mono">${esc(type === 'db' && m ? `${m.engine}:${m.version}` : src || tile.meta)}</span>`];
+  if (m?.builder) meta.push(`<span>${m.builder}</span>`);
+  let body;
+  if (!m) body = `<div class="p-body"><p class="t3" style="margin:0">This prototype covers new resources. ${esc(k)} opens here with the same seven tabs.</p></div>`;
+  else if (type === 'db' && S.tab === 'overview') body = dbOverview(k, m);
+  else if (S.tab === 'deployments') body = deploymentsTab(k, m);
+  else body = `<div class="p-body"><p class="t3" style="margin:0">This prototype covers ${type === 'db' ? 'Overview' : 'Deployments'} for a new resource.</p></div>`;
+  return `<aside class="panel svc ${enter ? 'enter' : ''}" aria-labelledby="svcTitle" ${isPhone() ? 'role="dialog" aria-modal="true"' : ''}>
     <div class="p-head">
       <button class="m-back m-only" data-close>${ic('i-left')}larchwood / ${S.env}</button>
-      <div class="p-row">
-        <h2 class="p-title" id="svcTitle" tabindex="-1"><span class="ico">${ic(ICON[r.type])}</span>${esc(r.name)}</h2>
-        <button class="btn ghost icon" aria-label="More actions for ${esc(r.name)}">${ic('i-more')}</button>
-        <span style="flex:1"></span>
-        <span class="p-win d-only">
-          <button class="btn ghost icon" aria-label="Open ${esc(r.name)} as a page">${ic('i-expand')}</button>
-          <button class="btn ghost icon" data-close aria-label="Close panel" aria-keyshortcuts="Escape">${ic('i-x')}</button>
-        </span>
-      </div>
+      <div class="p-row"><h2 class="p-title" id="svcTitle" tabindex="-1"><span class="ico">${ic(ICON[type])}</span>${esc(k)}</h2><span style="flex:1"></span>
+        <span class="p-win d-only"><button class="btn ghost icon" data-close aria-label="Close panel" aria-keyshortcuts="Escape">${ic('i-x')}</button></span></div>
       <div class="p-meta">${meta.join('')}</div>
     </div>
-    <div class="tabs" role="tablist" aria-label="${esc(r.name)} sections">${TABS.map(t => `<button class="tab" role="tab" id="tab-${t.toLowerCase()}" data-tab="${t.toLowerCase()}" aria-selected="${S.tab === t.toLowerCase()}" tabindex="${S.tab === t.toLowerCase() ? 0 : -1}">${t}</button>`).join('')}</div>
+    <div class="tabs" role="tablist" aria-label="${esc(k)} sections">${TABS.map(t => `<button class="tab" role="tab" id="tab-${t.toLowerCase()}" data-tab="${t.toLowerCase()}" aria-selected="${S.tab === t.toLowerCase()}" tabindex="${S.tab === t.toLowerCase() ? 0 : -1}">${t}</button>`).join('')}</div>
     ${body}
   </aside>`;
 }
-function deploymentsTab(r) {
-  if (r.waiting) return `<div class="p-body" role="tabpanel" aria-labelledby="tab-deployments">
-    <div class="approval"><div class="ah"><div class="at">Deploy ${esc(r.name)} to ${S.env}</div><div class="am">Requested by <b style="font-weight:500;color:var(--text)">tomasz</b> · just now · first deploy</div></div>
-      <div class="af"><span class="pol">${ic('i-lock', 's12')}Needs 1 Maintainer approval. You can’t approve your own.</span><button class="btn ghost">Cancel request</button></div></div>
-    <p class="t3" style="margin:12px 0 0">Approvers see it under 1 waiting for approval (A). The build starts the moment it’s approved.</p></div>`;
-  const names = ['Queued', 'Build', 'Push', 'Roll out', 'Healthy'];
-  const noBuild = !r.builder;
-  const steps = `<div class="steps" aria-label="Deploy stages">${names.map((n, i) => {
+function stateBox(icon, title, text, acts = '') { return `<div class="state" role="status">${ic(icon)}<div><b>${title}</b><p>${text}</p>${acts ? `<div class="acts">${acts}</div>` : ''}</div></div>`; }
+function deploymentsTab(k, m) {
+  const tp = t => `<div class="p-body" role="tabpanel" aria-labelledby="tab-deployments">${t}</div>`;
+  if (m.phase === 'waiting') {
+    const r = S.reqs.find(x => x.res === k);
+    return tp(`<div class="approval"><div class="ah"><div class="at">Deploy ${esc(k)} to ${S.env}</div><div class="am">Requested by <b style="font-weight:500;color:var(--text)">tomasz</b> · ${r?.ago || 'just now'} · first deploy</div></div>
+      <div class="af"><span class="pol">${ic('i-lock', 's12')}Needs 1 Maintainer approval. You can’t approve your own.</span><button class="btn ghost" data-cancel-request="${k}">Cancel request</button></div></div>
+      <p class="t3" style="margin:12px 0 0">Approvers see it in Approvals and activity (A). The build starts once it’s approved.</p>`);
+  }
+  if (m.phase === 'request-cancelled') return tp(stateBox('i-x', 'Request cancelled', `${esc(k)} exists in ${S.env} but isn’t deployed.`, `<button class="btn" data-request="${k}">${ic('i-lock')}Request deploy</button>`));
+  if (m.phase === 'refused') return tp(stateBox('i-lock', 'Deploy #1 refused', `${S.env} has a deploy freeze until ${ENVS[S.env].frozen}. ${esc(k)} exists; deploy it after the freeze.`));
+  if (m.phase === 'created') return tp(stateBox('i-check', `${esc(k)} created, not deployed`, perms().deploy ? 'Deploy it when you’re ready.' : 'Someone who can deploy in this environment starts deploy #1.'));
+  if (m.phase === 'cancelled') return tp(stateBox('i-x', 'Deploy #1 cancelled', 'Nothing is running.', `<button class="btn" data-redeploy="${k}">${ic('i-redeploy')}Deploy again</button>`));
+  const noBuild = !m.builder;
+  const stages = `<div class="steps" aria-label="Deploy stages">${STAGES.map((n, i) => {
     const skip = noBuild && (i === 1 || i === 2);
-    const cls = skip ? '' : i < r.stage ? 'done' : i === r.stage ? 'run' : '';
-    const d = skip ? 'skipped' : i < r.stage ? (i === 0 ? '0:01' : '0:02') : i === r.stage ? `<span data-elapsed>${r.elapsed}</span>` : '–';
-    return `<div class="${cls}"><div class="n">${i < r.stage && !skip ? ic('i-check', 's12') : i === r.stage ? dot('busy') : ''}${n}</div><div class="d">${d}</div></div>`;
+    const cls = skip ? '' : i < m.stage ? 'done' : i === m.stage ? 'run' : '';
+    const d = skip ? 'skipped' : i < m.stage ? (i === 0 ? '0:01' : '0:02') : i === m.stage ? `<span data-elapsed>${fmt(m.t)}</span>` : '–';
+    return `<div class="${cls}"><div class="n">${i < m.stage && !skip ? ic('i-check', 's12') : i === m.stage ? dot('busy') : ''}${n}</div><div class="d">${d}</div></div>`;
   }).join('')}</div>`;
+  const doing = m.stage === 0 ? 'Queued' : m.stage === 1 ? 'Building' : 'Rolling out';
   return `<div class="p-body flush" role="tabpanel" aria-labelledby="tab-deployments">
-    <div class="dep-list" role="list"><div class="dep on" role="listitem"><span class="mono" style="font-weight:500;color:var(--text)">#1</span>${st('busy', names[r.stage] === 'Build' ? 'Building' : 'Rolling out')}<span class="msg">${r.sha ? `<span class="mono">${r.sha}</span>` : ''}${esc(r.msg || 'First deploy')}</span><span class="t2">tomasz</span><span class="when"><span data-elapsed>${r.elapsed}</span></span></div></div>
-    <div class="dep-head"><div class="p-row"><h3>Deploy #1</h3><span class="t2" style="margin-left:4px">by tomasz, just now</span><span style="flex:1"></span><button class="btn">${ic('i-x')}Cancel deploy</button></div>
-      <div class="p-meta" style="margin-top:2px">${st('busy', `${names[r.stage] === 'Build' ? 'Building' : 'Rolling out'}, <span data-elapsed>${r.elapsed}</span> elapsed`)}${r.builder ? `<span>${r.builder}</span>` : ''}<span>First deploy of ${esc(r.name)}</span></div></div>
-    ${steps}
-    <div class="logbox">
+    <div class="dep-list" role="list"><div class="dep on" role="listitem"><span class="mono" style="font-weight:500;color:var(--text)">#1</span>${st('busy', doing)}<span class="msg">${m.sha ? `<span class="mono">${m.sha}</span>` : ''}${esc(m.msg || 'First deploy')}</span><span class="t2">tomasz</span><span class="when"><span data-elapsed>${fmt(m.t)}</span></span></div></div>
+    <div class="dep-head"><div class="p-row"><h3>Deploy #1</h3><span class="t2" style="margin-left:4px">by tomasz, just now</span><span style="flex:1"></span><button class="btn" data-cancel-deploy="${k}">${ic('i-x')}Cancel deploy</button></div>
+      <div class="p-meta" style="margin-top:2px">${st('busy', `${doing}, <span data-elapsed>${fmt(m.t)}</span> elapsed`)}${m.builder ? `<span>${m.builder}</span>` : ''}<span>First deploy of ${esc(k)}</span></div></div>
+    ${stages}
+    <p class="t3 on-server">${m.stage === 1 ? `Building on ${m.server || 'ams-1'}` : `Rolling out on ${m.server || 'ams-2'}`}</p>
+    <div class="logbox" style="margin-top:10px">
       <div class="logbar">
         <label class="logsearch">${ic('i-search', 's14')}<input id="logq" placeholder="Search log" value="${esc(logQuery)}" aria-label="Search log"></label>
         <span class="hits" id="hits" aria-live="polite"></span><span style="flex:1"></span>
         <button class="switch" role="switch" id="follow" aria-checked="${follow}"><span class="tr" aria-hidden="true"></span>Follow</button>
-        <button class="btn ghost icon" aria-label="Copy log">${ic('i-copy')}</button>
-        <button class="btn ghost icon" aria-label="Download log">${ic('i-download')}</button>
+        <button class="btn ghost icon" data-log="copy" aria-label="Copy log">${ic('i-copy')}</button>
+        <button class="btn ghost icon" data-log="download" aria-label="Download log">${ic('i-download')}</button>
       </div>
-      <div class="log" id="log" role="log" tabindex="0" aria-label="Build log"></div>
-      <div class="logfoot">${dot('busy')}${r.builder ? 'Streaming from the builder on ams-1' : 'Streaming from ams-2'}<span class="end" id="logcount"></span></div>
+      <div class="log" id="log" role="log" tabindex="0" aria-label="Deploy log"></div>
+      <div class="logfoot">${dot('busy')}Live<span class="end" id="logcount"></span></div>
     </div></div>`;
 }
-function dbOverview(r) {
-  const slug = S.res;
-  const e = ENGINES.find(x => x.engine === r.engine);
-  const varName = { postgres: 'DATABASE_URL', mysql: 'DATABASE_URL', mariadb: 'DATABASE_URL', mongodb: 'MONGO_URL', redis: 'REDIS_URL', valkey: 'REDIS_URL' }[r.engine];
+function dbOverview(k, m) {
+  const e = ENGINES.find(x => x.engine === m.engine);
+  const ready = m.phase === 'ready';
   return `<div class="p-body" role="tabpanel" aria-labelledby="tab-overview">
     <div class="sec conn"><div class="sec-h"><h3>Connect</h3><span class="aside">from any resource in ${S.env}</span></div>
-      <div class="refbox"><code id="refText">${esc(REF(slug))}</code><button class="btn" data-copy="${esc(REF(slug))}">${ic('i-copy')}<span>Copy</span></button></div>
-      <p class="note">Use it as a variable value, like <span class="mono">${varName}</span> on api. In Environment, type $ to pick it.</p>
+      <div class="refbox"><code>${esc(REF(k))}</code><button class="btn" data-copy="${esc(REF(k))}">${ic('i-copy')}<span>Copy</span></button></div>
+      <p class="note">Set it as a variable’s value on another resource; in its Environment tab, type $ to pick it. ${ready ? '' : 'It works once the database is ready.'}</p>
       <dl class="dl tight" style="margin-top:12px">
-        <div><dt>Host</dt><dd class="mono">${slug}:${e.port}</dd></div>
-        <div><dt>Internal URL</dt><dd><span class="mono">${URL_OF[r.engine](slug)}</span><button class="copy" aria-label="Reveal password">${ic('i-eye', 's14')}</button></dd></div>
+        <div><dt>Host</dt><dd><span class="mono">${k}:${e.port}</span></dd></div>
+        <div><dt>Internal URL</dt><dd><span class="mono">${URL_OF[m.engine](k)}</span></dd></div>
         <div><dt>Public</dt><dd>Off <span class="t3">· expose it from Settings</span></dd></div>
       </dl></div>
-    <div class="sec"><div class="sec-h"><h3>Current release</h3></div>
+    <div class="sec"><div class="sec-h"><h3>${ready ? 'Current release' : 'First deploy'}</h3>${ready ? '' : `<span class="aside">${st('busy', `starting, <span data-elapsed>${fmt(m.t)}</span>`)}</span>`}</div>
       <dl class="dl tight">
-        <div><dt>Deploy</dt><dd><span class="mono">#1</span><span class="t2">created by tomasz · just now</span></dd></div>
-        <div><dt>Image</dt><dd class="mono">docker.io/${r.engine === 'valkey' ? 'valkey/valkey' : 'library/' + r.engine}:${r.version}@sha256:3f1c…a07e</dd></div>
-        <div><dt>Took</dt><dd>9 s</dd></div>
+        <div><dt>Deploy</dt><dd><span class="mono">#1</span><span class="t2">by tomasz · just now</span></dd></div>
+        <div><dt>Image</dt><dd><span class="mono">${e.image}:${m.version}@sha256:3f1c…a07e</span></dd></div>
+        ${ready ? `<div><dt>Took</dt><dd>${m.t} s</dd></div>` : ''}
       </dl>
       <div class="stages" style="margin-top:14px">
         <div style="flex:1"><div class="n">Queued</div><div class="d">0:01</div></div>
         <div class="skip" style="flex:1"><div class="n">Build</div><div class="d">skipped</div></div>
         <div class="skip" style="flex:1"><div class="n">Push</div><div class="d">skipped</div></div>
-        <div style="flex:2"><div class="n">Roll out</div><div class="d">0:06</div></div>
-        <div style="flex:1"><div class="n">Healthy</div><div class="d">0:02</div></div>
+        <div style="flex:2;${ready ? '' : 'border-top-color:var(--busy)'}"><div class="n">Roll out</div><div class="d">${ready ? '0:06' : 'running'}</div></div>
+        <div style="flex:1;${ready ? '' : 'border-top-color:var(--border-strong)'}"><div class="n">Healthy</div><div class="d">${ready ? '0:02' : '–'}</div></div>
       </div></div>
-    <div class="sec"><div class="sec-h"><h3>Backups</h3><span class="aside">${e.backup}</span></div><p class="t2" style="margin:0">None yet. The first runs on the environment’s schedule; Back up now is in Settings.</p></div>
+    <div class="sec"><div class="sec-h"><h3>Backups</h3><span class="aside">${e.backup}</span></div><p class="t2" style="margin:0">None yet. The first runs on the environment’s schedule.</p></div>
   </div>`;
 }
+function logLines() { const m = S.made[S.res]; return m?.log || []; }
 function renderLog() {
   const el = $('#log'); if (!el) return;
-  const r = resInfo();
-  const lines = r.log.slice(0, Math.min(logShown, r.log.length));
+  const lines = logLines().slice(0, Math.min(logShown, logLines().length));
   let hits = 0;
   const re = logQuery ? new RegExp(logQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
   el.innerHTML = lines.map(([t, tx, kind = ''], i) => {
     let body = esc(tx);
-    if (re && re.test(tx)) { hits++; re.lastIndex = 0; body = body.replace(re, m => `<mark>${m}</mark>`); }
-    if (re) re.lastIndex = 0;
-    const last = i === lines.length - 1;
-    if (last) body += '<span class="cursor" aria-hidden="true"></span>';
+    if (re) { re.lastIndex = 0; if (re.test(tx)) { hits++; re.lastIndex = 0; body = body.replace(re, x => `<mark>${x}</mark>`); } }
+    if (i === lines.length - 1) body += '<span class="cursor" aria-hidden="true"></span>';
     return `<div class="ln"><span class="no">${i + 1}</span><span class="ts">${ts(t)}</span><span class="tx ${kind ? 'k-' + kind : ''}">${body}</span></div>`;
   }).join('');
   $('#hits').textContent = logQuery ? `${hits} match${hits === 1 ? '' : 'es'}` : '';
   $('#logcount').textContent = `${lines.length} lines`;
   if (follow) el.scrollTop = el.scrollHeight;
 }
-function startLog() {
-  clearInterval(logTimer);
-  if (SHOT || S.panel !== 'resource' || S.tab !== 'deployments') return;
-  let secs = 41;
-  logTimer = setInterval(() => {
-    const r = resInfo();
-    if (logShown < r.log.length) { logShown++; renderLog(); }
-    secs++;
-    $$('[data-elapsed]').forEach(e => { e.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`; });
-  }, 700);
+// Live state: elapsed time, log lines, database readiness.
+function tick() {
+  clearInterval(ticker);
+  if (SHOT) return;
+  ticker = setInterval(() => {
+    let changed = false;
+    for (const [k, m] of Object.entries(S.made)) {
+      if (m.phase === 'building' || m.phase === 'deploying') { m.t++; changed = true; }
+      if (m.phase === 'deploying' && m.t >= 9) { m.phase = 'ready'; announce(`${k} is ready.`); if (S.res === k) { render(); return; } }
+    }
+    if (S.panel === 'resource' && logShown < logLines().length) { logShown++; renderLog(); }
+    if (changed) { const m = S.made[S.res]; $$('[data-elapsed]').forEach(e => { e.textContent = fmt(m?.t ?? 0); }); }
+  }, 1000);
 }
 
-/* ================= Command palette (⌘K) ================= */
+/* ================= Approvals and activity (A) ================= */
+function activityPanel() {
+  const enter = lastPanelKey !== 'activity' && !SHOT;
+  return `<aside class="panel act ${enter ? 'enter' : ''}" aria-labelledby="actTitle">
+    <div class="a-head"><h2 id="actTitle" tabindex="-1">Approvals and activity</h2><span class="where">larchwood · all environments</span><span class="grow"></span><button class="btn ghost icon" data-close aria-label="Close">${ic('i-x')}</button></div>
+    <div class="p-body" style="padding-top:16px">
+      <div class="sec-h"><h3>Waiting for approval</h3><span class="aside">${S.reqs.length}</span></div>
+      ${S.reqs.length ? S.reqs.map(r => `<div class="approval" style="margin-bottom:12px"><div class="ah"><div class="at">${esc(r.title)}</div><div class="am">Requested by <b style="font-weight:500;color:var(--text)">${r.by}</b> · ${r.ago} · ${esc(r.sub)}</div></div>
+        <div class="af"><span class="pol"><span class="env-tag">${dot(ENVS[r.env].tone)}${r.env}</span>${r.own ? ' · You can’t approve your own.' : ' · Needs 1 Maintainer'}</span>
+          ${r.own ? `<button class="btn ghost" data-cancel-request="${r.res}">Cancel request</button>` : `<button class="btn ghost" data-decide="reject:${r.id}">Reject</button><button class="btn primary" data-decide="approve:${r.id}">${ic('i-check')}Approve</button>`}</div></div>`).join('') : '<p class="t3" style="margin:0">Nothing is waiting for approval.</p>'}
+    </div></aside>`;
+}
+
+/* ================= Search (⌘K / Ctrl+K) ================= */
 function paletteItems() {
   const q = S.palQ.trim().toLowerCase();
-  const all = [
-    { icon: 'i-plus', label: 'New resource…', where: S.env, keys: ['N'], kw: 'new create add', run: () => openPicker() },
-    { icon: 'i-github', label: 'Deploy a repository', where: 'GitHub', kw: 'new deploy repo github git add', run: () => openRepos() },
-    { icon: 'i-db', label: 'Add PostgreSQL', where: '17', kw: 'new add postgres database db sql', run: () => openDatabase('postgres') },
-    { icon: 'i-db', label: 'Add Redis', where: '8', kw: 'new add redis cache database', run: () => openDatabase('redis') },
-    { icon: 'i-box', label: 'Run a Docker image', where: 'any registry', kw: 'new add docker image container', run: () => openImage() },
-    { icon: 'i-layers', label: 'Deploy Docker Compose', where: 'paste or repository', kw: 'new add docker compose stack yaml', run: () => openCompose() },
-    { icon: 'i-app', label: 'web', where: 'App', kw: 'web', run: () => {} },
-    { icon: 'i-app', label: 'api', where: 'App', kw: 'api', run: () => {} },
-  ];
-  return all.filter(c => !q || c.label.toLowerCase().includes(q) || c.kw.includes(q));
+  const can = perms().create;
+  const add = [
+    { icon: 'i-plus', label: 'New resource…', where: S.env, keys: ['N'], kw: 'new create add', run: () => openPicker('#searchBtn') },
+    { icon: 'i-github', label: 'Deploy a repository', where: 'GitHub', kw: 'new add github git repo', run: () => { openPicker('#searchBtn'); openRepos(); } },
+    { icon: 'i-db', label: 'Add PostgreSQL', where: '17', kw: 'new database db sql postgres', run: () => { openPicker('#searchBtn'); openDatabase('postgres'); } },
+    { icon: 'i-db', label: 'Add Redis', where: '8', kw: 'new database cache', run: () => { openPicker('#searchBtn'); openDatabase('redis'); } },
+    { icon: 'i-box', label: 'Run a Docker image', where: 'any registry', kw: 'new add container', run: () => { openPicker('#searchBtn'); openImage(); } },
+    { icon: 'i-layers', label: 'Deploy Docker Compose', where: 'paste or repository', kw: 'new add stack yaml', run: () => { openPicker('#searchBtn'); openCompose(); } },
+  ].map(c => ({ ...c, group: `Add to ${S.env}`, disabled: !can }));
+  const go = [
+    { icon: 'i-history', label: 'Approvals and activity', where: '', keys: ['A'], kw: 'approve requests', run: () => togglePanel('activity') },
+    { icon: 'i-projects', label: S.view === 'table' ? 'Canvas view' : 'Table view', where: '', keys: ['V'], kw: 'canvas table view', run: () => { S.view = S.view === 'table' ? 'canvas' : 'table'; render(); } },
+    ...tiles(false).map(t => ({ icon: ICON[t.type], label: t.key, where: TYPE[t.type], kw: '', run: () => openResource(t.key, '#searchBtn') })),
+  ].map(c => ({ ...c, group: 'larchwood' }));
+  return [...add, ...go].map(c => ({ ...c, s: score(c.label, q, c.kw) })).filter(c => c.s > 0).sort((a, b) => (q ? b.s - a.s : 0));
 }
 function paletteHTML() {
   const items = paletteItems();
-  const add = items.filter(c => c.kw.includes('add') || c.kw.includes('new'));
-  const res = items.filter(c => !add.includes(c));
-  let i = 0;
-  const row = c => { const k = i++; return `<div class="pal-o ${k === S.palActive ? 'on' : ''}" role="option" id="pal-${k}" data-pi="${k}" aria-selected="${k === S.palActive}">${ic(c.icon)}<span class="lbl"><em>${esc(c.label)}</em><span class="where">${esc(c.where)}</span></span><span class="end">${c.keys ? `<span class="kbds">${c.keys.map(x => `<kbd>${x}</kbd>`).join('')}</span>` : ''}${k === S.palActive ? ic('i-enter', 's14') : ''}</span></div>`; };
+  const groups = [...new Set(items.map(c => c.group))];
+  const ordered = groups.flatMap(g => items.filter(c => c.group === g));
+  S._palOrder = ordered;
   return `<div class="scrim" data-pal-close></div>
     <div class="palette" role="dialog" aria-modal="true" aria-label="Search or jump to">
       <div class="pal-in">${ic('i-search')}<input id="palq" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-activedescendant="pal-${S.palActive}" value="${esc(S.palQ)}" placeholder="Search or jump to…" autocomplete="off" spellcheck="false"><span class="scope">larchwood · ${S.env}</span></div>
       <div class="pal-list" id="pal-list" role="listbox" aria-label="Results">
-        ${add.length ? `<div class="pal-g" role="presentation">Add to ${S.env}</div>${add.map(row).join('')}` : ''}
-        ${res.length ? `<div class="pal-g" role="presentation">Resources</div>${res.map(row).join('')}` : ''}
+        ${groups.map(g => `<div class="pal-g" role="presentation">${g}</div>${ordered.map((c, k) => c.group !== g ? '' : `<div class="pal-o ${k === S.palActive ? 'on' : ''}" role="option" id="pal-${k}" data-pi="${k}" aria-selected="${k === S.palActive}" ${c.disabled ? 'aria-disabled="true"' : ''}>${ic(c.icon)}<span class="lbl"><em ${c.disabled ? 'style="color:var(--text-3)"' : ''}>${esc(c.label)}</em><span class="where">${c.disabled ? `Your role in ${S.env} can’t add resources` : esc(c.where)}</span></span><span class="end">${c.keys ? `<span class="kbds">${c.keys.map(x => `<kbd>${x}</kbd>`).join('')}</span>` : ''}${k === S.palActive ? ic('i-enter', 's14') : ''}</span></div>`).join('')}`).join('')}
         ${items.length ? '' : '<div class="pal-empty">No matches</div>'}
       </div>
-      <div class="pal-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> open</span><span><kbd>esc</kbd> close</span><span class="end">Tip: <kbd>N</kbd> on the canvas opens New resource</span></div>
+      <div class="pal-foot"><span><kbd>${ic('i-up')}</kbd><kbd>${ic('i-dn')}</kbd> move</span><span><kbd>${ic('i-enter')}</kbd> open</span><span><kbd>esc</kbd> close</span></div>
     </div>`;
 }
+function runPalette(k) {
+  const c = S._palOrder?.[k];
+  if (!c) return;
+  if (c.disabled) return announce(`Your role in ${S.env} can’t add resources.`);
+  S.palette = false;
+  c.run();
+  if (!S.panel) render();
+}
+
+/* ================= Environment menu ================= */
+function menuHTML() {
+  const a = $(S.menu.anchor); if (!a) return '';
+  const r = a.getBoundingClientRect();
+  return `<div class="menu" role="menu" aria-label="Environments" style="left:${Math.round(r.left)}px;top:${Math.round(r.bottom + 4)}px">
+    <div class="mlabel">larchwood environments</div>
+    ${Object.keys(ENVS).map((e, i) => `<div class="mi ${i === S.menu.active ? 'on' : ''}" role="menuitemradio" tabindex="-1" aria-checked="${e === S.env}" data-env="${e}"><span>${e === S.env ? ic('i-check', 's14') : ''}</span><span class="name">${dot(ENVS[e].tone)}${e}${ENVS[e].locked ? ic('i-lock', 's12') : ''}</span><span class="t3" style="font-size:12px">${perms(e).create ? '' : 'view only'}</span>
+      <span class="sub">${ENVS[e].locked ? 'Protected: deploys need approval' : ENVS[e].frozen ? `Deploy freeze until ${ENVS[e].frozen}` : ENVS[e].summary}</span></div>`).join('')}
+  </div>`;
+}
+function openMenu(anchor) { S.menu = { anchor, active: Object.keys(ENVS).indexOf(S.env) }; paintOverlay(); $$('.menu .mi')[S.menu.active]?.focus(); }
+function closeMenu(restore = true) { const a = S.menu?.anchor; S.menu = null; paintOverlay(); if (restore && a) $(a)?.focus(); }
+function switchEnv(e) {
+  S.menu = null;
+  if (e === S.env) { paintOverlay(); return $('#envTop')?.focus(); }
+  S.env = e; S.showWho = false;
+  if (['resource', 'activity'].includes(S.panel)) S.panel = null;
+  if (S.panel === 'detect' || S.panel === 'database' || S.panel === 'volume' || S.panel === 'image' || S.panel === 'compose' || S.panel === 'git') S.name = freeName(slugify(S.name) || 'untitled');
+  announce(`Switched to ${e}.`);
+  render();
+}
+function paintOverlay() { $('#overlay').innerHTML = (S.palette ? paletteHTML() : '') + (S.menu ? menuHTML() : ''); }
 
 /* ================= Transitions ================= */
 function setStep(name) { if (STEPS[name] && location.hash !== '#' + name) { history.replaceState(null, '', location.pathname + location.search + '#' + name); syncSel(name); } step = name; }
-function syncSel(name) { const sel = $('#stepSel'); if (sel) sel.value = name; }
-function openPicker() { Object.assign(S, { panel: 'picker', q: '', active: 0, palette: false }); setStep(S.denied ? 'denied' : 'picker'); render(); }
-function openRepos() { if (!S.gh) return openConnect(); Object.assign(S, { panel: 'repos', q: '', active: 0, palette: false, from: S.panel === 'picker' ? 'picker' : 'close' }); setStep('repos'); render(); }
-function openConnect() { Object.assign(S, { panel: 'connect', palette: false }); setStep('connect'); render(); }
-function chooseRepo(name) {
-  S.from = S.panel === 'repos' ? 'repos' : 'picker';
-  S.panel = 'detect'; S.palette = false; prepRepo(name);
-  setStep(name === 'docs' ? (protectedEnv() ? 'protected' : 'detected') : name === 'search' ? 'dockerfile' : name === 'platform' ? 'nothing' : step);
-  render();
-  if (S.detecting) setTimeout(() => { S.detecting = false; refreshDetect(); }, 650);
+function syncSel(name) { const sel = $('#stepSel'); if (sel) sel.value = STEPS[name] ? name : ''; }
+function forward(panel, patch = {}) {
+  if (S.panel && ADD_PANELS.includes(S.panel)) S.stack.push({ panel: S.panel, q: S.q, active: S.active });
+  Object.assign(S, { panel, q: '', active: 0, palette: false, chain: null }, patch);
 }
-function refreshDetect() {
-  const card = $('#buildcard'); if (!card) return;
-  const d = detection();
-  card.innerHTML = buildCard(d);
-  const prob = d.problems.length;
-  const btn = $('#submitBtn'); if (btn) btn.disabled = !!prob;
-  const what = $('#submitWhat');
-  if (what) { what.className = 'what' + (prob ? ' bad' : ''); what.innerHTML = prob ? 'Nothing to deploy yet. Set a root directory above, or add a Dockerfile.' : (protectedEnv() ? `Creates <b data-what-name>${esc(S.name)}</b>; deploy #1 starts once approved.` : `Creates <b data-what-name>${esc(S.name)}</b> in ${S.env} and starts deploy #1.`); }
-  const sum = $('.fold .v.mono'); if (sum) sum.textContent = foldSummary(d);
-  if (prob) $('#rootFix')?.focus();
+function openPicker(opener = '#newBtn') { Object.assign(S, { panel: 'picker', q: '', active: 0, palette: false, stack: [], opener, toast: null, chain: null }); setStep(S.user === 'lin' ? 'denied' : 'picker'); render(); }
+function openRepos() { if (S.gh !== 'ready') return openConnect(); forward('repos'); setStep('repos'); render(); }
+function openConnect() { forward('connect'); setStep('connect'); render(); }
+function chooseRepo(name) { forward('detect'); setRepo(name); setStep(name === 'docs' ? 'detected' : name === 'search' ? 'dockerfile' : name === 'platform' ? 'nothing' : step); render(); }
+function openDatabase(engine) { forward('database'); setEngine(engine); setStep('database'); render(); }
+function openCompose() { forward('compose', { name: freeName('stack'), compose: '', composeMode: 'paste', composeVars: {} }); setStep('compose'); render(); }
+function openImage() { forward('image', { name: '', image: '', port: '', vars: '' }); setStep('image'); render(); }
+function openGit() { forward('git', { name: 'changelog', branch: 'main', root: '', builder: 'auto', src: 'git:' + S.gitUrl }); detect(); setStep('git'); render(); }
+function openVolume() { forward('volume', { name: freeName('uploads') }); setStep('volume'); render(); }
+function openResource(k, opener) { Object.assign(S, { panel: 'resource', res: k, tab: S.made[k]?.type === 'db' ? 'overview' : 'deployments', stack: [], opener: opener || `[data-node="${k}"]`, palette: false }); render(); }
+function togglePanel(p) { if (S.panel === p) return closePanel(); Object.assign(S, { panel: p, stack: [], opener: '#actBtn', palette: false }); render(); }
+function closePanel() {
+  const opener = S.opener;
+  Object.assign(S, { panel: null, q: '', stack: [], chain: null });
+  setStep(S.env === 'qa' ? 'empty' : 'canvas'); render();
+  focusEl($(opener) ? opener : '#newBtn');
 }
-function openDatabase(engine) { Object.assign(S, { panel: 'database', palette: false }); prepEngine(engine); setStep(engine === 'redis' ? 'database' : step); render(); }
-function openCompose() { Object.assign(S, { panel: 'compose', palette: false, name: freeName('stack'), compose: '' }); render(); }
-function openImage() { Object.assign(S, { panel: 'image', palette: false, name: '', image: '', port: '' }); render(); }
-function openGit() { Object.assign(S, { panel: 'git', palette: false, name: 'changelog' }); setStep('git'); render(); }
-function openVolume() { Object.assign(S, { panel: 'volume', palette: false, name: freeName('uploads') }); setStep('volume'); render(); }
-function closePanel() { S.panel = null; S.q = ''; setStep(S.env === 'qa' ? 'empty' : 'canvas'); render(); $('#newBtn')?.focus(); }
 function back() {
-  if (S.panel === 'picker' || S.panel === 'resource') return closePanel();
-  if (S.panel === 'detect' && S.from === 'repos') { Object.assign(S, { panel: 'repos', q: '', active: 0 }); setStep('repos'); return render(); }
-  Object.assign(S, { panel: 'picker', q: '', active: 0 }); setStep(S.denied ? 'denied' : 'picker'); render();
+  const f = S.stack.pop();
+  if (!f) return closePanel();
+  clearTimeout(detTimer); S.det = null;
+  Object.assign(S, f, { chain: null });
+  setStep(f.panel === 'repos' ? 'repos' : f.panel === 'picker' ? (S.user === 'lin' ? 'denied' : 'picker') : step);
+  render();
 }
+
+/* ---------- Deploy: create → variables → deploy, coordinated by the browser ---------- */
 function submit() {
-  const btn = $('#submitBtn');
-  if (!btn || btn.disabled) return;
-  const name = slugify(S.name) || 'untitled';
-  if (S.panel === 'connect') { announce('GitHub opened in a new tab'); S.gh = true; return openRepos(); }
-  S.made = S.made || {};
-  if (S.panel === 'detect') {
-    if (protectedEnv()) {
-      S.made[name] = { type: 'app', meta: `larchwood/${S.repo}@${S.branch}`, tone: 'warn', status: 'Deploy #1 waiting for approval', ago: 'just now', waiting: true };
-      S.created.push(name); Object.assign(S, { panel: 'resource', res: name, tab: 'deployments' }); announce(`${name} created; deploy #1 waits for approval`); render(); return;
-    }
-    const d = detection();
-    const rp = d.builder === 'railpack';
-    if (S.repo !== 'docs' || name !== 'docs') S.made[name] = { type: 'app', meta: `${S.branch} · b81e3d7`, tone: 'busy', status: 'Deploying #1, building', ago: 'just now', build: { id: '#1', stage: 1, elapsed: '0:01' }, log: rp ? RAILPACK_LOG : DOCKERFILE_LOG, builder: rp ? 'Railpack' : 'Dockerfile', stage: 1, sha: 'b81e3d7', msg: 'First deploy' };
-    S.created.push(name);
-    Object.assign(S, { panel: 'resource', res: name, tab: 'deployments' });
-    logShown = 1; setStep(name === 'docs' ? 'deploying' : step);
-  } else if (S.panel === 'database') {
-    S.made[name] = { type: 'db', engine: S.engine, version: chosenVersion(), meta: `${S.engine}:${chosenVersion()}`, tone: 'ok', status: 'Running, healthy', ago: 'just now' };
-    S.created.push(name); Object.assign(S, { panel: 'resource', res: name, tab: 'overview' }); setStep(name === 'redis' ? 'database-ready' : step);
-  } else if (S.panel === 'compose') {
-    const v = validateCompose(S.compose);
-    S.made[name] = { type: 'stack', meta: `Compose · ${v.services.length} services`, tone: 'busy', status: 'Deploying #1, rolling out', ago: 'just now', svcs: v.services.map(s => s.name), build: { id: '#1', stage: 3, elapsed: '0:03' }, log: v.services.flatMap((s, i) => [[i * 1.6, `Pulling ${s.name} (${s.image})`, ''], [i * 1.6 + 1.2, `Pulled ${s.name}`, 'cache']]).concat([[4, 'Starting umami-db, waiting for it to be healthy', 'cursor']]), stage: 3 };
-    S.created.push(name); Object.assign(S, { panel: 'resource', res: name, tab: 'deployments' }); logShown = 99;
-  } else if (S.panel === 'image') {
-    S.made[name] = { type: 'app', meta: S.image.split('/').pop(), tone: 'busy', status: 'Deploying #1, rolling out', ago: 'just now', build: { id: '#1', stage: 3, elapsed: '0:03' }, log: PULL_LOG(S.image), stage: 3 };
-    S.created.push(name); Object.assign(S, { panel: 'resource', res: name, tab: 'deployments' }); logShown = 99;
-  } else if (S.panel === 'git') {
-    S.made[name] = { type: 'app', meta: 'main · 9e0f2c1', tone: 'busy', status: 'Deploying #1, building', ago: 'just now', build: { id: '#1', stage: 1, elapsed: '0:01' }, log: [[0, `Cloning ${S.gitUrl} at main (9e0f2c1)`, 'dim'], [1.1, 'Railpack plan', ''], [1.1, '  ↳ Detected Go', ''], [1.4, '#1 [build] go build -o out .', 'cursor']], builder: 'Railpack', stage: 1, sha: '9e0f2c1', msg: 'First deploy' };
-    S.created.push(name); Object.assign(S, { panel: 'resource', res: name, tab: 'deployments' }); logShown = 99;
-  } else if (S.panel === 'volume') {
-    S.made[name] = { type: 'volume', meta: 'Volume', tone: 'idle', status: 'Not mounted yet', ago: 'just now' };
-    S.created.push(name); S.panel = null; S.toast = `<b>${esc(name)}</b> created · mount it from an app’s Settings`;
-  }
-  announce(`${name} created in ${S.env}`);
+  const s = submitState();
+  if (!(s.ok || s.resume)) return;
+  if (S.panel === 'connect') return;
+  const name = slugify(S.name);
+  if (s.resume) { S.chain.failed = null; S.chain.error = null; return runChain(); }
+  const p = perms();
+  const nvars = S.panel === 'compose' ? Object.keys(S.composeVars).filter(k => S.composeVars[k]).length : parseVars(S.vars).length;
+  const steps = S.panel === 'database' || S.panel === 'volume' ? ['create'] : ['create', nvars && 'variables', p.deploy && 'deploy'].filter(Boolean);
+  S.chain = { name, steps, at: 0, failed: null, error: null, nvars };
+  runChain();
+}
+function runChain() {
+  const c = S.chain;
+  paintSubmit();
+  const id = c.steps[c.at];
+  if (!id) return finishChain();
+  announce(`${STEP_LABEL[id](c.name, c)}…`);
+  later(() => {
+    if (S.chain !== c) return;
+    if (S.failNext === id) { S.failNext = null; c.failed = id; c.error = 'The API didn’t answer within 30 s (504).'; paintSubmit(); return announce(`${STEP_LABEL[id](c.name, c)} failed. Resume is available.`); }
+    if (id === 'create') createResource(c.name);
+    c.at++;
+    runChain();
+  }, 380);
+}
+function createResource(name) {
+  const base = { env: S.env, ago: 'just now', phase: 'created' };
+  if (S.panel === 'detect' || S.panel === 'git') {
+    const d = S.det.result; const rp = d.builder === 'railpack';
+    S.made[name] = { ...base, type: 'app', src: S.src, meta: S.panel === 'git' ? S.gitUrl.replace(/^https?:\/\//, '') : `larchwood/${S.repo}@${S.branch}`, log: rp ? (S.repo === 'docs' ? RAILPACK_LOG : [[0, `Cloning ${S.src.slice(S.src.indexOf(':') + 1)} at ${S.branch}`, 'dim'], [1.1, 'Railpack plan', ''], [1.4, `#1 [build] ${d.railpack.build_command || ''}`, '']]) : DOCKERFILE_LOG(S.repo), builder: rp ? 'Railpack' : 'Dockerfile', sha: S.repo === 'docs' ? '4f2a91c' : 'b81e3d7', msg: S.repo === 'docs' ? 'Add search to the sidebar' : 'First deploy', server: 'ams-1' };
+  } else if (S.panel === 'database') S.made[name] = { ...base, type: 'db', engine: S.engine, version: chosenVersion(), meta: `${S.engine}:${chosenVersion()}` };
+  else if (S.panel === 'compose') { const v = composeResult(); S.made[name] = { ...base, type: 'stack', meta: `Compose · ${v.services.length} services`, svcs: v.services.map(x => x.name), log: v.services.flatMap((x, i) => [[i * 1.6, `Pulling ${x.name} (${x.image})`, ''], [i * 1.6 + 1.2, `Pulled ${x.name}`, 'cache']]).concat([[4, `Starting ${v.services[0].name}, then the rest in order`, '']]), server: 'ams-2' }; }
+  else if (S.panel === 'image') S.made[name] = { ...base, type: 'app', meta: S.image.split('/').pop(), log: PULL_LOG(S.image), server: 'ams-2' };
+  else if (S.panel === 'volume') S.made[name] = { ...base, type: 'volume', meta: 'Volume' };
+  paintCanvas();
+}
+function finishChain() {
+  const c = S.chain, m = S.made[c.name];
+  const deployed = c.steps.includes('deploy') || m.type === 'db';
+  if (m.type === 'volume') { Object.assign(S, { panel: null, chain: null, stack: [], toast: `<b>${esc(c.name)}</b> created · mount it from an app’s Settings` }); render(); return focusEl('#newBtn'); }
+  if (!deployed) m.phase = 'created';
+  else if (ENVS[S.env].frozen) m.phase = 'refused';
+  else if (protectedEnv()) { m.phase = 'waiting'; S.reqs.push({ id: 'r-' + c.name, env: S.env, res: c.name, title: `Deploy ${c.name} to ${S.env}`, by: 'tomasz', ago: 'just now', sub: 'First deploy', own: true }); }
+  else if (m.type === 'db') { m.phase = 'deploying'; m.t = 1; }
+  else { m.phase = 'building'; m.stage = m.builder ? 1 : 3; m.t = 1; }
+  announce({ refused: `${c.name} created. Deploy #1 refused: deploy freeze.`, waiting: `${c.name} created. Deploy #1 is waiting for approval.`, created: `${c.name} created, not deployed.`, deploying: `${c.name} created. Starting.`, building: `${c.name} created. Deploy #1 started.` }[m.phase]);
+  Object.assign(S, { panel: 'resource', res: c.name, tab: m.type === 'db' ? 'overview' : 'deployments', chain: null, stack: [], opener: `[data-node="${c.name}"]` });
+  logShown = 1;
+  setStep(c.name === 'docs' && m.phase === 'building' ? 'deploying' : c.name === 'docs' && m.phase === 'waiting' ? 'protected' : step);
   render();
 }
 
 /* ================= Render ================= */
+function focusEl(sel) { const el = typeof sel === 'string' ? $(sel) : sel; el?.focus({ preventScroll: true, focusVisible: lastInput === 'keyboard' }); }
 function render() {
-  clearInterval(logTimer);
   const prevKey = lastPanelKey;
   $('#app').innerHTML = rail() + topbar() + `<main class="stage" data-stage>${canvasView()}</main>` + tabbar();
-  $('#overlay').innerHTML = S.palette ? paletteHTML() : '';
-  document.body.classList.toggle('modal-open', isPhone() && !!S.panel);
+  paintOverlay();
   layoutCanvas();
   paintEditor();
   renderLog();
-  startLog();
-  lastPanelKey = S.panel === 'resource' ? 'res:' + S.res : S.panel ? 'add' : '';
-  // Focus: where the next keystroke should land.
-  requestAnimationFrame(() => {
-    if (S.palette) return $('#palq')?.focus();
-    const f = S.panel === 'picker' || S.panel === 'repos' || (!S.panel && S.env === 'qa') ? '#aq'
-      : S.panel === 'detect' ? (detection().problems.length && !S.detecting ? '#rootFix' : '#submitBtn')
-      : S.panel === 'database' ? '#submitBtn' : S.panel === 'image' ? '#imgIn' : S.panel === 'compose' ? (step === 'compose-errors' ? '.ln-btn' : '#submitBtn')
-      : S.panel === 'connect' ? '#submitBtn' : S.panel === 'git' ? '#submitBtn' : S.panel === 'volume' ? '#nameIn' : S.panel === 'resource' ? '#svcTitle' : null;
-    if (f && (prevKey !== lastPanelKey || S.panel === 'picker' || S.panel === 'repos' || f === '#submitBtn' || f === '#rootFix')) $(f)?.focus({ preventScroll: true, focusVisible: lastInput === 'keyboard' });
-  });
+  tick();
+  lastPanelKey = S.panel === 'resource' ? 'res:' + S.res : S.panel === 'activity' ? 'activity' : S.panel ? 'add' : '';
+  applyModal();
+  if (S.palette) return focusEl('#palq');
+  if (S.menu) return;
+  const phone = isPhone();
+  let f = null;
+  if (S.panel === 'picker' || S.panel === 'repos' || (!S.panel && S.env === 'qa')) f = phone ? '#addTitle' : '#aq';
+  else if (S.panel === 'detect' || S.panel === 'git') f = S.chain?.failed ? '#submitBtn' : !settled() ? '#addTitle' : S.det.result.problems.length ? ($('#rootFix') ? '#rootFix' : '#addTitle') : '#submitBtn';
+  else if (S.panel === 'database' || S.panel === 'connect') f = '#submitBtn';
+  else if (S.panel === 'image') f = '#imgIn';
+  else if (S.panel === 'compose') f = step === 'compose-errors' ? '#addTitle' : S.composeMode === 'repo' ? '#crepo' : '#composeIn';
+  else if (S.panel === 'volume') f = '#nameIn';
+  else if (S.panel === 'resource') f = '#svcTitle';
+  else if (S.panel === 'activity') f = '#actTitle';
+  if (f && (prevKey !== lastPanelKey || ADD_PANELS.includes(S.panel))) focusEl($(f) ? f : '#addTitle');
+}
+// Phones: the open panel is a modal dialog; everything else is inert and Tab stays inside.
+function applyModal() {
+  const modal = isPhone() && !!S.panel;
+  $$('#app > *, .stage > *').forEach(el => { if (el.classList.contains('stage') || el.classList.contains('panel')) return; el.toggleAttribute('inert', modal); });
 }
 function renderList() {
   const groups = S.panel === 'repos' ? null : pickerGroups(S.q);
-  if (S.panel === 'repos') { const html = reposView(); const tmp = document.createElement('div'); tmp.innerHTML = html; $('#alist').innerHTML = tmp.querySelector('#alist').innerHTML; }
-  else $('#alist').innerHTML = (S.denied ? $('#alist .denied')?.outerHTML || '' : '') + listHTML(groups, S.active, S.denied);
-  const items = currentItems();
-  const a = items[S.active];
-  $('#aq').setAttribute('aria-activedescendant', a ? 'opt-' + a.id : '');
+  if (S.panel === 'repos') { const tmp = document.createElement('div'); tmp.innerHTML = reposView(); $('#alist').innerHTML = tmp.querySelector('#alist').innerHTML; $('.a-bar span').textContent = tmp.querySelector('.a-bar span').textContent; }
+  else $('#alist').innerHTML = listHTML(groups, S.active, !perms().create);
+  const a = currentItems()[S.active];
+  $('#aq').setAttribute('aria-activedescendant', a && perms().create ? 'opt-' + a.id : '');
   $('#alist .opt.on')?.scrollIntoView({ block: 'nearest' });
 }
 function currentItems() {
-  if (S.panel === 'repos') { const ql = S.q.trim().toLowerCase(); return REPOS.filter(r => !ql || r.name.includes(ql)).map(r => repoItem(r, ql)); }
+  if (S.panel === 'repos') { const q = S.q.trim().toLowerCase(); return REPOS.map(r => repoItem(r, q)).filter(i => i.s > 0).sort((a, b) => (q ? b.s - a.s : 0)); }
   return flat(pickerGroups(S.q));
 }
 
 /* ================= Events ================= */
+addEventListener('keydown', () => { lastInput = 'keyboard'; }, true);
+addEventListener('pointerdown', () => { lastInput = 'pointer'; }, true);
 document.addEventListener('click', e => {
-  const t = e.target.closest('button, [data-i], [data-pi], [data-pal-close], a');
+  if (S.menu && !e.target.closest('.menu, [data-menu]')) closeMenu(false);
+  const t = e.target.closest('button, [data-i], [data-pi], [data-pal-close], .mi');
   if (!t) return;
-  if (t.matches('[data-i]')) { if (S.denied) return; const it = currentItems()[+t.dataset.i]; return it?.run(); }
-  if (t.matches('[data-pi]')) { const it = paletteItems()[+t.dataset.pi]; S.palette = false; return it?.run(); }
-  if (t.matches('[data-pal-close]')) { S.palette = false; return render(); }
-  if (t.id === 'newBtn' || t.matches('[data-open-picker]')) return S.panel && S.panel !== 'resource' ? closePanel() : openPicker();
-  if (t.id === 'searchBtn' || t.id === 'searchBtnM') { Object.assign(S, { palette: true, palQ: '', palActive: 0 }); return render(); }
-  if (t.matches('[data-close]')) return closePanel();
-  if (t.matches('[data-back]')) return back();
-  if (t.matches('[data-submit]')) return submit();
-  if (t.matches('[data-switch-env]')) { S.env = t.dataset.switchEnv; S.denied = false; return openPicker(); }
-  if (t.matches('[data-pick]')) { const p = t.dataset.pick; return p === 'git' ? openGit() : p === 'image' ? openImage() : p === 'compose' ? openCompose() : openDatabase('postgres'); }
-  if (t.matches('[data-engine]')) { prepEngine(t.dataset.engine); render(); return $(`[data-engine="${S.engine}"]`)?.focus(); }
-  if (t.matches('[data-version]')) { S.version = t.dataset.version; return render(); }
-  if (t.matches('[data-builder]')) { S.builder = t.dataset.builder; $$('[data-builder]').forEach(b => b.setAttribute('aria-checked', b === t)); return refreshDetect(); }
-  if (t.matches('[data-toggle-auto]')) { S.auto = !S.auto; return t.setAttribute('aria-checked', S.auto); }
-  if (t.matches('[data-redetect]')) { S.root = $('#rootFix').value.trim(); S.detecting = !SHOT; refreshDetect(); if (S.detecting) setTimeout(() => { S.detecting = false; refreshDetect(); }, 650); return; }
-  if (t.matches('[data-cmode]')) { S.composeMode = t.dataset.cmode; return render(); }
-  if (t.matches('[data-jump]')) { const ta = $('#composeIn'); const n = +t.dataset.jump; const pos = ta.value.split('\n').slice(0, n - 1).join('\n').length + (n > 1 ? 1 : 0); ta.focus(); ta.setSelectionRange(pos, pos + ta.value.split('\n')[n - 1].length); const row = $('#edbg').children[n - 1]; row?.classList.add('flash'); setTimeout(() => row?.classList.remove('flash'), 600); row?.scrollIntoView({ block: 'center' }); return; }
-  if (t.matches('[data-copy]')) { navigator.clipboard?.writeText(t.dataset.copy).catch(() => {}); t.querySelector('span').textContent = 'Copied'; announce('Reference copied'); setTimeout(() => { t.querySelector('span').textContent = 'Copy'; }, 1400); return; }
-  if (t.matches('[data-tab]')) { S.tab = t.dataset.tab; return render(); }
+  const d = t.dataset;
+  if ('i' in d) { if (!perms().create) return announce(`Your role in ${S.env} can’t add resources.`); return currentItems()[+d.i]?.run(); }
+  if ('pi' in d) return runPalette(+d.pi);
+  if ('palClose' in d) { S.palette = false; paintOverlay(); return focusEl('#searchBtn'); }
+  if ('env' in d) return switchEnv(d.env);
+  if ('menu' in d) return S.menu ? closeMenu() : openMenu('#' + t.id);
+  if (t.id === 'newBtn' || t.id === 'newBtnM') return S.panel && ADD_PANELS.includes(S.panel) ? closePanel() : openPicker('#' + t.id);
+  if (t.id === 'searchBtn' || t.id === 'searchBtnM') { Object.assign(S, { palette: true, palQ: '', palActive: 0 }); paintOverlay(); return focusEl('#palq'); }
+  if ('activity' in d) return togglePanel('activity');
+  if ('close' in d) return closePanel();
+  if ('back' in d) return back();
+  if ('submit' in d) return submit();
+  if ('switchEnv' in d) { S.env = d.switchEnv; return openPicker(S.opener); }
+  if ('who' in d) { S.showWho = !S.showWho; render(); return focusEl('[data-who]'); }
+  if ('pick' in d) { const p = d.pick; return p === 'git' ? openGit() : p === 'image' ? openImage() : p === 'compose' ? openCompose() : openDatabase('postgres'); }
+  if ('engine' in d) { setEngine(d.engine); render(); return focusEl(`[data-engine="${S.engine}"]`); }
+  if ('version' in d) { S.version = d.version; render(); return focusEl(`[data-version="${S.version}"]`); }
+  if ('builder' in d) { S.builder = d.builder; $$('[data-builder]').forEach(b => b.setAttribute('aria-checked', b === t)); return inputsChanged(0); }
+  if ('server' in d) { S.server = d.server; $$('[data-server]').forEach(b => b.setAttribute('aria-checked', b === t)); $('#srvSum').textContent = S.server === 'auto' ? 'Automatic, most free memory' : S.server; return; }
+  if ('toggleAuto' in d) { S.auto = !S.auto; return t.setAttribute('aria-checked', S.auto); }
+  if ('redetect' in d) { S.root = $('#rootFix').value.trim(); const ri = $('#rootIn'); if (ri) ri.value = S.root; return inputsChanged(0); }
+  if ('cmode' in d) { S.composeMode = d.cmode; render(); return focusEl(S.composeMode === 'repo' ? '#crepo' : '#composeIn'); }
+  if ('jump' in d) { const ta = $('#composeIn'); const n = +d.jump; const lines = ta.value.split('\n'); const pos = lines.slice(0, n - 1).join('\n').length + (n > 1 ? 1 : 0); ta.focus(); ta.setSelectionRange(pos, pos + lines[n - 1].length); const row = $('#edbg').children[n - 1]; row?.classList.add('flash'); setTimeout(() => row?.classList.remove('flash'), 600); return; }
+  if ('copy' in d) { navigator.clipboard?.writeText(d.copy).catch(() => {}); t.querySelector('span').textContent = 'Copied'; announce('Reference copied'); return setTimeout(() => { t.querySelector('span').textContent = 'Copy'; }, 1400); }
+  if ('tab' in d) { S.tab = d.tab; render(); return focusEl(`[data-tab="${S.tab}"]`); }
   if (t.id === 'follow') { follow = !follow; t.setAttribute('aria-checked', follow); return renderLog(); }
-  if (t.matches('[data-zoom]')) { const z = t.dataset.zoom; zoomState = z === 'fit' ? { mode: 'fit', z: 1 } : { mode: 'manual', z: Math.max(0.4, Math.min(1.5, curZoom + (z === '+' ? 0.1 : -0.1))) }; return applyTransform(); }
-  if (t.matches('[data-node]')) { const k = t.dataset.node; if (S.created.includes(k) && (k === 'docs' || k === 'redis' || S.made?.[k])) { Object.assign(S, { panel: 'resource', res: k, tab: k === 'redis' ? 'overview' : 'deployments' }); return render(); } }
+  if ('log' in d) {
+    const text = logLines().slice(0, logShown).map(([s, x]) => `${ts(s)} ${x}`).join('\n');
+    if (d.log === 'copy') { navigator.clipboard?.writeText(text).catch(() => {}); return announce('Log copied'); }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' })); a.download = `${S.res}-deploy-1.log`; a.click(); return URL.revokeObjectURL(a.href);
+  }
+  if ('zoom' in d) { const z = d.zoom; zoomState = z === 'fit' ? { mode: 'fit', z: 1 } : { mode: 'manual', z: Math.max(0.4, Math.min(1.5, curZoom + (z === '+' ? 0.1 : -0.1))) }; return applyTransform(); }
+  if ('view' in d) { S.view = d.view; return render(); }
+  if ('node' in d) return openResource(d.node);
+  if ('refresh' in d) { S.synced = 'now…'; renderListBar(); return later(() => { S.synced = 'just now'; renderListBar(); announce('Repository list refreshed.'); }, 900); }
+  if ('gh' in d) { S.gh = d.gh === 'start' ? 'waiting-app' : 'waiting-install'; ghAway = false; render(); return announce('Continue on GitHub. This panel checks again when you come back.'); }
+  if ('cancelDeploy' in d) { S.made[d.cancelDeploy].phase = 'cancelled'; announce('Deploy #1 cancelled.'); return render(); }
+  if ('redeploy' in d) { Object.assign(S.made[d.redeploy], { phase: 'building', stage: S.made[d.redeploy].builder ? 1 : 3, t: 1 }); logShown = 1; return render(); }
+  if ('cancelRequest' in d) { S.reqs = S.reqs.filter(r => r.res !== d.cancelRequest); S.made[d.cancelRequest].phase = 'request-cancelled'; announce('Request cancelled.'); return render(); }
+  if ('request' in d) { S.made[d.request].phase = 'waiting'; S.reqs.push({ id: 'r-' + d.request, env: S.env, res: d.request, title: `Deploy ${d.request} to ${S.env}`, by: 'tomasz', ago: 'just now', sub: 'First deploy', own: true }); return render(); }
+  if ('decide' in d) { const [what, id] = d.decide.split(':'); S.reqs = S.reqs.filter(r => r.id !== id); announce(what === 'approve' ? 'Approved. The deploy starts.' : 'Rejected.'); return render(); }
+  if ('more' in d) { S.toast = `More options opens the full form with these values: ports, health check, volumes, files, hooks, deploy keys.`; return render(); }
   if (t.id === 'themeBtn') { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark'; }
+});
+function renderListBar() { const s = $('#synced'); if (s) s.textContent = S.synced === 'now…' ? 'Listing…' : `Listed ${S.synced}`; const b = $('[data-refresh]'); if (b) b.disabled = S.synced === 'now…'; }
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.id === 'crepo') { S.composeRepo = t.value; const p = $('#cpath'); if (p) p.disabled = !t.value; $('.chips .src').innerHTML = `${ic('i-layers')}${t.value ? `larchwood/${t.value}` : 'repository file'}`; return revalidate(); }
 });
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'aq') { S.q = t.value; S.active = 0; return renderList(); }
-  if (t.id === 'palq') { S.palQ = t.value; S.palActive = 0; const v = t.selectionStart; $('#overlay').innerHTML = paletteHTML(); const n = $('#palq'); n.focus(); n.setSelectionRange(v, v); return; }
+  if (t.id === 'palq') { S.palQ = t.value; S.palActive = 0; const v = t.selectionStart; paintOverlay(); const n = $('#palq'); n.focus(); n.setSelectionRange(v, v); return; }
   if (t.id === 'nameIn') {
     S.name = t.value;
     const slug = slugify(S.name) || 'name';
-    $$('[data-what-name]').forEach(x => { x.textContent = S.name || 'untitled'; });
-    $$('[data-ghost-name]').forEach(x => { x.textContent = S.name || 'untitled'; });
+    $$('[data-what-name], [data-ghost-name]').forEach(x => { x.textContent = S.name || 'untitled'; });
     $$('[data-host]').forEach(x => { x.textContent = slug; });
     $$('[data-ref]').forEach(x => { x.textContent = REF(slug); });
+    if (!slugify(S.name) !== !$('#submitBtn')?.disabled) paintSubmit();
     return;
   }
-  if (t.id === 'rootIn') { S.root = t.value.trim(); clearTimeout(t._d); t._d = setTimeout(refreshDetect, 300); return; }
-  if (t.id === 'bIn') { S.buildCmd = t.value; return refreshDetect(); }
-  if (t.id === 'sIn') { S.startCmd = t.value; return refreshDetect(); }
-  if (t.id === 'pIn') { S.port = t.value; return refreshDetect(); }
-  if (t.id === 'imgIn') { S.image = t.value; if (!S.name || S.name === t._lastName) { S.name = t._lastName = slugify((t.value.split('/').pop() || '').split(':')[0]); $('#nameIn').value = S.name; $$('[data-what-name], [data-ghost-name]').forEach(x => { x.textContent = S.name; }); } $('#imgCheck').innerHTML = t.value.includes(':') ? `${st('ok', 'Found')}<span>exposes <span class="mono">8080</span></span>` : t.value ? `<span class="t3">Checking…</span>` : ''; if (t.value.includes(':') && !S.port) { S.port = '8080'; $('#portIn').value = '8080'; } return; }
+  if (t.id === 'branchIn') { S.branch = t.value; const a = $('#autoBranch'); if (a) a.textContent = t.value; return inputsChanged(); }
+  if (t.id === 'rootIn') { S.root = t.value; return inputsChanged(); }
+  if (t.id === 'rootFix') { S.root = t.value; return; }
+  if (t.id === 'bIn') { S.buildCmd = t.value; $('#buildcard').innerHTML = buildCard(); return; }
+  if (t.id === 'sIn') { S.startCmd = t.value; $('#buildcard').innerHTML = buildCard(); return; }
+  if (t.id === 'pIn') { S.port = t.value; $('#buildcard').innerHTML = buildCard(); return; }
+  if (t.id === 'varsIn') { S.vars = t.value; const n = parseVars(S.vars).length; $('#varsSum').textContent = n ? `${n} to set` : 'None yet · paste a .env'; return; }
+  if (t.id === 'gitIn') { S.gitUrl = t.value; S.src = 'git:' + t.value; return inputsChanged(); }
+  if (t.id === 'imgIn') {
+    S.image = t.value;
+    if (!S.name || S.name === t._auto) { S.name = t._auto = slugify((t.value.split('/').pop() || '').split(/[:@]/)[0]); $('#nameIn').value = S.name; }
+    paintSubmit(); paintCanvas(); return;
+  }
   if (t.id === 'portIn') { S.port = t.value; return; }
-  if (t.id === 'composeIn') {
-    S.compose = t.value; paintEditor();
-    clearTimeout(t._d); t._d = setTimeout(() => { const v = validateCompose(S.compose); $('#vres').innerHTML = composeResult(v); $('#csubmit').innerHTML = composeSubmit(v); }, 200);
-    return;
-  }
-  if (t.matches('[data-cvar]')) { S.composeVars[t.dataset.cvar] = t.value; $('#csubmit').innerHTML = composeSubmit(validateCompose(S.compose)); return; }
+  if (t.id === 'composeIn') { S.compose = t.value; paintEditor(); return revalidate(); }
+  if (t.id === 'cpath') { S.composePath = t.value; return revalidate(); }
+  if (t.matches('[data-cvar]')) { S.composeVars[t.dataset.cvar] = t.value; paintSubmit(); const w = $('.warnline span'); if (w) { const v = composeResult(); const blank = v.unknown_variables.filter(n => !S.composeVars[n]); w.textContent = composeVarsLine(v); } return; }
   if (t.id === 'logq') { logQuery = t.value; return renderLog(); }
 });
+function spatial(from, key) {
+  const nodes = $$('#world .node:not(.ghost)');
+  const a = from._box; if (!a) return null;
+  const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+  let best = null, bestD = Infinity;
+  for (const n of nodes) {
+    if (n === from || !n._box) continue;
+    const dx = n._box.x + n._box.w / 2 - ax, dy = n._box.y + n._box.h / 2 - ay;
+    const along = key === 'ArrowRight' ? dx : key === 'ArrowLeft' ? -dx : key === 'ArrowDown' ? dy : -dy;
+    const across = key === 'ArrowRight' || key === 'ArrowLeft' ? Math.abs(dy) : Math.abs(dx);
+    if (along <= 1) continue;
+    const dist = along + across * 2;
+    if (dist < bestD) { bestD = dist; best = n; }
+  }
+  return best;
+}
 document.addEventListener('keydown', e => {
   const k = e.key;
-  const typing = e.target.closest('input, textarea, select, [contenteditable="true"]');
+  const tgt = e.target;
+  const typing = tgt.closest?.('input, textarea, select, [contenteditable="true"]');
   const mod = e.metaKey || e.ctrlKey;
-  if (mod && k.toLowerCase() === 'k') { e.preventDefault(); S.palette = !S.palette; S.palQ = ''; S.palActive = 0; return render(); }
-  if (mod && k === 'Enter') { if ($('#submitBtn')) { e.preventDefault(); submit(); } return; }
-  if (S.palette) {
-    const items = paletteItems();
-    if (k === 'Escape') { e.preventDefault(); S.palette = false; render(); return $('#searchBtn')?.focus(); }
-    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); S.palActive = (S.palActive + (k === 'ArrowDown' ? 1 : -1) + items.length) % Math.max(1, items.length); const v = $('#palq').value; $('#overlay').innerHTML = paletteHTML(); $('#palq').focus(); $('#palq').setSelectionRange(v.length, v.length); return; }
-    if (k === 'Enter') { e.preventDefault(); const it = items[S.palActive]; S.palette = false; if (it) it.run(); else render(); return; }
+  // Menu
+  if (S.menu) {
+    const items = $$('.menu .mi');
+    if (k === 'Escape') { e.preventDefault(); return closeMenu(); }
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); S.menu.active = (S.menu.active + (k === 'ArrowDown' ? 1 : -1) + items.length) % items.length; items.forEach((m, i) => m.classList.toggle('on', i === S.menu.active)); return items[S.menu.active].focus(); }
+    if (k === 'Enter' || k === ' ') { e.preventDefault(); return switchEnv(items[S.menu.active].dataset.env); }
+    if (k === 'Tab') return closeMenu(false);
     return;
   }
-  if (e.target.id === 'aq') {
+  if (mod && k.toLowerCase() === 'k') { e.preventDefault(); S.palette = !S.palette; S.palQ = ''; S.palActive = 0; paintOverlay(); return S.palette ? focusEl('#palq') : focusEl('#searchBtn'); }
+  if (S.palette) {
+    const n = S._palOrder?.length || 0;
+    if (k === 'Escape') { e.preventDefault(); S.palette = false; paintOverlay(); return focusEl('#searchBtn'); }
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); if (!n) return; S.palActive = (S.palActive + (k === 'ArrowDown' ? 1 : -1) + n) % n; const v = $('#palq').value; paintOverlay(); $('#palq').focus(); $('#palq').setSelectionRange(v.length, v.length); return; }
+    if (k === 'Enter') { e.preventDefault(); if (!mod) runPalette(S.palActive); return; }
+    if (k === 'Tab') e.preventDefault();
+    return;
+  }
+  // Ctrl/⌘+Enter submits only the visible create form.
+  if (mod && k === 'Enter') { const b = $('.panel.add #submitBtn'); if (b && !b.disabled && b.dataset.submit !== undefined) { e.preventDefault(); submit(); } return; }
+  // Phones: Tab stays inside the full-screen panel.
+  if (k === 'Tab' && isPhone() && S.panel) {
+    const p = $('.panel'); const items = $$('a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex="0"]', p).filter(x => x.getClientRects().length);
+    const i = items.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); items.at(-1)?.focus(); } else if (!e.shiftKey && (i === items.length - 1 || i === -1)) { e.preventDefault(); items[0]?.focus(); }
+    return;
+  }
+  if (tgt.id === 'aq') {
     const items = currentItems();
-    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); if (!items.length || S.denied) return; S.active = (S.active + (k === 'ArrowDown' ? 1 : -1) + items.length) % items.length; return renderList(); }
-    if (k === 'Enter') { e.preventDefault(); if (!S.denied) items[S.active]?.run(); return; }
-    if (k === 'Escape' && S.q) { e.preventDefault(); S.q = ''; e.target.value = ''; S.active = 0; return renderList(); }
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); if (!items.length || !perms().create) return; S.active = (S.active + (k === 'ArrowDown' ? 1 : -1) + items.length) % items.length; return renderList(); }
+    if (k === 'Enter') { e.preventDefault(); if (!perms().create) return announce(`Your role in ${S.env} can’t add resources.`); return items[S.active]?.run(); }
+    if (k === 'Escape' && S.q) { e.preventDefault(); S.q = ''; tgt.value = ''; S.active = 0; return renderList(); }
   }
-  if (e.target.id === 'rootFix' && k === 'Enter') { e.preventDefault(); $('[data-redetect]').click(); return; }
-  if (e.target.id === 'nameIn' && k === 'Enter') { e.preventDefault(); $('#submitBtn')?.focus(); return; }
-  if (e.target.matches?.('[data-engine]') && ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(k)) {
-    e.preventDefault(); const i = ENGINES.findIndex(x => x.engine === S.engine); const step3 = k === 'ArrowDown' ? 3 : k === 'ArrowUp' ? -3 : k === 'ArrowRight' ? 1 : -1;
-    prepEngine(ENGINES[(i + step3 + ENGINES.length) % ENGINES.length].engine); render(); return $(`[data-engine="${S.engine}"]`)?.focus();
+  if (tgt.id === 'rootFix' && k === 'Enter') { e.preventDefault(); return $('[data-redetect]').click(); }
+  if (tgt.id === 'nameIn' && k === 'Enter') { e.preventDefault(); return focusEl('#submitBtn'); }
+  if (tgt.matches?.('[data-engine]') && ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(k)) {
+    e.preventDefault(); const i = ENGINES.findIndex(x => x.engine === S.engine); const d = k === 'ArrowDown' ? 3 : k === 'ArrowUp' ? -3 : k === 'ArrowRight' ? 1 : -1;
+    setEngine(ENGINES[(i + d + ENGINES.length) % ENGINES.length].engine); render(); return focusEl(`[data-engine="${S.engine}"]`);
   }
-  if (e.target.matches?.('[role="tab"]') && (k === 'ArrowRight' || k === 'ArrowLeft')) { e.preventDefault(); const i = TABS.findIndex(t => t.toLowerCase() === S.tab); S.tab = TABS[(i + (k === 'ArrowRight' ? 1 : -1) + TABS.length) % TABS.length].toLowerCase(); render(); return $(`[data-tab="${S.tab}"]`)?.focus(); }
+  if (tgt.matches?.('[role="tab"]') && (k === 'ArrowRight' || k === 'ArrowLeft')) { e.preventDefault(); const i = TABS.findIndex(t => t.toLowerCase() === S.tab); S.tab = TABS[(i + (k === 'ArrowRight' ? 1 : -1) + TABS.length) % TABS.length].toLowerCase(); render(); return focusEl(`[data-tab="${S.tab}"]`); }
+  // Canvas: arrows move between tiles, Enter opens (the real canvas's keyboard model).
+  if (tgt.matches?.('#world .node') && k.startsWith('Arrow')) { e.preventDefault(); const n = spatial(tgt, k); if (n) n.focus(); return; }
+  if (!typing && k.startsWith('Arrow') && !S.panel && document.activeElement === document.body) { const first = $('#world .node:not(.ghost)'); if (first) { e.preventDefault(); return first.focus(); } }
   if (k === 'Escape') {
-    if (typing && e.target.id !== 'aq' && e.target.value && e.target.tagName === 'TEXTAREA') return;
+    if (tgt.tagName === 'TEXTAREA') { e.preventDefault(); tgt.blur(); return focusEl('#addTitle'); } // first leave the editor
     if (S.panel) { e.preventDefault(); return back(); }
     if (S.toast) { S.toast = null; return render(); }
+    return;
   }
-  if (!typing && !mod && !e.altKey && k.toLowerCase() === 'n' && !(S.panel && S.panel !== 'resource')) { e.preventDefault(); return openPicker(); }
+  if (typing || mod || e.altKey) return;
+  if (k === 'n' || k === 'N') { if (!(S.panel && ADD_PANELS.includes(S.panel))) { e.preventDefault(); return openPicker(document.activeElement?.id ? '#' + document.activeElement.id : '#newBtn'); } }
+  if (k === 'a' || k === 'A') { e.preventDefault(); return togglePanel('activity'); }
+  if ((k === 'v' || k === 'V') && !isPhone()) { e.preventDefault(); S.view = S.view === 'table' ? 'canvas' : 'table'; return render(); }
 });
-// Moving focus for the next keystroke shows a ring only when the person is using the keyboard.
-let lastInput = 'none';
-addEventListener('keydown', () => { lastInput = 'keyboard'; }, true);
-addEventListener('pointerdown', () => { lastInput = 'pointer'; }, true);
 addEventListener('hashchange', () => { load(location.hash.slice(1)); syncSel(step); render(); });
-addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => applyTransform(false), 60); });
+addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => { applyTransform(false); applyModal(); }, 60); });
 
 const sel = $('#stepSel');
-sel.innerHTML = Object.entries(STEPS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
+sel.innerHTML = Object.entries(STEPS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
 sel.addEventListener('change', () => { location.hash = sel.value; });
 load(location.hash.slice(1) || 'picker');
 syncSel(step);

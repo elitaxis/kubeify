@@ -1,36 +1,31 @@
 # Create flow: add a resource from the canvas
 
-**Flow.** `N`, New resource, the empty canvas and ⌘K open one searchable list in the resource panel slot; the canvas stays visible. Choose a row, review one form, press one primary button: the panel becomes the new resource. Esc goes back.
+**Flow.** `N`, New resource, the empty canvas and ⌘K/Ctrl+K open one ranked list in the resource panel slot. Pick a row, check one short form, press one button; the panel becomes the new resource. Esc steps back.
 
-| Path | Keys | Clicks |
+| Path | Keystrokes | Clicks |
 |---|---|---|
-| Repo → building | `N` `↵` `↵` (newest repo), or `N` *doc* `↵` `↵` | 3 |
-| Postgres → ready | `N` *pos* `↵` `↵`, or ⌘K *postg* `↵` `↵` | 3 |
-| Image / Compose | `N` *ima* `↵`, paste, Ctrl `↵` | 3 + paste |
+| Newest repo → building | `N` `↵` `↵` = 3 | 3 |
+| Named repo → building | `N` `d` `o` `c` `↵` `↵` = 6 | 3 |
+| Postgres → ready | `N` `p` `o` `s` `↵` `↵` = 6 | 3 |
+| Image → rolling out | `N` `i` `m` `a` `↵`, paste, `Ctrl+↵` = 6 + paste | 3 + paste |
 
-**API per step.**
-- List: installations, `…/repositories`, `/databases/catalogue`.
-- Repo: `POST /source/detect`, rerun on root or branch change. Deploy needn't wait: `auto` decides at build time.
-- Deploy: `POST /resources` (git + `builder`) → `variables/import` → `POST /resources/{id}/deploy`.
-- Database: `POST /databases`; Connect shows `connection.reference`.
-- Compose: `compose/validate`, debounced as you type.
-- Connect: `github/apps/manifest`.
+Deploy stays disabled, reason shown, until detection for this repo, branch, root and builder settles (~1 s).
 
-**Departures.**
-- The hero flows run in staging, because production is protected (shown in step 16).
-- A compose stack is one tile, listing its services, because that's how the API models it.
+**Deploy coordinates** `POST /resources` → `variables/import` → `POST /resources/{id}/deploy`. Outcomes: queued, awaiting approval or refused. If a later step fails, the resource is kept and **Resume** continues from that step (17).
 
-**Left out.** Templates, cron jobs, health/volumes/files/hooks (later, in Settings), domains, metrics, build server choice.
+**Calls.**
+- Repo: `source/detect`, rerun on input changes; stale answers dropped.
+- Database: `POST /databases`; Connect shows `connection.reference` for every engine.
+- Compose: `compose/validate` is the authority; paste mode maps exact field paths to lines, otherwise path and message.
 
-**API gaps.**
-1. `pushed_at` on `GithubRepositoryView`, for latest-push-first.
-2. Line numbers on compose errors (pasted files are mapped in the browser).
-3. `source/detect` accepting an image (EXPOSE port, public or private).
-4. Optional: `deploy` and `variables` on `CreateResourceRequest`, so Deploy is one atomic call.
+**Defaults.** Ports, health, volumes, files, hooks: defaults, changed later in Settings. **More options** opens the existing full form (`new-resource-screen.tsx`) (private Git deploy keys).
 
-**Mapping to `web/`** (~1,500 lines):
-- `canvas-screen.tsx`: `?new=` opens the panel. `N` uses `useShortcut`, like `V` and `A`. Palette commands.
-- New `features/create/`: `add-panel`, `add-list` (shared with the empty state), `detect-card`, `database-step`, `compose-step` (gutter editor), `image-step`, `connect-github`.
-- `tile.tsx`: a ghost tile.
-- `source-fields.tsx`: `builder`, build and start commands.
-- `new-resource-screen.tsx` remains for deep links.
+**Data notes.**
+"In staging: api" tags match existing resources' sources; the approvals count is project-wide, as in the real app; "Listed …" is `repositories_synced_at`; "Building on" is `build_server_id`; `pushed_at` is being added.
+
+**Departures.** Main flows run in staging; production is protected (16). A compose stack is one tile listing its services.
+
+**Mapping to `web/`** (~1,700 lines):
+- `canvas-screen.tsx`: `?new=` opens the panel; `N` uses `useShortcut`; palette commands.
+- New `features/create/`: `add-panel`, `add-list`, `detect-card`, `deploy-steps` (with Resume), `database-step`, `compose-step`, `image-step`, `connect-github`.
+- `tile.tsx` (ghost tile), `source-fields.tsx` (`builder`, commands).
