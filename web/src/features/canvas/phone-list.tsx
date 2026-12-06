@@ -9,7 +9,7 @@ import { ProjectRequests } from "@/features/deploy-controls/requests"
 import { newResourceHref } from "@/features/projects/project-overview"
 import type { Environment, Project } from "@/lib/api/types"
 import type { CanvasNode } from "./model"
-import { kindIcon, StageBar, tileLabel, useDeployProgress } from "./tile"
+import { kindIcon, StageBar, useDeployProgress } from "./tile"
 import styles from "./canvas.module.css"
 
 function Row({ node, onOpen }: { node: CanvasNode; onOpen: (id: string) => void }) {
@@ -17,13 +17,14 @@ function Row({ node, onOpen }: { node: CanvasNode; onOpen: (id: string) => void 
   const Icon = kindIcon[node.kind]
   return (
     <li>
-      <button type="button" className={styles.phoneRow} data-node-id={node.id} aria-label={tileLabel(node, progress)} onClick={() => onOpen(node.id)}>
+      <button type="button" className={styles.phoneRow} data-node-id={node.id} onClick={() => onOpen(node.id)}>
         <span className={styles.tileIcon} aria-hidden="true">
           <Icon />
         </span>
         <span className={styles.phoneRowText}>
           <span className={styles.phoneRowName}>
             <span translate="no">{node.name}</span>
+            <span className="visually-hidden">, {node.kindLabel},</span>
             <span className="mono">{node.meta}</span>
           </span>
           <span className={styles.phoneRowStatus}>

@@ -34,6 +34,7 @@ import { ProjectCanvas } from "./canvas"
 import { CanvasTable } from "./canvas-table"
 import { toNode, useReferenceEdges } from "./data"
 import type { CanvasNode } from "./model"
+import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
 import { PanelShell } from "./panel-shell"
 import { PhoneList } from "./phone-list"
 import { ResourcePanel } from "./resource-panel"
@@ -135,17 +136,6 @@ function ProjectCrumbs({ project, children }: { project: Project; children?: Rea
   )
 }
 
-function visible(element: Element | null): element is HTMLElement {
-  return element instanceof HTMLElement && element.getClientRects().length > 0 && !element.closest("[inert]")
-}
-
-function findVisible(selector: string): HTMLElement | null {
-  for (const element of document.querySelectorAll(selector)) if (visible(element)) return element
-  return null
-}
-
-type PendingFocus = { kind: "heading" } | { kind: "node"; id: string } | { kind: "selector"; selector: string } | null
-
 function CanvasWorkspace({ project, environments, selected }: { project: Project; environments: Environment[]; selected: Environment }) {
   const router = useRouter()
   const search = useSearchParams()
@@ -218,16 +208,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const pendingFocus = useRef<PendingFocus>(null)
   const panelRef = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
-    const want = pendingFocus.current
-    if (!want) return
-    let target: HTMLElement | null = null
-    if (want.kind === "heading") target = panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
-    else if (want.kind === "node") target = findVisible(`[data-node-id="${CSS.escape(want.id)}"], [data-row-key="${CSS.escape(want.id)}"]`)
-    else target = findVisible(want.selector)
-    if (target) {
-      target.focus({ preventScroll: Boolean(target.closest("[data-canvas-world]")) })
-      pendingFocus.current = null
-    }
+    applyPendingFocus(pendingFocus)
   })
 
   const openResource = useCallback(
@@ -497,6 +478,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           <PanelShell ref={panelRef} kind="resource" labelledBy="resource-panel-title" modal={modal}>
             <ResourcePanel
               key={open.id}
+              pendingFocus={pendingFocus}
               resourceId={open.id}
               tab={tab}
               deploymentId={deploymentId}

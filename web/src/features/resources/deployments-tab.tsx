@@ -395,7 +395,7 @@ export function DeploymentView({
   return (
     <>
       {variant === "panel" ? (
-        <div className={styles.deployHead}>
+        <div className={styles.deployHead} data-deploy-head="">
           <div className={styles.deployHeadRow}>
             <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
             <span className={styles.muted}>

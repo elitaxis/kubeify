@@ -27,7 +27,7 @@ export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity
       }
     }
     return (
-      <aside
+      <section
         ref={ref}
         id={kind === "resource" ? "resource-panel" : "activity-panel"}
         className={styles.panel}
@@ -39,7 +39,7 @@ export const PanelShell = forwardRef<HTMLElement, { kind: "resource" | "activity
         onKeyDown={onKeyDown}
       >
         {children}
-      </aside>
+      </section>
     )
   },
 )

@@ -1,6 +1,7 @@
 "use client"
 
 import { X } from "lucide-react"
+import { useLayoutEffect, type RefObject } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { PanelDeploymentsTab } from "@/features/resources/deployments-tab"
@@ -12,16 +13,19 @@ import { ResourceFrame, useResourceData, type PanelChrome } from "@/features/res
 import { SettingsTab } from "@/features/resources/settings-tab"
 import { TerminalTab } from "@/features/resources/terminal-tab"
 import { LoadError } from "@/features/shared/load-error"
+import { applyPendingFocus, type PendingFocus } from "./focus"
 import styles from "@/features/resources/resources.module.css"
 
 // The open resource beside the canvas, with the same seven tabs and content as its own page.
 export function ResourcePanel({
+  pendingFocus,
   resourceId,
   tab,
   deploymentId,
   chrome,
   onSelectDeployment,
 }: {
+  pendingFocus: RefObject<PendingFocus>
   resourceId: string
   tab: string
   deploymentId: string | null
@@ -29,11 +33,15 @@ export function ResourcePanel({
   onSelectDeployment: (id: string) => void
 }) {
   const { detail, value } = useResourceData(resourceId)
+  // Opening focuses the heading once the resource has loaded (the loading heading holds it meanwhile).
+  useLayoutEffect(() => {
+    applyPendingFocus(pendingFocus)
+  })
   if (!value) {
     return (
       <div className={styles.panelHead}>
         <div className={styles.panelRow}>
-          <h2 id={chrome.headingId} tabIndex={-1} className={styles.panelTitle} data-panel-heading="">
+          <h2 id={chrome.headingId} tabIndex={-1} className={styles.panelTitle} data-panel-heading="loading">
             {detail.error ? "Couldn’t load this resource" : "Loading…"}
           </h2>
           <div className={styles.panelWindow}>

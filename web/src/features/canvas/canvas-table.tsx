@@ -59,7 +59,7 @@ export function CanvasTable({ label, nodes, edges, openId, onOpen }: { label: st
   }
 
   return (
-    <div className={styles.table} onKeyDown={onKeyDown}>
+    <div className={styles.table} onKeyDown={onKeyDown} data-canvas-table="">
       <DataTable
         label={label}
         columns={columns}

@@ -65,18 +65,6 @@ export function stageName(key: StageKey): string {
   return STAGES.find((stage) => stage.key === key)?.label ?? key
 }
 
-export function tileLabel(node: CanvasNode, progress?: DeployProgress): string {
-  return [
-    node.name,
-    node.kindLabel,
-    node.status,
-    node.pending ? "deploy waiting for approval" : null,
-    progress ? `deploy #${progress.number} at ${STAGES[progress.stage]?.label ?? "Queued"}` : null,
-  ]
-    .filter(Boolean)
-    .join(", ")
-}
-
 interface TileProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children"> {
   node: CanvasNode
   open: boolean
@@ -92,7 +80,6 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
       className={[styles.tile, className].filter(Boolean).join(" ")}
       data-node-id={node.id}
       data-open={open ? "" : undefined}
-      aria-label={tileLabel(node, progress)}
       aria-expanded={open ? true : undefined}
       aria-controls={open ? "resource-panel" : undefined}
       {...props}
@@ -103,6 +90,7 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
         </span>
         <span className={styles.tileName}>
           <span translate="no">{node.name}</span>
+          <span className="visually-hidden">, {node.kindLabel},</span>
           {node.ago ? <span className={styles.tileAgo}>{node.ago}</span> : null}
         </span>
         <span className={styles.tileMeta}>{node.meta}</span>

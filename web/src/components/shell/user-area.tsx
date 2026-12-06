@@ -11,10 +11,11 @@ export function UserArea({ account, onSignOut, placement = "rail" }: { account?:
   if (account && onSignOut) {
     return (
       <Menu onAction={(value) => (value === "sign-out" ? onSignOut() : undefined)}>
-        <MenuTrigger className={styles.accountButton} aria-label={`Account: ${account.name}`}>
+        <MenuTrigger className={styles.accountButton}>
           <span className={styles.avatar} aria-hidden="true">
             {account.initials}
           </span>
+          <span className="visually-hidden">Account: {account.name}</span>
         </MenuTrigger>
         <MenuContent className={styles.menu} sideOffset={8} align={placement === "rail" ? "end" : "end"} side={placement === "rail" ? "right" : "bottom"}>
           <MenuGroup>

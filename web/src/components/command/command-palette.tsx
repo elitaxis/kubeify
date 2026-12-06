@@ -90,9 +90,9 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
 // shortcut). On phones the same button shrinks to its icon.
 export function CommandPaletteTrigger({ variant = "topbar" }: { variant?: "topbar" }) {
   return (
-    <DialogTrigger shortcut="mod+k" className={styles.trigger} data-variant={variant} aria-label="Search">
+    <DialogTrigger shortcut="mod+k" className={styles.trigger} data-variant={variant}>
       <Search aria-hidden="true" className={styles.triggerIcon} />
-      <span className={styles.triggerLabel} aria-hidden="true">
+      <span className={styles.triggerLabel}>
         <span className={styles.wide}>Search or jump to…</span>
         <span className={styles.short}>Search</span>
       </span>
@@ -109,6 +109,9 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const { value: theme } = usePreference(colorScheme)
   const [open, setOpen] = useState(false)
   const [pages, setPages] = useState<string[]>([])
+  // The highlighted command, by identity. When the commands change under it (a resize past the phone
+  // breakpoint drops "Table view"), the highlight clears instead of jumping to another command.
+  const [highlight, setHighlight] = useState<string | null>(null)
 
   const allCommands = useMemo(() => groups.flatMap((group) => group.commands), [groups])
   const byId = useMemo(() => flatten(allCommands, new Map()), [allCommands])
@@ -134,14 +137,31 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
-        if (!next) setPages([])
+        if (!next) {
+          setPages([])
+          setHighlight(null)
+        }
       }}
     >
       {children}
       <DialogBackdrop className={styles.backdrop} data-layer="" />
       <DialogContent className={styles.content} data-layer="">
         <DialogTitle className="visually-hidden">Command palette</DialogTitle>
-        <Command className={styles.command} pages={pages} onPagesChange={setPages} onAction={runCommand}>
+        <Command
+          className={styles.command}
+          pages={pages}
+          onPagesChange={setPages}
+          onAction={runCommand}
+          value={highlight !== null && !byId.has(highlight) ? null : highlight}
+          onValueChange={(next, details) => {
+            if (details.reason === "item-removed") {
+              details.cancel()
+              setHighlight(null)
+              return
+            }
+            setHighlight(next)
+          }}
+        >
           <div className={styles.searchRow}>
             {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
             <CommandInput
