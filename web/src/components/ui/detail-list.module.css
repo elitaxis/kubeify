@@ -54,3 +54,17 @@
     grid-template-columns: min(var(--term-width, 8.5rem), 7rem) minmax(0, 1fr);
   }
 }
+
+@container resource-panel (max-width: 35rem) {
+  .list[data-columns="2"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .list[data-columns="2"] .row:nth-child(2) {
+    border-top: 0;
+  }
+
+  .row {
+    grid-template-columns: min(var(--term-width, 8.5rem), 7rem) minmax(0, 1fr);
+  }
+}

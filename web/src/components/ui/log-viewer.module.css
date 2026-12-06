@@ -261,3 +261,20 @@
     min-height: var(--control-height);
   }
 }
+
+/* In the resource panel the toolbar wraps and the log drops its timestamps when narrow, like on a phone. */
+@container resource-panel (max-width: 35rem) {
+  .search {
+    flex: 1 1 10rem;
+    width: auto;
+  }
+
+  .hideNarrow,
+  .counts {
+    display: none;
+  }
+
+  .toolbar {
+    flex-wrap: wrap;
+  }
+}

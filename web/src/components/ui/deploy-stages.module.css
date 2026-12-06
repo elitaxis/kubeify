@@ -123,3 +123,24 @@
     row-gap: var(--space-3);
   }
 }
+
+/* A narrow resource panel: the same compact stages as on a phone. */
+@container resource-panel (max-width: 30rem) {
+  .stages[data-layout="steps"] .stage {
+    padding-right: var(--space-2);
+  }
+
+  .stages[data-layout="steps"] .stage + .stage {
+    padding-left: var(--space-2);
+  }
+
+  .stages[data-layout="steps"] .name {
+    gap: var(--space-1);
+    font-size: var(--text-xs);
+  }
+
+  .stages[data-layout="proportional"] {
+    grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr));
+    row-gap: var(--space-3);
+  }
+}

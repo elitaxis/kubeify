@@ -4,7 +4,6 @@ import { Lock, Plus, UserPlus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { buttonClass } from "@/components/ui/button-class"
 import { useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -25,17 +24,17 @@ import { InviteDialog, MembershipTable } from "@/features/settings/members-scree
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { Environment, ItemList, Membership, Project, ProjectDetail, Role } from "@/lib/api/types"
+import type { Environment, ItemList, Membership, Project, ProjectDetail, Resource, Role } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural, slugify } from "@/lib/format"
-import { useLocationParams } from "@/lib/location"
 import { usePermissions } from "@/lib/workspace"
-import { newResourceHref, ProjectOverview } from "./project-overview"
 import styles from "@/features/shared/screens.module.css"
 
 type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "create" } | null
 
-export function ProjectScreen({ projectId }: { projectId: string }) {
+// Everything about a project that isn't its resources: environments, policy, notifications, members, details.
+// The project page itself is the canvas (features/canvas).
+export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
   const router = useRouter()
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
@@ -44,8 +43,6 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
     project && perms.can("environment:delete") ? apiKey(`/projects/${projectId}/environments`, { deleted: true }) : null,
   )
   const [action, setAction] = useState<EnvAction>(null)
-  const { query } = useLocationParams()
-  const wanted = query.get("environment")
 
   const refresh = () => invalidate(`/projects/${projectId}`, (key) => key.startsWith(`/orgs/${project?.org_id}/projects`))
 
@@ -99,7 +96,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title={missing ? "Project not found" : "Project"} trail={[{ label: "Projects", href: "/projects" }]} />
+        <PageHeader title={missing ? "Project not found" : "Project settings"} trail={[{ label: "Projects", href: "/projects" }]} />
         {missing ? (
           <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
         ) : (
@@ -112,22 +109,25 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
   if (!project) {
     return (
       <>
-        <PageHeader title="Project" trail={[{ label: "Projects", href: "/projects" }]} />
+        <PageHeader title="Project settings" trail={[{ label: "Projects", href: "/projects" }]} />
         <SkeletonLines lines={5} label="Loading project…" />
       </>
     )
   }
 
   const canCreateEnv = perms.can("environment:create")
-  const selected = environments.find((env) => env.slug === wanted || env.id === wanted) ?? environments[0]
   const longLived = environments.filter((env) => !isPreviewEnvironment(env))
   const previews = environments.filter(isPreviewEnvironment)
 
   return (
     <>
       <PageHeader
-        title={project.name}
-        trail={[{ label: "Projects", href: "/projects" }]}
+        title="Project settings"
+        crumb="Settings"
+        trail={[
+          { label: "Projects", href: "/projects" },
+          { label: project.name, href: `/projects/${project.id}` as Route },
+        ]}
         meta={
           <>
             <span>{plural(environments.length, "environment")}</span>
@@ -136,9 +136,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
           </>
         }
         description={project.description || undefined}
-        actions={selected ? <NewResourceAction projectId={project.id} orgId={project.org_id} environment={selected} /> : undefined}
       />
-      {selected ? <ProjectOverview project={project} environments={environments} selected={selected} /> : null}
       <Section
         id="environments"
         title="Environments"
@@ -224,6 +222,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
           />
         </Section>
       ) : null}
+      <DeletedResources environments={environments} canRestore={perms.can("resource:delete")} />
       <ProjectMembers project={project} />
       <ProjectSettings
         key={project.updated_at}
@@ -243,17 +242,6 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         }}
       />
     </>
-  )
-}
-
-function NewResourceAction({ projectId, orgId, environment }: { projectId: string; orgId: string; environment: Environment }) {
-  const perms = usePermissions({ orgId, projectId, environmentId: environment.id })
-  if (!perms.can("resource:create")) return null
-  return (
-    <Link href={newResourceHref(projectId, environment)} className={buttonClass({ variant: "primary" })}>
-      <Plus aria-hidden="true" />
-      New resource
-    </Link>
   )
 }
 
@@ -487,5 +475,59 @@ function EnvironmentDialogs({
         />
       ) : null}
     </>
+  )
+}
+
+// Resources deleted in any environment, restorable until they're removed for good.
+function DeletedResources({ environments, canRestore }: { environments: readonly Environment[]; canRestore: boolean }) {
+  if (!canRestore || environments.length === 0) return null
+  return (
+    <>
+      {environments.map((env) => (
+        <DeletedInEnvironment key={env.id} environment={env} />
+      ))}
+    </>
+  )
+}
+
+function DeletedInEnvironment({ environment }: { environment: Environment }) {
+  const key = apiKey(`/environments/${environment.id}/resources`, { deleted: true })
+  const deleted = useApi<ItemList<Resource>>(key)
+  const removed = (deleted.data?.items ?? []).filter((item) => item.deleted_at)
+  if (removed.length === 0) return null
+  return (
+    <Section id={`deleted-resources-${environment.slug}`} title={`Recently deleted in ${environment.name}`} description={String(removed.length)}>
+      <DataTable
+        label={`Recently deleted resources in ${environment.name}`}
+        dense
+        rows={removed}
+        rowKey={(row) => row.id}
+        columns={[
+          { key: "name", header: "Name", cell: (row) => <span translate="no">{row.name}</span> },
+          { key: "deleted", header: "Deleted", cell: (row) => formatRelative(row.deleted_at), muted: true, hideOnNarrow: true },
+          {
+            key: "restore",
+            header: "",
+            align: "end",
+            cell: (row) => (
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await api.post(`/resources/${row.id}/restore`)
+                    notify.success(`Restored ${row.name}`)
+                    await invalidate(`/environments/${environment.id}/resources`)
+                  } catch (caught) {
+                    notify.error(`Couldn’t restore ${row.name}`, { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Restore
+              </Button>
+            ),
+          },
+        ]}
+      />
+    </Section>
   )
 }

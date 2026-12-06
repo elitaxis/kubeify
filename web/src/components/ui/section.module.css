@@ -73,3 +73,11 @@
     row-gap: var(--space-4);
   }
 }
+
+/* Inside the resource panel beside the project canvas, settings rows stack like on a phone. */
+@container resource-panel (max-width: 48rem) {
+  .section[data-layout="aside"] {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--space-4);
+  }
+}

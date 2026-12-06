@@ -31,15 +31,27 @@ function useDays(items: readonly ActivityItem[], projectId: string, environments
 }
 
 // The latest few events on the project overview; the whole feed, with filters, is one click away.
-export function ActivityPreview({ project, environments }: { project: Project; environments: readonly Environment[] }) {
-  const key = apiKey(`/projects/${project.id}/activity`, { limit: PREVIEW_SIZE })
+export function ActivityPreview({
+  project,
+  environments,
+  title = "Activity",
+  id = "activity",
+  limit = PREVIEW_SIZE,
+}: {
+  project: Project
+  environments: readonly Environment[]
+  title?: string
+  id?: string
+  limit?: number
+}) {
+  const key = apiKey(`/projects/${project.id}/activity`, { limit })
   const page = useApi<ActivityPage>(key)
   usePolling(key, 30_000)
   const days = useDays(page.data?.items ?? [], project.id, environments)
   return (
     <Section
-      id="activity"
-      title="Activity"
+      id={id}
+      title={title}
       actions={
         page.data?.items.length ? (
           <Link href={activityHref(project.id)} className="link muted">

@@ -1,12 +1,13 @@
 "use client"
 
-import { FileText, Play, RotateCw, SquareTerminal, Undo2 } from "lucide-react"
+import { Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Play, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { createContext, use, useMemo, useState, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
+import { buttonClass } from "@/components/ui/button-class"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -19,7 +20,7 @@ import { ReleaseDialog, RollbackDialog as ReleaseRollbackDialog } from "@/featur
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DatabaseView, Deployment, DeploymentList, DeployPreview, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
 import { ConfigDiff, countChanges } from "./config-diff"
@@ -130,14 +131,26 @@ export function ResourceScreen({ resourceId, tab, children }: { resourceId: stri
   )
 }
 
+export interface PanelChrome {
+  // The panel heading's id (the panel is labelled by it) and where focus lands when it opens.
+  headingId: string
+  onClose: () => void
+  // The full page of the open tab.
+  expandHref: Route
+  // Phones: the full-screen panel's way back ("larchwood / production").
+  backLabel: string
+  tabHref: (tab: string) => Route
+}
+
 // Header, palette commands and tabs around a resource's data. Tabs are links on the real page; the gallery
-// switches them in place.
+// switches them in place. In the project canvas the same frame is the panel beside it (`panel`).
 export function ResourceFrame({
   value,
   tab,
   hrefBase,
   onTabChange,
   topbarEnd,
+  panel,
   children,
 }: {
   value: ResourceContextValue
@@ -145,13 +158,15 @@ export function ResourceFrame({
   hrefBase?: string
   onTabChange?: (tab: string) => void
   topbarEnd?: ReactNode
+  panel?: PanelChrome
   children: (tab: string) => ReactNode
 }) {
+  const tabs = panel ? RESOURCE_TABS.map((label) => ({ value: label.toLowerCase(), label, href: panel.tabHref(label.toLowerCase()) })) : tabsFrom(RESOURCE_TABS, hrefBase)
   return (
     <ResourceProvider value={value}>
-      <ResourceHeader topbarEnd={topbarEnd} />
-      <ResourceCommands />
-      <ResourceTabs label={value.resource.name} tabs={tabsFrom(RESOURCE_TABS, hrefBase)} value={tab} onValueChange={onTabChange}>
+      <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
+      <ResourceCommands tabHref={panel?.tabHref} />
+      <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} value={tab} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
         {children}
       </ResourceTabs>
     </ResourceProvider>
@@ -164,7 +179,7 @@ export function previousRelease(deployments: readonly Deployment[]): Deployment 
   return deployments.find(canRollBackTo)
 }
 
-function ResourceHeader({ topbarEnd }: { topbarEnd?: ReactNode }) {
+function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: PanelChrome }) {
   const { resource, project, environment, database, perms, servers, deployments, preview, reload } = useResource()
   const [dialog, setDialog] = useState<HeaderDialog>(null)
   const status = resourceStatus(resource)
@@ -198,41 +213,77 @@ function ResourceHeader({ topbarEnd }: { topbarEnd?: ReactNode }) {
       ]
     : []
 
+  const actions =
+    canDeploy || canOperate ? (
+      <>
+        {menu.length > 0 ? <ActionMenu label={`More actions for ${resource.name}`} items={menu} /> : null}
+        {perms.can("deploy:rollback") && target ? (
+          <Button onClick={() => setDialog("rollback")} data-resource-action="rollback">
+            <Undo2 aria-hidden="true" />
+            Roll back to #{target.number}
+          </Button>
+        ) : null}
+        {canDeploy ? (
+          <Button variant="primary" onClick={() => setDialog("deploy")} data-resource-action="deploy">
+            {current ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
+            {!current ? "Deploy" : changes > 0 ? "Deploy changes" : "Redeploy"}
+          </Button>
+        ) : null}
+      </>
+    ) : null
+  const kind = database ? `${database.engine} ${database.version}` : kindLabel[resource.kind]
+  const image = current?.image ?? resource.release?.current?.image ?? (resource.kind !== "volume" && resource.kind !== "database" ? sourceSummary(resource.spec) : undefined)
+
   return (
     <>
-      <PageHeader
-        title={resource.name}
-        trail={resourceTrail(project, environment)}
-        topbarEnd={topbarEnd}
-        status={<Status tone={status.tone} label={status.label} />}
-        meta={
-          <>
-            <span>{database ? `${database.engine} ${database.version}` : kindLabel[resource.kind]}</span>
-            {resource.kind !== "volume" && resource.kind !== "database" ? <span className="mono hide-narrow">{sourceSummary(resource.spec)}</span> : null}
-            {server ? <span className="hide-narrow">on {server}</span> : null}
+      {panel ? (
+        <div className={styles.panelHead}>
+          <button type="button" className={styles.panelBack} onClick={panel.onClose}>
+            <ChevronLeft aria-hidden="true" />
+            <span translate="no">{panel.backLabel}</span>
+          </button>
+          <div className={styles.panelRow}>
+            <h2 id={panel.headingId} tabIndex={-1} className={styles.panelTitle} data-panel-heading="">
+              <span className={styles.panelIcon} aria-hidden="true">
+                <PanelKindIcon kind={resource.kind} />
+              </span>
+              <span translate="no">{resource.name}</span>
+            </h2>
+            {actions ? <div className={styles.panelActions}>{actions}</div> : null}
+            <div className={styles.panelWindow}>
+              <Link href={panel.expandHref} className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label={`Open ${resource.name} as a page`}>
+                <Maximize2 aria-hidden="true" />
+              </Link>
+              <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close panel" aria-keyshortcuts="Escape" onClick={panel.onClose}>
+                <X aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          <div className={styles.panelMeta}>
+            <Status tone={status.tone} label={status.label} />
+            <span>{kind}</span>
+            {image ? <span className={`mono ${styles.panelImage}`}>{image}</span> : null}
+            {server ? <span className={styles.panelOptional}>on {server}</span> : null}
             {changes > 0 ? <span className={styles.warning}>{changes === 1 ? "1 change not deployed" : `${changes} changes not deployed`}</span> : null}
-          </>
-        }
-        actions={
-          canDeploy || canOperate ? (
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          title={resource.name}
+          trail={resourceTrail(project, environment)}
+          topbarEnd={topbarEnd}
+          status={<Status tone={status.tone} label={status.label} />}
+          meta={
             <>
-              {menu.length > 0 ? <ActionMenu label={`More actions for ${resource.name}`} items={menu} /> : null}
-              {perms.can("deploy:rollback") && target ? (
-                <Button onClick={() => setDialog("rollback")}>
-                  <Undo2 aria-hidden="true" />
-                  Roll back to #{target.number}
-                </Button>
-              ) : null}
-              {canDeploy ? (
-                <Button variant="primary" onClick={() => setDialog("deploy")}>
-                  {current ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
-                  {!current ? "Deploy" : changes > 0 ? "Deploy changes" : "Redeploy"}
-                </Button>
-              ) : null}
+              <span>{kind}</span>
+              {resource.kind !== "volume" && resource.kind !== "database" ? <span className="mono hide-narrow">{sourceSummary(resource.spec)}</span> : null}
+              {server ? <span className="hide-narrow">on {server}</span> : null}
+              {changes > 0 ? <span className={styles.warning}>{changes === 1 ? "1 change not deployed" : `${changes} changes not deployed`}</span> : null}
             </>
-          ) : undefined
-        }
-      />
+          }
+          actions={actions ?? undefined}
+        />
+      )}
       <DeployDialog open={dialog === "deploy"} onOpenChange={(open) => setDialog(open ? "deploy" : null)} />
       {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
       <ScaleDialog open={dialog === "scale"} onOpenChange={(open) => setDialog(open ? "scale" : null)} />
@@ -316,25 +367,27 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   )
 }
 
-function ResourceCommands() {
+function ResourceCommands({ tabHref }: { tabHref?: (tab: string) => Route }) {
   const { resource, perms } = useResource()
+  const href = (tab?: string) => (tabHref ? tabHref(tab ?? "overview") : resourceHref(resource.id, tab))
   const group = useMemo<PaletteGroup>(
     () => ({
       id: "resource",
       label: resource.name,
       order: 5,
       commands: [
-        { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, href: resourceHref(resource.id), keywords: ["overview", resource.slug] },
-        { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, href: resourceHref(resource.id, "deployments"), keywords: ["deploy", "history", "rollback"] },
-        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: resourceHref(resource.id, "logs"), icon: FileText, keywords: ["tail", "output"] }] : []),
+        { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, href: href(), keywords: ["overview", resource.slug] },
+        { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, href: href("deployments"), keywords: ["deploy", "history", "rollback"] },
+        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: href("logs"), icon: FileText, keywords: ["tail", "output"] }] : []),
         ...(perms.can("terminal:open")
-          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: resourceHref(resource.id, "terminal"), icon: SquareTerminal, keywords: ["shell", "exec", "console"] }]
+          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: href("terminal"), icon: SquareTerminal, keywords: ["shell", "exec", "console"] }]
           : []),
-        { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: resourceHref(resource.id, "environment"), keywords: ["env", "secrets", "variables"] },
-        { kind: "link", id: "resource:settings", label: `${resource.name} settings`, href: resourceHref(resource.id, "settings") },
+        { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: href("environment"), keywords: ["env", "secrets", "variables"] },
+        { kind: "link", id: "resource:settings", label: `${resource.name} settings`, href: href("settings") },
       ],
     }),
-    [resource.id, resource.name, resource.slug, perms],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `href` follows tabHref, which changes with the URL
+    [resource.id, resource.name, resource.slug, perms, tabHref],
   )
   useRegisterCommands(group)
   return <DeployCommands />
@@ -371,4 +424,9 @@ function DeployCommands() {
       {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
     </>
   )
+}
+
+function PanelKindIcon({ kind }: { kind: ResourceKind }) {
+  const Icon = kind === "database" ? Database : kind === "cron" ? Clock : kind === "service" ? Cog : kind === "volume" ? HardDrive : Box
+  return <Icon />
 }

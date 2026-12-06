@@ -82,3 +82,31 @@
     min-width: var(--control-height);
   }
 }
+
+/* In a panel: the strip spans the panel with its own padding, and the selected tab's content scrolls. */
+.tabs[data-variant="panel"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0;
+  min-height: 0;
+}
+
+.tabs[data-variant="panel"] .list {
+  flex: none;
+  gap: var(--space-5);
+  padding: 0 var(--panel-gutter, var(--space-5));
+  scroll-padding-inline: var(--panel-gutter, var(--space-5));
+}
+
+.tabs[data-variant="panel"] .panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-5) var(--panel-gutter, var(--space-5)) var(--space-6);
+  overscroll-behavior: contain;
+}
+
+.tabs[data-variant="panel"] .panel[hidden] {
+  display: none;
+}

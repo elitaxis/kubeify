@@ -3,7 +3,7 @@
 import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import type { Route } from "next"
 import Link from "next/link"
-import type { ReactNode } from "react"
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react"
 import styles from "./resource-tabs.module.css"
 
 export interface ResourceTab {
@@ -31,9 +31,33 @@ export interface ResourceTabsProps {
   onValueChange?: (value: string) => void
   // With hrefs, each tab is a link: pass the route's tab as `value` and render only its panel.
   children: (value: string) => ReactNode
+  // In a panel the strip is flush with the panel's edges and the content scrolls under it.
+  variant?: "page" | "panel"
 }
 
-export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children }: ResourceTabsProps) {
+// Scrolls only the tab strip (never the page) so the selected tab is in view, after every render and resize.
+function useSelectedTabInView(list: RefObject<HTMLDivElement | null>) {
+  useLayoutEffect(() => {
+    const strip = list.current
+    if (!strip) return
+    const reveal = () => {
+      const tab = strip.querySelector<HTMLElement>('[aria-selected="true"]')
+      if (!tab) return
+      const t = tab.getBoundingClientRect()
+      const l = strip.getBoundingClientRect()
+      if (t.left < l.left) strip.scrollBy({ left: -(l.left - t.left + 16) })
+      else if (t.right > l.right) strip.scrollBy({ left: t.right - l.right + 16 })
+    }
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(strip)
+    return () => observer.disconnect()
+  })
+}
+
+export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children, variant = "page" }: ResourceTabsProps) {
+  const list = useRef<HTMLDivElement>(null)
+  useSelectedTabInView(list)
   return (
     <Tabs
       {...(value === undefined ? { defaultValue: defaultValue ?? tabs[0]?.value } : { value })}
@@ -41,8 +65,9 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
         if (typeof next === "string") onValueChange?.(next)
       }}
       className={styles.tabs}
+      data-variant={variant}
     >
-      <TabsList aria-label={label} className={styles.list}>
+      <TabsList ref={list} aria-label={label} className={styles.list}>
         {tabs.map((tab) => (
           <TabsTab
             key={tab.value}

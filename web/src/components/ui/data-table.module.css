@@ -128,8 +128,20 @@
   font-weight: var(--weight-regular);
 }
 
-.row[data-linked]:hover {
+.row[data-linked]:hover,
+.row[data-selected] {
   background: var(--color-fill-hover);
+}
+
+/* The open row: the fill reaches past the shared left edge, with an ink mark at its start. */
+.row[data-selected] > :first-child {
+  box-shadow:
+    calc(var(--space-3) * -1) 0 0 var(--color-fill-hover),
+    calc(var(--space-3) * -1 - 2px) 0 0 var(--color-ink);
+}
+
+.row[data-selected] > :last-child {
+  box-shadow: var(--space-3) 0 0 var(--color-fill-hover);
 }
 
 /* Extend the hover fill past the shared left edge without moving any text. */

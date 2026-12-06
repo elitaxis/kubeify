@@ -41,6 +41,8 @@ export interface DataTableProps<T> {
   rowHref?: (row: T) => Route | undefined
   // Makes each row open something in place (a drawer, a dialog): the first cell becomes a button.
   onRowSelect?: (row: T) => void
+  // The row whose details are open beside the table (marked and announced as current).
+  selectedKey?: string | null
 }
 
 // A name with a quieter line under it, like an image or a repository.
@@ -100,6 +102,7 @@ export function DataTable<T>({
   dense = false,
   rowHref,
   onRowSelect,
+  selectedKey,
 }: DataTableProps<T>) {
   const [sort, setSort] = useState(defaultSort)
   const sorted = useMemo(() => {
@@ -232,8 +235,10 @@ export function DataTable<T>({
                 {visible.map(({ row, index }) => {
                   const href = rowHref?.(row)
                   const selectable = !href && onRowSelect !== undefined
+                  const key = rowKey(row)
+                  const selected = selectedKey !== undefined && selectedKey === key
                   return (
-                    <tr key={rowKey(row)} className={styles.row} data-linked={href || selectable ? "" : undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
+                    <tr key={key} className={styles.row} data-linked={href || selectable ? "" : undefined} data-selected={selected || undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
                       {columns.map((column, columnIndex) => {
                         const Cell = columnIndex === 0 ? "th" : "td"
                         const content = column.cell(row)
@@ -248,11 +253,18 @@ export function DataTable<T>({
                             data-optional={column.hideOnNarrow || undefined}
                           >
                             {columnIndex === 0 && href ? (
-                              <Link href={href} className={styles.rowLink} data-row-link="">
+                              <Link href={href} className={styles.rowLink} data-row-link="" data-row-key={key} aria-current={selected ? "true" : undefined}>
                                 {content}
                               </Link>
                             ) : columnIndex === 0 && selectable ? (
-                              <button type="button" className={`${styles.rowLink} ${styles.rowButton}`} data-row-link="" onClick={() => onRowSelect(row)}>
+                              <button
+                                type="button"
+                                className={`${styles.rowLink} ${styles.rowButton}`}
+                                data-row-link=""
+                                data-row-key={key}
+                                aria-current={selected ? "true" : undefined}
+                                onClick={() => onRowSelect(row)}
+                              >
                                 {content}
                               </button>
                             ) : (

@@ -26,13 +26,11 @@ import {
   containerLabel,
   containerTone,
   deploymentDuration,
-  deploymentHref,
   deploymentStatus,
   deployStages,
   formatBytes,
   formatDuration,
   inFlight,
-  resourceHref,
   shortCommit,
   shortDigest,
   triggerPast,
@@ -40,6 +38,7 @@ import {
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
+import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -131,6 +130,7 @@ export function OverviewView({
 
 function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number }) {
   const { resource } = useResource()
+  const links = useResourceLinks()
   const status = deploymentStatus(deployment)
   return (
     <Section
@@ -138,7 +138,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
       title={`Deploy #${deployment.number}`}
       description={<Status tone={status.tone} label={status.label} detail={`${formatDuration(deploymentDuration(deployment, now))} elapsed`} />}
       actions={
-        <Link href={deploymentHref(resource.id, deployment.id)} className="link">
+        <Link href={links.deployment(resource.id, deployment.id)} className="link">
           View log
         </Link>
       }
@@ -153,6 +153,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
 
 function CurrentRelease({ deployment, now }: { deployment: Deployment | undefined; now: number }) {
   const { resource } = useResource()
+  const links = useResourceLinks()
   if (!deployment) {
     return (
       <Section id="current-deploy" title="Current release">
@@ -166,7 +167,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
       term: "Deploy",
       value: (
         <span className={styles.inline}>
-          <Link href={deploymentHref(resource.id, deployment.id)} className="link">
+          <Link href={links.deployment(resource.id, deployment.id)} className="link">
             #{deployment.number}
           </Link>
           <span className={styles.muted}>
@@ -191,7 +192,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
       id="current-deploy"
       title="Current release"
       actions={
-        <Link href={resourceHref(resource.id, "deployments")} className="link muted">
+        <Link href={links.tab(resource.id, "deployments")} className="link muted">
           All deployments
         </Link>
       }

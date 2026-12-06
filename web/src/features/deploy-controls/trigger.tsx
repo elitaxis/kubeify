@@ -2,13 +2,13 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
+import { useResourceLinks } from "@/features/resources/links"
 import { useState, type ReactNode } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { notify } from "@/components/ui/toast"
-import { deploymentHref } from "@/features/resources/model"
 import type { Deployment, DeploymentRequest, Environment, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import type { Permissions } from "@/lib/workspace"
@@ -96,6 +96,7 @@ interface ReleaseDialogProps {
 // request, a freeze can be overridden by people allowed to, and every other refusal names its rule.
 export function ReleaseDialog({ open, onOpenChange, resource, environment, perms, title, description, submitLabel, action, started, children }: ReleaseDialogProps) {
   const router = useRouter()
+  const links = useResourceLinks()
   const [state, setState] = useState<ReleaseState>(fresh)
   const set = (patch: Partial<ReleaseState>) => setState((current) => ({ ...current, ...patch }))
   const rollback = action.path === "rollback"
@@ -140,7 +141,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
             return false
           }
           notify.success(started(outcome.deployment))
-          router.push(deploymentHref(resource.id, outcome.deployment.id))
+          router.push(links.deployment(resource.id, outcome.deployment.id))
         } catch (caught) {
           const refusal = controlRefusal(caught)
           if (!refusal) throw caught
