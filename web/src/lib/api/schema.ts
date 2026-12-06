@@ -1770,6 +1770,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/environments/{environment_id}/source/detect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Detects how a Git or GitHub source would build, before the resource
+         *     exists (`resource:create` on the environment): the Dockerfile at the
+         *     configured path, or what Railpack makes of the root directory. Runs on
+         *     a builder server; nothing is saved (SSH host keys seen for the first
+         *     time are recorded, as on any fetch). Problems such as "nothing to
+         *     build" or "no access" are reported in the body.
+         */
+        post: operations["detectSource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/environments/{environment_id}/variables": {
         parameters: {
             query?: never;
@@ -7084,6 +7108,11 @@ export interface components {
              */
             timeout_seconds?: number;
         };
+        /**
+         * @description How a Git source is turned into an image (spec §5 "Builds").
+         * @enum {string}
+         */
+        Builder: "auto" | "dockerfile" | "railpack";
         /** @description A built-in role. */
         BuiltinRoleInfo: {
             /** @description Description. */
@@ -9059,6 +9088,76 @@ export interface components {
             /** @description Usage. */
             usage: components["schemas"]["DestinationUsage"];
         };
+        /** @description A problem, in plain language, with what to do. */
+        DetectProblem: {
+            /**
+             * @description Stable code: `nothing_to_build`, `dockerfile_missing`,
+             *     `railpack_failed`, `build_context_missing`, `git_auth_failed`,
+             *     `git_ref_not_found`, `git_unreachable`, `git_repository_not_found`,
+             *     `build_server_unavailable`, ... (agent failure codes pass through).
+             */
+            code: string;
+            /** @description What to do about it. */
+            hint: string;
+            /** @description What is wrong. */
+            message: string;
+        };
+        /** @description A source to detect. */
+        DetectSourceRequest: {
+            /**
+             * Format: uuid
+             * @description The builder server to run on. Default: the least busy online server
+             *     labelled `role=builder`.
+             */
+            build_server_id?: string | null;
+            /**
+             * Format: uuid
+             * @description An existing resource of this environment whose stored Git
+             *     credentials (deploy key or HTTPS token) may be used, when its
+             *     repository URL is the one detected (`resource:update` on it).
+             */
+            resource_id?: string | null;
+            /**
+             * @description The source exactly as the resource would be created with it: `git`,
+             *     or `dockerfile` with a `git` or `github` repository. Its `ref`,
+             *     `context` (root directory), `dockerfile`, `builder` and Railpack
+             *     commands are used.
+             */
+            source: components["schemas"]["Source"];
+        };
+        /** @description How a source would build. */
+        DetectSourceResponse: {
+            builder?: components["schemas"]["DetectedBuilder"] | null;
+            /** @description Commit the ref points to. */
+            commit?: string | null;
+            /** @description The Dockerfile path (repository-relative) when it exists. */
+            dockerfile_path?: string | null;
+            /**
+             * Format: int32
+             * @description Suggested container port: the Dockerfile's first `EXPOSE`d TCP port,
+             *     or for Railpack the port Kubeify gives the app (`PORT`, 8080 unless
+             *     the resource declares another).
+             */
+            port?: number | null;
+            /** @description Problems; empty when the source builds. */
+            problems: components["schemas"]["DetectProblem"][];
+            railpack?: components["schemas"]["RailpackDetectionView"] | null;
+            /**
+             * @description The source's builder setting detection followed (an omitted
+             *     `builder` means `dockerfile`; the create flow sends `auto`).
+             */
+            requested_builder: components["schemas"]["Builder"];
+            /**
+             * Format: uuid
+             * @description The builder server detection ran on.
+             */
+            server_id?: string | null;
+        };
+        /**
+         * @description The builder a source resolves to.
+         * @enum {string}
+         */
+        DetectedBuilder: "dockerfile" | "railpack";
         /** @description Result of a DNS check. */
         DnsCheck: {
             /** @description Addresses of the server it is routed on (empty: unknown). */
@@ -9263,7 +9362,7 @@ export interface components {
          * @enum {string}
          */
         DockerState: "running" | "not_responding" | "not_installed" | "unknown";
-        /** @description Build a Dockerfile from a repository. */
+        /** @description Build a repository with its Dockerfile or Railpack. */
         DockerfileSource: {
             /**
              * @description Build arguments (non-secret; non-secret build variables are added
@@ -9272,12 +9371,23 @@ export interface components {
             build_args?: {
                 [key: string]: string;
             };
+            /** @description Railpack only: replaces the detected build command. */
+            build_command?: string | null;
+            /**
+             * @description How the image is built: `auto` (the Dockerfile when it exists, else
+             *     Railpack), `dockerfile` or `railpack`. Omitted means `dockerfile`
+             *     (how every resource built before builders existed); new resources
+             *     should send `auto`.
+             */
+            builder?: components["schemas"]["Builder"];
             /** @description Build context path in the repository (default `.`). */
             context?: string;
             /** @description Dockerfile path in the repository (default `Dockerfile`). */
             dockerfile?: string;
             /** @description The repository. */
             repository: components["schemas"]["Repository"];
+            /** @description Railpack only: replaces the detected start command. */
+            start_command?: string | null;
             /** @description Target stage. */
             target?: string | null;
         };
@@ -9880,18 +9990,29 @@ export interface components {
             /** @description The deploy key's public key: add it to the Git host (read access). */
             public_key?: string | null;
         };
-        /** @description A generic Git URL built with its Dockerfile. */
+        /** @description A generic Git URL built with its Dockerfile or Railpack. */
         GitSource: {
             /** @description Build arguments. */
             build_args?: {
                 [key: string]: string;
             };
+            /** @description Railpack only: replaces the detected build command. */
+            build_command?: string | null;
+            /**
+             * @description How the image is built: `auto` (the Dockerfile when it exists, else
+             *     Railpack), `dockerfile` or `railpack`. Omitted means `dockerfile`
+             *     (how every resource built before builders existed); new resources
+             *     should send `auto`.
+             */
+            builder?: components["schemas"]["Builder"];
             /** @description Build context (default `.`). */
             context?: string;
             /** @description Dockerfile path (default `Dockerfile`). */
             dockerfile?: string;
             /** @description Branch, tag or commit SHA (default `main`). */
             ref?: string;
+            /** @description Railpack only: replaces the detected start command. */
+            start_command?: string | null;
             /** @description Target stage. */
             target?: string | null;
             /** @description URL (`ssh://`, `user@host:path` or `https://`). */
@@ -13303,6 +13424,23 @@ export interface components {
             /** @description Current usage. */
             usage: components["schemas"]["Usage"];
         };
+        /** @description What Railpack detected. */
+        RailpackDetectionView: {
+            /** @description Build command it would run (after overrides). */
+            build_command?: string | null;
+            /** @description Framework, e.g. `next`, `django`, `rails`. */
+            framework?: string | null;
+            /** @description Resolved version of the main language, e.g. `22.23.5`. */
+            language_version?: string | null;
+            /** @description Package manager, e.g. `npm`, `pnpm`, `uv`. */
+            package_manager?: string | null;
+            /** @description Providers (languages), e.g. `["node"]`. */
+            providers: string[];
+            /** @description Command the container would start with (after overrides). */
+            start_command?: string | null;
+            /** @description Railpack version. */
+            version: string;
+        };
         /** @description Traefik `rateLimit` (per client IP). */
         RateLimit: {
             /**
@@ -16358,6 +16496,7 @@ export type SchemaBackupSummary = components['schemas']['BackupSummary'];
 export type SchemaBackupView = components['schemas']['BackupView'];
 export type SchemaBasicAuthUser = components['schemas']['BasicAuthUser'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
+export type SchemaBuilder = components['schemas']['Builder'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
 export type SchemaCanary = components['schemas']['Canary'];
 export type SchemaCanaryStep = components['schemas']['CanaryStep'];
@@ -16457,6 +16596,10 @@ export type SchemaDestinationOutcome = components['schemas']['DestinationOutcome
 export type SchemaDestinationSchedule = components['schemas']['DestinationSchedule'];
 export type SchemaDestinationUsage = components['schemas']['DestinationUsage'];
 export type SchemaDestinationView = components['schemas']['DestinationView'];
+export type SchemaDetectProblem = components['schemas']['DetectProblem'];
+export type SchemaDetectSourceRequest = components['schemas']['DetectSourceRequest'];
+export type SchemaDetectSourceResponse = components['schemas']['DetectSourceResponse'];
+export type SchemaDetectedBuilder = components['schemas']['DetectedBuilder'];
 export type SchemaDnsCheck = components['schemas']['DnsCheck'];
 export type SchemaDnsCheckRequest = components['schemas']['DnsCheckRequest'];
 export type SchemaDnsProviderList = components['schemas']['DnsProviderList'];
@@ -16702,6 +16845,7 @@ export type SchemaPutUpdateSettings = components['schemas']['PutUpdateSettings']
 export type SchemaQueuedJob = components['schemas']['QueuedJob'];
 export type SchemaQuotaLimitsView = components['schemas']['QuotaLimitsView'];
 export type SchemaQuotaView = components['schemas']['QuotaView'];
+export type SchemaRailpackDetectionView = components['schemas']['RailpackDetectionView'];
 export type SchemaRateLimit = components['schemas']['RateLimit'];
 export type SchemaRateLimitView = components['schemas']['RateLimitView'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
@@ -21173,6 +21317,51 @@ export interface operations {
             };
             /** @description The environment has resources, or the cluster cannot run workloads. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    detectSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DetectSourceRequest"];
+            };
+        };
+        responses: {
+            /** @description The result (also when nothing would build). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectSourceResponse"];
+                };
+            };
+            /** @description Missing resource:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid or non-Git source. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
