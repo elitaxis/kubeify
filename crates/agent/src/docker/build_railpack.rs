@@ -12,11 +12,12 @@
 //!
 //! `railpack prepare` reads the checkout (no repository code runs: mise runs
 //! in safe mode). It runs by absolute path under `env -i` with a fixed
-//! environment ([`PLANNER_ENV`]); build variables reach it by name
-//! (`--env NAME`), their values in its process environment only, except
-//! names that would change how it runs (`PATH`, `LD_*`, `MISE_*`, ...; see
-//! `kubeify_core::deploy::railpack::reaches_planner`), which it sees with a
-//! placeholder value. The build itself runs through the pinned BuildKit
+//! environment ([`PLANNER_ENV`]); build variables reach it by name. Only
+//! Railpack's own settings (`RAILPACK_*`, see
+//! `kubeify_core::deploy::railpack::reaches_planner`) get their real value
+//! (`--env NAME`, the value in its process environment only); every other
+//! variable is declared with a placeholder value (`--env NAME=…`), so none
+//! can change how it runs. The build itself runs through the pinned BuildKit
 //! frontend with every variable (real value) as a BuildKit secret.
 //! Secrets are scrubbed from what is logged or reported, never from the
 //! plan BuildKit receives.
@@ -781,7 +782,7 @@ mod tests {
         assert!(PREPARE_SCRIPT.contains("/run/kubeify/railpack-env/"));
         assert!(!PREPARE_SCRIPT.contains("railpack-vars"));
         assert!(INSTALL_SCRIPT.contains("\n/usr/local/bin/railpack --version"));
-        let names: Vec<String> = ["PATH", "NODE_ENV", "LD_PRELOAD", "API_TOKEN"]
+        let names: Vec<String> = ["PATH", "RAILPACK_NODE_VERSION", "LD_PRELOAD", "API_TOKEN"]
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
@@ -791,11 +792,11 @@ mod tests {
                 "--env",
                 "PATH=kubeify-build-variable",
                 "--env",
-                "NODE_ENV",
+                "RAILPACK_NODE_VERSION",
                 "--env",
                 "LD_PRELOAD=kubeify-build-variable",
                 "--env",
-                "API_TOKEN"
+                "API_TOKEN=kubeify-build-variable"
             ]
         );
     }

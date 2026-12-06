@@ -108,63 +108,27 @@ pub const CONFIG_FILE_VARIABLE: &str = "RAILPACK_CONFIG_FILE";
 /// ignore the builder of a build and do not know `SourceDetect`.
 pub const CAPABILITY: &str = "railpack";
 
-/// The value `railpack prepare` sees for a build variable that must not
+/// The value `railpack prepare` sees for a build variable that does not
 /// reach its process environment ([`reaches_planner`]): the variable is
-/// still declared in the plan (by name) and the build gets its real value
-/// as a BuildKit secret, but the planner runs with Kubeify's fixed
-/// environment.
+/// still declared in the plan (by name; an empty value would drop it) and
+/// the build gets its real value as a BuildKit secret, but the planner
+/// runs with Kubeify's fixed environment.
 pub const PLACEHOLDER_VALUE: &str = "kubeify-build-variable";
 
 /// Whether a build variable's value may be placed in the environment of
-/// `railpack prepare` (which `--env NAME` reads it from). Names that
-/// change how the planner itself, mise or a program they start runs (the
-/// search path, the loader, proxies, CA bundles, the Go runtime, mise's
-/// settings, temporary and home directories, the shell) never do: they
-/// reach the plan by name with [`PLACEHOLDER_VALUE`], and the build gets
-/// their value as a secret.
+/// `railpack prepare` (which `--env NAME` reads it from). An allowlist:
+/// only Railpack's own settings (`RAILPACK_*`: build and start commands,
+/// packages, language versions, the config file, ...), which are what
+/// planning reads. Every other variable reaches the plan by name with
+/// [`PLACEHOLDER_VALUE`] (the build gets its real value as a secret), so
+/// no build variable can change how the planner, mise or a program they
+/// start runs (`PATH`, `LD_PRELOAD`, `NODE_OPTIONS`, proxies, CA
+/// bundles, ...). Checked against v0.43.1: with placeholders for every
+/// other name (`NODE_ENV`, `NODE_VERSION`, `PYTHON_VERSION`, `PORT`,
+/// `NPM_CONFIG_*`, ...) its plan and resolved versions are byte-identical.
 #[must_use]
 pub fn reaches_planner(name: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "PATH",
-        "HOME",
-        "SHELL",
-        "ENV",
-        "BASH_ENV",
-        "IFS",
-        "PS4",
-        "CDPATH",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "PWD",
-        "OLDPWD",
-        "USER",
-        "LOGNAME",
-        "TERM",
-        "NO_COLOR",
-        "ZONEINFO",
-        "NO_PROXY",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_OPTIONS",
-        "RAILPACK_VERBOSE",
-    ];
-    const PREFIXES: &[&str] = &[
-        "LD_",
-        "MISE_",
-        "GO",
-        "XDG_",
-        "SSL_",
-        "GIT_",
-        "DOCKER_",
-        "BUILDKIT_",
-        "RUST_",
-    ];
-    let upper = name.to_ascii_uppercase();
-    !(EXACT.contains(&upper.as_str())
-        || PREFIXES.iter().any(|p| upper.starts_with(p))
-        || upper.ends_with("_PROXY"))
+    name.starts_with("RAILPACK_") && name != "RAILPACK_VERBOSE" && name.len() > "RAILPACK_".len()
 }
 
 /// Whether a plan has a step that lists some, not all (`*`), of the
@@ -807,25 +771,31 @@ mod tests {
             "MISE_PARANOID",
             "GODEBUG",
             "HTTPS_PROXY",
-            "https_proxy",
-            "no_proxy",
             "SSL_CERT_FILE",
             "TMPDIR",
-            "XDG_CONFIG_HOME",
             "IFS",
-            "GIT_SSH_COMMAND",
-            "DOCKER_CONFIG",
-            "BUILDKIT_HOST",
+            "NODE_OPTIONS",
+            "NPM_CONFIG_USERCONFIG",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "RUBYOPT",
+            "PERL5OPT",
+            "JAVA_TOOL_OPTIONS",
+            "BUNDLE_GEMFILE",
+            "NODE_ENV",
+            "DATABASE_URL",
+            "API_KEY",
             "RAILPACK_VERBOSE",
+            "RAILPACK_",
+            "railpack_node_version",
         ] {
             assert!(!reaches_planner(n), "{n}");
         }
         for n in [
-            "NODE_ENV",
-            "DATABASE_URL",
             "RAILPACK_NODE_VERSION",
             "RAILPACK_CONFIG_FILE",
-            "API_KEY",
+            "RAILPACK_BUILD_CMD",
+            "RAILPACK_PACKAGES",
         ] {
             assert!(reaches_planner(n), "{n}");
         }
