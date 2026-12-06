@@ -29,8 +29,8 @@ interface UserDraft {
   stored: boolean
 }
 
-const dnsTone: Record<string, Tone> = { ok: "success", mismatch: "warning", unresolved: "warning", unknown: "idle" }
-const dnsLabel: Record<string, string> = { ok: "Points here", mismatch: "Points elsewhere", unresolved: "Not resolving", unknown: "Address unknown" }
+const dnsTone: Record<string, Tone> = { ok: "success", proxied: "idle", mismatch: "warning", unresolved: "warning", unknown: "idle" }
+const dnsLabel: Record<string, string> = { ok: "Points here", proxied: "Behind Cloudflare", mismatch: "Points elsewhere", unresolved: "Not resolving", unknown: "Address unknown" }
 
 function summary(d: Domain): string {
   const parts: string[] = []

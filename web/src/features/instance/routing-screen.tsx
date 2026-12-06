@@ -25,7 +25,8 @@ const trail = [{ label: "Settings", href: "/settings" as Route }]
 const KEY = "/instance/routing"
 
 const certTone: Record<string, Tone> = { valid: "success", expiring: "warning", issuing: "progress", pending: "pending", failed: "danger", none: "idle" }
-const dnsTone: Record<string, Tone> = { ok: "success", mismatch: "warning", unresolved: "warning", unknown: "idle" }
+const dnsTone: Record<string, Tone> = { ok: "success", proxied: "success", mismatch: "warning", unresolved: "warning", unknown: "idle" }
+const dnsLabel: Record<string, string> = { ok: "Points at the control plane", proxied: "Proxied to the control plane", mismatch: "Not pointing at the control plane", unresolved: "Not resolving", unknown: "Address unknown" }
 
 export function RoutingScreen() {
   return (
@@ -167,7 +168,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
       {check && check !== "checking" ? (
         <DetailList
           items={[
-            { term: "DNS", value: <Status tone={dnsTone[check.dns.status] ?? "idle"} label={check.dns.status === "ok" ? "Points at the control plane" : "Not pointing at the control plane"} detail={check.dns.message} /> },
+            { term: "DNS", value: <Status tone={check.dns.status === "proxied" && !check.instance_ok ? "idle" : (dnsTone[check.dns.status] ?? "idle")} label={check.dns.status === "proxied" && !check.instance_ok ? "Behind Cloudflare" : (dnsLabel[check.dns.status] ?? check.dns.status)} detail={check.dns.message} /> },
             { term: "Certificate", value: <Status tone={certTone[check.certificate] ?? "idle"} label={check.certificate === "valid" ? "Valid" : check.certificate} /> },
             {
               term: "HTTPS",

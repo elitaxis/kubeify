@@ -3,8 +3,10 @@
 //! behind a CDN, or use a load balancer).
 
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -17,9 +19,12 @@ pub struct DnsCheck {
     pub resolved: Vec<String>,
     /// Addresses of the server it is routed on (empty: unknown).
     pub expected: Vec<String>,
-    /// `ok` (points at the server), `mismatch` (resolves elsewhere: behind
-    /// a proxy or wrong record), `unresolved` (no record yet) or `unknown`
-    /// (the server's address is not known).
+    /// `ok` (points at the server), `proxied` (resolves to a known proxy
+    /// such as Cloudflare, which hides the origin; for the panel domain: a
+    /// proxy confirmed to reach this installation), `mismatch` (resolves
+    /// elsewhere: another proxy or load balancer, or a wrong record),
+    /// `unresolved` (no record yet) or `unknown` (the server's address is
+    /// not known).
     pub status: String,
     /// What to do, in plain words.
     pub message: String,
@@ -56,6 +61,15 @@ pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> Dns
         )
     } else if resolved.iter().any(|ip| expected.contains(ip)) {
         ("ok", format!("{hostname} points at this server."))
+    } else if resolved.iter().all(is_cloudflare) {
+        (
+            "proxied",
+            format!(
+                "{hostname} is proxied by Cloudflare ({}), so DNS does not show where it points. Make sure the proxied record targets this server ({}).",
+                join(resolved),
+                join(expected)
+            ),
+        )
     } else {
         (
             "mismatch",
@@ -72,6 +86,53 @@ pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> Dns
         expected: expected.iter().map(ToString::to_string).collect(),
         status: status.to_owned(),
         message,
+    }
+}
+
+/// Cloudflare's published edge ranges (<https://www.cloudflare.com/ips/>).
+const CLOUDFLARE: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> =
+    LazyLock::new(|| CLOUDFLARE.iter().filter_map(|n| n.parse().ok()).collect());
+
+fn is_cloudflare(ip: &IpAddr) -> bool {
+    CLOUDFLARE_NETS.iter().any(|n| n.contains(ip))
+}
+
+/// The panel check reached this installation over HTTPS through the name:
+/// a mismatching or proxied lookup is a proxy in front of it, not a wrong
+/// record.
+pub fn confirm_proxied(check: &mut DnsCheck) {
+    if matches!(check.status.as_str(), "mismatch" | "proxied") {
+        check.status = "proxied".to_owned();
+        check.message = format!(
+            "{} resolves to a proxy ({}) that reaches this installation over HTTPS.",
+            check.hostname,
+            check.resolved.join(", ")
+        );
     }
 }
 
@@ -103,6 +164,11 @@ pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cloudflare_ranges_parse() {
+        assert_eq!(CLOUDFLARE_NETS.len(), CLOUDFLARE.len());
+    }
+
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
@@ -124,6 +190,31 @@ mod tests {
             classify("a.example.com", &[ip("198.51.99.2")], &[]).status,
             "unknown"
         );
+        // Cloudflare's edge (v4 and v6) hides the origin.
+        let cf = [
+            ip("104.21.14.239"),
+            ip("172.67.160.200"),
+            ip("2606:4700:3030::ac43:a0c8"),
+        ];
+        let p = classify("a.example.com", &cf, &[ip("198.51.99.1")]);
+        assert_eq!(p.status, "proxied");
+        assert!(p.message.contains("Cloudflare"));
+        // One non-Cloudflare address: not just a Cloudflare proxy.
+        assert_eq!(
+            classify(
+                "a.example.com",
+                &[ip("104.21.14.239"), ip("198.51.99.2")],
+                &[ip("198.51.99.1")]
+            )
+            .status,
+            "mismatch"
+        );
+        let mut m = classify("a.example.com", &[ip("198.51.99.2")], &[ip("198.51.99.1")]);
+        confirm_proxied(&mut m);
+        assert_eq!(m.status, "proxied");
+        let mut u = classify("a.example.com", &[], &[ip("198.51.99.1")]);
+        confirm_proxied(&mut u);
+        assert_eq!(u.status, "unresolved");
         assert_eq!(
             probe_name("*.apps.example.com"),
             "kubeify-dns-check.apps.example.com"
