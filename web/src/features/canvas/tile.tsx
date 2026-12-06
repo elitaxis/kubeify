@@ -3,10 +3,10 @@
 import { Box, Clock, Cog, Database, HardDrive, type LucideIcon } from "lucide-react"
 import { forwardRef, useState, type ButtonHTMLAttributes } from "react"
 import { StatusDot } from "@/components/ui/status"
-import { clock } from "@/features/resources/model"
+import { clock, inFlight } from "@/features/resources/model"
 import type { DeploymentStreamMessage, ResourceKind } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
-import { socketUrl, useJsonStream } from "@/lib/stream"
+import { useDeploymentEvents } from "@/lib/stream"
 import { STAGES, type CanvasNode, type DeployProgress, type StageKey } from "./model"
 import styles from "./canvas.module.css"
 
@@ -18,25 +18,38 @@ export const kindIcon: Record<ResourceKind, LucideIcon> = {
   volume: HardDrive,
 }
 
-// The deploy's stage from its events stream; until the stream answers, the last state the list reported.
+// The deploy's stage from its events stream (shared with the panel's deploy view); until the stream
+// answers, or after it drops, the state the resource list last reported. A snapshot saying the deploy
+// finished hides the bar. Everything resets when the resource's deploy in flight changes.
 export function useDeployProgress(node: Pick<CanvasNode, "deploymentId" | "progress">): DeployProgress | undefined {
-  const [live, setLive] = useState<DeployProgress | undefined>(undefined)
-  const url = node.deploymentId ? socketUrl(`/deployments/${node.deploymentId}/events`) : null
-  useJsonStream<DeploymentStreamMessage>(url, (message) => {
-    if (message.type !== "snapshot") return
+  const [live, setLive] = useState<{ id: string; progress: DeployProgress | null } | null>(null)
+  const id = node.deploymentId ?? null
+  const state = useDeploymentEvents<DeploymentStreamMessage>(id, (message) => {
+    if (message.type !== "snapshot" || message.deployment.id !== id) return
     const { deployment } = message
+    if (!inFlight(deployment.state)) {
+      setLive({ id: deployment.id, progress: null })
+      return
+    }
     const states = STAGES.map(({ key }) => deployment.stages.find((stage) => stage.stage === key)?.state)
-    const running = states.findIndex((state) => state === "running")
-    const firstOpen = states.findIndex((state) => state !== "succeeded" && state !== "skipped")
+    const running = states.findIndex((value) => value === "running")
+    const firstOpen = states.findIndex((value) => value !== "succeeded" && value !== "skipped")
     setLive({
-      number: deployment.number,
-      stage: running >= 0 ? running : Math.max(0, firstOpen),
-      done: states.map((state) => state === "succeeded" || state === "skipped"),
-      startedAt: Date.parse(deployment.started_at ?? deployment.created_at),
+      id: deployment.id,
+      progress: {
+        number: deployment.number,
+        stage: running >= 0 ? running : Math.max(0, firstOpen),
+        done: states.map((value) => value === "succeeded" || value === "skipped"),
+        startedAt: Date.parse(deployment.started_at ?? deployment.created_at),
+      },
     })
   })
-  if (!node.deploymentId && !node.progress) return undefined
-  return live ?? node.progress
+  // The gallery passes a fixed snapshot without a deployment to follow.
+  if (!id) return node.progress
+  const current = live?.id === id ? live : null
+  if (current && current.progress === null) return undefined
+  if (current && state === "open") return current.progress ?? undefined
+  return node.progress
 }
 
 export function stageFromState(state: string): number {

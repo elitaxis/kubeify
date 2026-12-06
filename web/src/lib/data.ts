@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { apiFetch } from "./api/client"
 
 // A small read cache keyed by API path: screens share responses, and mutations
@@ -42,13 +42,13 @@ function publish(entry: Entry) {
   for (const listener of entry.listeners) listener()
 }
 
-function load(key: string): Promise<void> {
+function load(key: string, signal?: AbortSignal): Promise<void> {
   const entry = entryFor(key)
   if (entry.promise) return entry.promise
   entry.loading = true
   entry.stale = false
   publish(entry)
-  entry.promise = apiFetch<unknown>(key)
+  entry.promise = apiFetch<unknown>(key, signal ? { signal } : undefined)
     .then(
       (data) => {
         entry.data = data
@@ -56,7 +56,11 @@ function load(key: string): Promise<void> {
         entry.updatedAt = Date.now()
       },
       (error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") return
+        if (error instanceof DOMException && error.name === "AbortError") {
+          // Cancelled by whoever asked: still needed by the next one who looks.
+          entry.stale = true
+          return
+        }
         entry.error = error
       },
     )
@@ -101,6 +105,36 @@ export function useApi<T>(key: string | null): Snapshot<T> & { reload: () => Pro
   }, [key])
   const reload = useCallback(() => (key ? load(key) : Promise.resolve()), [key])
   return { ...snapshot, reload }
+}
+
+// Many keys at once (one request per resource, say), through the same cache: at most `concurrency` requests
+// run together, keys already cached aren't fetched again, an `invalidate()` of one key refetches it, and
+// leaving (or changing the keys) aborts what's still in flight. Pass no keys to fetch nothing.
+export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { concurrency?: number } = {}): ReadonlyMap<string, Snapshot<T>> {
+  const joined = keys.join("\n")
+  const [, setVersion] = useState(0)
+  useEffect(() => {
+    const list = joined ? joined.split("\n") : []
+    const bump = () => setVersion((value) => value + 1)
+    const entries = list.map(entryFor)
+    for (const entry of entries) entry.listeners.add(bump)
+    const controller = new AbortController()
+    const queue = list.filter((key) => {
+      const entry = entryFor(key)
+      return entry.stale && !entry.promise
+    })
+    const worker = async () => {
+      while (queue.length > 0 && !controller.signal.aborted) await load(queue.shift()!, controller.signal)
+    }
+    for (let i = 0; i < Math.min(concurrency, queue.length); i++) void worker()
+    return () => {
+      for (const entry of entries) entry.listeners.delete(bump)
+      controller.abort()
+    }
+  }, [joined, concurrency])
+  const out = new Map<string, Snapshot<T>>()
+  for (const key of keys) out.set(key, (cache.get(key)?.snapshot ?? idle) as Snapshot<T>)
+  return out
 }
 
 // Marks matching entries stale and refetches the ones on screen. A string matches its path and everything under it.

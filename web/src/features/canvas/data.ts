@@ -1,8 +1,8 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useMemo } from "react"
 import { inFlight, kindLabel, resourceStatus, shortCommit } from "@/features/resources/model"
-import { apiFetch } from "@/lib/api"
+import { useApiMany } from "@/lib/data"
 import type { DeploymentRequest, DeploymentState, Resource } from "@/lib/api/types"
 import { formatRelative } from "@/lib/format"
 import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
@@ -12,36 +12,23 @@ interface VariableRefs {
   items: { references: string[] }[]
 }
 
-// Edges come from variable references: each resource's own variables are read once per change of the
-// environment's resources (N small requests). References inside secret values aren't reported by the API,
-// so a secret DATABASE_URL draws no edge. People without env:read see no edges for that resource.
-export function useReferenceEdges(resources: readonly Resource[]): { edges: Edge[]; ready: boolean } {
-  const [refs, setRefs] = useState<{ key: string; byId: Record<string, string[]> } | null>(null)
-  const ids = resources.filter((item) => item.kind !== "volume")
-  const key = ids.map((item) => `${item.id}:${item.updated_at}`).join(",")
-  useEffect(() => {
-    if (!key) return
-    let cancelled = false
-    void Promise.all(
-      ids.map(async (item) => {
-        try {
-          const list = await apiFetch<VariableRefs>(`/resources/${item.id}/variables`)
-          return [item.id, list.items.flatMap((variable) => variable.references)] as const
-        } catch {
-          return [item.id, [] as string[]] as const
-        }
-      }),
-    ).then((entries) => {
-      if (!cancelled) setRefs({ key, byId: Object.fromEntries(entries) })
-    })
-    return () => {
-      cancelled = true
-    }
-    // `ids` is derived from `key`.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key])
-  const edges = useMemo(() => (refs ? edgesFromReferences(resources, refs.byId) : []), [refs, resources])
-  return { edges, ready: !key || refs?.key === key }
+// Edges come from variable references: each resource's own variables (`/resources/{id}/variables`, the same
+// cache entries the Environment tab reads and invalidates), four requests at a time, each fetched once until
+// something changes it. References inside secret values aren't reported by the API, so a secret DATABASE_URL
+// draws no edge; people without env:read see no edges for that resource. `enabled` false (the phone list,
+// which draws no edges) fetches nothing.
+export function useReferenceEdges(resources: readonly Resource[], enabled = true): { edges: Edge[] } {
+  const keys = useMemo(() => (enabled ? resources.filter((item) => item.kind !== "volume").map((item) => `/resources/${item.id}/variables`) : []), [resources, enabled])
+  const snapshots = useApiMany<VariableRefs>(keys)
+  const byId: Record<string, string[]> = {}
+  for (const resource of resources) {
+    const items = snapshots.get(`/resources/${resource.id}/variables`)?.data?.items
+    if (items) byId[resource.id] = items.flatMap((variable) => variable.references)
+  }
+  const signature = JSON.stringify(byId)
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `signature` stands for `byId`
+  const edges = useMemo(() => edgesFromReferences(resources, byId), [resources, signature])
+  return { edges }
 }
 
 // What's running, in one mono line: the image's tag, else the commit.
@@ -64,6 +51,12 @@ export function shortAge(iso: string, now = Date.now()): string {
   return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`
 }
 
+// When the deploy started running. The list's release summary only carries `created_at` today; the events
+// stream's snapshot (which the tile switches to as soon as it answers) has `started_at`.
+function startedAt(latest: { created_at?: string | null; started_at?: string | null }): number {
+  return Date.parse(latest.started_at ?? latest.created_at ?? new Date(0).toISOString())
+}
+
 export function toNode(resource: Resource, request: DeploymentRequest | undefined, now: number): CanvasNode {
   const status = resourceStatus(resource)
   const latest = resource.release?.latest
@@ -82,7 +75,7 @@ export function toNode(resource: Resource, request: DeploymentRequest | undefine
     pending: request ? { age: shortAge(request.created_at, now || Date.now()) } : undefined,
     deploymentId: flying?.deployment_id,
     progress: flying
-      ? { number: flying.number, stage, done: STAGES.map((_, index) => index < stage), startedAt: Date.parse(flying.created_at ?? new Date().toISOString()) }
+      ? { number: flying.number, stage, done: STAGES.map((_, index) => index < stage), startedAt: startedAt(flying) }
       : undefined,
   }
 }
