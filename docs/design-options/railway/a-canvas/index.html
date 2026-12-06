@@ -333,12 +333,12 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .steps .done { border-top-color: var(--ink); } .steps .done .n { color: var(--text); }
 .steps .run { border-top-color: var(--busy); } .steps .run .n { color: var(--text); }
 .logbox { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border); background: var(--bg); }
-.logbar { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border); background: var(--sunken); }
-.logsearch { display: flex; align-items: center; gap: 8px; width: 240px; height: 28px; padding: 0 8px; border: 1px solid var(--control-edge); border-radius: var(--r-sm); background: var(--surface); color: var(--text-3); }
+.logbar { display: flex; align-items: center; gap: 8px; min-width: 0; height: 44px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border); background: var(--sunken); }
+.logsearch { display: flex; align-items: center; gap: 8px; flex: 0 1 240px; min-width: 88px; height: 28px; padding: 0 8px; border: 1px solid var(--control-edge); border-radius: var(--r-sm); background: var(--surface); color: var(--text-3); }
 .logsearch input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; color: var(--text); }
 .logsearch input::placeholder { color: var(--text-3); }
 .logsearch:focus-within { outline: 2px solid var(--ink); outline-offset: 1px; }
-.hits { color: var(--text-3); font-size: 12px; }
+.hits { color: var(--text-3); font-size: 12px; white-space: nowrap; }
 .switch { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0 4px; height: 28px; cursor: pointer; font-weight: 500; color: var(--text-2); }
 .switch .tr { width: 26px; height: 16px; border-radius: 8px; background: var(--control-edge); position: relative; transition: background-color 120ms ease; }
 .switch .tr::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--surface); transition: translate 120ms var(--ease); }
@@ -1108,7 +1108,8 @@ const TABS = ['Overview', 'Deployments', 'Logs', 'Terminal', 'Environment', 'Dom
 function servicePanel() {
   const s = svc(S.sel);
   const [sec2, prim] = actionsFor(s);
-  const body = S.tab === 'overview' ? `<div class="p-body">${overviewBody(s)}</div>` : S.tab === 'deployments' ? deploymentsTab(s) : otherTab();
+  const body = (S.tab === 'overview' ? `<div class="p-body">${overviewBody(s)}</div>` : S.tab === 'deployments' ? deploymentsTab(s) : otherTab())
+    .replace('<div class="p-body', `<div role="tabpanel" id="svcTabPanel" aria-labelledby="tab-${S.tab}" tabindex="0" class="p-body`);
   const key = 'svc:' + s.id;
   const enter = !lastPanelKey.startsWith('svc');
   return `<aside class="panel svc ${enter ? 'enter' : ''}" aria-labelledby="svcTitle" data-key="${key}">
@@ -1130,7 +1131,7 @@ function servicePanel() {
       <div class="p-meta">${headMeta(s)}</div>
       <div class="m-actions m-only ${sec2 ? '' : 'one'}">${sec2 ? `<button class="btn">${ic('i-undo')}${sec2}</button>` : ''}<button class="btn primary">${ic(s.type === 'db' ? 'i-archive' : s.type === 'cron' ? 'i-cron' : 'i-redeploy')}${prim}</button></div>
     </div>
-    <div class="tabs" role="tablist" aria-label="${s.id} sections">${TABS.map(t => `<button class="tab" role="tab" data-tab="${t.toLowerCase()}" aria-selected="${S.tab === t.toLowerCase()}" tabindex="${S.tab === t.toLowerCase() ? 0 : -1}">${t}</button>`).join('')}</div>
+    <div class="tabs" role="tablist" aria-label="${s.id} sections">${TABS.map(t => `<button class="tab" role="tab" id="tab-${t.toLowerCase()}" aria-controls="svcTabPanel" data-tab="${t.toLowerCase()}" aria-selected="${S.tab === t.toLowerCase()}" tabindex="${S.tab === t.toLowerCase() ? 0 : -1}">${t}</button>`).join('')}</div>
     ${body}
   </aside>`;
 }
@@ -1329,7 +1330,24 @@ function focusSel(sel) {
   const el = sel && $(sel);
   if (!el) return;
   el.focus({ preventScroll: true });
-  if (!el.closest('#canvas')) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (el.classList.contains('tab')) revealSelectedTab();
+  else if (!el.closest('#canvas')) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+// Scrolls only the tab strip (never the page or canvas) so the selected tab is visible.
+function revealSelectedTab() {
+  const t = $('.tab[aria-selected="true"]');
+  if (!t) return;
+  const list = t.parentElement, tr = t.getBoundingClientRect(), lr = list.getBoundingClientRect();
+  if (tr.left < lr.left) list.scrollLeft -= lr.left - tr.left + 16;
+  else if (tr.right > lr.right) list.scrollLeft += tr.right - lr.right + 16;
+}
+// Everything that depends on the viewport or the panel width; runs after render, on resize and on the phone breakpoint.
+function syncLayout(animate = false) {
+  const stg = $('.stage');
+  if (stg) { stg.style.setProperty('--panel-w', panelWidth() + 'px'); stg.classList.toggle('narrow', stg.clientWidth - panelWidth() < 680); }
+  applyTransform(animate);
+  applyPhoneModal();
+  revealSelectedTab();
 }
 // On phones the service panel is full screen: everything behind it is inert, so Tab stays inside.
 function applyPhoneModal() {
@@ -1395,15 +1413,20 @@ function render() {
   const stage = S.view === 'canvas' ? canvasView() : S.view === 'servers' ? serversView() : S.view === 'placeholder' ? placeholderView() : projectsView();
   $('#app').innerHTML = glyphs(rail() + topbar() + `<main class="stage" id="main">${stage}</main>` + tabbar());
   lastPanelKey = S.panel === 'service' ? 'svc:' + S.sel : S.panel || '';
-  const stg = $('.stage'); if (stg) { stg.style.setProperty('--panel-w', panelWidth() + 'px'); stg.classList.toggle('narrow', stg.clientWidth - panelWidth() < 680); }
   $$('.proto a').forEach(a => { if (a.getAttribute('href') === '#' + S.hash) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); });
   if (S.view === 'canvas') { layoutCanvas(); renderLog(); }
-  applyPhoneModal();
+  syncLayout(true);
   if (!$('#overlay').firstChild && S.palette) renderOverlay();
 }
 
 addEventListener('hashchange', () => { closeEnvMenu(); readHash(); render(); renderOverlay(); });
-addEventListener('resize', () => { const stg = $('.stage'); if (stg) stg.classList.toggle('narrow', stg.clientWidth - panelWidth() < 680); applyTransform(false); });
+addEventListener('resize', () => syncLayout());
+// Crossing the phone breakpoint while something is open: re-apply modality, offsets, and the palette's phone-only filtering.
+matchMedia('(max-width: 899px)').addEventListener('change', () => {
+  closeEnvMenu();
+  syncLayout();
+  if (S.palette) renderPaletteList();
+});
 
 /* ---- Clicks ---- */
 document.addEventListener('click', e => {
@@ -1504,9 +1527,12 @@ document.addEventListener('keydown', e => {
   if ($('.menu')) return menuKey(e);
   if (k === 'Tab' && isPhone() && $('.panel.svc')) {
     // Phone panel is modal: Tab and Shift+Tab wrap inside it.
-    const f = $$('.panel.svc button, .panel.svc input, .panel.svc [tabindex="0"], .panel.svc a[href]').filter(el => !el.disabled && el.getClientRects().length);
+    const f = $$('.panel.svc :is(button, input, a[href], [tabindex])').filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length);
+    if (!f.length) return;
+    e.preventDefault();
     const i = f.indexOf(document.activeElement);
-    if (i === -1 || (!e.shiftKey && i === f.length - 1) || (e.shiftKey && i === 0)) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
+    const next = i === -1 ? (e.shiftKey ? f.length - 1 : 0) : (i + (e.shiftKey ? f.length - 1 : 1)) % f.length;
+    f[next].focus(); if (f[next].classList.contains("tab")) revealSelectedTab();
     return;
   }
   if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'k') { e.preventDefault(); return openPalette(); }
