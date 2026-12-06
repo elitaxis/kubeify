@@ -33,7 +33,13 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
     timer.current = window.setTimeout(() => setChord(false), CHORD_MS)
   }, { description: "Go to…" })
 
-  // Turning single-key shortcuts off disarms a pending G: the next key is just a key.
+  // Turning single-key shortcuts off clears a pending G (turning them back on doesn't bring it back): the
+  // next key is just a key. Done while rendering, when the preference is seen to change.
+  const [keysSeen, setKeysSeen] = useState(keys)
+  if (keysSeen !== keys) {
+    setKeysSeen(keys)
+    if (!keys && chord) setChord(false)
+  }
   const armed = chord && keys
   useEffect(() => {
     if (!armed) return
