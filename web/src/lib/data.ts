@@ -7,6 +7,8 @@ import { apiFetch } from "./api/client"
 // refresh what they touched with `invalidate("/orgs/…")`.
 
 interface Entry {
+  // How many of `listeners` belong to useApiMany batches (which reload their own keys).
+  batches: number
   data?: unknown
   error?: unknown
   loading: boolean
@@ -31,7 +33,7 @@ const idle: Snapshot<never> = { data: undefined, error: undefined, loading: fals
 function entryFor(key: string): Entry {
   let entry = cache.get(key)
   if (!entry) {
-    entry = { loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true } }
+    entry = { batches: 0, loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true } }
     cache.set(key, entry)
   }
   return entry
@@ -68,7 +70,15 @@ function load(key: string, signal?: AbortSignal): Promise<void> {
       entry.loading = false
       entry.promise = undefined
       publish(entry)
-      if (entry.stale && entry.listeners.size > 0) void load(key)
+      if (!entry.stale) return
+      if (signal?.aborted) {
+        // The batch that asked is gone (its next batch, if any, reloads the key itself); only plain readers
+        // still waiting get a fresh request.
+        if (entry.listeners.size > entry.batches) void load(key)
+      } else if (entry.listeners.size > 0) {
+        // Changed while loading (an invalidate): load again under the same signal, so leaving still cancels it.
+        void load(key, signal)
+      }
     })
   return entry.promise
 }
@@ -117,18 +127,33 @@ export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { co
     const list = joined ? joined.split("\n") : []
     const bump = () => setVersion((value) => value + 1)
     const entries = list.map(entryFor)
-    for (const entry of entries) entry.listeners.add(bump)
+    for (const entry of entries) {
+      entry.listeners.add(bump)
+      entry.batches += 1
+    }
     const controller = new AbortController()
-    const queue = list.filter((key) => {
-      const entry = entryFor(key)
-      return entry.stale && !entry.promise
-    })
+    const { signal } = controller
+    // Every key passes through the workers, so at most `concurrency` of this batch's requests run at once.
+    // A key still loading for an earlier batch (being cancelled) is waited for in its slot, then loaded here
+    // under this batch's signal if it still needs it.
+    const queue = [...list]
     const worker = async () => {
-      while (queue.length > 0 && !controller.signal.aborted) await load(queue.shift()!, controller.signal)
+      while (queue.length > 0 && !signal.aborted) {
+        const key = queue.shift()!
+        const entry = entryFor(key)
+        if (entry.promise) await entry.promise
+        if (signal.aborted) return
+        if (entry.stale && !entry.promise) await load(key, signal)
+        // A reload started while it finished (an invalidate) stays in this slot too.
+        while (entry.promise && !signal.aborted) await entry.promise
+      }
     }
     for (let i = 0; i < Math.min(concurrency, queue.length); i++) void worker()
     return () => {
-      for (const entry of entries) entry.listeners.delete(bump)
+      for (const entry of entries) {
+        entry.listeners.delete(bump)
+        entry.batches -= 1
+      }
       controller.abort()
     }
   }, [joined, concurrency])
