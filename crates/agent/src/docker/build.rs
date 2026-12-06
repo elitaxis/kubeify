@@ -240,6 +240,9 @@ async fn ensure_volume(
 }
 
 async fn remove_volume(docker: &Docker, name: &str) {
+    if name.is_empty() {
+        return;
+    }
     let _ = docker
         .remove_volume(
             name,
@@ -678,14 +681,61 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     Ok(out)
 }
 
-/// Runs [`sweep_builders`] every [`BUILDER_SWEEP_EVERY`] until `stop`.
+/// Removes source detection containers (and any workspace volume they
+/// had) created before `before` (Unix seconds): leftovers of an agent that
+/// stopped mid-detection, or of a Docker daemon that stalled past the
+/// command's clean-up. Returns their names.
+pub async fn sweep_detections(docker: &Docker, before: i64) -> Vec<String> {
+    let mut removed = Vec::new();
+    let label = [
+        (naming::LABEL_ROLE, naming::ROLE_BUILD),
+        (naming::LABEL_SCRATCH, naming::SCRATCH_DETECT),
+    ];
+    if let Ok(list) = list_managed(docker, &label).await {
+        for c in list {
+            if c.created.unwrap_or(0) < before {
+                let name = summary_name(&c);
+                force_remove(docker, &name).await;
+                remove_volume(docker, &format!("{name}-ws")).await;
+                removed.push(name);
+            }
+        }
+    }
+    removed
+}
+
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Runs [`sweep_builders`] and [`sweep_detections`] every
+/// [`BUILDER_SWEEP_EVERY`] until `stop`. The first pass removes every
+/// detection container from before this agent started (none of them can
+/// still be running); later ones those older than [`DETECTION_MAX_AGE`].
 pub async fn builder_sweeper(rt: Runtime, stop: CancellationToken) {
+    let started = unix_now();
+    let mut first = true;
     let mut tick = tokio::time::interval(BUILDER_SWEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = tick.tick() => {}
+        }
+        if let Ok(docker) = rt.client() {
+            let before = if first {
+                started
+            } else {
+                unix_now() - i64::try_from(DETECTION_MAX_AGE.as_secs()).unwrap_or(i64::MAX)
+            };
+            let gone = sweep_detections(&docker, before).await;
+            if !gone.is_empty() {
+                tracing::info!(containers = ?gone, "removed leftover source detection containers");
+            }
+            first = false;
         }
         match sweep_builders(&rt).await {
             Ok(done) if !done.is_empty() => {
@@ -719,16 +769,22 @@ struct Mounts {
     cache: Option<(String, String)>,
     /// The org builder whose socket it uses.
     builder: Option<Builder>,
-    /// Bounded memory, CPU and processes ([`SCRATCH_LIMITS`]): a scratch
-    /// container that runs `railpack prepare` on a repository nobody has
-    /// built yet (source detection).
+    /// A source detection's scratch container: bounded memory, CPU and
+    /// processes ([`SCRATCH_LIMITS`]), the workspace a size-limited tmpfs
+    /// ([`SCRATCH_WORKSPACE_BYTES`], counted against that memory) instead
+    /// of a volume, labelled for [`sweep_detections`].
     limited: bool,
 }
 
 /// Memory (bytes, no swap), CPU (nano CPUs) and processes of a limited
-/// scratch container. Its disk is the workspace volume (Docker volumes
-/// have no size limit; the checkout is shallow).
+/// scratch container.
 const SCRATCH_LIMITS: (i64, i64, i64) = (1024 * 1024 * 1024, 2_000_000_000, 512);
+/// Size of a limited scratch container's workspace (tmpfs): a repository
+/// whose shallow checkout does not fit fails with `workspace_full`.
+pub const SCRATCH_WORKSPACE_BYTES: i64 = 512 * 1024 * 1024;
+/// A detection container older than this is a leftover (detections end
+/// within minutes; the control plane caps them at 320 s).
+const DETECTION_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 /// Most source detections this agent runs at once (the control plane
 /// already spreads them, `MAX_DETECTIONS_PER_SERVER`; this bounds a
@@ -752,7 +808,12 @@ impl Workspace {
         with: Mounts,
     ) -> Result<Self, RuntimeError> {
         let container = format!("kubeify-build-{id}");
-        let volume = format!("kubeify-build-{id}-ws");
+        // A limited container's workspace is a tmpfs (no volume).
+        let volume = if with.limited {
+            String::new()
+        } else {
+            format!("kubeify-build-{id}-ws")
+        };
         // Leftovers of an interrupted attempt.
         force_remove(docker, &container).await;
         let org = with.builder.as_ref().map(|b| b.org.clone());
@@ -763,7 +824,11 @@ impl Workspace {
         if let Some(o) = &org {
             own.push((naming::LABEL_BUILD_ORG, o));
         }
-        ensure_volume(docker, &volume, &own).await?;
+        if with.limited {
+            own.push((naming::LABEL_SCRATCH, naming::SCRATCH_DETECT));
+        } else {
+            ensure_volume(docker, &volume, &own).await?;
+        }
         // Every failure from here on (network, image pull, create, start)
         // removes the container and the workspace volume again.
         match Self::start(docker, image, &container, &volume, &own, with).await {
@@ -801,13 +866,27 @@ impl Workspace {
                 naming::SYSTEM_BUILD_NETWORK.to_owned()
             }
         };
-        let mut mounts = vec![
+        let workspace = if with.limited {
+            Mount {
+                target: Some("/workspace".into()),
+                typ: Some(MountTypeEnum::TMPFS),
+                tmpfs_options: Some(MountTmpfsOptions {
+                    size_bytes: Some(SCRATCH_WORKSPACE_BYTES),
+                    mode: Some(0o755),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        } else {
             Mount {
                 target: Some("/workspace".into()),
                 source: Some(volume.to_owned()),
                 typ: Some(MountTypeEnum::VOLUME),
                 ..Default::default()
-            },
+            }
+        };
+        let mut mounts = vec![
+            workspace,
             Mount {
                 target: Some(SECRETS_DIR.into()),
                 typ: Some(MountTypeEnum::TMPFS),
@@ -943,7 +1022,10 @@ async fn write_secrets(
 /// Classifies a failed git/ssh command.
 fn git_error(stderr: &str) -> RuntimeError {
     let s = stderr.to_ascii_lowercase();
-    let code = if s.contains("host key verification failed")
+    let code = if s.contains("no space left on device") {
+        // A detection's workspace is a size-limited tmpfs.
+        "workspace_full"
+    } else if s.contains("host key verification failed")
         || s.contains("remote host identification has changed")
     {
         "git_host_key_changed"
@@ -1558,6 +1640,7 @@ pub async fn detect(
             .await?;
             res.railpack_ran = true;
             res.railpack_exit_code = i32::try_from(p.exit_code).unwrap_or(-1);
+            res.railpack_plan_too_large = p.plan_too_large;
             if p.info.is_empty() {
                 res.railpack_output = p.tail.chars().take(4000).collect();
             }
@@ -2799,6 +2882,10 @@ mod tests {
     fn scratch_limits_are_bounded() {
         let (memory, cpus, pids) = SCRATCH_LIMITS;
         assert!(memory > 0 && memory <= 4 * 1024 * 1024 * 1024);
+        // The workspace tmpfs counts against the memory limit: room is
+        // left for git and Railpack.
+        assert!(SCRATCH_WORKSPACE_BYTES > 0 && SCRATCH_WORKSPACE_BYTES <= memory / 2);
+        assert!(DETECTION_MAX_AGE > Duration::from_secs(320 + 120));
         assert!(cpus > 0 && pids > 0);
         assert_eq!(
             DETECTIONS.available_permits(),
@@ -2820,6 +2907,10 @@ mod tests {
 
     #[test]
     fn errors_are_classified() {
+        assert_eq!(
+            git_error("error: unable to write file x: No space left on device").code,
+            "workspace_full"
+        );
         assert_eq!(
             git_error("Host key verification failed.\nfatal: Could not read").code,
             "git_host_key_changed"

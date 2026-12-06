@@ -1269,6 +1269,8 @@ message SourceDetected {
   // The last lines of its output (scrubbed), when it failed without an
   // info file.
   string railpack_output = 10;
+  // Railpack wrote a plan larger than 512 KiB (`railpack_plan` is empty).
+  bool railpack_plan_too_large = 11;
 }
 
 message BuildImageResult {
