@@ -21,7 +21,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
-import { Button } from "@ui-sdk/react/button"
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
 import { useRouter } from "next/navigation"
@@ -66,6 +65,7 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
         </CommandItemIcon>
       ) : null}
       <CommandItemText className={styles.itemText}>{command.label}</CommandItemText>
+      {command.hint ? <span className={styles.itemHint}>{command.hint}</span> : null}
       {current ? (
         <span className={styles.itemMeta}>
           <Check aria-hidden="true" />
@@ -74,27 +74,28 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
       ) : null}
       {command.shortcut ? (
         <CommandShortcut className={styles.shortcut} render={<kbd />} />
+      ) : command.keys ? (
+        <span className={styles.keys} aria-hidden="true">
+          {command.keys.map((key) => (
+            <kbd key={key}>{key}</kbd>
+          ))}
+        </span>
       ) : null}
       {command.kind === "page" ? <ChevronRight aria-hidden="true" className={styles.chevron} /> : null}
     </CommandItem>
   )
 }
 
-// The sidebar trigger is the dialog's one DialogTrigger (it names the dialog for agents and owns the
-// shortcut); the phone bar's button opens the same dialog through its controller.
-export function CommandPaletteTrigger({ variant }: { variant: "sidebar" | "icon" }) {
-  const palette = usePaletteController()
-  if (variant === "icon") {
-    return (
-      <Button className={styles.iconTrigger} aria-label="Search" onClick={() => void palette.open()}>
-        <Search aria-hidden="true" />
-      </Button>
-    )
-  }
+// The top bar's search is the dialog's one DialogTrigger (it names the dialog for agents and owns the
+// shortcut). On phones the same button shrinks to its icon.
+export function CommandPaletteTrigger({ variant = "topbar" }: { variant?: "topbar" }) {
   return (
-    <DialogTrigger shortcut="mod+k" className={styles.trigger}>
+    <DialogTrigger shortcut="mod+k" className={styles.trigger} data-variant={variant} aria-label="Search">
       <Search aria-hidden="true" className={styles.triggerIcon} />
-      <span className={styles.triggerLabel}>Search</span>
+      <span className={styles.triggerLabel} aria-hidden="true">
+        <span className={styles.wide}>Search or jump to…</span>
+        <span className={styles.short}>Search</span>
+      </span>
       <DialogShortcut className={styles.triggerKbd} render={<kbd />} />
     </DialogTrigger>
   )

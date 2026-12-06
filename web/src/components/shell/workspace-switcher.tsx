@@ -18,12 +18,11 @@ export function WorkspaceSwitcher({
   currentId?: string
   onSelect?: (id: string) => void
 }) {
-  // A single org needs no switcher: the UI stays single-org until a second one exists.
+  // The rail's mark. A single org needs no switcher: the UI stays single-org until a second one exists.
   if (orgs.length < 2) {
     return (
-      <Link href="/projects" className={styles.org} translate="no">
+      <Link href="/projects" className={styles.org} aria-label={org} translate="no">
         <BrandMark />
-        <span className={styles.orgName}>{org}</span>
       </Link>
     )
   }
@@ -32,12 +31,9 @@ export function WorkspaceSwitcher({
     <Menu onAction={(value) => (typeof value === "string" ? onSelect?.(value) : undefined)}>
       <MenuTrigger className={styles.org} aria-label={`Organization: ${org}. Switch organization`}>
         <BrandMark />
-        <span className={styles.orgName} translate="no">
-          {org}
-        </span>
         <ChevronsUpDown aria-hidden="true" className={styles.orgChevron} />
       </MenuTrigger>
-      <MenuContent className={styles.menu} sideOffset={4} align="start">
+      <MenuContent className={styles.menu} side="right" sideOffset={8} align="start">
         <MenuGroup>
           <MenuGroupLabel className={styles.menuLabel}>Organizations</MenuGroupLabel>
           {orgs.map((item) => (

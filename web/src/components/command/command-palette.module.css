@@ -1,14 +1,15 @@
 .trigger {
-  display: flex;
+  display: inline-flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
-  width: 100%;
-  height: var(--control-height);
-  margin: var(--space-2) 0 0;
-  padding: 0 var(--space-2);
+  width: 15.5rem;
+  height: 1.75rem;
+  margin: 0;
+  padding: 0 var(--space-1) 0 var(--space-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
-  background: var(--color-surface);
+  background: var(--color-bg);
   color: var(--color-text-3);
   font: inherit;
   text-align: start;
@@ -25,32 +26,59 @@
 
 .triggerIcon {
   flex: none;
+  width: 0.875rem !important;
+  height: 0.875rem !important;
 }
 
 .triggerLabel {
   flex: 1;
   min-width: 0;
+  white-space: nowrap;
+}
+
+.short {
+  display: none;
 }
 
 .triggerKbd:empty {
   display: none;
 }
 
-.iconTrigger {
-  display: inline-grid;
-  place-items: center;
-  width: 2.5rem;
-  height: 2.5rem;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--color-text-2);
-  cursor: pointer;
+@media (max-width: 75rem) {
+  .trigger {
+    width: 8.25rem;
+  }
+
+  .wide {
+    display: none;
+  }
+
+  .short {
+    display: inline;
+  }
 }
 
-.iconTrigger:hover {
-  background: var(--color-fill-hover);
-  color: var(--color-text);
+/* Phones: the icon alone, 44px. */
+@media (max-width: 56.25rem) {
+  .trigger {
+    justify-content: center;
+    width: var(--control-height);
+    height: var(--control-height);
+    padding: 0;
+    border-color: transparent;
+    background: none;
+    color: var(--color-text-2);
+  }
+
+  .triggerIcon {
+    width: 1rem !important;
+    height: 1rem !important;
+  }
+
+  .triggerLabel,
+  .triggerKbd {
+    display: none;
+  }
 }
 
 .backdrop {
@@ -70,7 +98,7 @@
   position: fixed;
   inset: 14dvh auto auto 50%;
   z-index: 50;
-  width: min(35rem, calc(100vw - 2rem));
+  width: min(40rem, calc(100vw - 2rem));
   max-height: min(28rem, 76dvh);
   margin: 0;
   padding: 0;
@@ -216,6 +244,23 @@
   text-decoration: underline;
   text-decoration-color: var(--color-border-strong);
   text-underline-offset: 3px;
+}
+
+.itemHint {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--color-text-3);
+  font-weight: var(--weight-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keys {
+  display: inline-flex;
+  flex: none;
+  gap: 3px;
+  margin-left: auto;
 }
 
 .itemMeta {
