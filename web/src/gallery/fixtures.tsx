@@ -10,6 +10,7 @@ export const SAMPLE_NOTE = "Sample data for design review. Nothing on this page 
 export const mockRoutes = {
   projects: "/_gallery/screens/projects" as Route,
   project: "/_gallery/screens/project" as Route,
+  create: "/_gallery/screens/create" as Route,
   app: "/_gallery/screens/app" as Route,
   deployLog: "/_gallery/screens/deploy-log" as Route,
   servers: "/_gallery/screens/servers" as Route,

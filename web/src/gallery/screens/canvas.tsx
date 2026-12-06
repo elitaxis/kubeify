@@ -27,6 +27,8 @@ import { ResourceFrame } from "@/features/resources/resource-screen"
 import { useNow } from "@/lib/data"
 import { activity, deployLog, mockRoutes, pendingChanges } from "../fixtures"
 import { SampleTag } from "../sample-tag"
+import type { GhostDraft } from "@/features/create/parts"
+import { CreateMock } from "./create"
 import { useResourceSample } from "./resource-sample"
 import styles from "@/features/canvas/canvas.module.css"
 
@@ -66,7 +68,7 @@ const projects = [
 
 // The project canvas with sample data: tiles, edges, the approval waiting on api, and (optionally) api open
 // in the panel on a tab. The gallery switches everything in place; the real screen keeps it in the URL.
-export function CanvasMock({ initialOpen = null, initialTab = "overview", deploying = false }: { initialOpen?: string | null; initialTab?: string; deploying?: boolean }) {
+export function CanvasMock({ initialOpen = null, initialTab = "overview", deploying = false, initialAdd = false }: { initialOpen?: string | null; initialTab?: string; deploying?: boolean; initialAdd?: boolean }) {
   const now = useNow(60_000)
   const sample = useResourceSample()
   const keys = useSingleKeyShortcuts()
@@ -74,6 +76,8 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
   const [tab, setTab] = useState(initialTab)
   const [view, setView] = useState<"canvas" | "table">("canvas")
   const [activityOpen, setActivityOpen] = useState(false)
+  const [addOpen, setAddOpen] = useState(initialAdd)
+  const [ghost, setGhost] = useState<GhostDraft | null>(null)
   const nodes = sampleNodes(now || Date.UTC(2026, 11, 2, 13), deploying)
   usePageApprovals(deploying ? 0 : 1, activityOpen, () => {
     setOpen(null)
@@ -83,6 +87,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
 
   const onOpen = (id: string) => {
     setActivityOpen(false)
+    setAddOpen(false)
     setOpen(id === "api" ? "api" : null)
     if (id !== "api") notify.success(`${id} opens beside the canvas`, { description: "Only api has sample details here." })
   }
@@ -96,12 +101,12 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
       <TopbarPortal slot="end">
         <SampleTag />
       </TopbarPortal>
-      <div className={styles.root} data-bleed="" style={{ "--panel-w": open ? "clamp(26.25rem, 45%, 42.5rem)" : activityOpen ? "26rem" : "0px" } as CSSProperties}>
+      <div className={styles.root} data-bleed="" style={{ "--panel-w": open || addOpen ? "clamp(26.25rem, 45%, 42.5rem)" : activityOpen ? "26rem" : "0px" } as CSSProperties}>
         <div className={styles.stage}>
           <h1 className="visually-hidden">larchwood, production</h1>
           <div className={styles.desktopOnly}>
             {view === "canvas" ? (
-              <ProjectCanvas label="production resources, canvas" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} insetRight={open ? 620 : activityOpen ? 416 : 0} resetKey="production" />
+              <ProjectCanvas label="production resources, canvas" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} insetRight={open || addOpen ? 620 : activityOpen ? 416 : 0} resetKey="production" ghost={addOpen ? ghost : null} />
             ) : (
               <CanvasTable label="Resources in production" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} />
             )}
@@ -129,10 +134,24 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                 </span>
               </span>
             </div>
-            <a href="#new" className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}>
+            <button
+              type="button"
+              className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}
+              aria-expanded={addOpen}
+              onClick={() => {
+                setOpen(null)
+                setActivityOpen(false)
+                setAddOpen(true)
+              }}
+            >
               <Plus aria-hidden="true" />
               New resource
-            </a>
+              {keys ? (
+                <kbd aria-hidden="true" data-shortcut-hint="">
+                  N
+                </kbd>
+              ) : null}
+            </button>
           </div>
           <div className={styles.phoneList}>
             <div className={styles.phoneApprovals}>
@@ -210,6 +229,10 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
               api
             </h2>
             <SkeletonLines lines={6} label="Loading sample…" />
+          </PanelShell>
+        ) : addOpen ? (
+          <PanelShell kind="add" labelledBy="sample-add-title" modal={false}>
+            <CreateMock onClose={() => setAddOpen(false)} onGhost={setGhost} />
           </PanelShell>
         ) : activityOpen ? (
           <PanelShell kind="activity" labelledBy="sample-activity-title" modal={false}>
