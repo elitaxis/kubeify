@@ -25,6 +25,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
 | Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
 | Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
+| Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build and images a provider names itself are not pinned by Kubeify. | [n52](#n52) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
@@ -1746,3 +1747,34 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   locks). (3) *Stopped stays stopped* (Sol R4 note): when a restore scales
   workloads back, it skips those of resources recorded as stopped (a stop
   during the restore). Starting the resource brings them back.
+- <a id="n52"></a>**2026-12-06, spec §5 (Railpack zero-config builds).**
+  Git sources (`git`, `dockerfile` with a `git` or `github` repository)
+  take `builder` `auto`/`dockerfile`/`railpack` and Railpack-only
+  `build_command`/`start_command`. (1) *An omitted builder means
+  `dockerfile`*, not `auto`: stored specs stay byte-identical (no data
+  migration, no config-hash drift, a previous release still parses them
+  during a rolling update) and API clients that omit it keep failing on a
+  missing Dockerfile instead of silently switching builders. The create
+  flow sends `auto`. (2) *Railpack v0.43.1* (MIT,
+  github.com/railwayapp/railpack) runs on the builder agent:
+  `railpack prepare` in the build container (CLI and mise downloaded by
+  the agent, checked against pinned SHA-256s, cached), plan base images
+  rewritten to ghcr digests, then BuildKit with the frontend
+  `ghcr.io/railwayapp/railpack-frontend@sha256:…` and every build variable
+  as a BuildKit secret (`secrets-hash`, per-resource `cache-key`). Not
+  pinned by Kubeify: language toolchains mise installs during the build,
+  and the few images a provider names itself (e.g. PHP's `composer`; the
+  build log lists them). (3) *Port*: Railpack apps listen on `$PORT`. A
+  new resource that may build with Railpack and declares no port gets
+  container port 8080 (unpublished), so domains have a target; a Railpack
+  build adds `PORT=<first TCP container port>` to the release environment
+  unless the user set `PORT`. Dockerfile builds are unchanged. (4)
+  *Detection* (`POST /environments/{id}/source/detect`) runs on a builder
+  server over a new `SourceDetect` agent command (the control plane never
+  fetches user repositories): shallow fetch, `deploy.git_timeout` + 3
+  minutes, outputs capped at 512 KiB, credentials scrubbed, nothing kept.
+  Credentials: a GitHub installation token, or with `resource_id` a
+  resource's stored deploy key/token when its URL matches; an SSH
+  repository therefore needs the resource (and its deploy key) first.
+  *Why not detect on the control plane*: it has no Git tooling, and
+  fetching there would expose it to user-chosen hosts.
