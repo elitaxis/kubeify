@@ -8,8 +8,9 @@ import { shortImage } from "@/features/canvas/model"
 import { api } from "@/lib/api"
 import type { Resource } from "@/lib/api/types"
 import type { StepContext } from "./context"
+import { plainVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
-import { dotenvNames, freeName } from "./model"
+import { freeName } from "./model"
 import { EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
@@ -50,15 +51,15 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
         : !name.trim()
           ? "Give it a name to deploy."
           : null
-  const vars = { text: variables, count: dotenvNames(variables).length }
+  const vars = plainVariables(variables)
   const varsEditable = flow.state.refusedVariables !== null
-  const resumeBlocked = varsEditable && variables === flow.state.refusedVariables ? "Correct the variables to resume." : null
+  const resumeBlocked = varsEditable && variablesKey(vars) === flow.state.refusedVariables ? "Correct the variables to resume." : null
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (flow.state.phase === "running") return
     if (flow.state.phase === "failed" && flow.state.bound) {
-      const done = await flow.resume(flow.state.failed === "variables" ? { variables: vars.count ? vars : null } : {})
+      const done = await flow.resume(flow.state.failed === "variables" ? { variables: vars } : {})
       if (done) ctx.finish(done.bound, done.outcome)
       return
     }
@@ -69,7 +70,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
       environmentId: environment.id,
       environmentName: environment.name,
       name: finalName,
-      variables: vars.count ? vars : null,
+      variables: vars,
       deploy: ctx.can.deploy,
       create: () =>
         api.post<Resource>(`/environments/${environment.id}/resources`, {
@@ -156,9 +157,9 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           { kind: portNumber ? "app" : "service", source: "image", image: image.trim(), name: name.trim(), port: port.trim(), server: server === "auto" ? null : server, registry_server: registry.server.trim(), registry_user: registry.username.trim() },
           {
             note:
-              vars.count && registry.password
+              vars && registry.password
                 ? "Pasted variables and the registry password don’t carry over: add them after creating."
-                : vars.count
+                : vars
                   ? "Pasted variables don’t carry over: add them in Environment after creating."
                   : registry.password
                     ? "The registry password doesn’t carry over: enter it again there."

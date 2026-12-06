@@ -30,10 +30,68 @@ export interface Bound {
   environmentName: string
 }
 
+// Variables to import, as .env documents: secret ones and plain ones go in separate imports (a compose file may
+// only use secrets in `environment`).
 export interface Variables {
-  text: string
+  docs: { text: string; secret: boolean }[]
   count: number
-  secret?: boolean
+}
+
+export function plainVariables(text: string): Variables | null {
+  const count = dotenvNames(text).length
+  return count ? { docs: [{ text, secret: false }], count } : null
+}
+
+// The lines of a pasted .env, split by which names are secrets.
+export function splitVariables(text: string, secretNames: readonly string[]): Variables | null {
+  const secret: string[] = []
+  const plain: string[] = []
+  for (const line of text.split("\n")) {
+    const name = dotenvNames(line)[0]
+    if (!name) continue
+    ;(secretNames.includes(name) ? secret : plain).push(line)
+  }
+  const docs = [
+    ...(secret.length ? [{ text: secret.join("\n"), secret: true }] : []),
+    ...(plain.length ? [{ text: plain.join("\n"), secret: false }] : []),
+  ]
+  const count = dotenvNames(text).length
+  return count ? { docs, count } : null
+}
+
+// The same variables, compared: what Resume holds back when the server refused them as they were.
+export function variablesKey(variables: Variables | null | undefined): string {
+  return variables ? variables.docs.map((doc) => `${doc.secret ? "s" : "p"}\u0001${doc.text}`).join("\u0000") : ""
+}
+
+function variableNames(variables: Variables): { names: string[]; secretNames: string[] } {
+  const names: string[] = []
+  const secretNames: string[] = []
+  for (const doc of variables.docs) {
+    for (const name of dotenvNames(doc.text)) {
+      if (names.includes(name)) continue
+      names.push(name)
+      if (doc.secret) secretNames.push(name)
+    }
+  }
+  return { names, secretNames }
+}
+
+// The server refused the content (a malformed .env, a reference cycle): sending it again won't help. A lost
+// session, a rate limit, a timeout or a server error may pass on the next try.
+function refusedContent(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false
+  return [400, 409, 422].includes(error.status) || error.problem.code === "invalid_input"
+}
+
+function transientMessage(error: unknown): string {
+  const base = errorMessage(error)
+  if (!(error instanceof ApiError)) return `The connection dropped. ${base}`
+  if (error.status === 401) return "Your session expired: sign in again in another tab, then Resume."
+  if (error.status === 408) return `The request timed out. ${base}`
+  if (error.status === 429) return "Too many requests right now (rate limited): wait a moment, then Resume."
+  if (error.status >= 500) return `The server had an error (${error.status}). ${base}`
+  return base
 }
 
 export type Outcome =
@@ -85,6 +143,8 @@ export interface Pending {
   environmentId: string
   failed: StepKey
   names: string[]
+  // Which of those names were secrets (names only, never values).
+  secretNames: string[]
   // The server refused the variables as sent: sending them again won't help.
   permanent: boolean
   // This session's pasted text; null after a reload.
@@ -136,8 +196,8 @@ export function usePendingSteps(resourceId: string): Pending | null {
 function setPending(id: string, value: { environmentId: string; failed: StepKey; variables: Variables | null; permanent?: boolean } | null) {
   try {
     if (value) {
-      const names = value.variables ? dotenvNames(value.variables.text) : []
-      sessionStorage.setItem(storageKey(id), JSON.stringify({ environmentId: value.environmentId, failed: value.failed, names, permanent: Boolean(value.permanent) }))
+      const { names, secretNames } = value.variables ? variableNames(value.variables) : { names: [], secretNames: [] }
+      sessionStorage.setItem(storageKey(id), JSON.stringify({ environmentId: value.environmentId, failed: value.failed, names, secretNames, permanent: Boolean(value.permanent) }))
     } else sessionStorage.removeItem(storageKey(id))
   } catch {
     // Without storage, Resume after a reload just offers deploy #1.
@@ -163,15 +223,14 @@ export async function continueSteps(
   if (from !== "deploy" && variables && variables.count > 0) {
     onStep("variables", "running")
     try {
-      await api.post(`/resources/${bound.id}/variables/import`, { dotenv: variables.text, overwrite: true, secret: Boolean(variables.secret) })
+      for (const doc of variables.docs) await api.post(`/resources/${bound.id}/variables/import`, { dotenv: doc.text, overwrite: true, secret: doc.secret })
       onStep("variables", "done")
     } catch (caught) {
       onStep("variables", "failed")
-      // A refusal (a malformed .env) won't pass by trying again; a timeout or a dropped connection may.
-      const permanent = caught instanceof ApiError && caught.status < 500
+      const permanent = refusedContent(caught)
       setPending(bound.id, { environmentId: bound.environmentId, variables, failed: "variables", permanent })
-      // The server's own words say what's wrong with the document (which line).
-      const error = permanent && caught.problem.detail ? caught.problem.detail : errorMessage(caught)
+      // A refusal in the server's own words (which line); anything else says what happened.
+      const error = permanent ? (caught instanceof ApiError && caught.problem.detail ? caught.problem.detail : errorMessage(caught)) : transientMessage(caught)
       return { failed: "variables", error, permanent }
     }
   }
@@ -200,7 +259,7 @@ export async function continueSteps(
     setPending(bound.id, { environmentId: bound.environmentId, variables: null, failed: "deploy" })
     await refresh(bound)
     if (refusal) return { outcome: { kind: "refused", refusal } }
-    return { failed: "deploy", error: errorMessage(caught), permanent: false }
+    return { failed: "deploy", error: answered ? errorMessage(caught) : transientMessage(caught), permanent: false }
   }
 }
 
@@ -241,7 +300,7 @@ export function useCreateFlow(onAway?: (bound: Bound, result: AwayResult) => voi
       failed: result.failed,
       error: result.error,
       bound,
-      refusedVariables: result.permanent && result.failed === "variables" ? (plan.current?.variables?.text ?? null) : null,
+      refusedVariables: result.permanent && result.failed === "variables" ? variablesKey(plan.current?.variables) : null,
     }))
     return null
   }, [])
@@ -291,7 +350,7 @@ export function useCreateFlow(onAway?: (bound: Bound, result: AwayResult) => voi
     if (!bound || !current || !state.failed || state.failed === "create" || running.current) return null
     if (options.variables !== undefined) current.variables = options.variables
     const variables = current.variables ?? null
-    if (state.failed === "variables" && state.refusedVariables !== null && variables?.text === state.refusedVariables) return null
+    if (state.failed === "variables" && state.refusedVariables !== null && variablesKey(variables) === state.refusedVariables) return null
     running.current = true
     setState((value) => ({ ...value, phase: "running", error: null, outcome: null, refusedVariables: null }))
     try {

@@ -13,8 +13,7 @@ import type { DeploymentRequestList } from "@/lib/api/types"
 import { apiKey, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { navigate } from "@/lib/navigation"
-import { continueSteps, usePendingSteps, type Bound, type StepKey, type Variables } from "./flow"
-import { dotenvNames } from "./model"
+import { continueSteps, splitVariables, usePendingSteps, type Bound, type StepKey, type Variables } from "./flow"
 import styles from "./create.module.css"
 
 // A resource that was created but never deployed, opened again: Resume continues where the add panel stopped,
@@ -40,7 +39,7 @@ export function ResumeStrip() {
   const variablesLeft = pending?.failed === "variables" ? pending.names : []
   // Paste again: the values are gone (a reload), or the server refused them as they were.
   const lostValues = variablesLeft.length > 0 && (!pending?.variables || pending.permanent)
-  const refusedText = pending?.permanent ? (pending.variables?.text ?? null) : null
+  const refusedText = pending?.permanent && pending.variables ? pending.variables.docs.map((doc) => doc.text).join("\n") : null
   const canWrite = perms.can("env:write")
 
   const run = async (from: StepKey, variables: Variables | null) => {
@@ -60,7 +59,8 @@ export function ResumeStrip() {
   }
 
   const text = pasted ?? refusedText ?? ""
-  const repasted = { text, count: dotenvNames(text).length }
+  // Pasted again, each variable keeps how it was stored: a secret stays a secret.
+  const repasted = splitVariables(text, pending?.secretNames ?? [])
   const unchanged = refusedText !== null && text === refusedText
   return (
     <div className={styles.resume} data-resume="">
@@ -80,9 +80,9 @@ export function ResumeStrip() {
           ) : null}
           <div className={styles.resumeActions}>
             {canWrite ? (
-              <Button variant="secondary" onClick={() => run("variables", repasted)} disabled={state.running || repasted.count === 0 || unchanged} aria-busy={state.running || undefined} data-resume-button="">
+              <Button variant="secondary" onClick={() => run("variables", repasted)} disabled={state.running || !repasted || unchanged} aria-busy={state.running || undefined} data-resume-button="">
                 <RotateCw aria-hidden="true" />
-                Set {repasted.count ? plural(repasted.count, "variable") : "them"} and deploy #1
+                Set {repasted ? plural(repasted.count, "variable") : "them"} and deploy #1
               </Button>
             ) : null}
             <Button variant="ghost" onClick={() => run("deploy", null)} disabled={state.running}>

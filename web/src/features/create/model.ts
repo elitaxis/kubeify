@@ -258,3 +258,35 @@ export function composeServiceNames(text: string): string[] {
   }
   return out
 }
+
+// Compose variables that may be stored as secrets: every place the file uses them is a value under a service's
+// `environment`. The server refuses secrets anywhere else (an image tag, a port, a command), so those are plain.
+export function composeSecretSafe(text: string): Set<string> {
+  const inEnvironment = new Map<string, boolean>()
+  const stack: { indent: number; key: string }[] = []
+  for (const raw of text.split("\n")) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith("#")) continue
+    const indent = raw.length - raw.trimStart().length
+    while (stack.length && stack[stack.length - 1]!.indent >= indent) stack.pop()
+    const key = /^(?:-\s+)?(["']?)([^"':\s]+)\1\s*:(\s|$)/.exec(trimmed)?.[2]
+    const path = [...stack.map((entry) => entry.key), ...(key ? [key] : [])]
+    const environment = path[0] === "services" && path[2] === "environment" && path.length >= 3 && (path.length > 3 || !key)
+    for (const match of raw.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*))/g)) {
+      if (match.index > 0 && raw[match.index - 1] === "$") continue
+      const name = (match[1] ?? match[2])!
+      inEnvironment.set(name, (inEnvironment.get(name) ?? true) && environment)
+    }
+    if (key) stack.push({ indent, key })
+  }
+  return new Set([...inEnvironment].filter(([, safe]) => safe).map(([name]) => name))
+}
+
+// check_repo_path on the server: a relative path inside the repository (no leading '/' or '-', no '..', no '\').
+export function repoPathProblem(path: string): string | null {
+  if (!path) return null
+  if (path.length > 1024 || path.startsWith("/") || path.startsWith("-") || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path) || path.split("/").includes("..")) {
+    return "A relative path inside the repository: no leading /, no .."
+  }
+  return null
+}

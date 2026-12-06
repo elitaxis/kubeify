@@ -7,10 +7,11 @@ import { errorAt } from "@/features/resources/spec-fields"
 import { api } from "@/lib/api"
 import type { Builder, PortConfig, Resource, ResourceSource } from "@/lib/api/types"
 import type { StepContext } from "./context"
+import { plainVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
 import { DetectCard, detectionBlock, useDetection, type DetectInput } from "./detect"
 import type { RepoChoice } from "./github"
-import { buildSummary, dotenvNames, freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
+import { buildSummary, freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
 import { EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
@@ -93,10 +94,10 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   }, [setGhost, created, draft.name, meta])
   useEffect(() => () => setGhost(null), [setGhost])
 
-  const variables = { text: draft.variables, count: dotenvNames(draft.variables).length }
+  const variables = plainVariables(draft.variables)
   // The server refused the variables as sent: the editor opens again, and Resume waits for a change.
   const varsEditable = flow.state.refusedVariables !== null
-  const resumeBlocked = varsEditable && draft.variables === flow.state.refusedVariables ? "Correct the variables to resume." : null
+  const resumeBlocked = varsEditable && variablesKey(variables) === flow.state.refusedVariables ? "Correct the variables to resume." : null
   const names = deploySummary(draft.name.trim(), ctx)
   const blocked = !ctx.can.create
     ? `You can’t add resources to ${environment.name}.`
@@ -118,7 +119,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     event.preventDefault()
     if (flow.state.phase === "running") return
     if (flow.state.phase === "failed" && flow.state.bound) {
-      const done = await flow.resume(flow.state.failed === "variables" ? { variables: variables.count ? variables : null } : {})
+      const done = await flow.resume(flow.state.failed === "variables" ? { variables } : {})
       if (done) ctx.finish(done.bound, done.outcome)
       return
     }
@@ -133,7 +134,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
       environmentId: environment.id,
       environmentName: environment.name,
       name,
-      variables: variables.count ? variables : null,
+      variables,
       deploy: !ssh && ctx.can.deploy,
       create: () =>
         api.post<Resource>(`/environments/${environment.id}/resources`, {
@@ -165,7 +166,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     server: draft.server === "auto" ? null : draft.server,
     auto_deploy: mode === "github" ? String(draft.autoDeploy) : null,
     },
-    { note: variables.count ? "Pasted variables don’t carry over: add them in Environment after creating." : null },
+    { note: variables ? "Pasted variables don’t carry over: add them in Environment after creating." : null },
   )
 
   const rootField = (

@@ -11,9 +11,10 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ComposeService, ComposeValidation, Resource, ResourceSource } from "@/lib/api/types"
 import { plural } from "@/lib/format"
 import type { StepContext } from "./context"
+import { splitVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
 import { useGithubRepos } from "./github"
-import { composeDefaults, freeName, lineForPath } from "./model"
+import { composeDefaults, composeSecretSafe, freeName, lineForPath, repoPathProblem } from "./model"
 import { EnvironmentSelect, FlowFooter, StepHead, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
@@ -125,16 +126,21 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
 
   // A repository's file can't be checked before the deploy reads it; its path can be.
   const trimmedPath = path.trim()
-  const pathProblem =
-    trimmedPath && (trimmedPath.startsWith("/") || trimmedPath.split("/").includes("..") || !/\.ya?ml$/i.test(trimmedPath))
-      ? "The path is a YAML file inside the repository, like deploy/compose.yaml."
-      : null
+  const pathProblem = repoPathProblem(trimmedPath)
+  // Values used only in `environment` are stored as secrets; any other use (an image tag) needs a plain variable.
+  const secretSafe = useMemo(() => composeSecretSafe(text), [text])
   const dotenvFor = () => {
     const set = unset.filter((variable) => values[variable]?.trim())
-    return set.length ? { text: set.map((variable) => `${variable}=${quote(values[variable]!)}`).join("\n"), count: set.length, secret: true } : null
+    return splitVariables(set.map((variable) => `${variable}=${quote(values[variable]!)}`).join("\n"), set.filter((variable) => secretSafe.has(variable)))
   }
   const varsEditable = flow.state.refusedVariables !== null
-  const resumeBlocked = varsEditable && (dotenvFor()?.text ?? null) === flow.state.refusedVariables ? "Correct the values to resume." : null
+  // Resume checks what Deploy checks: every required value set, and a refused set changed.
+  const resumeBlocked =
+    flow.state.failed === "variables" && blank.length
+      ? `Set ${blank.join(", ")} to resume.`
+      : varsEditable && variablesKey(dotenvFor()) === flow.state.refusedVariables
+        ? "Correct the values to resume."
+        : null
 
   const summary = deploySummary(name.trim(), ctx, `starts ${services.length ? plural(services.length, "service") : "its services"}`)
   const label = summary.label === "Deploy" && services.length ? `Deploy ${plural(services.length, "service")}` : summary.label
@@ -164,6 +170,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
     event.preventDefault()
     if (flow.state.phase === "running") return
     if (flow.state.phase === "failed" && flow.state.bound) {
+      if (resumeBlocked) return
       const done = await flow.resume(flow.state.failed === "variables" ? { variables: dotenvFor() } : {})
       if (done) ctx.finish(done.bound, done.outcome)
       return
@@ -179,7 +186,6 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
       environmentId: environment.id,
       environmentName: environment.name,
       name: finalName,
-      // Values for the file's variables are stored as secrets on the stack.
       variables: dotenvFor(),
       deploy: ctx.can.deploy,
       create: () => api.post<Resource>(`/environments/${environment.id}/resources`, { kind: "app", name: finalName, slug: null, spec: { source } }),
@@ -327,12 +333,16 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                   <TriangleAlert aria-hidden="true" />
                   <span>
                     The file uses {plural(unset.length, "variable")} with no value yet.{" "}
-                    {required.length ? `Set each to deploy (${blank.length} of ${required.length} still empty); ` : ""}they’re stored as secrets on the stack.
+                    {required.length ? `Set each to deploy (${blank.length} of ${required.length} still empty). ` : ""}Values used only in environment are stored as secrets on the stack; the rest
+                    (an image tag, a port) as plain variables, because the server substitutes those outside environment.
                   </span>
                 </p>
                 {unset.map((variable) => (
                   <div key={variable} className={styles.unsetRow}>
-                    <FormField label={variable} description={defaults.has(variable) ? "Optional: the file has a default." : undefined}>
+                    <FormField
+                      label={variable}
+                      description={`${defaults.has(variable) ? "Optional: the file has a default. " : ""}${secretSafe.has(variable) ? "Stored as a secret." : "Stored as a plain variable: the file uses it outside environment."}`}
+                    >
                       <TextInput type="password" value={values[variable] ?? ""} onValueChange={(value: string) => setValues((current) => ({ ...current, [variable]: value }))} placeholder={defaults.has(variable) ? "default from the file" : "required"} autoComplete="new-password" />
                     </FormField>
                   </div>
