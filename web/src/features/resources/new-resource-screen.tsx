@@ -3,7 +3,7 @@
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
-import { useMemo, useState, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -28,9 +28,8 @@ import styles from "./resources.module.css"
 
 type Kind = "app" | "service" | "database" | "volume"
 
-// The add panel's "More options" carries what was entered so far in the query. A pasted compose file waits in
-// this tab's session storage under its own key (`?prefill=<id>`); it's read after the form mounts and kept until
-// the resource is created or the form is left with Cancel, so a reload keeps it.
+// The add panel's "More options" hands over what was entered in this tab's session storage, under a key of its
+// own (`?prefill=<id>`). A reload of this form keeps it; leaving the form inside the app drops it.
 const stashKey = (query: URLSearchParams) => {
   const id = query.get("prefill")
   return id && /^[\w-]+$/.test(id) ? `${PREFILL_KEY}:${id}` : null
@@ -38,10 +37,10 @@ const stashKey = (query: URLSearchParams) => {
 
 const noSubscribe = () => () => {}
 
-function readStash(key: string | null): string | null {
+function readRaw(key: string | null): string | null {
   if (!key) return null
   try {
-    return (JSON.parse(sessionStorage.getItem(key) ?? "null") as { inline?: string } | null)?.inline ?? null
+    return sessionStorage.getItem(key)
   } catch {
     return null
   }
@@ -73,7 +72,7 @@ function readPrefill(query: URLSearchParams) {
       source = { ...emptySource, type: "github", githubBuild: "compose", github, composePath: get("path") }
       break
     case "compose":
-      source = { ...emptySource, type: "compose", composeFrom: "inline" }
+      source = { ...emptySource, type: "compose", composeFrom: "inline", composeInline: get("inline") }
       break
     case "compose-repository":
       source = { ...emptySource, type: "compose", composeFrom: "repository", url: get("url"), ref: get("ref") || "main", composePath: get("path") }
@@ -103,7 +102,31 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
   // The router's own query: right after a client-side navigation (the add panel's More options) it's already
   // the new page's, while window.location may still be the previous one.
   const search = useSearchParams()
-  const query = useMemo(() => new URLSearchParams(search.toString()), [search])
+  // The handoff, read as an external store (the same answer however often React asks), merged over the query.
+  const key = stashKey(new URLSearchParams(search.toString()))
+  const raw = useSyncExternalStore(noSubscribe, () => readRaw(key), () => null)
+  const query = useMemo(() => {
+    const merged = new URLSearchParams(search.toString())
+    try {
+      const stash = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      for (const [name, value] of Object.entries(stash)) if (typeof value === "string" && value) merged.set(name, value)
+    } catch {
+      // Unreadable: the form starts from the URL alone.
+    }
+    return merged
+  }, [search, raw])
+  useEffect(
+    () => () => {
+      // Left inside the app (Back, the rail, Cancel, created): the handoff is done. A reload never gets here.
+      if (!key) return
+      try {
+        sessionStorage.removeItem(key)
+      } catch {
+        // Nothing to clear.
+      }
+    },
+    [key],
+  )
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
   const environments = detail.data?.environments ?? []
@@ -176,23 +199,6 @@ function NewResourceForm({
   const [source, setSource] = useState<SourceDraft>(initial.source)
   const [registry, setRegistry] = useState(initial.registry)
   const [serverId, setServerId] = useState<string>(initial.server)
-  const stash = useMemo(() => stashKey(prefill), [prefill])
-  // The pasted compose file, from session storage: read as an external store (the same answer however often React
-  // asks), applied once to the editor.
-  const stored = useSyncExternalStore(noSubscribe, () => readStash(stash), () => null)
-  const [applied, setApplied] = useState(false)
-  if (!applied && stored) {
-    setApplied(true)
-    setSource((current) => (current.type === "compose" && !current.composeInline ? { ...current, composeInline: stored } : current))
-  }
-  const dropStash = () => {
-    if (!stash) return
-    try {
-      sessionStorage.removeItem(stash)
-    } catch {
-      // Nothing to clear.
-    }
-  }
   const [ports, setPorts] = useState<PortConfig[]>(initial.ports)
   const [health, setHealth] = useState<HealthCheck | null>(null)
   const [limits, setLimits] = useState<RuntimeLimits>({ replicas: 1, cpu_millicores: null, memory_mb: null, restart: "unless_stopped" })
@@ -285,7 +291,6 @@ function NewResourceForm({
       }
       await invalidate(`/environments/${environmentId}/resources`)
       const needsAccess = kind !== "database" && kind !== "volume" && (source.type === "dockerfile" || (source.type === "compose" && source.composeFrom === "repository"))
-      dropStash()
       router.push(needsAccess ? (`${resourceHref(created.id, "settings")}#repository` as Route) : resourceHref(created.id))
     } catch (caught) {
       const byPath = pathErrors(caught)
@@ -430,7 +435,7 @@ function NewResourceForm({
           <Button type="submit" variant="primary" disabled={pending || !name.trim()} aria-busy={pending || undefined}>
             Create {label}
           </Button>
-          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted" onClick={dropStash}>
+          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
             Cancel
           </Link>
           {failure ? (

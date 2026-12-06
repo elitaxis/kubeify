@@ -10,6 +10,7 @@ import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import type { Catalogue, Environment, MyPermissions, Project, Resource } from "@/lib/api/types"
 import { useApi, useApiMany } from "@/lib/data"
+import { errorMessage } from "@/lib/api/messages"
 import { permissionsKey, type Permissions } from "@/lib/workspace"
 import { AddList, buildItems, useListNow, type AddItem } from "./add-list"
 import { BuildStep } from "./build-step"
@@ -96,7 +97,8 @@ export function AddPanel(props: AddPanelProps) {
     () =>
       buildItems({
         repos: github.repos,
-        connected: !github.loaded || github.connected,
+        // A failed request isn't "not connected": the error says so above the list instead.
+        connected: !github.loaded || github.connected || Boolean(github.error),
         loading: !github.error && (!github.loaded || github.reposLoading),
         engines: catalogue.data?.engines ?? [],
         deployedIn,
@@ -169,16 +171,16 @@ export function AddPanel(props: AddPanelProps) {
     environments,
     resources,
     can,
+    permsLoading: perms.loading,
     phone,
     switchEnvironment: props.switchEnvironment,
     setGhost: props.setGhost,
     finish: props.finish,
     finishAway: props.finishAway,
+    // Everything entered goes into one handoff in session storage; the URL names only the environment and it.
     more: (prefill, options = {}) => {
-      const params = new URLSearchParams({ environment: environment.slug })
-      for (const [name, value] of Object.entries(prefill)) if (value) params.set(name, value)
-      const stash = Object.fromEntries(Object.entries(options.stash ?? {}).filter(([, value]) => Boolean(value))) as Record<string, string>
-      return { href: `/projects/${project.id}/new?${params.toString()}` as Route, stash: Object.keys(stash).length ? stash : null, note: options.note ?? null }
+      const stash = Object.fromEntries(Object.entries({ ...prefill, ...options.stash }).filter((entry): entry is [string, string] => Boolean(entry[1])))
+      return { href: `/projects/${project.id}/new?environment=${encodeURIComponent(environment.slug)}` as Route, stash, note: options.note ?? null }
     },
     goto: (step, extra) => setStep({ step, repo: extra?.repo ?? null, engine: extra?.engine ?? null }),
   }
@@ -236,7 +238,12 @@ export function AddPanel(props: AddPanelProps) {
           environment={environment.name}
           githubAccount={github.active.length === 1 ? github.active[0]!.account_login : undefined}
           autoFocus={false}
-          notice={denied}
+          notice={
+            <>
+              {denied}
+              {github.error ? <GithubError error={github.error} retry={github.retry} /> : null}
+            </>
+          }
           keys={keys}
         />
       ) : (
@@ -297,7 +304,9 @@ function StepBody({
 
   let body: React.ReactNode
   if (query.step === "github") {
-    if (!github.loaded) body = <SkeletonLines lines={5} label="Loading repositories…" />
+    const known = Boolean(query.repo && github.repos.some((item) => item.full_name === query.repo))
+    if (github.error && !known) body = <GithubError error={github.error} retry={github.retry} />
+    else if (!github.loaded) body = <SkeletonLines lines={5} label="Loading repositories…" />
     else if (!github.connected) body = <ConnectGithub ctx={stepCtx} onConnected={goPicker} />
     else if (!query.repo) body = <RepoPicker ctx={stepCtx} deployedIn={deployedIn} keys={keys} onChoose={(repo) => setStep({ step: "github", repo })} />
     else {
@@ -323,6 +332,17 @@ function StepBody({
     <div className={styles.stepBody}>
       {denied}
       {body}
+    </div>
+  )
+}
+
+// A GitHub request failed (the installations or a repository list): say so, with a way to ask again.
+function GithubError({ error, retry }: { error: unknown; retry: () => Promise<void> }) {
+  return (
+    <div className={styles.githubError}>
+      <Notice tone="danger" title="Couldn’t load the GitHub repositories" action={<Button onClick={() => void retry()}>Try again</Button>}>
+        {errorMessage(error)}
+      </Notice>
     </div>
   )
 }

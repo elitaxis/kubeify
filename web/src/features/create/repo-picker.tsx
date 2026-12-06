@@ -45,17 +45,20 @@ export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepConte
     }
   }
 
-  // Nothing listed yet: ask GitHub once on arrival.
-  const [asked, setAsked] = useState(false)
+  // Nothing listed yet: ask GitHub once on arrival, when this person may (provider:manage). Others are told who can.
+  const canSync = ctx.can.providerManage
+  // Until permissions load, canSync is false: decided per render, so it syncs once they arrive.
+  const [askedOnce, setAsked] = useState(false)
+  const asked = askedOnce || !canSync
   useEffect(() => {
-    if (!empty || asked) return
+    if (!empty || askedOnce || !canSync) return
     const timer = window.setTimeout(() => {
       setAsked(true)
       void askAgain()
     }, 0)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the list turns out empty
-  }, [empty, asked])
+  }, [empty, askedOnce, canSync])
 
   if (github.error) {
     return (
@@ -70,7 +73,7 @@ export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepConte
   if (empty) {
     return (
       <div className={styles.missing}>
-        {waiting || !asked ? (
+        {waiting || !asked || ctx.permsLoading ? (
           <p className={styles.waiting} role="status">
             Asking GitHub which repositories the app can see…
           </p>
@@ -86,15 +89,18 @@ export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepConte
                     <span className="visually-hidden">(opens in a new tab)</span>
                   </a>
                 ) : null}
-                <Button onClick={() => void askAgain()}>
-                  <RefreshCw aria-hidden="true" />
-                  Ask GitHub again
-                </Button>
+                {canSync ? (
+                  <Button onClick={() => void askAgain()}>
+                    <RefreshCw aria-hidden="true" />
+                    Ask GitHub again
+                  </Button>
+                ) : null}
               </span>
             }
           >
-            The installation was asked for its list and reports none. On GitHub, open the app’s installation settings and give it access to the repositories to deploy
-            {ctx.can.providerManage ? "" : " (owners and admins can, with provider:manage)"}, then ask again.
+            {canSync
+              ? "The installation was asked for its list and reports none. On GitHub, open the app’s installation settings and give it access to the repositories to deploy, then ask again."
+              : "The installation lists none. Owners and admins (provider:manage) can give the app access to repositories on GitHub and sync the list; ask one of them."}
           </Notice>
         )}
         {syncError ? (

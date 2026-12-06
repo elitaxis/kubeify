@@ -3,8 +3,7 @@
 import { Check, ChevronRight, CircleAlert, CornerDownLeft, LoaderCircle, Plus, RotateCw, type LucideIcon } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { useMemo, useSyncExternalStore, type ReactNode } from "react"
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
@@ -132,33 +131,36 @@ export interface FooterAction {
   icon?: "deploy" | "create"
 }
 
-// "More options": the full form, with what was entered. Values that can't go in a URL (a pasted compose file) are
-// handed over in this tab's session storage under a key of their own, written on the click.
+// "More options": the full form, with what was entered. Everything goes over in one handoff in this tab's session
+// storage under a key of its own (`?prefill=<id>`), written as soon as the link is pressed by any means (a click,
+// Ctrl/⌘-click, a middle click, the keyboard or the context menu), so every way of opening it carries the same.
 export interface MoreOptions {
   href: Route
-  stash: Record<string, string> | null
+  stash: Record<string, string>
   // What won't carry over, said next to the link.
   note?: string | null
 }
 
 function MoreLink({ more }: { more: MoreOptions }) {
-  const router = useRouter()
+  const [id] = useState(() => crypto.randomUUID())
+  const href = `${more.href}&prefill=${id}` as Route
+  const write = () => {
+    try {
+      sessionStorage.setItem(`${PREFILL_KEY}:${id}`, JSON.stringify(more.stash))
+    } catch {
+      // Without storage the full form starts from the environment alone.
+    }
+  }
   return (
     <span className={styles.more}>
       <Link
-        href={more.href}
+        href={href}
         className="link"
-        onClick={(event) => {
-          if (!more.stash || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-          event.preventDefault()
-          const id = crypto.randomUUID()
-          try {
-            sessionStorage.setItem(`${PREFILL_KEY}:${id}`, JSON.stringify(more.stash))
-          } catch {
-            // Without storage the long fields start empty in the full form.
-          }
-          router.push(`${more.href}&prefill=${id}` as Route)
-        }}
+        onPointerDown={write}
+        onKeyDown={write}
+        onAuxClick={write}
+        onContextMenu={write}
+        onClick={write}
       >
         More options
       </Link>

@@ -11,6 +11,8 @@ export interface StepContext {
   environments: readonly Environment[]
   resources: readonly Resource[]
   can: { create: boolean; deploy: boolean; envWrite: boolean; providerManage: boolean }
+  // Permissions are still loading: `can` reads false until they're in.
+  permsLoading: boolean
   phone: boolean
   flow: ReturnType<typeof useCreateFlow>
   switchEnvironment: (slug: string) => void

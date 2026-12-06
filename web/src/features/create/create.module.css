@@ -141,11 +141,27 @@
   padding: var(--space-3) var(--space-2) var(--space-4);
 }
 
+.githubError {
+  margin: 0 var(--space-2) var(--space-4);
+}
+
+.stepBody > .githubError {
+  margin: var(--space-5) var(--panel-gutter) 0;
+}
+
 .denied {
   margin: 0 var(--space-2) var(--space-4);
 }
 
-.stepBody .denied {
+.stepBody .githubError {
+  margin: 0 var(--space-2) var(--space-4);
+}
+
+.stepBody > .githubError {
+  margin: var(--space-5) var(--panel-gutter) 0;
+}
+
+.denied {
   margin: var(--space-4) var(--panel-gutter) 0;
 }
 
