@@ -555,6 +555,10 @@ pub async fn detect_source(
     let mut owners = vec![kubeify_db::deploy::VarOwner::Environment(env.id)];
     if let Some(r) = &reused {
         owners.push(kubeify_db::deploy::VarOwner::Resource(r.id));
+        // Shared groups attached to the resource.
+        for g in kubeify_db::deploy::resource_groups(&state.pool, r.id).await? {
+            owners.push(kubeify_db::deploy::VarOwner::Group(g.id));
+        }
     }
     for owner in owners {
         for v in kubeify_db::deploy::list_variables(&state.pool, owner).await? {

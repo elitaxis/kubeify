@@ -341,9 +341,10 @@ pub struct HostKeyAudit<'a> {
     pub via: &'static str,
 }
 
-/// After an agent connected: records host keys it scanned on first use,
-/// or notes that the recorded ones were verified. A concurrent first use
-/// that recorded different keys is refused.
+/// After an agent connected: records host keys it scanned on first use
+/// (audited as Kubeify's own action, in the same transaction), or notes
+/// that the recorded ones were verified. A concurrent first use that
+/// recorded different keys is refused.
 pub async fn after_fetch(
     state: &AppState,
     org: OrgId,
@@ -355,8 +356,9 @@ pub async fn after_fetch(
     after_fetch_audited(state, org, resource, url, presented, scanned, None).await
 }
 
-/// [`after_fetch`], auditing host keys recorded on first use (in the same
-/// transaction: a key is never trusted without its audit entry).
+/// [`after_fetch`], auditing host keys recorded on first use for
+/// `audit`'s caller (else as Kubeify's own action), in the same
+/// transaction: a key is never trusted without its audit entry.
 pub async fn after_fetch_audited(
     state: &AppState,
     org: OrgId,
@@ -391,26 +393,32 @@ pub async fn after_fetch_audited(
         .await
         .map_err(kubeify_db::DbError::from)?;
     let added = db::record_host_keys(&mut tx, org, &parsed.host, port, &rows, resource).await?;
-    if added > 0
-        && let Some(a) = audit
-    {
+    if added > 0 {
         let name = parsed.known_hosts_name();
-        let target = crate::audit::AuditTarget::org(org, "git_host", &name, name.clone())
-            .in_project(a.project)
-            .in_environment(a.environment);
-        crate::audit::record(
-            &mut tx,
-            a.caller.actor.principal(),
-            &a.caller.label,
-            &a.caller.meta,
-            crate::audit::AuditEntry::new("git_host_key.record", target).metadata(
-                serde_json::json!({
-                    "via": a.via,
-                    "keys": rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
-                }),
-            ),
-        )
-        .await?;
+        let mut target = crate::audit::AuditTarget::org(org, "git_host", &name, name.clone());
+        if let Some(a) = audit {
+            target = target.in_project(a.project).in_environment(a.environment);
+        }
+        let entry = crate::audit::AuditEntry::new("git_host_key.record", target).metadata(
+            serde_json::json!({
+                "via": audit.map_or("fetch", |a| a.via),
+                "resource_id": resource,
+                "keys": rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+            }),
+        );
+        match audit {
+            Some(a) => {
+                crate::audit::record(
+                    &mut tx,
+                    a.caller.actor.principal(),
+                    &a.caller.label,
+                    &a.caller.meta,
+                    entry,
+                )
+                .await?;
+            }
+            None => crate::audit::record_system(&mut tx, entry).await?,
+        }
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
     let recorded: Vec<HostKey> = db::host_keys(&state.pool, org, &parsed.host, port)
