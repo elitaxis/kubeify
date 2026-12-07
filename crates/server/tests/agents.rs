@@ -1807,7 +1807,15 @@ async fn mesh_prunes_configure_the_store_first() {
             .await
             .unwrap();
     assert_eq!(deleted, vec!["b1".to_owned()], "{errors:?}");
-    let seen = seen.lock().unwrap().clone();
+    // Background loops (e.g. the host updates scan) may send their own
+    // commands to the agent meanwhile; only the store's commands matter here.
+    let seen: Vec<Kind> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| matches!(k, Kind::BackupStoreConfigure(_) | Kind::BackupPrune(_)))
+        .cloned()
+        .collect();
     let port = |k: &Kind| match k {
         Kind::BackupStoreConfigure(c) => Some(c.port),
         _ => None,
