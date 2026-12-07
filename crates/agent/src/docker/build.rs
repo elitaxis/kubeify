@@ -687,14 +687,10 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
 /// command's clean-up. Returns their names.
 pub async fn sweep_detections(docker: &Docker, before: i64) -> Vec<String> {
     let mut removed = Vec::new();
-    let label = [
-        (naming::LABEL_ROLE, naming::ROLE_BUILD),
-        (naming::LABEL_SCRATCH, naming::SCRATCH_DETECT),
-    ];
-    if let Ok(list) = list_managed(docker, &label).await {
-        for c in list {
+    if let Ok(list) = list_managed(docker, &[(naming::LABEL_ROLE, naming::ROLE_BUILD)]).await {
+        for c in list.iter().filter(|c| is_detection(c)) {
             if c.created.unwrap_or(0) < before {
-                let name = summary_name(&c);
+                let name = summary_name(c);
                 force_remove(docker, &name).await;
                 remove_volume(docker, &format!("{name}-ws")).await;
                 removed.push(name);
@@ -702,6 +698,21 @@ pub async fn sweep_detections(docker: &Docker, before: i64) -> Vec<String> {
         }
     }
     removed
+}
+
+/// Whether a build container is a source detection's: labelled so, or
+/// (agents before the label) named `kubeify-build-d<id>` with a `d<id>`
+/// build label and no org (builds always have an org; Git lookups and
+/// cache clean-ups use other prefixes).
+fn is_detection(c: &bollard::models::ContainerSummary) -> bool {
+    let labels = c.labels.clone().unwrap_or_default();
+    if labels.get(naming::LABEL_SCRATCH).map(String::as_str) == Some(naming::SCRATCH_DETECT) {
+        return true;
+    }
+    let build = labels.get(naming::LABEL_BUILD).map_or("", String::as_str);
+    build.starts_with('d')
+        && !labels.contains_key(naming::LABEL_BUILD_ORG)
+        && summary_name(c) == format!("kubeify-build-{build}")
 }
 
 /// Unix seconds now.
@@ -1023,8 +1034,8 @@ async fn write_secrets(
 fn git_error(stderr: &str) -> RuntimeError {
     let s = stderr.to_ascii_lowercase();
     let code = if s.contains("no space left on device") {
-        // A detection's workspace is a size-limited tmpfs.
-        "workspace_full"
+        // (Detection reports its size-limited workspace as `workspace_full`.)
+        "disk_full"
     } else if s.contains("host key verification failed")
         || s.contains("remote host identification has changed")
     {
@@ -1061,6 +1072,14 @@ fn git_error(stderr: &str) -> RuntimeError {
     // One short line: never the remote's own output (`remote: ...`), which
     // could be anything a probed service answers.
     let msg = kubeify_core::validate::net::short_summary(stderr, 200);
+    if code == "disk_full" {
+        return RuntimeError::new(
+            code,
+            format!(
+                "the build server ran out of disk space while fetching (git: {msg}); free space on it and try again"
+            ),
+        );
+    }
     RuntimeError::new(code, format!("git: {msg}"))
 }
 
@@ -1580,7 +1599,9 @@ pub async fn detect(
     let out = async {
         let (keys, scanned) =
             prepare_git(&docker, &ws, src, &url, Vec::new(), cancel, &scrub, report).await?;
-        let commit = fetch(&docker, &ws, src, &url, cancel, &scrub, report).await?;
+        let commit = fetch(&docker, &ws, src, &url, cancel, &scrub, report)
+            .await
+            .map_err(workspace_full)?;
         let mut res = pb::SourceDetected {
             commit,
             host_keys: keys
@@ -1628,7 +1649,9 @@ pub async fn detect(
                 &docker,
                 &ws,
                 &context,
-                &railpack::plan_dir(0),
+                // In the size-limited workspace: nothing Railpack writes
+                // reaches the container's writable layer unbounded.
+                railpack::DETECT_PLAN_DIR,
                 &[],
                 &cmd.build_command,
                 &cmd.start_command,
@@ -1657,6 +1680,21 @@ pub async fn detect(
     .await;
     ws.close(&docker).await;
     out
+}
+
+/// A detection's full disk is its size-limited workspace, not the server's.
+fn workspace_full(e: RuntimeError) -> RuntimeError {
+    if e.code == "disk_full" {
+        RuntimeError::new(
+            "workspace_full",
+            format!(
+                "the repository does not fit in the detection's {} MiB workspace",
+                SCRATCH_WORKSPACE_BYTES / 1024 / 1024
+            ),
+        )
+    } else {
+        e
+    }
 }
 
 /// The commit of `ref` in `git ls-remote` output (peeled tags win).
@@ -2866,6 +2904,48 @@ mod tests {
     }
 
     #[test]
+    fn detection_containers_are_recognised() {
+        let c = |name: &str, labels: &[(&str, &str)]| bollard::models::ContainerSummary {
+            names: Some(vec![format!("/{name}")]),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let role = (naming::LABEL_ROLE, naming::ROLE_BUILD);
+        assert!(is_detection(&c(
+            "kubeify-build-dabc",
+            &[role, (naming::LABEL_SCRATCH, naming::SCRATCH_DETECT)]
+        )));
+        // Left by an agent before the label.
+        assert!(is_detection(&c(
+            "kubeify-build-dabc",
+            &[role, (naming::LABEL_BUILD, "dabc")]
+        )));
+        // A build whose ID starts with d (it has an org), a Git lookup, a
+        // cache clean-up.
+        assert!(!is_detection(&c(
+            "kubeify-build-d0f3",
+            &[
+                role,
+                (naming::LABEL_BUILD, "d0f3"),
+                (naming::LABEL_BUILD_ORG, "o")
+            ]
+        )));
+        assert!(!is_detection(&c(
+            "kubeify-build-rabc",
+            &[role, (naming::LABEL_BUILD, "rabc")]
+        )));
+        assert!(!is_detection(&c(
+            "kubeify-build-ccabc",
+            &[role, (naming::LABEL_BUILD, "ccabc")]
+        )));
+    }
+
+    #[test]
     fn ignored_commands_are_reported() {
         assert_eq!(commands_ignored("Dockerfile", "", ""), None);
         let w = commands_ignored("web/Dockerfile", "npm run build", "").unwrap();
@@ -2907,9 +2987,16 @@ mod tests {
 
     #[test]
     fn errors_are_classified() {
+        let full = git_error("error: unable to write file x: No space left on device");
         assert_eq!(
-            git_error("error: unable to write file x: No space left on device").code,
-            "workspace_full"
+            full.code, "disk_full",
+            "builds and lookups: the server's disk"
+        );
+        assert!(full.message.contains("build server ran out of disk space"));
+        assert_eq!(workspace_full(full).code, "workspace_full");
+        assert_eq!(
+            workspace_full(git_error("fatal: nope")).code,
+            "git_fetch_failed"
         );
         assert_eq!(
             git_error("Host key verification failed.\nfatal: Could not read").code,

@@ -47,6 +47,10 @@ const PLANNER_ENV: &[&str] = &[
     "HOME=/root",
     "NO_COLOR=1",
 ];
+/// Where a source detection writes the plan and info: inside its
+/// size-limited tmpfs workspace (outside the root directory Railpack
+/// reads only when that is a subdirectory; an empty directory otherwise).
+pub(super) const DETECT_PLAN_DIR: &str = "/workspace/.kubeify-railpack";
 /// Where plans and info files are written in the build container.
 pub(super) const PLAN_ROOT: &str = "/tmp/kubeify-railpack";
 /// Most bytes of a tool archive.
