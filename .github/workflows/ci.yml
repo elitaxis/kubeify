@@ -27,8 +27,40 @@ env:
   SQLX_OFFLINE: "true"
 
 jobs:
+  # Which areas a pull request touches (deploy/ci/changed-areas.py); every
+  # other event runs everything. Jobs below run only when an area they
+  # exercise changed.
+  changes:
+    name: Changed areas
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.areas.outputs.rust }}
+      web: ${{ steps.areas.outputs.web }}
+      deploy: ${{ steps.areas.outputs.deploy }}
+      docs: ${{ steps.areas.outputs.docs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request checks out its merge commit; its first parent is the
+          # base branch, so HEAD^1..HEAD is exactly what the PR changes.
+          fetch-depth: 2
+      - name: Changed areas
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify 'HEAD^1' >/dev/null; then
+            git diff --no-renames --name-only 'HEAD^1' HEAD | tee "$RUNNER_TEMP/changed"
+            python3 deploy/ci/changed-areas.py < "$RUNNER_TEMP/changed" | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 deploy/ci/changed-areas.py --all < /dev/null | tee -a "$GITHUB_OUTPUT"
+          fi
+
   rust-lint:
     name: Rust format, clippy, SQLx offline build
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +78,8 @@ jobs:
 
   rust-test:
     name: Rust tests (real Postgres and Docker)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,6 +101,8 @@ jobs:
 
   sqlx:
     name: SQLx offline data matches the migrations
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -104,6 +140,8 @@ jobs:
 
   openapi:
     name: OpenAPI drift
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,6 +162,8 @@ jobs:
 
   deny:
     name: cargo deny
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,8 +174,12 @@ jobs:
           command: check
           arguments: --all-features
 
+  # Playwright runs against a real kubeify-server (web/scripts/e2e-backend.mjs
+  # builds it), so Rust changes run this job too.
   web:
     name: Web lint, typecheck, build, Playwright
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -190,6 +234,8 @@ jobs:
   # (docs/testing/core-flows.md).
   web-core-flows:
     name: Playwright core flows (real agent and Docker)
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -233,6 +279,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Cheap, so it runs on every change (docs-only ones included).
   shell-and-workflows:
     name: shellcheck and actionlint
     runs-on: ubuntu-24.04
@@ -265,6 +312,10 @@ jobs:
 
   containers:
     name: Images and installer end-to-end
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
+      || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     env:
       ZIG_VERSION: 0.15.2
@@ -392,6 +443,8 @@ jobs:
     # (changes nothing), then the real Docker CE install from
     # download.docker.com with the pinned key fingerprint (deploy/test/distros.sh).
     name: Installer on fresh distros (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.deploy == 'true'
     strategy:
       fail-fast: false
       matrix:
