@@ -173,7 +173,10 @@ cargo xtask channel-pointer --version 0.2.0-rc.1 --out dist/channel   # beta.jso
 
 The CI job **Images and installer end-to-end** runs
 [`deploy/ci/install-e2e.sh`](../deploy/ci/install-e2e.sh) on a disposable
-runner. It goes through `install.sh` and `kubeify install` → repair →
+runner, with binaries from `cargo xtask dist --dev --profile ci-release`.
+That profile is release without fat LTO and one codegen unit, so it builds
+much faster; `dist` refuses it without `--dev`
+([testing/ci.md](testing/ci.md#build-profiles)). It goes through `install.sh` and `kubeify install` → repair →
 uninstall → reinstall → purge. It uses a local registry (`--registry`), a
 `file://` release mirror and a throwaway key.
 

@@ -1,6 +1,11 @@
 # Continuous integration: Rust, web, shell and container checks on every push
 # to main and every pull request. Third-party actions are pinned by commit SHA
 # (Dependabot keeps them current, see .github/dependabot.yml).
+#
+# Pull requests run only the jobs their changes can affect (the `changes` job,
+# deploy/ci/changed-areas.py); pushes to main, the schedule and manual runs
+# run everything. Rust caches are saved from main only, and pull requests
+# restore them. See docs/testing/ci.md.
 name: CI
 
 on:
