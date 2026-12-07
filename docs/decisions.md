@@ -1813,8 +1813,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `docs/install.md`). *Port*: the default port is marked `defaulted` and
   set from the resolved builder (Dockerfile: first `EXPOSE`d TCP port;
   Railpack: 8080) only until a release with it has gone live: one
-  compare-and-set on the stored spec (a port the user sets wins) moves it
-  and the domains on it, and the release uses the result. Afterwards the
+  compare-and-set on the stored spec (a port the user sets wins; never
+  while the live release serves on the old port, e.g. a port the user
+  set and then cleared) moves it and the domains on it, and the release
+  uses the result. Afterwards the
   port is fixed; a build listening elsewhere only warns in the build log,
   and rollbacks never change ports. *Why not move live ports*: a round
   that switched them when a release went live kept racing (Kubernetes

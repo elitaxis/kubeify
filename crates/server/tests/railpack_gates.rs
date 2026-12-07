@@ -586,6 +586,69 @@ async fn default_port_is_reconciled_only_before_it_goes_live() {
         .unwrap();
     assert!(!reconcile(resource(&lid), 8080, 3000).await);
     assert_eq!(port_of(lid.clone()).await.0, 8080);
+
+    // Live on a port the user pinned (not defaulted), then the user
+    // clears the ports: the default comes back on that same port, and a
+    // build must not move it (or the domains on it) while the live release
+    // serves there.
+    let pinned = |port: u16| {
+        let c = &c;
+        async move {
+            let app = create_app(
+                c,
+                &c.env,
+                old_agent,
+                json!({"source": git_source("main"), "ports": [{"container_port": port}],
+                       "build": {"allow_app_server": true}}),
+            )
+            .await;
+            let id = app["id"].as_str().unwrap().to_owned();
+            expect(
+                &c.api
+                    .post(
+                        &format!("/api/v1/resources/{id}/domains"),
+                        json!({"hostname": format!("p{port}.railpack-test.net")}),
+                    )
+                    .await,
+                201,
+            );
+            let dep = expect(
+                &c.api
+                    .post(&format!("/api/v1/resources/{id}/deploy"), json!({}))
+                    .await,
+                202,
+            );
+            sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+                .bind(Uuid::parse_str(&id).unwrap())
+                .bind(Uuid::parse_str(dep["id"].as_str().unwrap()).unwrap())
+                .execute(&c.db.pool)
+                .await
+                .unwrap();
+            let current = expect(&c.api.get(&format!("/api/v1/resources/{id}")).await, 200);
+            let mut spec = current["spec"].clone();
+            spec["ports"] = json!([]);
+            let cleared = expect(
+                &c.api
+                    .patch(&format!("/api/v1/resources/{id}"), json!({"spec": spec}))
+                    .await,
+                200,
+            );
+            assert_eq!(cleared["spec"]["ports"][0]["defaulted"], true, "{cleared}");
+            assert_eq!(
+                cleared["spec"]["ports"][0]["container_port"], 8080,
+                "{cleared}"
+            );
+            id
+        }
+    };
+    let on_8080 = pinned(8080).await;
+    assert!(!reconcile(resource(&on_8080), 8080, 3000).await);
+    assert_eq!(port_of(on_8080.clone()).await, (8080, true, Some(8080)));
+    // Live on 5000 instead: nothing serves 8080, so the default may follow
+    // the build.
+    let on_5000 = pinned(5000).await;
+    assert!(reconcile(resource(&on_5000), 8080, 3000).await);
+    assert_eq!(port_of(on_5000.clone()).await.0, 3000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

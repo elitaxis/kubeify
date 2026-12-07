@@ -116,7 +116,8 @@ sets it from the builder it resolved to (the Dockerfile's first
 `EXPOSE`d TCP port, unchanged when it exposes none; Railpack: 8080) with
 one compare-and-set on the stored spec (applies only while the spec
 still has exactly that defaulted port, so a port the user sets meanwhile
-wins), moving the domains on the old port in the same transaction; the
+wins, and never while the live release serves on the old port, e.g. one
+the user had set and then cleared), moving the domains on the old port in the same transaction; the
 release uses the result. Nothing is live on that port yet, so nothing
 moves under traffic. Once a release with a defaulted port has gone live
 the port is fixed: a later build listening elsewhere writes "this build
