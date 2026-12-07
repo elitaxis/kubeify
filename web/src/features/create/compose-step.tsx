@@ -14,7 +14,7 @@ import type { StepContext } from "./context"
 import { splitVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
 import { useGithubRepos } from "./github"
-import { composeDefaults, composeSecretSafe, freeName, lineForPath, repoPathProblem } from "./model"
+import { composeDefaults, composePlainNames, freeName, lineForPath, repoPathProblem } from "./model"
 import { EnvironmentSelect, FlowFooter, StepHead, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
@@ -128,10 +128,12 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
   const trimmedPath = path.trim()
   const pathProblem = repoPathProblem(trimmedPath)
   // Values used only in `environment` are stored as secrets; any other use (an image tag) needs a plain variable.
-  const secretSafe = useMemo(() => composeSecretSafe(text), [text])
+  // Secret unless the file certainly uses it outside environment (an image tag, a port), where the server refuses
+  // secrets.
+  const plainUse = useMemo(() => composePlainNames(text), [text])
   const dotenvFor = () => {
     const set = unset.filter((variable) => values[variable]?.trim())
-    return splitVariables(set.map((variable) => `${variable}=${quote(values[variable]!)}`).join("\n"), set.filter((variable) => secretSafe.has(variable)))
+    return splitVariables(set.map((variable) => `${variable}=${quote(values[variable]!)}`).join("\n"), set.filter((variable) => !plainUse.has(variable)))
   }
   const varsEditable = flow.state.refusedVariables !== null
   // Resume checks what Deploy checks: every required value set, and a refused set changed.
@@ -341,7 +343,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                   <div key={variable} className={styles.unsetRow}>
                     <FormField
                       label={variable}
-                      description={`${defaults.has(variable) ? "Optional: the file has a default. " : ""}${secretSafe.has(variable) ? "Stored as a secret." : "Stored as a plain variable: the file uses it outside environment."}`}
+                      description={`${defaults.has(variable) ? "Optional: the file has a default. " : ""}${plainUse.has(variable) ? "Stored as a plain variable: the file uses it outside environment." : "Stored as a secret."}`}
                     >
                       <TextInput type="password" value={values[variable] ?? ""} onValueChange={(value: string) => setValues((current) => ({ ...current, [variable]: value }))} placeholder={defaults.has(variable) ? "default from the file" : "required"} autoComplete="new-password" />
                     </FormField>

@@ -259,33 +259,45 @@ export function composeServiceNames(text: string): string[] {
   return out
 }
 
-// Compose variables that may be stored as secrets: every place the file uses them is a value under a service's
-// `environment`. The server refuses secrets anywhere else (an image tag, a port, a command), so those are plain.
-export function composeSecretSafe(text: string): Set<string> {
-  const inEnvironment = new Map<string, boolean>()
-  const stack: { indent: number; key: string }[] = []
+// Compose variables that must be plain: a use found, for certain, in a service field other than `environment` (an
+// image tag, a port, a command). The server refuses secrets there; everywhere else, and in any shape this reader
+// doesn't follow (flow maps, anchors, multi-line values), a variable stays a secret.
+export function composePlainNames(text: string): Set<string> {
+  const plain = new Set<string>()
+  // Open keys by indentation; `open` marks a key with nothing after its colon (its value is the block below).
+  const stack: { indent: number; key: string; open: boolean }[] = []
   for (const raw of text.split("\n")) {
     const trimmed = raw.trim()
     if (!trimmed || trimmed.startsWith("#")) continue
     const indent = raw.length - raw.trimStart().length
-    while (stack.length && stack[stack.length - 1]!.indent >= indent) stack.pop()
-    const key = /^(?:-\s+)?(["']?)([^"':\s]+)\1\s*:(\s|$)/.exec(trimmed)?.[2]
-    const path = [...stack.map((entry) => entry.key), ...(key ? [key] : [])]
-    const environment = path[0] === "services" && path[2] === "environment" && path.length >= 3 && (path.length > 3 || !key)
-    for (const match of raw.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*))/g)) {
-      if (match.index > 0 && raw[match.index - 1] === "$") continue
-      const name = (match[1] ?? match[2])!
-      inEnvironment.set(name, (inEnvironment.get(name) ?? true) && environment)
+    const item = trimmed.startsWith("- ") || trimmed === "-"
+    while (stack.length) {
+      const top = stack[stack.length - 1]!
+      // `key:` followed by `- item` at the same indentation: an indentless sequence, still inside the key.
+      if (item && top.indent === indent && top.open) break
+      if (top.indent >= indent) stack.pop()
+      else break
     }
-    if (key) stack.push({ indent, key })
+    const match = /^(["']?)([^"':\s{}[\],]+)\1\s*:(\s|$)/.exec(trimmed)
+    const key = match ? match[2]! : null
+    const path = [...stack.map((entry) => entry.key), ...(key ? [key] : [])]
+    const field = path[0] === "services" && path.length >= 3 ? path[2] : null
+    if (field && field !== "environment") {
+      for (const use of raw.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*))/g)) {
+        if (use.index > 0 && raw[use.index - 1] === "$") continue
+        plain.add((use[1] ?? use[2])!)
+      }
+    }
+    if (key) stack.push({ indent, key, open: /:\s*(#.*)?$/.test(trimmed) })
   }
-  return new Set([...inEnvironment].filter(([, safe]) => safe).map(([name]) => name))
+  return plain
 }
 
 // check_repo_path on the server: a relative path inside the repository (no leading '/' or '-', no '..', no '\').
 export function repoPathProblem(path: string): string | null {
   if (!path) return null
-  if (path.length > 1024 || path.startsWith("/") || path.startsWith("-") || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path) || path.split("/").includes("..")) {
+  // Control characters as Rust's char::is_control sees them: C0, DEL and C1.
+  if (path.length > 1024 || path.startsWith("/") || path.startsWith("-") || path.includes("\\") || /[\u0000-\u001f\u007f-\u009f]/.test(path) || path.split("/").includes("..")) {
     return "A relative path inside the repository: no leading /, no .."
   }
   return null
