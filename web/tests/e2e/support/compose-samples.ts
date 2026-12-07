@@ -27,3 +27,23 @@ export const COMPOSE_SPLIT = `services:
     environment:
       PW: \${PW}
 `
+
+// Every environment shape (indentless sequence, flow map, block map, list) plus one variable also used in an image.
+export const COMPOSE_SHAPES = `services:
+  db:
+    image: postgres:17
+    environment:
+    - DB_PASSWORD=\${DB_PASSWORD}
+  cache:
+    image: valkey:8
+    environment: { CACHE_PW: \${CACHE_PW} }
+  web:
+    image: nginx:\${TAG}
+    environment:
+      TAG: \${TAG}
+      PW: \${PW}
+  worker:
+    image: worker:1
+    environment:
+      - WORKER_PW=\${WORKER_PW}
+`

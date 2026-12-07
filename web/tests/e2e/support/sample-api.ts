@@ -50,6 +50,8 @@ export interface CreateOptions {
   refuseVariablesOnce?: boolean
   // The first variables import is rate limited (429).
   rateLimitVariablesOnce?: boolean
+  // The first variables import hits a name conflict (409).
+  conflictVariablesOnce?: boolean
   // The first request for the installations, or for a repository list, fails (500).
   installationsErrorOnce?: boolean
   reposErrorOnce?: boolean
@@ -505,6 +507,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     }
     if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables\/import$/.exec(path))) {
       made.imports.push({ resource: m[1], ...body })
+      if (create.conflictVariablesOnce && !made.variablesFailed) {
+        made.variablesFailed = true
+        await json(route, { type: "https://kubeify.dev/problems/conflict", title: "Conflict", status: 409, code: "conflict", detail: "A variable with this name already exists." }, 409)
+        return true
+      }
       if (create.rateLimitVariablesOnce && !made.variablesFailed) {
         made.variablesFailed = true
         await json(route, { type: "https://kubeify.dev/problems/rate_limited", title: "Too Many Requests", status: 429, code: "rate_limited", detail: "Slow down." }, 429)

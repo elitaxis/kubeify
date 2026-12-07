@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
-import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SPLIT } from "./support/compose-samples"
+import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SHAPES, COMPOSE_SPLIT } from "./support/compose-samples"
 import { hydrated, palette } from "./helpers"
 import { installSampleApi, sampleIds, type CreateOptions } from "./support/sample-api"
 import { expectAccessibleInBothThemes } from "./support/ui"
@@ -804,6 +804,78 @@ test.describe("council fixes on phones", () => {
     await panel(page).getByRole("button", { name: "Close" }).click()
     await expect(panel(page)).toHaveCount(0)
     await expect(cta).toBeFocused()
+  })
+})
+
+test.describe("fourth council round", () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  test("compose variables are secrets unless a use is certainly outside environment, in every environment shape", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=compose"))
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_SHAPES)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    for (const name of ["DB_PASSWORD", "CACHE_PW", "PW", "WORKER_PW"]) {
+      await expect(panel(page).getByLabel(name, { exact: true })).toHaveAccessibleDescription(/Stored as a secret\./)
+    }
+    await expect(panel(page).getByLabel("TAG", { exact: true })).toHaveAccessibleDescription(/Stored as a plain variable: the file uses it outside environment\./)
+    for (const name of ["DB_PASSWORD", "CACHE_PW", "TAG", "PW", "WORKER_PW"]) await panel(page).getByLabel(name, { exact: true }).fill(`v-${name}`)
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=stack/)
+    const names = (dotenv: string) => dotenv.split("\n").map((line) => line.split("=")[0]).sort()
+    const imports = sample.made.imports as { dotenv: string; secret: boolean }[]
+    expect(imports.map((item) => [names(item.dotenv), item.secret])).toEqual([
+      [["CACHE_PW", "DB_PASSWORD", "PW", "WORKER_PW"], true],
+      [["TAG"], false],
+    ])
+  })
+
+  test("a 409 on import is retried: Resume stays on with the same text", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"), { conflictVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
+    await panel(page).getByRole("textbox", { name: "KEY=value, one per line" }).fill("A=1")
+    await submit(page).click()
+    await expect(panel(page).getByRole("alert")).toContainText("same name was being saved at the same moment")
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=nginx/)
+    expect(sample.made.imports.map((item) => (item as { dotenv: string }).dotenv)).toEqual(["A=1", "A=1"])
+  })
+
+  test("the repository path refuses C1 control characters like the server", async ({ page }) => {
+    await open(page, canvas("staging", "&new=compose"))
+    await panel(page).getByRole("radio", { name: "From a repository" }).click()
+    await panel(page).getByRole("combobox", { name: "Repository" }).click()
+    await page.getByRole("option", { name: "larchwood/infra" }).click()
+    await panel(page).getByRole("textbox", { name: "Path in the repository" }).fill("deploy/\u0085stack.yaml")
+    await expect(submit(page)).toBeDisabled()
+    await expect(panel(page).locator("#add-foot-note")).toContainText("A relative path inside the repository")
+  })
+
+  test("pressing More options drops handoffs older than an hour", async ({ page }) => {
+    await open(page, canvas("staging", "&new=image"))
+    await page.evaluate(() => {
+      sessionStorage.setItem("kubeify-new-resource-prefill:old", JSON.stringify({ name: "old", __at: Date.now() - 2 * 3600_000 }))
+      sessionStorage.setItem("kubeify-new-resource-prefill:unstamped", JSON.stringify({ name: "x" }))
+      sessionStorage.setItem("kubeify-new-resource-prefill:recent", JSON.stringify({ name: "recent", __at: Date.now() - 60_000 }))
+    })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await panel(page).getByRole("link", { name: "More options" }).dispatchEvent("pointerdown")
+    const keys = await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.startsWith("kubeify-new-resource-prefill:")).sort())
+    expect(keys).toHaveLength(2)
+    expect(keys).toContain("kubeify-new-resource-prefill:recent")
+    expect(keys.some((key) => key.endsWith(":old") || key.endsWith(":unstamped"))).toBe(false)
+  })
+
+  test("the list's permission notice keeps its spacing", async ({ page }) => {
+    await open(page, canvas("production", "&new="), { deployerInProduction: true })
+    const box = panel(page).getByText("You can’t add resources to production").locator("xpath=ancestor::div[contains(@class, '_denied')][1]")
+    const margins = await box.evaluate((el) => {
+      const style = getComputedStyle(el)
+      return { top: style.marginTop, bottom: style.marginBottom }
+    })
+    expect(margins.top).toBe("0px")
+    expect(Number.parseFloat(margins.bottom)).toBeGreaterThan(0)
   })
 })
 
