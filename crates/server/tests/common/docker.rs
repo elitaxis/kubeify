@@ -207,3 +207,38 @@ impl Drop for Janitor {
         }
     }
 }
+
+/// A base port such that `base..base + len` is free right now, for host
+/// ports a test lets Docker publish.
+///
+/// The window is 30000 up to the start of the kernel's ephemeral range
+/// (`net.ipv4.ip_local_port_range`, 32768 by default), and never past
+/// 49151: Docker Desktop forwards published ports to the Windows host,
+/// where Hyper-V reserves blocks of the dynamic range (49152+) that a bind
+/// here cannot see. Inside the ephemeral range every outgoing connection
+/// (the test's own HTTP clients, Postgres, Docker) takes a local port and,
+/// once closed, keeps it in TIME_WAIT for a minute; binding `0.0.0.0` on
+/// such a port fails with EADDRINUSE even with SO_REUSEADDR. A port that
+/// was free when the test picked it would then be "already in use by
+/// another program" when the agent publishes it minutes later.
+pub fn free_port_window(len: u16) -> u16 {
+    use std::hash::BuildHasher as _;
+    let ephemeral_start = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let (lo, hi) = (30000u16, ephemeral_start.min(49152));
+    assert!(
+        len > 0 && hi >= lo.saturating_add(len),
+        "no room for {len} ports between {lo} and the ephemeral range at {ephemeral_start}; \
+         raise the start of net.ipv4.ip_local_port_range"
+    );
+    let slots = (hi - lo - len) / len + 1;
+    // A random first slot, so parallel tests (and processes) spread out.
+    let first =
+        (std::collections::hash_map::RandomState::new().hash_one(0u8) % u64::from(slots)) as u16;
+    (0..slots)
+        .map(|i| lo + ((first + i) % slots) * len)
+        .find(|b| (*b..*b + len).all(|p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()))
+        .unwrap_or_else(|| panic!("no {len} free ports in {lo}-{hi}"))
+}

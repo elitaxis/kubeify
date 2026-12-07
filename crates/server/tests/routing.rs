@@ -48,16 +48,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A port in 30000–48999 that is free right now (Docker Desktop forwards
-/// published ports to Windows, where parts of the dynamic range are
-/// reserved).
-fn high_port() -> u16 {
-    (0..500)
-        .map(|_| 30000 + free_port() % 19000)
-        .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
-        .unwrap()
-}
-
 fn timing() -> Timing {
     Timing {
         initial_backoff: Duration::from_millis(100),
@@ -309,7 +299,10 @@ async fn domains_route_through_the_edge() {
     // Declared before the server: drops after it, stops it, then sweeps.
     let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
-    let (web, websecure) = (high_port(), high_port());
+    // The edge's entrypoints and the server's raw port range, in one free
+    // window below the ephemeral range (see `free_port_window`).
+    let ports = common::docker::free_port_window(200);
+    let (web, websecure, raw_base) = (ports + 100, ports + 101, ports);
     let s = common::start_with_key(
         &db,
         &common::master_key(),
@@ -372,10 +365,6 @@ async fn domains_route_through_the_edge() {
         },
     )
     .await;
-    let raw_base = (0..200)
-        .map(|_| 30000 + (free_port() % 19) * 1000)
-        .find(|b| (*b..*b + 100).all(|p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()))
-        .unwrap();
     expect(
         &api.put(
             &format!("/api/v1/servers/{server_id}/port-range"),

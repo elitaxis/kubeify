@@ -290,13 +290,9 @@ async fn docker_deployments_end_to_end() {
     let cfg = AgentConfig::load(&p).unwrap();
     assert!(!cfg.docker_socket.is_empty());
     // A private port window so the test never collides with the host:
-    // every port of it must be free right now. Below 49152: Docker Desktop
-    // forwards published ports to the Windows host, where Hyper-V reserves
-    // blocks of the dynamic range that a bind here cannot see.
-    let base = (0..200)
-        .map(|_| 30000 + (free_port() % 19) * 1000)
-        .find(|b| (*b..*b + 1000).all(|p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()))
-        .expect("a free 1000-port window in 30000-48999");
+    // every port of it is free right now, and outside the ephemeral range
+    // (see `free_port_window`).
+    let base = common::docker::free_port_window(1000);
     // Another program's listener in it, there before the agent reports its
     // first host facts.
     let held = base + 900;
