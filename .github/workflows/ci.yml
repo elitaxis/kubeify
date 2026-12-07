@@ -29,7 +29,7 @@ env:
 jobs:
   # Which areas a pull request touches (deploy/ci/changed-areas.py); every
   # other event runs everything. Jobs below run only when an area they
-  # exercise changed.
+  # exercise changed. Also lists the Rust test shards (deploy/ci/test-shards.py).
   changes:
     name: Changed areas
     runs-on: ubuntu-24.04
@@ -38,6 +38,7 @@ jobs:
       web: ${{ steps.areas.outputs.web }}
       deploy: ${{ steps.areas.outputs.deploy }}
       docs: ${{ steps.areas.outputs.docs }}
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,6 +57,9 @@ jobs:
           else
             python3 deploy/ci/changed-areas.py --all < /dev/null | tee -a "$GITHUB_OUTPUT"
           fi
+      - name: Rust test shards
+        id: shards
+        run: echo "shards=$(python3 deploy/ci/test-shards.py names)" | tee -a "$GITHUB_OUTPUT"
 
   rust-lint:
     name: Rust format, clippy, SQLx offline build
@@ -76,11 +80,19 @@ jobs:
       - name: Clippy (SQLX_OFFLINE, -D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # `cargo test --workspace`, split by test binary across parallel jobs
+  # (deploy/ci/test-shards.py; tests not listed there run in `rest`). Each
+  # shard keeps the workspace-wide feature set, so the shared dependency cache
+  # fits every shard; `rest` builds a superset of the others and saves it.
   rust-test:
-    name: Rust tests (real Postgres and Docker)
+    name: Rust tests (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,11 +102,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-      - name: cargo test --workspace
+      - name: cargo test --workspace (this shard's test binaries)
         env:
           # The installer's reconcile test must not silently skip in CI.
           KUBEIFY_REQUIRE_DOCKER: "1"
-        run: cargo test --workspace --locked
+          SHARD: ${{ matrix.shard }}
+        run: python3 deploy/ci/test-shards.py run "$SHARD"
       - name: No Docker objects left behind by the tests
         if: always()
         run: deploy/test/docker-leaks.sh --min-age 0
