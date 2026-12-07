@@ -141,12 +141,27 @@ export interface MoreOptions {
   note?: string | null
 }
 
+const STASH_TTL_MS = 60 * 60 * 1000
+
 function MoreLink({ more }: { more: MoreOptions }) {
   const [id] = useState(() => crypto.randomUUID())
   const href = `${more.href}&prefill=${id}` as Route
   const write = () => {
     try {
-      sessionStorage.setItem(`${PREFILL_KEY}:${id}`, JSON.stringify(more.stash))
+      // Presses that never navigated leave handoffs behind: drop the ones older than an hour.
+      const now = Date.now()
+      for (let index = sessionStorage.length - 1; index >= 0; index--) {
+        const key = sessionStorage.key(index)
+        if (!key?.startsWith(`${PREFILL_KEY}:`) || key === `${PREFILL_KEY}:${id}`) continue
+        let at = 0
+        try {
+          at = Number((JSON.parse(sessionStorage.getItem(key) ?? "{}") as { __at?: unknown }).__at) || 0
+        } catch {
+          at = 0
+        }
+        if (now - at > STASH_TTL_MS) sessionStorage.removeItem(key)
+      }
+      sessionStorage.setItem(`${PREFILL_KEY}:${id}`, JSON.stringify({ ...more.stash, __at: now }))
     } catch {
       // Without storage the full form starts from the environment alone.
     }

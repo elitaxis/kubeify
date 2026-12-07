@@ -78,10 +78,11 @@ function variableNames(variables: Variables): { names: string[]; secretNames: st
 }
 
 // The server refused the content (a malformed .env, a reference cycle): sending it again won't help. A lost
-// session, a rate limit, a timeout or a server error may pass on the next try.
+// session, a rate limit, a timeout, a server error or a 409 (a variable of that name written at the same moment)
+// may pass on the next try.
 function refusedContent(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false
-  return [400, 409, 422].includes(error.status) || error.problem.code === "invalid_input"
+  return [400, 422].includes(error.status) || error.problem.code === "invalid_input"
 }
 
 function transientMessage(error: unknown): string {
@@ -90,6 +91,7 @@ function transientMessage(error: unknown): string {
   if (error.status === 401) return "Your session expired: sign in again in another tab, then Resume."
   if (error.status === 408) return `The request timed out. ${base}`
   if (error.status === 429) return "Too many requests right now (rate limited): wait a moment, then Resume."
+  if (error.status === 409) return "A variable of the same name was being saved at the same moment. Resume tries again."
   if (error.status >= 500) return `The server had an error (${error.status}). ${base}`
   return base
 }

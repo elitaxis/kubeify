@@ -141,27 +141,14 @@
   padding: var(--space-3) var(--space-2) var(--space-4);
 }
 
-.githubError {
-  margin: 0 var(--space-2) var(--space-4);
-}
-
-.stepBody > .githubError {
-  margin: var(--space-5) var(--panel-gutter) 0;
-}
-
+/* Notices above the list, and above a step's form. */
+.githubError,
 .denied {
   margin: 0 var(--space-2) var(--space-4);
 }
 
-.stepBody .githubError {
-  margin: 0 var(--space-2) var(--space-4);
-}
-
-.stepBody > .githubError {
-  margin: var(--space-5) var(--panel-gutter) 0;
-}
-
-.denied {
+.stepBody > .githubError,
+.stepBody .denied {
   margin: var(--space-4) var(--panel-gutter) 0;
 }
 
