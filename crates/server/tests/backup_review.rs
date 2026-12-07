@@ -1785,7 +1785,10 @@ async fn restore_test_runs_body() {
     use kubeify_db::queue::EnqueueOptions;
     use kubeify_server::backup::restore::RestoreTestJob;
     use kubeify_server::backup::schedule::tick;
-    let c = Box::pin(setup()).await;
+    // The test runs the scheduler pass itself: the server's own pass (every
+    // 10 s) could finish the first test from its answer after the second
+    // test was set running, leaving "passed" where "interrupted" is checked.
+    let c = setup_holding(kubeify_server::backup::ROLE, &[]).await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let (_, env) = project(&owner, &c.org.to_string(), "Runs").await;
     let state = c.s.state();
