@@ -33,6 +33,7 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 const DIND: &str = "mirror.gcr.io/library/docker:29-dind";
@@ -41,14 +42,6 @@ const BUSYBOX: &str = "mirror.gcr.io/library/busybox:1.37";
 const SECRET: &str = "npm-0xS3CR3T-b4c0n";
 /// `kubeify` / `kubeify-test-pw` (bcrypt) for the private registry.
 const HTPASSWD: &str = "kubeify:$2y$05$exN.u8C8nVMQVsq5CRBEIe1yDf77djOCNfOrWg./fapCdJ3K0vgki";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {

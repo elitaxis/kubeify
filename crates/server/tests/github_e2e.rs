@@ -31,6 +31,7 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 use github_mock::{Hook, TEST_PEM, WEBHOOK_SECRET, start_mock, wait_for};
 
@@ -92,14 +93,6 @@ s.socket = ctx.wrap_socket(s.socket, server_side=True)
 print("git server listening", flush=True)
 s.serve_forever()
 "#;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {

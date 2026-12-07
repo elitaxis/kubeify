@@ -52,6 +52,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use common::ports::free_port;
 use common::{Api as Http, expect};
 
 /// k3s v1.36.6 (the clusters half's pinned image).
@@ -74,14 +75,6 @@ fn docker(args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn host_port(container: &str, port: &str) -> u16 {

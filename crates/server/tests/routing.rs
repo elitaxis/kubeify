@@ -34,19 +34,12 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 const NGINX_OLD: &str = "mirror.gcr.io/library/nginx:1.28-alpine";
 const NGINX_NEW: &str = "mirror.gcr.io/library/nginx:1.29-alpine";
 const WHOAMI: &str = "mirror.gcr.io/traefik/whoami:v1.11.0";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {
@@ -300,9 +293,10 @@ async fn domains_route_through_the_edge() {
     let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     // The edge's entrypoints and the server's raw port range, in one free
-    // window below the ephemeral range (see `free_port_window`).
-    let ports = common::docker::free_port_window(200);
-    let (web, websecure, raw_base) = (ports + 100, ports + 101, ports);
+    // window below the ephemeral range (see `common::ports`). Kept to the
+    // end of the test.
+    let ports = common::ports::free_port_window(200);
+    let (web, websecure, raw_base) = (ports.base + 100, ports.base + 101, ports.base);
     let s = common::start_with_key(
         &db,
         &common::master_key(),

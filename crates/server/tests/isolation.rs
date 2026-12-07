@@ -19,18 +19,11 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 /// The managed registry's address in these tests (never contacted).
 const REGISTRY: &str = "10.210.0.1:8447";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn paths(dir: &Path) -> Paths {
     Paths {

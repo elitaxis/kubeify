@@ -27,18 +27,11 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 const NGINX_OLD: &str = "mirror.gcr.io/library/nginx:1.28-alpine";
 const NGINX_NEW: &str = "mirror.gcr.io/library/nginx:1.29-alpine";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {
@@ -291,8 +284,9 @@ async fn docker_deployments_end_to_end() {
     assert!(!cfg.docker_socket.is_empty());
     // A private port window so the test never collides with the host:
     // every port of it is free right now, and outside the ephemeral range
-    // (see `free_port_window`).
-    let base = common::docker::free_port_window(1000);
+    // (see `common::ports`). Kept to the end of the test.
+    let window = common::ports::free_port_window(1000);
+    let base = window.base;
     // Another program's listener in it, there before the agent reports its
     // first host facts.
     let held = base + 900;

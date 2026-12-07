@@ -16,8 +16,12 @@
     clippy::print_stderr
 )]
 
+// Ports below the ephemeral range, reserved across parallel test processes.
+#[path = "../../server/tests/common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr};
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
@@ -49,14 +53,6 @@ fn pinned(repo: &str, digest: &str) -> String {
     }
     .with_registry(MIRROR)
     .pinned()
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A whoami container answering on `port` as `alias` on the internal network.
@@ -157,7 +153,7 @@ async fn reconcile_real_stack_against_docker() {
         prefix: prefix.clone(),
         layout: layout.clone(),
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port: free_port(),
+        port: ports::free_port(),
         public_url: String::new(),
         version: "0.0.0-test".into(),
         internal_subnet: format!("10.214.{octet}.0/24"),

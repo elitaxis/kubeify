@@ -30,18 +30,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 const PG_CLIENT: &str = "mirror.gcr.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73";
 const SECRET: &str = "s3cr3t-token-XYZ-0451";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {
@@ -130,12 +123,14 @@ fn cleanup(env_id: &str, resources: &[String]) {
 }
 
 /// Fields drop in order: the janitor (stops the server, sweeps the org's
-/// Docker objects) runs before the serial lock is released.
+/// Docker objects) runs before the serial lock and the port range are
+/// released.
 struct Cleanup(
     String,
     Arc<std::sync::Mutex<Vec<String>>>,
     #[allow(dead_code)] common::docker::Janitor,
     #[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>,
+    #[allow(dead_code)] common::ports::PortWindow,
 );
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -318,7 +313,10 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         },
     )
     .await;
-    let base = 41000 + (free_port() % 20) * 1000;
+    // A port range below the ephemeral range, where no outgoing connection
+    // takes a port the agent will publish (see `common::ports`).
+    let ports = common::ports::free_port_window(1000);
+    let base = ports.base;
     expect(
         &api.put(
             &format!("/api/v1/servers/{server_id}/port-range"),
@@ -340,7 +338,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         .unwrap()
         .to_owned();
     let created = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let guard = Cleanup(env_id.clone(), created.clone(), janitor, serial);
+    let guard = Cleanup(env_id.clone(), created.clone(), janitor, serial, ports);
     Some((
         Ctx {
             _db: db,

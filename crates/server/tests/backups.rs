@@ -32,6 +32,7 @@ use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use common::ports::free_port;
 use common::{Api, expect};
 
 /// MinIO (community server build), pinned. `mirror.gcr.io` does not carry
@@ -42,14 +43,6 @@ const SFTP: &str = "mirror.gcr.io/atmoz/sftp:alpine@sha256:c5fb9e4beb8b7054a4c0b
 const BUSYBOX: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 const S3_KEY: &str = "kubeifytest";
 const S3_SECRET: &str = "kubeifytest-secret-0451";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn timing() -> Timing {
     Timing {
@@ -187,9 +180,11 @@ struct Cleanup {
     resources: Arc<std::sync::Mutex<Vec<String>>>,
     containers: Arc<std::sync::Mutex<Vec<String>>>,
     // Fields drop in order: the janitor (stops the server, sweeps the org's
-    // Docker objects) runs before the serial lock is released.
+    // Docker objects) runs before the serial lock and the port range are
+    // released.
     _janitor: common::docker::Janitor,
     _serial: tokio::sync::MutexGuard<'static, ()>,
+    _ports: common::ports::PortWindow,
 }
 
 impl Drop for Cleanup {
@@ -388,7 +383,10 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
     janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     let a = agent(&api).await;
-    let base = 43000 + (free_port() % 20) * 1000;
+    // A port range below the ephemeral range, where no outgoing connection
+    // takes a port the agent will publish (see `common::ports`).
+    let ports = common::ports::free_port_window(1000);
+    let base = ports.base;
     expect(
         &api.put(
             &format!("/api/v1/servers/{}/port-range", a.server_id),
@@ -422,6 +420,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         containers: containers.clone(),
         _janitor: janitor,
         _serial: serial,
+        _ports: ports,
     };
     Some((
         Ctx {
