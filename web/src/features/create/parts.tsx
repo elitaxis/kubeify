@@ -164,7 +164,6 @@ function MoreLink({ more }: { more: MoreOptions }) {
       >
         More options
       </Link>
-      {more.note ? <span className={styles.moreNote}>{more.note}</span> : null}
     </span>
   )
 }
@@ -245,6 +244,7 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
         </div>
         {more && !created ? <MoreLink more={more} /> : null}
       </div>
+      {more?.note && !created ? <p className={styles.moreNote}>{more.note}</p> : null}
     </footer>
   )
 }

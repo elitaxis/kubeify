@@ -794,18 +794,15 @@
 }
 
 .more {
-  display: grid;
   flex: none;
-  justify-items: end;
-  gap: var(--space-1);
-  max-width: 14rem;
   font-size: var(--text-sm);
-  text-align: end;
 }
 
 .moreNote {
+  margin: calc(var(--space-2) * -1) 0 0;
   color: var(--color-text-3);
   font-size: var(--text-xs);
+  text-align: end;
 }
 
 .fieldErrors {

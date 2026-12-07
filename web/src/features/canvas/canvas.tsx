@@ -222,7 +222,21 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
           { x: Math.max(0, layout.width - NODE_WIDTH), y: layout.height + 56 },
         ]
       : [{ x: 0, y: 0 }]
-    return candidates.find((at) => at.x >= left && at.x + NODE_WIDTH <= right && at.y >= top && at.y + h <= bottom) ?? candidates[1] ?? candidates[0]!
+    const fits = (at: { x: number; y: number }) => at.x >= left && at.x + NODE_WIDTH <= right && at.y >= top && at.y + h <= bottom
+    const found = candidates.find(fits)
+    if (found) return found
+    // Otherwise the first free spot in view that covers no tile and no edge, scanning row by row.
+    const obstacles = [
+      ...Object.values(layout.boxes),
+      ...layout.paths.map(({ start, end }) => ({ x: Math.min(start[0], end[0]), y: Math.min(start[1], end[1]), w: Math.abs(end[0] - start[0]), h: Math.abs(end[1] - start[1]) })),
+    ]
+    const clear = (at: { x: number; y: number }) => obstacles.every((box) => at.x + NODE_WIDTH + 24 <= box.x || box.x + box.w + 24 <= at.x || at.y + h + 24 <= box.y || box.y + box.h + 24 <= at.y)
+    for (let y = Math.ceil(top / 20) * 20; y + h <= bottom; y += 20) {
+      for (let x = Math.ceil(left / 20) * 20; x + NODE_WIDTH <= right; x += 20) {
+        if (clear({ x, y })) return { x, y }
+      }
+    }
+    return candidates[1] ?? candidates[0]!
   })()
 
   return (
