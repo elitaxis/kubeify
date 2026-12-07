@@ -95,6 +95,10 @@ enum Cmd {
         /// Allow building without `KUBEIFY_RELEASE_PUBKEY` (development build).
         #[arg(long)]
         dev: bool,
+        /// Cargo profile; anything but `release` needs `--dev` (CI uses
+        /// `ci-release`, release settings without fat LTO).
+        #[arg(long, default_value = dist::RELEASE_PROFILE)]
+        profile: String,
     },
     /// Write the release manifest.
     ReleaseManifest(release::ManifestArgs),
@@ -144,7 +148,8 @@ fn main() -> ExitCode {
             out,
             no_zig,
             dev,
-        } => dist::run(&target, &out, !no_zig, dev),
+            profile,
+        } => dist::run(&target, &out, !no_zig, dev, &profile),
         Cmd::ReleaseManifest(a) => release::write_manifest(&a),
         Cmd::SignManifest { manifest, pubkey } => release::sign(&manifest, &pubkey),
         Cmd::CheckSigningKey { pubkey } => release::check_signing_key(&pubkey),

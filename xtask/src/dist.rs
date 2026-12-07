@@ -5,6 +5,10 @@
 //! `--remap-path-prefix` for the checkout and cargo home, `SOURCE_DATE_EPOCH`
 //! from the commit time, and (CI) a pinned zig/cargo-zigbuild for the musl C
 //! parts (`ring`, `aws-lc-sys`).
+//!
+//! `--profile` picks another Cargo profile for development builds only (CI's
+//! image smoke test uses `ci-release`, release settings without fat LTO);
+//! release builds always use `release`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,12 +53,39 @@ fn target_dir(root: &Path, cargo: &str) -> XResult<PathBuf> {
         .ok_or_else(|| XError("cargo metadata: no target_directory".into()))
 }
 
+/// The profile release binaries are built with.
+pub(crate) const RELEASE_PROFILE: &str = "release";
+
+/// Cargo arguments selecting `profile`: exactly `--release` for releases.
+fn profile_args(profile: &str) -> Vec<String> {
+    if profile == RELEASE_PROFILE {
+        vec!["--release".into()]
+    } else {
+        vec!["--profile".into(), profile.into()]
+    }
+}
+
+/// The directory under `target/<triple>/` a profile builds into.
+fn profile_dir(profile: &str) -> &str {
+    match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        other => other,
+    }
+}
+
 /// Builds all release binaries for `target` and copies them to `out` as
 /// `<binary>-<target>`.
-pub(crate) fn run(target: &str, out: &Path, zig: bool, dev: bool) -> XResult<()> {
+pub(crate) fn run(target: &str, out: &Path, zig: bool, dev: bool, profile: &str) -> XResult<()> {
     if !TARGETS.contains(&target) {
         return Err(XError(format!(
             "unsupported target {target}; expected one of {TARGETS:?}"
+        )));
+    }
+    if profile != RELEASE_PROFILE && !dev {
+        return Err(XError(format!(
+            "--profile {profile} is for development builds only; release binaries use the \
+             {RELEASE_PROFILE} profile (pass --dev, or drop --profile)"
         )));
     }
     let key_set = std::env::var("KUBEIFY_RELEASE_PUBKEY").is_ok_and(|k| !k.trim().is_empty());
@@ -90,7 +121,8 @@ pub(crate) fn run(target: &str, out: &Path, zig: bool, dev: bool) -> XResult<()>
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(&root)
         .arg(if zig { "zigbuild" } else { "build" })
-        .args(["--release", "--locked", "--target", target])
+        .args(profile_args(profile))
+        .args(["--locked", "--target", target])
         .env("RUSTFLAGS", rustflags)
         .env("SQLX_OFFLINE", "true")
         .env("SOURCE_DATE_EPOCH", &epoch)
@@ -112,7 +144,9 @@ pub(crate) fn run(target: &str, out: &Path, zig: bool, dev: bool) -> XResult<()>
         )));
     }
 
-    let built = target_dir(&root, &cargo)?.join(target).join("release");
+    let built = target_dir(&root, &cargo)?
+        .join(target)
+        .join(profile_dir(profile));
     fs::create_dir_all(out).ctx(out.display())?;
     for (_, bin) in PACKAGES {
         let from = built.join(bin);
@@ -122,4 +156,36 @@ pub(crate) fn run(target: &str, out: &Path, zig: bool, dev: bool) -> XResult<()>
         println!("{digest}  {}", to.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_profile_builds_exactly_as_before() {
+        assert_eq!(profile_args(RELEASE_PROFILE), ["--release"]);
+        assert_eq!(profile_dir(RELEASE_PROFILE), "release");
+    }
+
+    #[test]
+    fn other_profiles_build_into_their_own_directory() {
+        assert_eq!(profile_args("ci-release"), ["--profile", "ci-release"]);
+        assert_eq!(profile_dir("ci-release"), "ci-release");
+        assert_eq!(profile_dir("dev"), "debug");
+    }
+
+    #[test]
+    fn other_profiles_need_dev() {
+        let out = std::env::temp_dir().join("kubeify-xtask-profile-test");
+        let err = run(
+            "x86_64-unknown-linux-musl",
+            &out,
+            false,
+            false,
+            "ci-release",
+        )
+        .unwrap_err();
+        assert!(err.0.contains("development builds only"), "{err}");
+    }
 }
