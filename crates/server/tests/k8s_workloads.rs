@@ -917,6 +917,30 @@ async fn end_to_end() {
             }
         })
     };
+    // The aborted canary's pods (`sh` ignores SIGTERM, so they wait out
+    // their grace period) usually still terminate here under the same name
+    // and labels; the new canary must not be judged by them.
+    let leftover: Vec<String> = Api::<Pod>::namespaced(kube.clone(), &ns_prod)
+        .list(&ListParams::default().labels("kubeify.dev/workload=web-canary"))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .map(|p| {
+            let c = p
+                .status
+                .iter()
+                .flat_map(|s| s.container_statuses.iter().flatten())
+                .next();
+            format!(
+                "terminating={} restarts={} waiting={:?}",
+                p.metadata.deletion_timestamp.is_some(),
+                c.map_or(0, |c| c.restart_count),
+                c.and_then(|c| c.state.as_ref()?.waiting.as_ref()?.reason.clone())
+            )
+        })
+        .collect();
+    eprintln!("aborted canary pods still present: {leftover:?}");
     let good = deploy_ok(&api, &rid).await;
     traffic_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = traffic.await;

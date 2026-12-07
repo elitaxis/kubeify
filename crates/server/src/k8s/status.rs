@@ -204,24 +204,46 @@ pub async fn pods(
         .items)
 }
 
-/// Restarts of a workload's pods.
-pub async fn restarts(client: &kube::Client, ns: &str, resource: Uuid, workload: &str) -> i64 {
+/// Restarts of a workload's live pods, by pod UID. Terminating pods (an
+/// earlier workload's of the same name, say) are left out.
+pub async fn restarts(
+    client: &kube::Client,
+    ns: &str,
+    resource: Uuid,
+    workload: &str,
+) -> BTreeMap<String, i64> {
     let api: Api<Pod> = Api::namespaced(client.clone(), ns);
     let sel = format!("{}={resource},{}={workload}", l::RESOURCE, l::WORKLOAD);
     api.list(&ListParams::default().labels(&sel))
         .await
-        .map(|l| {
-            l.items
+        .map(|l| restarts_by_pod(&l.items))
+        .unwrap_or_default()
+}
+
+fn restarts_by_pod(pods: &[Pod]) -> BTreeMap<String, i64> {
+    pods.iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
+        .filter_map(|p| {
+            let uid = p.metadata.uid.clone()?;
+            let n = p
+                .status
                 .iter()
-                .flat_map(|p| {
-                    p.status
-                        .iter()
-                        .flat_map(|s| s.container_statuses.iter().flatten())
-                })
+                .flat_map(|s| s.container_statuses.iter().flatten())
                 .map(|c| i64::from(c.restart_count))
-                .sum()
+                .sum();
+            Some((uid, n))
         })
-        .unwrap_or(0)
+        .collect()
+}
+
+/// Restarts between two [`restarts`] readings: a pod's growth since the
+/// first, and every restart of a pod that appeared since. Pods that went
+/// away take their count with them instead of hiding new restarts.
+#[must_use]
+pub fn restarts_since(before: &BTreeMap<String, i64>, now: &BTreeMap<String, i64>) -> i64 {
+    now.iter()
+        .map(|(uid, n)| (n - before.get(uid).copied().unwrap_or(0)).max(0))
+        .sum()
 }
 
 /// The objects events of a resource may be about: the UIDs of its labelled
@@ -618,5 +640,36 @@ mod tests {
         );
         assert_eq!(headline(&[], Some(0)), ("Stopped".into(), "neutral"));
         assert_eq!(headline(&[ok, bad], None).1, "error");
+    }
+
+    #[test]
+    fn canary_restarts_count_per_pod() {
+        let p = |uid: &str, restarts: i32, terminating: bool| {
+            let mut p = pod("Running", true, None, None);
+            p.metadata.uid = Some(uid.into());
+            if terminating {
+                p.metadata.deletion_timestamp = Some(
+                    k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(Default::default()),
+                );
+            }
+            if let Some(cs) = p
+                .status
+                .as_mut()
+                .and_then(|s| s.container_statuses.as_mut())
+            {
+                cs[0].restart_count = restarts;
+            }
+            p
+        };
+        // An aborted canary's pod still terminating with its crash count.
+        let before = restarts_by_pod(&[p("old", 3, true), p("a", 0, false)]);
+        assert_eq!(before, [("a".to_owned(), 0)].into_iter().collect());
+        let now = restarts_by_pod(&[p("a", 2, false), p("b", 1, false)]);
+        assert_eq!(restarts_since(&before, &now), 3, "growth plus a new pod's");
+        // A pod that went away does not hide another's restarts.
+        let before = restarts_by_pod(&[p("a", 5, false), p("b", 0, false)]);
+        let now = restarts_by_pod(&[p("b", 1, false)]);
+        assert_eq!(restarts_since(&before, &now), 1);
+        assert_eq!(restarts_since(&now, &now), 0);
     }
 }

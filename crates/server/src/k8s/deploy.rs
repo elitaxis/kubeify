@@ -1960,14 +1960,14 @@ async fn canary_inner(
                 run.ctx.resource.id.as_uuid(),
             )
             .await;
-            let restarts = canary_restarts(run, &canary_name).await;
+            let restarts = super::status::restarts_since(
+                &restarts_before,
+                &canary_restarts(run, &canary_name).await,
+            );
             let unhealthy = match p {
                 Ok(Progress::Failed(m)) => Some(m),
                 Ok(Progress::Waiting(m)) => Some(format!("the canary is no longer ready ({m})")),
-                _ if restarts > restarts_before => Some(format!(
-                    "the canary restarted {} times",
-                    restarts - restarts_before
-                )),
+                _ if restarts > 0 => Some(format!("the canary restarted {restarts} times")),
                 _ => None,
             };
             if let Some(m) = unhealthy {
@@ -2079,7 +2079,7 @@ async fn canary_inner(
     }
 }
 
-async fn canary_restarts(run: &Run<'_>, workload: &str) -> i64 {
+async fn canary_restarts(run: &Run<'_>, workload: &str) -> std::collections::BTreeMap<String, i64> {
     super::status::restarts(
         &run.client,
         run.ns(),
