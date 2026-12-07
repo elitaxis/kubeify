@@ -143,8 +143,8 @@ test.describe("add a resource", () => {
     await expect(panel(page).getByRole("heading", { level: 2, name: "docs" })).toBeFocused()
     await expect(panel(page).getByText("Queued").first()).toBeVisible()
     await expect(page.locator("[data-node-id]").filter({ hasText: "docs" })).toContainText("Queued")
-    // A repository build's row says Git, not which builder (the deployment doesn't report it yet).
-    await expect(panel(page).getByRole("table").first()).toContainText("· Git")
+    // The row says what the build server built it with: Railpack, as detection chose.
+    await expect(panel(page).getByRole("table").first()).toContainText("· Railpack")
     expect(sample.made.imports).toHaveLength(1)
     expect(sample.made.deploys).toHaveLength(1)
   })
@@ -876,6 +876,28 @@ test.describe("fourth council round", () => {
     })
     expect(margins.top).toBe("0px")
     expect(Number.parseFloat(margins.bottom)).toBeGreaterThan(0)
+  })
+})
+
+test.describe("merged backend contract", () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  test("detection warnings show as a quiet note; Deploy stays available", async ({ page }) => {
+    await open(page, canvas("staging", "&new=github&repo=larchwood%2Fsearch"))
+    await expect(panel(page).getByText("Built as written")).toBeVisible()
+    await panel(page).locator("summary").filter({ hasText: "Build and run" }).click()
+    await panel(page).getByRole("textbox", { name: "Build command" }).fill("make all")
+    const notes = panel(page).getByRole("list", { name: "Notes from detection" })
+    await expect(notes).toContainText("The build and start commands are ignored")
+    await expect(submit(page)).toBeEnabled()
+  })
+
+  test("a Dockerfile build's row says Dockerfile", async ({ page }) => {
+    await open(page, canvas("staging", "&new=github&repo=larchwood%2Fsearch"))
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=search&tab=deployments/)
+    await expect(panel(page).getByRole("table").first()).toContainText("· Dockerfile")
   })
 })
 

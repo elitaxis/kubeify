@@ -266,7 +266,7 @@ export function sampleData(now: number, options: SampleOptions = {}) {
   const deployment = (id: string, number: number, agoMin: number, patch: Record<string, unknown> = {}) => ({
     id, number, resource_id: RES.api, environment_id: ENV.production, server_id: SERVERS.ams1, release_id: RES.api, state: "succeeded", trigger: "deploy",
     current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "9c1e4b2d71a04f3b8c2e", image: "ghcr.io/larchwood/api:4.12.1",
-    image_digest: null, replicas: 3, requested_by: USER, requested_label: "tomasz", rollback_available: true, source_type: "image",
+    image_digest: null, replicas: 3, requested_by: USER, requested_label: "tomasz", rollback_available: true, source_type: "image", builder: null,
     created_at: iso(-agoMin * MIN - 233_000, now), started_at: iso(-agoMin * MIN - 233_000, now), finished_at: iso(-agoMin * MIN, now), duration_seconds: 233,
     stages: stages(now, agoMin * MIN, plan), origin: null,
     ...patch,
@@ -413,12 +413,21 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     return resource
   }
 
+  // What detection chose for the repository: search has a Dockerfile, the rest build with Railpack.
+  function builderOf(resource: Record<string, unknown>): "dockerfile" | "railpack" | null {
+    const source = (resource.spec as { source?: { type?: string; url?: string; builder?: string; repository?: { repository?: string; url?: string } } }).source
+    if (!source || (source.type !== "git" && source.type !== "dockerfile")) return null
+    if (source.builder === "dockerfile" || source.builder === undefined) return "dockerfile"
+    if (source.builder === "railpack") return "railpack"
+    return /search/.test(source.repository?.repository ?? source.url ?? "") ? "dockerfile" : "railpack"
+  }
+
   function startDeploy(resource: Record<string, unknown>) {
     const id = newId()
     const deployment = {
       id, number: 1, resource_id: resource.id, environment_id: resource.environment_id, server_id: null, release_id: resource.id, state: "queued", trigger: "deploy",
       current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "4f2a91c0d1e2", image: null, image_digest: null, replicas: 1,
-      requested_by: USER, requested_label: "tomasz", rollback_available: false, source_type: String((resource.spec as { source?: { type?: string } }).source?.type ?? "image"), created_at: iso(0, Date.now()), started_at: null, finished_at: null,
+      requested_by: USER, requested_label: "tomasz", rollback_available: false, source_type: String((resource.spec as { source?: { type?: string } }).source?.type ?? "image"), builder: builderOf(resource), created_at: iso(0, Date.now()), started_at: null, finished_at: null,
       duration_seconds: null, origin: null,
       stages: ["queued", "build", "push", "roll_out", "healthy"].map((stage) => ({ stage, state: stage === "queued" ? "running" : "pending", started_at: stage === "queued" ? iso(0, Date.now()) : null, finished_at: null, message: "" })),
     }
@@ -447,7 +456,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       const ref = source.repository?.ref ?? source.ref ?? "main"
       await new Promise((resolve) => setTimeout(resolve, (create.detectMs ?? 400) * (ref === "slow" ? 6 : 1)))
       const context = source.context ?? "."
-      const base = { requested_builder: source.builder ?? "dockerfile", commit: "4f2a91c0d1e2f3a4b5c6", server_id: SERVERS.ams1 }
+      const base = { requested_builder: source.builder ?? "dockerfile", commit: "4f2a91c0d1e2f3a4b5c6", server_id: SERVERS.ams1, warnings: [] as { code: string; message: string; hint: string }[] }
       const railpack = (framework: string) => ({
         ...base, builder: "railpack", dockerfile_path: null, port: 8080, problems: [],
         railpack: { providers: ["node"], framework, language_version: "22.23.5", package_manager: "pnpm", build_command: source.build_command ?? "pnpm build", start_command: source.start_command ?? "pnpm start", version: "0.43.1" },
@@ -457,7 +466,8 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       } else if (/platform/.test(repo) && context === ".") {
         await json(route, { ...base, builder: null, dockerfile_path: null, port: null, railpack: null, problems: [{ code: "nothing_to_build", message: "Nothing to build at the repository root.", hint: "There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set its root directory." }] })
       } else if (/search/.test(repo) && source.builder !== "railpack") {
-        await json(route, { ...base, builder: "dockerfile", dockerfile_path: "Dockerfile", port: 8080, railpack: null, problems: [] })
+        const warnings = source.build_command || source.start_command ? [{ code: "commands_ignored", message: "The build and start commands are ignored: this repository builds with its Dockerfile.", hint: "They apply to Railpack builds only. Choose Railpack to use them." }] : []
+        await json(route, { ...base, warnings, builder: "dockerfile", dockerfile_path: "Dockerfile", port: 8080, railpack: null, problems: [] })
       } else if (/private/.test(repo)) {
         await json(route, { ...base, builder: null, commit: null, dockerfile_path: null, port: null, railpack: null, problems: [{ code: "git_auth_failed", message: "The repository refused access.", hint: "Private HTTPS repositories need a token: use More options." }] })
       } else {
