@@ -132,8 +132,8 @@ export interface FooterAction {
 }
 
 // "More options": the full form, with what was entered. Everything goes over in one handoff in this tab's session
-// storage under a key of its own (`?prefill=<id>`), written as soon as the link is pressed by any means (a click,
-// Ctrl/⌘-click, a middle click, the keyboard or the context menu), so every way of opening it carries the same.
+// storage under a key of its own (`?prefill=<id>`), written as soon as the link is pressed. A new tab (Ctrl/⌘-click,
+// a middle click, the context menu) has its own session storage, so the form there starts from the environment only.
 export interface MoreOptions {
   href: Route
   stash: Record<string, string>

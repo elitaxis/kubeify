@@ -85,13 +85,13 @@ function refusedContent(error: unknown): boolean {
   return [400, 422].includes(error.status) || error.problem.code === "invalid_input"
 }
 
-function transientMessage(error: unknown): string {
+function transientMessage(error: unknown, step: StepKey): string {
   const base = errorMessage(error)
   if (!(error instanceof ApiError)) return `The connection dropped. ${base}`
   if (error.status === 401) return "Your session expired: sign in again in another tab, then Resume."
   if (error.status === 408) return `The request timed out. ${base}`
   if (error.status === 429) return "Too many requests right now (rate limited): wait a moment, then Resume."
-  if (error.status === 409) return "A variable of the same name was being saved at the same moment. Resume tries again."
+  if (error.status === 409 && step === "variables") return "A variable of the same name was being saved at the same moment. Resume tries again."
   if (error.status >= 500) return `The server had an error (${error.status}). ${base}`
   return base
 }
@@ -232,7 +232,7 @@ export async function continueSteps(
       const permanent = refusedContent(caught)
       setPending(bound.id, { environmentId: bound.environmentId, variables, failed: "variables", permanent })
       // A refusal in the server's own words (which line); anything else says what happened.
-      const error = permanent ? (caught instanceof ApiError && caught.problem.detail ? caught.problem.detail : errorMessage(caught)) : transientMessage(caught)
+      const error = permanent ? (caught instanceof ApiError && caught.problem.detail ? caught.problem.detail : errorMessage(caught)) : transientMessage(caught, "variables")
       return { failed: "variables", error, permanent }
     }
   }
@@ -261,7 +261,7 @@ export async function continueSteps(
     setPending(bound.id, { environmentId: bound.environmentId, variables: null, failed: "deploy" })
     await refresh(bound)
     if (refusal) return { outcome: { kind: "refused", refusal } }
-    return { failed: "deploy", error: answered ? errorMessage(caught) : transientMessage(caught), permanent: false }
+    return { failed: "deploy", error: answered ? errorMessage(caught) : transientMessage(caught, "deploy"), permanent: false }
   }
 }
 
@@ -319,7 +319,10 @@ export function useCreateFlow(onAway?: (bound: Bound, result: AwayResult) => voi
         try {
           created = await next.create()
         } catch (caught) {
-          const fieldErrors = pathErrors(caught)
+          // A 409 here is the name (its slug) already taken in the environment: say so at the name, to rename and
+          // create again. Nothing was created, so there's nothing to resume.
+          const taken = caught instanceof ApiError && caught.status === 409
+          const fieldErrors = taken ? { name: `That name is taken in ${next.environmentName}. Choose another.` } : pathErrors(caught)
           setState((current) => ({
             ...current,
             phase: "failed",

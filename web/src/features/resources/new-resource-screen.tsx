@@ -36,6 +36,7 @@ const stashKey = (query: URLSearchParams) => {
 }
 
 const noSubscribe = () => () => {}
+const pendingDrops = new Map<string, number>()
 
 function readRaw(key: string | null): string | null {
   if (!key) return null
@@ -115,18 +116,26 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
     }
     return merged
   }, [search, raw])
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (!key) return
+    // A remount right after an unmount (React's development double mount) keeps the handoff.
+    window.clearTimeout(pendingDrops.get(key))
+    pendingDrops.delete(key)
+    return () => {
       // Left inside the app (Back, the rail, Cancel, created): the handoff is done. A reload never gets here.
-      if (!key) return
-      try {
-        sessionStorage.removeItem(key)
-      } catch {
-        // Nothing to clear.
-      }
-    },
-    [key],
-  )
+      pendingDrops.set(
+        key,
+        window.setTimeout(() => {
+          pendingDrops.delete(key)
+          try {
+            sessionStorage.removeItem(key)
+          } catch {
+            // Nothing to clear.
+          }
+        }, 0),
+      )
+    }
+  }, [key])
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
   const environments = detail.data?.environments ?? []

@@ -13,6 +13,7 @@ import type { DeploymentRequestList } from "@/lib/api/types"
 import { apiKey, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { navigate } from "@/lib/navigation"
+import { dotenvNames } from "./model"
 import { continueSteps, splitVariables, usePendingSteps, type Bound, type StepKey, type Variables } from "./flow"
 import styles from "./create.module.css"
 
@@ -60,7 +61,11 @@ export function ResumeStrip() {
 
   const text = pasted ?? refusedText ?? ""
   // Pasted again, each variable keeps how it was stored: a secret stays a secret.
-  const repasted = splitVariables(text, pending?.secretNames ?? [])
+  // For a compose stack, a name that wasn't among the original ones is a secret too: only a use known to be outside
+  // environment makes a compose variable plain, and Resume can't see the file's uses.
+  const compose = resource.spec.source?.type === "compose"
+  const extra = compose ? dotenvNames(text).filter((name) => !(pending?.names ?? []).includes(name)) : []
+  const repasted = splitVariables(text, [...(pending?.secretNames ?? []), ...extra])
   const unchanged = refusedText !== null && text === refusedText
   return (
     <div className={styles.resume} data-resume="">
