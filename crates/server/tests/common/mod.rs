@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod docker;
+pub mod ports;
 pub mod smtp;
 
 use std::collections::BTreeMap;

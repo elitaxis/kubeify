@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use common::ports::free_port;
 use common::{Api as Http, expect};
 
 const K3S_IMAGE: &str = "mirror.gcr.io/rancher/k3s:v1.36.6-k3s1@sha256:88d3fac10eb4a429d3c5275f4868fe4b13620f6bbca5bdb5dca0627ac76ae2a0";
@@ -132,14 +133,6 @@ fn instance_certificate(host: &str) -> (String, String, String) {
     lp.not_after = now + time::Duration::days(60);
     let leaf = lp.signed_by(&key, &issuer).unwrap();
     (leaf.pem(), key.serialize_pem(), root.pem())
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut f: F)

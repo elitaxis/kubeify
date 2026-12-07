@@ -36,6 +36,8 @@
 mod docker;
 #[path = "../tests/github_mock/mod.rs"]
 mod github_mock;
+#[path = "../tests/common/ports.rs"]
+mod ports;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -55,27 +57,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use github_mock::{Hook, Mock};
+use ports::free_port;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A port in 30000–48999 that is free right now on all interfaces (Docker
-/// Desktop forwards published ports to Windows, where parts of the dynamic
-/// range are reserved).
-fn high_port() -> u16 {
-    (0..500)
-        .map(|_| 30000 + free_port() % 19000)
-        .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
-        .expect("a free port in 30000-48999")
 }
 
 #[derive(Clone)]
@@ -221,7 +206,7 @@ async fn main() {
     let (github, mock) = github_mock::start_mock_tls(&cert, &key).await;
 
     let (enroll, ctl, relay) = (free_port(), free_port(), free_port());
-    let (edge_web, edge_websecure) = (high_port(), high_port());
+    let (edge_web, edge_websecure) = (free_port(), free_port());
     let mut vars: BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| k.starts_with("KUBEIFY_"))
         .collect();

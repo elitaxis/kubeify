@@ -26,6 +26,7 @@ use kubeify_server::github::events::sign;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use common::ports::free_port;
 use common::{Api, expect};
 use github_mock::{Hook, Mock, TEST_PEM, WEBHOOK_SECRET, start_mock, wait_for};
 
@@ -65,14 +66,6 @@ async fn processed(api: &Api, app: &str, delivery_id: &str) -> (String, String) 
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn paths(dir: &Path) -> Paths {

@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams};
@@ -425,6 +425,107 @@ async fn pods_of(client: &kube::Client, ns: &str, selector: &str) -> Vec<Pod> {
         .unwrap_or_default()
 }
 
+/// Which pods belong to the revision a workload is rolling out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Revision {
+    /// A Deployment (its UID and `deployment.kubernetes.io/revision`).
+    Deployment {
+        uid: String,
+        revision: Option<String>,
+    },
+    /// A StatefulSet (its UID and `status.updateRevision`).
+    StatefulSet {
+        uid: String,
+        update_revision: Option<String>,
+    },
+}
+
+const DEPLOYMENT_REVISION: &str = "deployment.kubernetes.io/revision";
+const CONTROLLER_REVISION_HASH: &str = "controller-revision-hash";
+
+fn owned_by_uid(meta: &kube::api::ObjectMeta, uid: &str) -> bool {
+    meta.owner_references
+        .iter()
+        .flatten()
+        .any(|o| o.uid == uid && o.controller == Some(true))
+}
+
+/// The ReplicaSet of a Deployment's current revision: the one the
+/// Deployment's revision annotation names, else its newest.
+fn current_replica_set<'a>(
+    sets: &'a [ReplicaSet],
+    deployment_uid: &str,
+    revision: Option<&str>,
+) -> Option<&'a ReplicaSet> {
+    let rev = |r: &ReplicaSet| {
+        r.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(DEPLOYMENT_REVISION))
+            .cloned()
+    };
+    let owned = || {
+        sets.iter()
+            .filter(move |r| owned_by_uid(&r.metadata, deployment_uid))
+    };
+    revision
+        .and_then(|want| owned().find(|r| rev(r).as_deref() == Some(want)))
+        .or_else(|| owned().max_by_key(|r| rev(r).and_then(|v| v.parse::<u64>().ok())))
+}
+
+/// The pods of the revision being rolled out that are not on their way
+/// out. A workload's label selector also matches pods of its earlier
+/// revisions and of a deleted workload of the same name (an aborted canary's
+/// pods, killed after their grace period, keep their crash-loop status while
+/// they terminate); none of those say anything about this rollout.
+fn current_pods(pods: Vec<Pod>, owner_uid: &str, revision_hash: Option<&str>) -> Vec<Pod> {
+    pods.into_iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
+        .filter(|p| owned_by_uid(&p.metadata, owner_uid))
+        .filter(|p| {
+            revision_hash.is_none_or(|want| {
+                p.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(CONTROLLER_REVISION_HASH))
+                    .map(String::as_str)
+                    == Some(want)
+            })
+        })
+        .collect()
+}
+
+/// The pods of `revision` (see [`current_pods`]).
+async fn revision_pods(
+    client: &kube::Client,
+    ns: &str,
+    selector: &str,
+    revision: &Revision,
+) -> Vec<Pod> {
+    match revision {
+        Revision::Deployment { uid, revision } => {
+            let api: Api<ReplicaSet> = Api::namespaced(client.clone(), ns);
+            let Ok(sets) = api.list(&ListParams::default().labels(selector)).await else {
+                return Vec::new();
+            };
+            let Some(rs_uid) = current_replica_set(&sets.items, uid, revision.as_deref())
+                .and_then(|r| r.metadata.uid.clone())
+            else {
+                return Vec::new();
+            };
+            current_pods(pods_of(client, ns, selector).await, &rs_uid, None)
+        }
+        Revision::StatefulSet {
+            uid,
+            update_revision,
+        } => current_pods(
+            pods_of(client, ns, selector).await,
+            uid,
+            update_revision.as_deref(),
+        ),
+    }
+}
+
 /// The progress of a Deployment or StatefulSet rollout.
 pub async fn workload_progress(
     client: &kube::Client,
@@ -438,7 +539,8 @@ pub async fn workload_progress(
         super::labels::RESOURCE,
         super::labels::WORKLOAD
     );
-    let (generation, observed, desired, updated, available, ready, deadline) = match kind {
+    let (generation, observed, desired, updated, available, ready, deadline, revision) = match kind
+    {
         Kind::StatefulSet => {
             let api: Api<StatefulSet> = Api::namespaced(client.clone(), ns);
             let s = api.get(name).await?;
@@ -457,6 +559,10 @@ pub async fn workload_progress(
                 st.available_replicas.unwrap_or(0),
                 st.ready_replicas.unwrap_or(0),
                 false,
+                Revision::StatefulSet {
+                    uid: s.metadata.uid.clone().unwrap_or_default(),
+                    update_revision: st.update_revision.clone(),
+                },
             )
         }
         _ => {
@@ -475,10 +581,25 @@ pub async fn workload_progress(
                 st.available_replicas.unwrap_or(0),
                 st.ready_replicas.unwrap_or(0),
                 deadline,
+                Revision::Deployment {
+                    uid: d.metadata.uid.clone().unwrap_or_default(),
+                    revision: d
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(DEPLOYMENT_REVISION))
+                        .cloned(),
+                },
             )
         }
     };
-    let pods = pods_of(client, ns, &selector).await;
+    // Until the controller has seen this generation, its current revision
+    // (and so its pods) may still be the previous one.
+    let pods = if observed < generation {
+        Vec::new()
+    } else {
+        revision_pods(client, ns, &selector, &revision).await
+    };
     if let Some(p) = pod_problem(&pods) {
         return Ok(Progress::Failed(p));
     }
@@ -752,5 +873,93 @@ mod tests {
         let mut c = b;
         c.body["data"]["x"] = "2".into();
         assert_ne!(set_hash(&[a.clone(), c]), set_hash(&[a.clone(), a]));
+    }
+
+    fn owner(uid: &str) -> Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference> {
+        vec![
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                uid: uid.into(),
+                controller: Some(true),
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn replica_set(uid: &str, owner_uid: &str, revision: &str) -> ReplicaSet {
+        ReplicaSet {
+            metadata: kube::api::ObjectMeta {
+                uid: Some(uid.into()),
+                owner_references: Some(owner(owner_uid)),
+                annotations: Some(
+                    [(DEPLOYMENT_REVISION.to_owned(), revision.to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            ..ReplicaSet::default()
+        }
+    }
+
+    #[test]
+    fn the_current_replica_set_is_the_deployments_revision() {
+        let sets = [
+            replica_set("rs-1", "dep", "1"),
+            replica_set("rs-2", "dep", "2"),
+            replica_set("rs-gone", "deleted-dep", "9"),
+        ];
+        let uid = |r: Option<&ReplicaSet>| r.and_then(|r| r.metadata.uid.clone());
+        assert_eq!(
+            uid(current_replica_set(&sets, "dep", Some("1"))).as_deref(),
+            Some("rs-1")
+        );
+        assert_eq!(
+            uid(current_replica_set(&sets, "dep", None)).as_deref(),
+            Some("rs-2"),
+            "newest when the annotation is missing"
+        );
+        assert_eq!(
+            uid(current_replica_set(&sets, "dep", Some("7"))).as_deref(),
+            Some("rs-2")
+        );
+        assert_eq!(current_replica_set(&sets, "new-dep", Some("1")), None);
+    }
+
+    /// CI run 47854766530: a canary redeployed right after an aborted one
+    /// failed in 0.5 s on the old canary's terminating pods (same name and
+    /// labels, `CrashLoopBackOff` after 3 restarts).
+    #[test]
+    fn only_the_rolled_out_revisions_live_pods_are_judged() {
+        let with = |owner_uid: &str, hash: Option<&str>, terminating: bool| {
+            let mut p = pod("CrashLoopBackOff", 3);
+            p.metadata.owner_references = Some(owner(owner_uid));
+            p.metadata.labels = hash.map(|h| {
+                [(CONTROLLER_REVISION_HASH.to_owned(), h.to_owned())]
+                    .into_iter()
+                    .collect()
+            });
+            if terminating {
+                p.metadata.deletion_timestamp = Some(
+                    k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(Default::default()),
+                );
+            }
+            p
+        };
+        // The aborted canary's pods: an older ReplicaSet, terminating.
+        let stale = vec![with("rs-old", None, true), with("rs-old", None, false)];
+        assert!(current_pods(stale.clone(), "rs-new", None).is_empty());
+        assert!(pod_problem(&current_pods(stale, "rs-new", None)).is_none());
+        // Its own crash-looping pod still fails the rollout.
+        let own = vec![with("rs-new", None, false), with("rs-new", None, true)];
+        assert_eq!(current_pods(own.clone(), "rs-new", None).len(), 1);
+        assert!(pod_problem(&current_pods(own, "rs-new", None)).is_some());
+        // StatefulSets: only the update revision's pods.
+        let sts = vec![
+            with("sts", Some("web-1"), false),
+            with("sts", Some("web-2"), false),
+            with("other-sts", Some("web-2"), false),
+        ];
+        assert_eq!(current_pods(sts.clone(), "sts", Some("web-2")).len(), 1);
+        assert_eq!(current_pods(sts, "sts", None).len(), 2);
     }
 }

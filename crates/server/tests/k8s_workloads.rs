@@ -46,6 +46,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use common::ports::free_port;
 use common::{Api as Http, expect};
 
 /// k3s v1.36.6 (the clusters half's pinned image).
@@ -63,14 +64,6 @@ fn docker(args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A single-node k3s with its bundled Traefik, ServiceLB and local-path
@@ -924,6 +917,30 @@ async fn end_to_end() {
             }
         })
     };
+    // The aborted canary's pods (`sh` ignores SIGTERM, so they wait out
+    // their grace period) usually still terminate here under the same name
+    // and labels; the new canary must not be judged by them.
+    let leftover: Vec<String> = Api::<Pod>::namespaced(kube.clone(), &ns_prod)
+        .list(&ListParams::default().labels("kubeify.dev/workload=web-canary"))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .map(|p| {
+            let c = p
+                .status
+                .iter()
+                .flat_map(|s| s.container_statuses.iter().flatten())
+                .next();
+            format!(
+                "terminating={} restarts={} waiting={:?}",
+                p.metadata.deletion_timestamp.is_some(),
+                c.map_or(0, |c| c.restart_count),
+                c.and_then(|c| c.state.as_ref()?.waiting.as_ref()?.reason.clone())
+            )
+        })
+        .collect();
+    eprintln!("aborted canary pods still present: {leftover:?}");
     let good = deploy_ok(&api, &rid).await;
     traffic_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = traffic.await;
