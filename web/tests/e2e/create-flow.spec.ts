@@ -901,3 +901,43 @@ test.describe("merged backend contract", () => {
   })
 })
 
+test.describe("final council round", () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  test("a 409 at create says the name is taken; renaming creates it, no Resume", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"), { createConflictOnce: true })
+    await panel(page).getByRole("textbox", { name: "Image" }).fill("nginx:1.27")
+    await submit(page).click()
+    await expect(panel(page).getByText("That name is taken in staging. Choose another.").first()).toBeVisible()
+    await expect(panel(page).getByText(/same name was being saved/)).toHaveCount(0)
+    await expect(submit(page)).toHaveText(/^Deploy/)
+    await panel(page).getByRole("textbox", { name: "Name" }).fill("nginx-edge")
+    await expect(submit(page)).toBeEnabled()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=nginx-edge/)
+    expect(sample.made.creates).toHaveLength(2)
+  })
+
+  test("Resume on a compose stack stores a name it didn't know as a secret", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=compose"), { failVariablesOnce: true })
+    await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_SPLIT)
+    await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+    await panel(page).getByLabel("TAG").fill("1.27")
+    await panel(page).getByLabel("PW").fill("s3cret")
+    await submit(page).click()
+    await expect(submit(page)).toHaveText(/Resume: set 2 variables/)
+    await page.reload()
+    await hydrated(page)
+    await page.locator("[data-node-id]").filter({ hasText: "stack" }).click()
+    const strip = panel(page).locator("[data-resume]")
+    await strip.getByRole("textbox").fill("PW=a\nTAG=b\nNEW_TOKEN=c")
+    await strip.getByRole("button", { name: /Set 3 variables and deploy #1/ }).click()
+    await expect(page).toHaveURL(/tab=deployments&deployment=/)
+    const imports = (sample.made.imports as { dotenv: string; secret: boolean }[]).slice(-2)
+    expect(imports.map((item) => [item.dotenv, item.secret])).toEqual([
+      ["PW=a\nNEW_TOKEN=c", true],
+      ["TAG=b", false],
+    ])
+  })
+})
+

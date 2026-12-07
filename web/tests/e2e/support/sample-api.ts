@@ -50,6 +50,8 @@ export interface CreateOptions {
   refuseVariablesOnce?: boolean
   // The first variables import is rate limited (429).
   rateLimitVariablesOnce?: boolean
+  // The first create answers 409: the slug is taken.
+  createConflictOnce?: boolean
   // The first variables import hits a name conflict (409).
   conflictVariablesOnce?: boolean
   // The first request for the installations, or for a repository list, fails (500).
@@ -386,6 +388,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     manifests: 0,
     syncs: 0,
     installationsFailed: false,
+    createConflicted: false,
     reposFailed: false,
     deployments: new Map<string, Record<string, unknown>[]>(),
     databases: new Map<string, Record<string, unknown>>(),
@@ -492,6 +495,11 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (method === "POST" && (m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
       made.creates.push(body)
       if (create.createMs) await new Promise((resolve) => setTimeout(resolve, create.createMs))
+      if (create.createConflictOnce && !made.createConflicted) {
+        made.createConflicted = true
+        await json(route, { type: "https://kubeify.dev/problems/already_exists", title: "Conflict", status: 409, code: "already_exists", detail: "A resource with this slug already exists." }, 409)
+        return true
+      }
       if (create.createFieldErrors) {
         await json(route, { type: "https://kubeify.dev/problems/invalid_input", title: "Invalid input", status: 422, code: "invalid_input", detail: "Some fields are invalid.", errors: create.createFieldErrors.map((item) => ({ ...item, code: "invalid" })) }, 422)
         return true
