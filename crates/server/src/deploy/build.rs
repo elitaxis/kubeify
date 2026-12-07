@@ -866,24 +866,35 @@ pub async fn run(
     )
     .await?;
 
-    // A port Kubeify chose follows the builder this build resolved to, in
-    // this release only: the resource and its domains switch when the
-    // release goes live (`job::finish`), so a failed rollout leaves the
-    // running release's traffic alone. Only while the stored spec still
-    // has that defaulted port: ports the user set during the build win.
+    // A port Kubeify chose follows the builder until a release has served
+    // traffic on it: one compare-and-set on the stored spec (a port the
+    // user set meanwhile wins), whose result this release uses. Nothing is
+    // live on that port yet, so nothing moves under live traffic. After
+    // that the port is fixed; a build listening elsewhere only warns.
     let mut moved_port = None;
     if let Some((resolved, exposed)) = main_build {
         let mut candidate = spec.clone();
+        let mut applied = false;
         if let Some((old, new)) = candidate.reconcile_default_port(resolved, exposed) {
-            if db::default_port(&state.pool, resource.id).await? == Some(old) {
+            let mut tx = state
+                .pool
+                .begin()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            applied = db::reconcile_default_port(&mut tx, resource.id, old, new).await?;
+            tx.commit().await.map_err(kubeify_db::DbError::from)?;
+            if applied {
                 spec = candidate;
                 moved_port = Some(new);
+                if let Some(s) = resource.server_id {
+                    crate::routing::kick(state, s);
+                }
                 log(
                     state,
                     d.id,
                     "system",
                     &format!(
-                        "container port {new} (was {old}): {}; the resource and its domains switch when this release goes live; set a port on the resource to choose it yourself",
+                        "container port {new} (was {old}): {}; set a port on the resource to choose it yourself",
                         if resolved == kubeify_core::deploy::railpack::Resolved::Railpack {
                             "Railpack apps listen on PORT, 8080 by default".to_owned()
                         } else {
@@ -892,17 +903,30 @@ pub async fn run(
                     ),
                 )
                 .await;
-            } else {
-                log(
-                    state,
-                    d.id,
-                    "system",
-                    &format!(
-                        "container port stays {old}: the resource's ports were changed during the build"
-                    ),
-                )
-                .await;
             }
+        }
+        if !applied
+            && resolved == kubeify_core::deploy::railpack::Resolved::Dockerfile
+            && let Some(listens) = exposed
+            && !spec
+                .ports
+                .iter()
+                .any(|p| p.protocol == "tcp" && p.container_port == listens)
+        {
+            let port = spec
+                .ports
+                .iter()
+                .find(|p| p.protocol == "tcp")
+                .map_or_else(|| "not set".to_owned(), |p| p.container_port.to_string());
+            log(
+                state,
+                d.id,
+                "system",
+                &format!(
+                    "warning: this build listens on {listens} (the Dockerfile's EXPOSE) but the app's port is {port}; change the port in Settings"
+                ),
+            )
+            .await;
         }
     }
     // Railpack apps listen on $PORT (see `inject_port`).

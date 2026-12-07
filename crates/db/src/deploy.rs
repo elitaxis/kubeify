@@ -340,74 +340,51 @@ pub async fn set_spec<'e>(
     Ok(())
 }
 
-/// A resource's Kubeify-chosen port (`ports: [{.., "defaulted": true}]`,
-/// see `PortConfig::defaulted`), when its stored spec has exactly that one
-/// port.
-pub async fn default_port<'e>(
-    e: impl PgExecutor<'e>,
-    id: ResourceId,
-) -> Result<Option<u16>, DbError> {
-    let p = sqlx::query_scalar!(
-        r#"SELECT (spec->'ports'->0->>'container_port')::int AS "port"
-           FROM resources
-           WHERE id = $1 AND deleted_at IS NULL
-             AND jsonb_typeof(spec->'ports') = 'array'
-             AND jsonb_array_length(spec->'ports') = 1
-             AND spec->'ports'->0->'defaulted' = 'true'::jsonb"#,
-        id as ResourceId,
-    )
-    .fetch_optional(e)
-    .await?
-    .flatten();
-    Ok(p.and_then(|p| u16::try_from(p).ok()))
-}
-
-/// When a release goes live: moves the resource's Kubeify-chosen port to
-/// the release's `port`, and the domains that targeted the old one with
-/// it, on `conn` (the caller's transaction, with the release becoming
-/// current). Nothing changes when the user has set the ports (the stored
-/// spec no longer has exactly one defaulted port). Returns the old port
-/// when it moved.
-pub async fn apply_release_port(
+/// Sets a resource's Kubeify-chosen port (`ports: [{.., "defaulted":
+/// true}]`, see `PortConfig::defaulted`) from `old` to `new` after a
+/// build resolved its builder, and moves the domains on `old` with it.
+/// One compare-and-set: it applies only while the stored spec still has
+/// exactly that defaulted port (a port the user set wins) and no release
+/// that went live used a defaulted port (once one served traffic on it,
+/// the port is fixed). Returns whether it applied.
+pub async fn reconcile_default_port(
     conn: &mut PgConnection,
     id: ResourceId,
-    port: u16,
-) -> Result<Option<u16>, DbError> {
-    let old = sqlx::query_scalar!(
-        r#"SELECT (spec->'ports'->0->>'container_port')::int AS "port"
-           FROM resources
-           WHERE id = $1 AND deleted_at IS NULL
-             AND jsonb_typeof(spec->'ports') = 'array'
-             AND jsonb_array_length(spec->'ports') = 1
-             AND spec->'ports'->0->'defaulted' = 'true'::jsonb
-           FOR UPDATE"#,
-        id as ResourceId,
-    )
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten();
-    let Some(old) = old.filter(|o| *o != i32::from(port)) else {
-        return Ok(None);
-    };
-    sqlx::query!(
-        r#"UPDATE resources
-           SET spec = jsonb_set(spec, '{ports,0,container_port}', to_jsonb($2::int)),
+    old: u16,
+    new: u16,
+) -> Result<bool, DbError> {
+    let applied = sqlx::query!(
+        r#"UPDATE resources r
+           SET spec = jsonb_set(r.spec, '{ports,0,container_port}', to_jsonb($3::int)),
                updated_at = now()
-           WHERE id = $1"#,
+           WHERE r.id = $1 AND r.deleted_at IS NULL
+             AND jsonb_typeof(r.spec->'ports') = 'array'
+             AND jsonb_array_length(r.spec->'ports') = 1
+             AND r.spec->'ports'->0->'defaulted' = 'true'::jsonb
+             AND (r.spec->'ports'->0->>'container_port')::int = $2
+             AND NOT EXISTS (
+                 SELECT 1 FROM deployments d
+                 WHERE d.id = r.current_deployment_id
+                   AND d.config->'spec'->'ports'->0->'defaulted' = 'true'::jsonb)"#,
         id as ResourceId,
-        i32::from(port),
+        i32::from(old),
+        i32::from(new),
     )
     .execute(&mut *conn)
-    .await?;
-    sqlx::query!(
-        "UPDATE domains SET target_port = $3, updated_at = now() WHERE resource_id = $1 AND target_port = $2",
-        id as ResourceId,
-        old,
-        i32::from(port),
-    )
-    .execute(&mut *conn)
-    .await?;
-    Ok(u16::try_from(old).ok())
+    .await?
+    .rows_affected()
+        == 1;
+    if applied {
+        sqlx::query!(
+            "UPDATE domains SET target_port = $3, updated_at = now() WHERE resource_id = $1 AND target_port = $2",
+            id as ResourceId,
+            i32::from(old),
+            i32::from(new),
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(applied)
 }
 
 /// Points the resource at its new current release.

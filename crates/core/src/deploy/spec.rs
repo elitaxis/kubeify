@@ -1146,19 +1146,6 @@ impl ResourceSpec {
         self.add_default_railpack_port(kind)
     }
 
-    /// The port Kubeify chose ([`PortConfig::defaulted`]) when it is the
-    /// only one: what a release that goes live sets on the resource and
-    /// the domains on the old port.
-    #[must_use]
-    pub fn default_port(&self) -> Option<u16> {
-        match self.ports.as_slice() {
-            [p] if p.defaulted && p.publish.is_none() && p.protocol == "tcp" => {
-                Some(p.container_port)
-            }
-            _ => None,
-        }
-    }
-
     /// The default port ([`PortConfig::defaulted`]) after a build that
     /// used `resolved`: the Dockerfile's first `EXPOSE`d TCP port
     /// (`exposed`, unchanged when it exposes none) or Railpack's
@@ -2310,7 +2297,6 @@ mod tests {
             Some((3000, 8080))
         );
         assert_eq!(s.reconcile_default_port(Resolved::Railpack, None), None);
-        assert_eq!(s.default_port(), Some(8080));
         // Ports the user set are never touched.
         let mut typed = app(
             serde_json::json!({"source": {"type": "git", "url": url, "builder": "auto"},
@@ -2323,7 +2309,6 @@ mod tests {
         );
         assert_eq!(typed.reconcile_default_port(Resolved::Railpack, None), None);
         assert_eq!(typed.ports[0].container_port, 5000);
-        assert_eq!(typed.default_port(), None);
     }
 
     #[test]
