@@ -75,6 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: cargo fmt --all --check
       - name: Clippy (SQLX_OFFLINE, -D warnings)
@@ -102,6 +103,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'rest' }}
       - name: cargo test --workspace (this shard's test binaries)
         env:
           # The installer's reconcile test must not silently skip in CI.
@@ -139,6 +141,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sqlx
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: sqlx-cli@0.9.1
@@ -164,7 +167,10 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: openapi
+          # The web job builds the same units (`-p kubeify-server`, dev
+          # profile, no extra flags) and restores this cache.
+          shared-key: server-bin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compare `kubeify-server openapi` with openapi/openapi.json
         run: |
           cargo run --locked --quiet -p kubeify-server -- openapi > "$RUNNER_TEMP/openapi.json"
@@ -201,6 +207,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        working-directory: .
+        run: rustup toolchain install && rustup show active-toolchain
+      # The Playwright backend runs `cargo build -p kubeify-server --bin
+      # kubeify-server`: the same units as the openapi job, whose cache this is.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: server-bin
+          save-if: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -261,7 +276,10 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Its own key: the e2e_runtime example pulls in dev-dependency
+          # features, so its units differ from the openapi job's.
           shared-key: core-flows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -341,9 +359,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: dist-ci-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          # Its global cache gets a new entry per run; rust-cache already keeps
+          # the C objects zig builds for ring and aws-lc-sys.
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
@@ -378,7 +400,8 @@ jobs:
           provenance: false
           sbom: false
           cache-from: type=gha,scope=web-amd64
-          cache-to: type=gha,mode=max,scope=web-amd64
+          # Written from main only; pull requests read it.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=web-amd64' || '' }}
       - name: Image sizes
         run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^kubeify-(server|web):ci'
       - name: Dev compose stack answers through Traefik
@@ -433,6 +456,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
@@ -480,9 +504,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: distros-ci-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
