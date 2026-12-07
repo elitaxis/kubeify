@@ -348,7 +348,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Integration tests against real Postgres and Docker (testcontainers) | Done | `crates/*/tests` | — |
 | kind/k3d cluster for reconciler tests | Done | see §7 | — |
 | Playwright for setup, connect GitHub, deploy, rollback, backup/restore | Done | `web/tests/core-flows/` against a real runtime with an agent ([testing/core-flows.md](testing/core-flows.md)); every screen also in `web/tests/e2e/` | [n43](decisions.md#n43) |
-| CI pipeline config | Done | `.github/workflows/ci.yml` (fmt, clippy, tests, SQLx check, OpenAPI drift, cargo deny, web lint/typecheck/contrast/build, Playwright, Playwright core flows with an agent, Docker leak checks, shellcheck/actionlint, images + installer e2e, installer on distros) | — |
+| CI pipeline config | Done | `.github/workflows/ci.yml` ([testing/ci.md](testing/ci.md): pull requests run the jobs their changes affect; Rust tests sharded by binary) (fmt, clippy, tests, SQLx check, OpenAPI drift, cargo deny, web lint/typecheck/contrast/build, Playwright, Playwright core flows with an agent, Docker leak checks, shellcheck/actionlint, images + installer e2e, installer on distros) | — |
 | Reproducible release builds for x86_64 and aarch64 Linux | Done | `cargo xtask dist` settings (`docs/release.md`); CI `reproducible` job builds twice and compares (weekly and on demand) | — |
 | `docs/` with architecture, install, security, API reference | Done | this directory ([README](../README.md#documentation)) | — |
 
