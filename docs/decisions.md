@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n51`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n52`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -1746,3 +1746,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   locks). (3) *Stopped stays stopped* (Sol R4 note): when a restore scales
   workloads back, it skips those of resources recorded as stopped (a stop
   during the restore). Starting the resource brings them back.
+- <a id="n52"></a>**2026-12-07, spec §13 "CI pipeline config" (CI wall-clock
+  time).** CI runs on standard GitHub-hosted runners, where minutes are
+  free and the 10 GB cache limit is shared. The last full run took 45
+  minutes, almost all of it `cargo test` running one test binary after
+  another. (1) *Shards*: the Rust tests run as parallel jobs split by test
+  binary (`deploy/ci/test-shards.py`). Unlisted binaries, unit tests and
+  doctests run in a catch-all shard, so new tests are never skipped. Each
+  shard still runs `cargo test --workspace`, so features and test semantics
+  are unchanged. *Why not nextest*: it runs every test in its own process,
+  which changes what tests within one binary share. (2) *Change
+  detection*: pull requests run only the jobs their changed paths can
+  affect (`deploy/ci/changed-areas.py`). Unknown paths, workflow,
+  toolchain and Cargo manifest changes, and every non-PR run still run
+  everything. The release workflow only counts non-PR runs. (3) *ci-release
+  profile*: the binaries CI builds only to smoke-test (images, installer)
+  use release settings without fat LTO and one codegen unit. Published
+  binaries and the reproducible-build check stay on `release`. (4)
+  *Caches*: saved from `main` only. Builds that are exactly alike share one
+  cache, and Zig's per-run cache is off. Details: [testing/ci.md](testing/ci.md).

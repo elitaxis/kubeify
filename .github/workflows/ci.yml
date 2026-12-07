@@ -1,6 +1,11 @@
 # Continuous integration: Rust, web, shell and container checks on every push
 # to main and every pull request. Third-party actions are pinned by commit SHA
 # (Dependabot keeps them current, see .github/dependabot.yml).
+#
+# Pull requests run only the jobs their changes can affect (the `changes` job,
+# deploy/ci/changed-areas.py); pushes to main, the schedule and manual runs
+# run everything. Rust caches are saved from main only, and pull requests
+# restore them. See docs/testing/ci.md.
 name: CI
 
 on:
@@ -27,8 +32,44 @@ env:
   SQLX_OFFLINE: "true"
 
 jobs:
+  # Which areas a pull request touches (deploy/ci/changed-areas.py); every
+  # other event runs everything. Jobs below run only when an area they
+  # exercise changed. Also lists the Rust test shards (deploy/ci/test-shards.py).
+  changes:
+    name: Changed areas
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.areas.outputs.rust }}
+      web: ${{ steps.areas.outputs.web }}
+      deploy: ${{ steps.areas.outputs.deploy }}
+      docs: ${{ steps.areas.outputs.docs }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request checks out its merge commit; its first parent is the
+          # base branch, so HEAD^1..HEAD is exactly what the PR changes.
+          fetch-depth: 2
+      - name: Changed areas
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify 'HEAD^1' >/dev/null; then
+            git diff --no-renames --name-only 'HEAD^1' HEAD | tee "$RUNNER_TEMP/changed"
+            python3 deploy/ci/changed-areas.py < "$RUNNER_TEMP/changed" | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 deploy/ci/changed-areas.py --all < /dev/null | tee -a "$GITHUB_OUTPUT"
+          fi
+      - name: Rust test shards
+        id: shards
+        run: echo "shards=$(python3 deploy/ci/test-shards.py names)" | tee -a "$GITHUB_OUTPUT"
+
   rust-lint:
     name: Rust format, clippy, SQLx offline build
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,14 +80,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: cargo fmt --all --check
       - name: Clippy (SQLX_OFFLINE, -D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # `cargo test --workspace`, split by test binary across parallel jobs
+  # (deploy/ci/test-shards.py; tests not listed there run in `rest`). Each
+  # shard keeps the workspace-wide feature set, so the shared dependency cache
+  # fits every shard; `rest` builds a superset of the others and saves it.
   rust-test:
-    name: Rust tests (real Postgres and Docker)
+    name: Rust tests (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,17 +108,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-      - name: cargo test --workspace
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'rest' }}
+      - name: cargo test --workspace (this shard's test binaries)
         env:
           # The installer's reconcile test must not silently skip in CI.
           KUBEIFY_REQUIRE_DOCKER: "1"
-        run: cargo test --workspace --locked
+          SHARD: ${{ matrix.shard }}
+        run: python3 deploy/ci/test-shards.py run "$SHARD"
       - name: No Docker objects left behind by the tests
         if: always()
         run: deploy/test/docker-leaks.sh --min-age 0
 
   sqlx:
     name: SQLx offline data matches the migrations
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -90,6 +146,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sqlx
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: sqlx-cli@0.9.1
@@ -104,6 +161,8 @@ jobs:
 
   openapi:
     name: OpenAPI drift
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,7 +172,10 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: openapi
+          # The web job builds the same units (`-p kubeify-server`, dev
+          # profile, no extra flags) and restores this cache.
+          shared-key: server-bin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compare `kubeify-server openapi` with openapi/openapi.json
         run: |
           cargo run --locked --quiet -p kubeify-server -- openapi > "$RUNNER_TEMP/openapi.json"
@@ -124,6 +186,8 @@ jobs:
 
   deny:
     name: cargo deny
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,8 +198,12 @@ jobs:
           command: check
           arguments: --all-features
 
+  # Playwright runs against a real kubeify-server (web/scripts/e2e-backend.mjs
+  # builds it), so Rust changes run this job too.
   web:
     name: Web lint, typecheck, build, Playwright
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -144,6 +212,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        working-directory: .
+        run: rustup toolchain install && rustup show active-toolchain
+      # The Playwright backend runs `cargo build -p kubeify-server --bin
+      # kubeify-server`: the same units as the openapi job, whose cache this is.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: server-bin
+          save-if: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -190,6 +267,8 @@ jobs:
   # (docs/testing/core-flows.md).
   web-core-flows:
     name: Playwright core flows (real agent and Docker)
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -202,7 +281,10 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Its own key: the e2e_runtime example pulls in dev-dependency
+          # features, so its units differ from the openapi job's.
           shared-key: core-flows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -233,6 +315,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Cheap, so it runs on every change (docs-only ones included).
   shell-and-workflows:
     name: shellcheck and actionlint
     runs-on: ubuntu-24.04
@@ -265,6 +348,10 @@ jobs:
 
   containers:
     name: Images and installer end-to-end
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
+      || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     env:
       ZIG_VERSION: 0.15.2
@@ -276,15 +363,21 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: dist-x86_64
+          shared-key: dist-ci-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          # Its global cache gets a new entry per run; rust-cache already keeps
+          # the C objects zig builds for ring and aws-lc-sys.
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
+      # The ci-release profile (Cargo.toml) is release without fat LTO and one
+      # codegen unit: these binaries only feed the smoke tests below.
       - name: Static musl binaries (development build, no release key)
-        run: cargo xtask dist --target x86_64-unknown-linux-musl --dev --out dist
+        run: cargo xtask dist --target x86_64-unknown-linux-musl --dev --profile ci-release --out dist
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Stage the server binary for the image build
         run: |
@@ -312,7 +405,8 @@ jobs:
           provenance: false
           sbom: false
           cache-from: type=gha,scope=web-amd64
-          cache-to: type=gha,mode=max,scope=web-amd64
+          # Written from main only; pull requests read it.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=web-amd64' || '' }}
       - name: Image sizes
         run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^kubeify-(server|web):ci'
       - name: Dev compose stack answers through Traefik
@@ -367,6 +461,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
@@ -390,6 +485,8 @@ jobs:
     # (changes nothing), then the real Docker CE install from
     # download.docker.com with the pinned key fingerprint (deploy/test/distros.sh).
     name: Installer on fresh distros (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.deploy == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -411,17 +508,19 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: distros-${{ matrix.arch }}
+          shared-key: distros-ci-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
-      - name: Static kubeify CLI (development build)
-        run: cargo zigbuild --release --locked --target "${{ matrix.target }}" -p kubeify-cli
+      - name: Static kubeify CLI (development build, ci-release profile)
+        run: cargo zigbuild --profile ci-release --locked --target "${{ matrix.target }}" -p kubeify-cli
       - name: Preflight, dry run and Docker install on each distribution
         run: >-
           deploy/test/distros.sh --arch "${{ matrix.arch }}" --install-docker
-          "target/${{ matrix.target }}/release/kubeify"
+          "target/${{ matrix.target }}/ci-release/kubeify"
           ubuntu-22.04 ubuntu-24.04 debian-12 debian-13 rocky-9 rocky-10 alma-9 alma-10
