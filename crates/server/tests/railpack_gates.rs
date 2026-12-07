@@ -495,12 +495,13 @@ async fn identical_detections_share_one_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn default_port_switches_only_when_a_release_goes_live() {
+async fn default_port_is_reconciled_only_before_it_goes_live() {
     let c = setup().await;
     let server = insert_server(&c.db, "app-1", false, true).await;
+    let old_agent = insert_server(&c.db, "old-1", false, false).await;
     let app = create_app(&c, &c.env, server, json!({"source": git_source("main")})).await;
     let rid = app["id"].as_str().unwrap().to_owned();
-    let resource = kubeify_core::ResourceId::from_uuid(Uuid::parse_str(&rid).unwrap());
+    let resource = |id: &str| kubeify_core::ResourceId::from_uuid(Uuid::parse_str(id).unwrap());
     let domain = expect(
         &c.api
             .post(
@@ -511,49 +512,43 @@ async fn default_port_switches_only_when_a_release_goes_live() {
         201,
     );
     assert_eq!(domain["target_port"], 8080, "{domain}");
-    let port_of = || async {
-        let r = expect(&c.api.get(&format!("/api/v1/resources/{rid}")).await, 200);
-        let d = expect(
-            &c.api.get(&format!("/api/v1/resources/{rid}/domains")).await,
-            200,
-        );
-        (
-            r["spec"]["ports"][0]["container_port"].as_u64().unwrap(),
-            r["spec"]["ports"][0]["defaulted"]
-                .as_bool()
-                .unwrap_or(false),
-            d["domains"][0]["target_port"].as_u64().unwrap(),
-        )
+    let port_of = |id: String| {
+        let api = &c.api;
+        async move {
+            let r = expect(&api.get(&format!("/api/v1/resources/{id}")).await, 200);
+            let d = expect(
+                &api.get(&format!("/api/v1/resources/{id}/domains")).await,
+                200,
+            );
+            (
+                r["spec"]["ports"][0]["container_port"].as_u64().unwrap(),
+                r["spec"]["ports"][0]["defaulted"]
+                    .as_bool()
+                    .unwrap_or(false),
+                d["domains"][0]["target_port"].as_u64(),
+            )
+        }
     };
-    let live = |port: u16| {
+    let reconcile = |id: kubeify_core::ResourceId, old: u16, new: u16| {
         let pool = c.db.pool.clone();
         async move {
             let mut tx = pool.begin().await.unwrap();
-            let moved = kubeify_db::deploy::apply_release_port(&mut tx, resource, port)
+            let applied = kubeify_db::deploy::reconcile_default_port(&mut tx, id, old, new)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
-            moved
+            applied
         }
     };
-    assert_eq!(
-        kubeify_db::deploy::default_port(&c.db.pool, resource)
-            .await
-            .unwrap(),
-        Some(8080)
-    );
-    // A release on 9090 goes live: the resource and its domain follow, in
-    // one transaction (a failed rollout never gets here, so the running
-    // release keeps 8080).
-    assert_eq!(live(9090).await, Some(8080));
-    assert_eq!(port_of().await, (9090, true, 9090));
-    assert_eq!(live(9090).await, None, "already there");
-    // Rolling back to the 8080 release brings its port back.
-    assert_eq!(live(8080).await, Some(9090));
-    assert_eq!(port_of().await, (8080, true, 8080));
 
-    // The user sets a port while a build runs: the build sees it is no
-    // longer Kubeify's port and the release that goes live moves nothing.
+    // Before anything went live: the first build's port (say the
+    // Dockerfile exposes 3000) is taken, with the domain on it.
+    assert!(reconcile(resource(&rid), 8080, 3000).await);
+    assert_eq!(port_of(rid.clone()).await, (3000, true, Some(3000)));
+    // A stale compare (the build saw 8080) applies nothing.
+    assert!(!reconcile(resource(&rid), 8080, 9090).await);
+
+    // The user sets a port while the first build runs: theirs wins.
     let current = expect(&c.api.get(&format!("/api/v1/resources/{rid}")).await, 200);
     let mut spec = current["spec"].clone();
     spec["ports"] = json!([{"container_port": 5000}]);
@@ -563,16 +558,34 @@ async fn default_port_switches_only_when_a_release_goes_live() {
             .await,
         200,
     );
-    assert_eq!(
-        kubeify_db::deploy::default_port(&c.db.pool, resource)
-            .await
-            .unwrap(),
-        None
+    assert!(!reconcile(resource(&rid), 3000, 9090).await);
+    assert_eq!(port_of(rid.clone()).await, (5000, false, Some(3000)));
+
+    // Once a release with the default port has gone live, it is fixed.
+    let live = create_app(
+        &c,
+        &c.env,
+        old_agent,
+        json!({"source": git_source("main"), "build": {"allow_app_server": true}}),
+    )
+    .await;
+    let lid = live["id"].as_str().unwrap().to_owned();
+    let dep = expect(
+        &c.api
+            .post(&format!("/api/v1/resources/{lid}/deploy"), json!({}))
+            .await,
+        202,
     );
-    assert_eq!(live(3000).await, None);
-    let (port, defaulted, target) = port_of().await;
-    assert_eq!((port, defaulted), (5000, false));
-    assert_eq!(target, 8080, "domains are the user's to move then");
+    let dep_id = Uuid::parse_str(dep["id"].as_str().unwrap()).unwrap();
+    // (Pretend it went live; its snapshot carries the defaulted port.)
+    sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(&lid).unwrap())
+        .bind(dep_id)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert!(!reconcile(resource(&lid), 8080, 3000).await);
+    assert_eq!(port_of(lid.clone()).await.0, 8080);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -609,4 +622,50 @@ async fn detection_says_build_variables_are_not_applied() {
     );
     // (The run itself found no build server here.)
     assert_eq!(v["problems"][0]["code"], "build_server_unavailable", "{v}");
+
+    // A shared group attached to the resource whose credentials are used
+    // counts too.
+    let server = insert_server(&c.db, "app-1", false, true).await;
+    let app = create_app(&c, &c.env, server, json!({"source": git_source("main")})).await;
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let group = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/orgs/{}/variable-groups", c.org),
+                json!({"name": "npm"}),
+            )
+            .await,
+        201,
+    );
+    let gid = group["id"].as_str().unwrap().to_owned();
+    expect(
+        &c.api
+            .post(
+                &format!("/api/v1/variable-groups/{gid}/variables"),
+                json!({"name": "NPM_TOKEN", "value": "tok-123456", "secret": true, "build": true, "runtime": false}),
+            )
+            .await,
+        201,
+    );
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/resources/{rid}/variable-groups"),
+                json!({"group_ids": [gid]}),
+            )
+            .await,
+        200,
+    );
+    let v = expect(
+        &detect(
+            &c.api,
+            &c.env,
+            json!({"source": git_source("main"), "resource_id": rid}),
+        )
+        .await,
+        200,
+    );
+    let msg = v["warnings"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("NPM_TOKEN"), "{v}");
+    assert!(!msg.contains("tok-123456"), "names only: {v}");
 }

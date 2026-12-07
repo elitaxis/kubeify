@@ -14,9 +14,10 @@
 //! build variables (a secret whose value also appears in the plan, a name
 //! the planner never sees), the app answering on the `PORT` Kubeify set,
 //! and the default port following the Dockerfile's `EXPOSE` (with its
-//! domain) only when that release goes live: a failed rollout keeps the
-//! running port, a rollback brings its own back. Detection runs in a
-//! tmpfs workspace and leftover detection containers are swept on start.
+//! domain) on a new app's first build, while a live app's port stays fixed
+//! (a build listening elsewhere only warns; a rollback changes nothing).
+//! Detection runs in tmpfs and leftover detection containers are swept on
+//! start.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::print_stderr)]
@@ -211,16 +212,6 @@ fn make_repo(dir: &Path) {
     std::os::unix::fs::symlink("/dev/zero", work.join("railpack.json")).unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "evil"]);
-    // A Dockerfile app that exposes 7070 but never starts.
-    git(&["checkout", "-q", "--orphan", "broken"]);
-    git(&["rm", "-q", "-rf", "."]);
-    std::fs::write(
-        work.join("Dockerfile"),
-        format!("FROM {BUSYBOX}\nEXPOSE 7070\nCMD [\"false\"]\n"),
-    )
-    .unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "broken"]);
     git(&["checkout", "-q", "main"]);
     let (ok, out) = run(
         "git",
@@ -672,8 +663,8 @@ async fn railpack_detect_build_and_port() {
         "production"
     );
 
-    // The default port follows the builder: the Dockerfile branch exposes
-    // 9090, so the next build moves the port (and the domain on it).
+    // Live on its default port, the port is fixed: a build of the
+    // Dockerfile branch (EXPOSE 9090) only warns, and nothing moves.
     let domain = expect(
         &api.post(
             &format!("/api/v1/resources/{rid}/domains"),
@@ -683,6 +674,26 @@ async fn railpack_detect_build_and_port() {
         201,
     );
     assert_eq!(domain["target_port"], 8080, "{domain}");
+    let port_and_target = |id: String| {
+        let api = &api;
+        async move {
+            let r = expect(&api.get(&format!("/api/v1/resources/{id}")).await, 200);
+            let d = expect(
+                &api.get(&format!("/api/v1/resources/{id}/domains")).await,
+                200,
+            );
+            (
+                r["spec"]["ports"].clone(),
+                d["domains"][0]["target_port"].clone(),
+            )
+        }
+    };
+    let on = |port: u16| {
+        (
+            json!([{"container_port": port, "protocol": "tcp", "publish": null, "defaulted": true}]),
+            json!(port),
+        )
+    };
     let current = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
     let mut spec = current["spec"].clone();
     spec["source"]["repository"]["ref"] = json!("main");
@@ -705,68 +716,22 @@ async fn railpack_detect_build_and_port() {
     let dep = wait_deployment(&api, &dep_id).await;
     let log = logs(&api, &dep_id).await;
     assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
-    assert!(log.contains("container port 9090 (was 8080)"), "{log}");
-    assert!(log.contains("switch when this release goes live"), "{log}");
     assert_eq!(dep["deployment"]["builder"], "dockerfile", "{dep}");
-    assert!(!log.contains("listens on PORT"), "{log}");
-    // Live: the resource and its domain follow the release's port.
-    let port_and_target = || async {
-        let r = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
-        let d = expect(
-            &api.get(&format!("/api/v1/resources/{rid}/domains")).await,
-            200,
-        );
-        (
-            r["spec"]["ports"].clone(),
-            d["domains"][0]["target_port"].clone(),
-        )
-    };
-    let on = |port: u16| {
-        (
-            json!([{"container_port": port, "protocol": "tcp", "publish": null, "defaulted": true}]),
-            json!(port),
-        )
-    };
-    wait_for("the resource on 9090", Duration::from_secs(30), || async {
-        port_and_target().await == on(9090)
-    })
-    .await;
+    assert!(
+        log.contains(
+            "this build listens on 9090 (the Dockerfile's EXPOSE) but the app's port is 8080"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("container port 9090"), "{log}");
     assert_eq!(
-        dep["config"]["spec"]["ports"][0]["container_port"], 9090,
+        dep["config"]["spec"]["ports"][0]["container_port"], 8080,
         "{dep}"
     );
-    let domains = expect(
-        &api.get(&format!("/api/v1/resources/{rid}/domains")).await,
-        200,
-    );
-    assert_eq!(domains["domains"][0]["target_port"], 9090, "{domains}");
-    assert_eq!(domains["ports"], json!([9090]), "{domains}");
-
-    // A build whose release resolves to 7070 but fails its rollout: the
-    // running release keeps 9090, and so do the resource and the domain.
-    let current = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
-    let mut spec = current["spec"].clone();
-    spec["source"]["repository"]["ref"] = json!("broken");
-    expect(
-        &api.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
-            .await,
-        200,
-    );
-    let dep = expect(
-        &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
-            .await,
-        202,
-    );
-    let broken_id = dep["id"].as_str().unwrap().to_owned();
-    let dep = wait_deployment(&api, &broken_id).await;
-    let log = logs(&api, &broken_id).await;
-    assert_eq!(dep["deployment"]["state"], "failed", "{dep}\n{log}");
-    assert!(log.contains("container port 7070 (was 9090)"), "{log}");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(port_and_target().await, on(9090));
+    assert_eq!(port_and_target(rid.clone()).await, on(8080));
 
     // A rollback to the Railpack release shows that release's builder and
-    // brings its port (8080) back to the resource and the domain.
+    // never changes ports.
     let rb = expect(
         &api.post(
             &format!("/api/v1/resources/{rid}/rollback"),
@@ -778,12 +743,65 @@ async fn railpack_detect_build_and_port() {
     let rb = wait_deployment(&api, rb["id"].as_str().unwrap()).await;
     assert_eq!(rb["deployment"]["state"], "succeeded", "{rb}");
     assert_eq!(rb["deployment"]["builder"], "railpack", "{rb}");
-    wait_for(
-        "the resource back on 8080",
-        Duration::from_secs(30),
-        || async { port_and_target().await == on(8080) },
-    )
-    .await;
+    assert_eq!(port_and_target(rid.clone()).await, on(8080));
+
+    // A new app whose first build is the Dockerfile branch takes its
+    // EXPOSEd port (and so does its domain), before anything is live.
+    let second = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({"name": "Hello Dockerfile", "kind": "app", "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "dockerfile", "builder": "auto",
+                                       "repository": {"type": "git", "url": url, "ref": "main"}},
+                            "build": {"allow_app_server": true, "timeout_seconds": 900}}}),
+        )
+        .await,
+        201,
+    );
+    let sid = second["id"].as_str().unwrap().to_owned();
+    assert_eq!(second["spec"]["ports"], on(8080).0, "{second}");
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{sid}/domains"),
+            json!({"hostname": "second.railpack-test.net"}),
+        )
+        .await,
+        201,
+    );
+    // (Its own deploy key: a public repository would need none.)
+    let public2 = expect(
+        &api.post(
+            &format!("/api/v1/resources/{sid}/git/deploy-key"),
+            json!({}),
+        )
+        .await,
+        201,
+    )["public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dind.ok(&[
+        "exec",
+        "gitsrv",
+        "sh",
+        "-c",
+        &format!("echo '{public2}' >> /home/git/.ssh/authorized_keys"),
+    ]);
+    let dep = expect(
+        &api.post(&format!("/api/v1/resources/{sid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dep_id = dep["id"].as_str().unwrap().to_owned();
+    let dep = wait_deployment(&api, &dep_id).await;
+    let log = logs(&api, &dep_id).await;
+    assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
+    assert!(log.contains("container port 9090 (was 8080)"), "{log}");
+    assert_eq!(
+        dep["config"]["spec"]["ports"][0]["container_port"], 9090,
+        "{dep}"
+    );
+    assert_eq!(port_and_target(sid.clone()).await, on(9090));
 
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
