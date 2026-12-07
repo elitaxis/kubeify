@@ -110,6 +110,10 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const { value: theme } = usePreference(colorScheme)
   const [open, setOpen] = useState(false)
   const [pages, setPages] = useState<string[]>([])
+  // Controlled so every open starts empty: the content stays mounted through its exit transition, and a
+  // Ctrl+K pressed before that ends (right after running a command that re-renders a heavy page) would
+  // otherwise reopen it with the last search still in the field.
+  const [query, setQuery] = useState("")
   // The highlighted command, by identity. When the commands change under it (a resize past the phone
   // breakpoint drops "Table view"), the highlight clears instead of jumping to another command.
   const [highlight, setHighlight] = useState<string | null>(null)
@@ -139,6 +143,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
+        if (next) setQuery("")
         // Opening highlights the first command, so Enter runs it right away.
         setHighlight(next ? (groups[0]?.commands[0]?.id ?? null) : null)
         if (!next) setPages([])
@@ -152,6 +157,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           className={styles.command}
           pages={pages}
           onPagesChange={setPages}
+          query={query}
+          onQueryChange={setQuery}
           onAction={runCommand}
           value={highlight !== null && !byId.has(highlight) ? null : highlight}
           onValueChange={(next, details) => {
