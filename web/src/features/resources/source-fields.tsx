@@ -6,7 +6,7 @@ import { FormField, Segmented, TextInput } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ComposeService, ComposeValidation, ResourceSource } from "@/lib/api/types"
+import type { Builder, ComposeService, ComposeValidation, ResourceSource } from "@/lib/api/types"
 import { GithubRepositoryPicker, type GithubSourceValue } from "@/features/github/github-source"
 import { errorAt, type FieldErrors } from "./spec-fields"
 import styles from "./resources.module.css"
@@ -28,6 +28,11 @@ export interface SourceDraft {
   // GitHub App sources build with a Dockerfile or a compose file from the repository.
   githubBuild: "dockerfile" | "compose"
   github: GithubSourceValue
+  // How a repository is built. Null keeps a stored source's omitted builder omitted (it means Dockerfile), so
+  // saving an older resource doesn't change its configuration.
+  builder: Builder | null
+  buildCommand: string
+  startCommand: string
 }
 
 export const emptySource: SourceDraft = {
@@ -44,6 +49,13 @@ export const emptySource: SourceDraft = {
   composeInline: "",
   githubBuild: "dockerfile",
   github: { installationId: "", repository: "", ref: "main", autoDeploy: true },
+  builder: "auto",
+  buildCommand: "",
+  startCommand: "",
+}
+
+function buildFields(source: { builder?: Builder | null; build_command?: string | null; start_command?: string | null }) {
+  return { builder: source.builder ?? null, buildCommand: source.build_command ?? "", startCommand: source.start_command ?? "" }
 }
 
 export function draftFromSource(source: ResourceSource | null | undefined): SourceDraft {
@@ -55,6 +67,7 @@ export function draftFromSource(source: ResourceSource | null | undefined): Sour
     if (source.type === "compose") return { ...emptySource, type: "github", githubBuild: "compose", composeFrom: "repository", composePath: source.path ?? "", github }
     return {
       ...emptySource,
+      ...buildFields(source),
       type: "github",
       githubBuild: "dockerfile",
       github,
@@ -81,6 +94,7 @@ export function draftFromSource(source: ResourceSource | null | undefined): Sour
   const repo = source.type === "git" ? { url: source.url, ref: source.ref } : source.repository.type === "git" ? source.repository : { url: "", ref: "main" }
   return {
     ...emptySource,
+    ...buildFields(source),
     type: "dockerfile",
     url: repo.url,
     ref: repo.ref ?? "main",
@@ -102,6 +116,17 @@ function parseArgs(text: string): Record<string, string> {
   return out
 }
 
+// The builder and Railpack's commands, only as set: commands apply to Railpack builds only.
+function builderOf(draft: SourceDraft) {
+  if (!draft.builder) return {}
+  const railpack = draft.builder !== "dockerfile"
+  return {
+    builder: draft.builder,
+    ...(railpack && draft.buildCommand.trim() ? { build_command: draft.buildCommand.trim() } : {}),
+    ...(railpack && draft.startCommand.trim() ? { start_command: draft.startCommand.trim() } : {}),
+  }
+}
+
 export function sourceFromDraft(draft: SourceDraft): ResourceSource {
   if (draft.type === "github") {
     const repository = {
@@ -119,6 +144,7 @@ export function sourceFromDraft(draft: SourceDraft): ResourceSource {
       context: draft.context.trim() || ".",
       target: draft.target.trim() || null,
       build_args: parseArgs(draft.buildArgs),
+      ...builderOf(draft),
     }
   }
   const repository = { type: "git" as const, url: draft.url.trim(), ref: draft.ref.trim() || "main" }
@@ -135,6 +161,7 @@ export function sourceFromDraft(draft: SourceDraft): ResourceSource {
     context: draft.context.trim() || ".",
     target: draft.target.trim() || null,
     build_args: parseArgs(draft.buildArgs),
+    ...builderOf(draft),
   }
 }
 
@@ -208,6 +235,28 @@ export function SourceEditor({
       ) : null}
       {value.type === "dockerfile" || (value.type === "github" && value.githubBuild === "dockerfile") ? (
         <>
+          <FormField label="Builder" description="Auto: the Dockerfile when the repository has one, else Railpack, which needs no configuration." error={errorAt(errors, "source/builder")}>
+            <Segmented
+              aria-label="Builder"
+              value={value.builder ?? "dockerfile"}
+              onValueChange={(next) => next && set({ builder: next as Builder })}
+              options={[
+                { value: "auto", label: "Auto" },
+                { value: "dockerfile", label: "Dockerfile" },
+                { value: "railpack", label: "Railpack" },
+              ]}
+            />
+          </FormField>
+          {value.builder === "auto" || value.builder === "railpack" ? (
+            <div className={styles.formRow}>
+              <FormField label="Build command" description="Railpack only. Empty: detected." error={errorAt(errors, "source/build_command")}>
+                <TextInput mono value={value.buildCommand} onValueChange={(next: string) => set({ buildCommand: next })} spellCheck={false} placeholder="pnpm build" name="build-command" />
+              </FormField>
+              <FormField label="Start command" description="Railpack only. Empty: detected." error={errorAt(errors, "source/start_command")}>
+                <TextInput mono value={value.startCommand} onValueChange={(next: string) => set({ startCommand: next })} spellCheck={false} placeholder="pnpm start" name="start-command" />
+              </FormField>
+            </div>
+          ) : null}
           <div className={styles.formRow}>
             <FormField label="Dockerfile" error={errorAt(errors, "source/dockerfile")}>
               <TextInput mono value={value.dockerfile} onValueChange={(next: string) => set({ dockerfile: next })} spellCheck={false} />

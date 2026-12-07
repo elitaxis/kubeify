@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET target_port = $3, updated_at = now() WHERE resource_id = $1 AND target_port = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30a71e616ce0665c7750b21d42e917f66f5dfabc915eb1a5b6edbfe13a9f91bd"
+}

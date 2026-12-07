@@ -591,6 +591,7 @@ audited.
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
 | `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}`: allow builds on the resources' own servers |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
+| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs on a builder server, nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
 | `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
@@ -644,8 +645,10 @@ block deploys (`422 reference_unknown`) until fixed. `shared`,
 **Deployment state.** `state`: `queued → deploying → succeeded` (image
 sources) or `queued → building → pushing → deploying → succeeded`
 (builds), or `failed` / `cancelled`. Deployments carry `commit`,
-`source_type`, `build_server_id` and `built_images` (pinned references;
-only on deploys that built); rollbacks and redeploys reuse the stored
+`source_type`, `builder` (`dockerfile` or `railpack`, what the build
+used: `null` for image and compose sources and before the build; redeploys
+and rollbacks show their release's), `build_server_id` and `built_images`
+(pinned references; only on deploys that built); rollbacks and redeploys reuse the stored
 digest (their `build`/`push` stages are `skipped`). The deploy preview
 resolves the ref now and shows `diff.commit {before, after}` (or
 `commit_error` when no build server could check). `stages[]` lists `queued, build, push, roll_out, healthy`
@@ -882,7 +885,7 @@ container table, server Workloads and Terminal tabs).
 | `DELETE /github/apps/{id}` | `provider:manage` | `{"confirm": "<slug>"}` (`204`); its active previews are torn down first |
 | `GET /orgs/{org_id}/github/installations` | members | installation `id` is what resource sources use; `repository_count`, `account_url` (on the app's GitHub host) |
 | `POST /github/apps/{id}/installations/sync` | `provider:manage` | re-list installations and repositories from GitHub |
-| `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub |
+| `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub; each item has `pushed_at` (GitHub's last push, from syncs and push webhooks; `null` until known); `?sort=pushed` lists latest push first (default `name`) |
 | `GET /github/apps/{id}/deliveries[?before=&limit=]` · `GET /github/deliveries/{id}` · `POST /github/deliveries/{id}/redeliver` | `provider:manage` | state `queued`/`processed`/`ignored`/`failed` with a `result` line; the single-delivery read includes `payload`; redeliver → `202` |
 | `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment. Saving closes the live previews the new settings no longer allow (previews off: all; fork previews off: the forks'); with `include_secrets` off, housekeeping blanks the copied secret variables and secret files (turning it back on does not refill live previews) |
 | `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note` (why a preview was skipped, e.g. quotas), `environment_id`, `pull_request_url` (on the app's GitHub host) |

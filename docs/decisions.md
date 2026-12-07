@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n52`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n53`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -25,6 +25,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
 | Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
 | Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
+| Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
@@ -1765,3 +1766,84 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   binaries and the reproducible-build check stay on `release`. (4)
   *Caches*: saved from `main` only. Builds that are exactly alike share one
   cache, and Zig's per-run cache is off. Details: [testing/ci.md](testing/ci.md).
+- <a id="n53"></a>**2026-12-06, spec §5 (Railpack zero-config builds).**
+  Git sources (`git`, `dockerfile` with a `git` or `github` repository)
+  take `builder` `auto`/`dockerfile`/`railpack` and Railpack-only
+  `build_command`/`start_command`. (1) *An omitted builder means
+  `dockerfile`*, not `auto`: stored specs stay byte-identical (no data
+  migration, no config-hash drift, a previous release still parses them
+  during a rolling update) and API clients that omit it keep failing on a
+  missing Dockerfile instead of silently switching builders. The create
+  flow sends `auto`. (2) *Railpack v0.43.1* (MIT,
+  github.com/railwayapp/railpack) runs on the builder agent:
+  `railpack prepare` in the build container (CLI and mise downloaded by
+  the agent, checked against pinned SHA-256s, cached), plan base images
+  rewritten to ghcr digests, then BuildKit with the frontend
+  `ghcr.io/railwayapp/railpack-frontend@sha256:…` and every build variable
+  as a BuildKit secret (`secrets-hash`, per-resource `cache-key`). Not
+  pinned by Kubeify: language toolchains mise installs during the build,
+  and the few images a provider names itself (e.g. PHP's `composer`; the
+  build log lists them). (3) *Port*: Railpack apps listen on `$PORT`. A
+  new resource that may build with Railpack and declares no port gets
+  container port 8080 (unpublished), so domains have a target; a Railpack
+  build adds `PORT=<first TCP container port>` to the release environment
+  unless the user set `PORT`. Dockerfile builds are unchanged. (4)
+  *Detection* (`POST /environments/{id}/source/detect`) runs on a builder
+  server over a new `SourceDetect` agent command (the control plane never
+  fetches user repositories): shallow fetch, `deploy.git_timeout` + 3
+  minutes, outputs capped at 512 KiB, credentials scrubbed, nothing kept.
+  Credentials: a GitHub installation token, or with `resource_id` a
+  resource's stored deploy key/token when its URL matches; an SSH
+  repository therefore needs the resource (and its deploy key) first.
+  *Why not detect on the control plane*: it has no Git tooling, and
+  fetching there would expose it to user-chosen hosts.
+  (5) *Hardening (council rounds)*: the planner runs as
+  `/usr/local/bin/railpack` under `env -i` with a fixed environment;
+  only `RAILPACK_*` build variables reach it with their value (an
+  allowlist: verified on v0.43.1 that placeholders for every other name
+  leave the plan and resolved versions byte-identical); the others are
+  declared with a placeholder (real value as the BuildKit secret), so no
+  build variable (`PATH`, `NODE_OPTIONS`, ...) can make it run a checkout
+  binary next to the Git credentials and the BuildKit socket. Secrets are scrubbed from logs and
+  reported output, never from the plan BuildKit builds. A config file
+  leading out of the checkout is refused. Detection: scratch container
+  limited (1 GiB, 2 CPUs, 512 processes) with a 512 MiB tmpfs workspace
+  (a larger checkout is "too large to check"), labelled and swept on
+  agent start and periodically, at most 2 per server (counted with
+  builds for least-busy choice), an explicit server must qualify like an
+  automatic one, its own 360 s request timeout (agent time capped at
+  320 s), identical requests share one run per instance (the key covers
+  the credentials' values; across instances a duplicate is wasted work
+  bounded by the agent cap), build variables not applied (a warning
+  says so, shared groups included), credential reuse and first-use host
+  keys audited (in the transaction that trusts the key; every fetch path
+  audits first-use keys, builds and previews as Kubeify itself). Railpack's
+  plan and info are written into the tmpfs workspace (a tmpfs `/tmp`
+  would need Docker's `exec` tmpfs option, API 1.46, beyond the
+  supported Docker 24); containers of earlier agents are swept by name. *Mixed
+  versions*: agents announce the `railpack` capability (stored per
+  server); `auto`/`railpack` builds and detection need it ("update the
+  agent" otherwise), and a result that ignored the requested builder is
+  rejected. Kubeify has no mechanism for spec compatibility across
+  control-plane releases: a release before this one cannot parse a spec
+  with `builder` or `ports[].defaulted` (`deny_unknown_fields`), so during
+  a rolling control-plane update such resources should not be created or
+  edited until every instance runs this release (upgrade notes in
+  `docs/install.md`). *Port*: the default port is marked `defaulted` and
+  set from the resolved builder (Dockerfile: first `EXPOSE`d TCP port;
+  Railpack: 8080) only until a release with it has gone live: one
+  compare-and-set on the stored spec (a port the user sets wins; never
+  while the live release serves on the old port, e.g. a port the user
+  set and then cleared) moves it and the domains on it, and the release
+  uses the result. Afterwards the
+  port is fixed; a build listening elsewhere only warns in the build log,
+  and rollbacks never change ports. *Why not move live ports*: a round
+  that switched them when a release went live kept racing (Kubernetes
+  rollbacks, a crash between success and the switch, the edge dropping
+  old replicas while routing still targeted the old port). `auto` that finds the Dockerfile with
+  Railpack commands set warns (build log, detection `warnings`);
+  `railpack` with several platforms is refused. *Not pinned*: Railpack
+  v0.43.1's frontend hashes the secrets of a step listing only some of
+  them in `alpine:latest` (`build_graph.go`); no plan names it, so it
+  cannot be pinned without vendoring the frontend (not done); the build
+  log notes when a plan takes that path.

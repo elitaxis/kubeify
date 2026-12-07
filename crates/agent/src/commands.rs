@@ -415,6 +415,7 @@ impl Executor {
                     | Some(pb::command::Kind::OpenChannel(_))
                     | Some(pb::command::Kind::BuildImage(_))
                     | Some(pb::command::Kind::GitResolve(_))
+                    | Some(pb::command::Kind::SourceDetect(_))
                     | Some(pb::command::Kind::K3sInstall(_))
                     | Some(pb::command::Kind::BackupRun(_))
                     | Some(pb::command::Kind::BackupRestore(_))
@@ -642,6 +643,7 @@ impl Executor {
                 | Kind::DockerResourceStatus(_)
                 | Kind::DockerRemoveImages(_)
                 | Kind::GitResolve(_)
+                | Kind::SourceDetect(_)
                 | Kind::BuildImage(_)
                 | Kind::BuildCacheClear(_)
                 | Kind::RegistryEnsure(_)
@@ -1053,6 +1055,12 @@ impl Executor {
             Kind::GitResolve(g) => {
                 match crate::docker::build::resolve(rt, &g, request_id, &report, &cancel).await {
                     Ok(out) => ok(Output::GitResolved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::SourceDetect(d) => {
+                match crate::docker::build::detect(rt, &d, request_id, &report, &cancel).await {
+                    Ok(out) => ok(Output::SourceDetected(out)),
                     Err(e) => failed(e, None),
                 }
             }

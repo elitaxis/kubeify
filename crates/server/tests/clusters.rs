@@ -64,6 +64,12 @@ fn pod_json(name: &str, labels: Value) -> Pod {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn imported_cluster_end_to_end() {
+    // Boxed: the whole flow as one future overflows the test thread's stack
+    // in debug builds.
+    Box::pin(imported_cluster_body()).await;
+}
+
+async fn imported_cluster_body() {
     if !kube_access::testing::docker_available().await {
         eprintln!("skipping: Docker is not available");
         return;

@@ -16,7 +16,9 @@
 //! 6. **security headers** — `nosniff`, `Cache-Control: no-store`.
 //! 7. **timeout** — `server.request_timeout`, then 504 `timeout`. The
 //!    Docker prune routes wait on an agent listing or changing the whole
-//!    daemon and get [`DOCKER_PRUNE_REQUEST_TIMEOUT`] instead.
+//!    daemon and get [`DOCKER_PRUNE_REQUEST_TIMEOUT`] instead; source
+//!    detection fetches a repository and runs Railpack on a builder and
+//!    gets [`DETECT_REQUEST_TIMEOUT`].
 //! 8. **rate limit** — every request under `/api` (including unmatched
 //!    paths answered by the 404 fallback) except health/readiness.
 //! 9. **body limit** — `server.body_limit`, then 413 (the GitHub webhook
@@ -328,15 +330,28 @@ pub async fn timeout(State(limit): State<Duration>, req: Request, next: Next) ->
 /// 180 s plus 30 s for delivery.
 pub const DOCKER_PRUNE_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
+/// How long a source detection may take to answer: it waits for a builder
+/// to fetch the repository and run `railpack prepare`
+/// (`deploy.git_timeout` plus 3 minutes, capped so the answer still comes
+/// within this; see `api::detect::MAX_DETECT_TIME`).
+pub const DETECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+
 /// The timeout of one request: `server.request_timeout`, or longer for
-/// the Docker prune routes (never shorter).
+/// the Docker prune and source detection routes (never shorter).
 fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
-    let prune = *method == http::Method::POST
+    let post = *method == http::Method::POST;
+    let prune = post
         && path.starts_with("/api/v1/servers/")
         && (path.ends_with("/docker/prune/plan") || path.ends_with("/docker/prune"))
         && path.matches('/').count() <= 7;
+    let detect = post
+        && path.starts_with("/api/v1/environments/")
+        && path.ends_with("/source/detect")
+        && path.matches('/').count() == 6;
     if prune {
         default.max(DOCKER_PRUNE_REQUEST_TIMEOUT)
+    } else if detect {
+        default.max(DETECT_REQUEST_TIMEOUT)
     } else {
         default
     }
@@ -364,6 +379,36 @@ mod tests {
             let m = http::Method::from_bytes(custom.as_bytes()).unwrap();
             assert_eq!(metric_method(&m), "other");
         }
+    }
+
+    #[test]
+    fn source_detection_waits_longer() {
+        use super::{DETECT_REQUEST_TIMEOUT as LONG, request_limit};
+        use http::Method;
+        use std::time::Duration;
+        let d = Duration::from_secs(30);
+        let p = "/api/v1/environments/0190c0de-0000-7000-8000-000000000000/source/detect";
+        assert_eq!(request_limit(&Method::POST, p, d), LONG);
+        let big = Duration::from_secs(900);
+        assert_eq!(request_limit(&Method::POST, p, big), big);
+        assert_eq!(request_limit(&Method::GET, p, d), d);
+        for other in [
+            "/api/v1/environments/x/y/source/detect",
+            "/api/v1/source/detect",
+            "/api/v1/environments/x/source/detect/more",
+        ] {
+            assert_eq!(request_limit(&Method::POST, other, d), d, "{other}");
+        }
+        // The agent's share leaves time to answer.
+        assert!(crate::api::detect::MAX_DETECT_TIME + Duration::from_secs(30) < LONG);
+        assert_eq!(
+            crate::api::detect::detect_time(Duration::from_secs(120)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            crate::api::detect::detect_time(Duration::from_secs(3600)),
+            crate::api::detect::MAX_DETECT_TIME
+        );
     }
 
     #[test]

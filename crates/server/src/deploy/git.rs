@@ -214,8 +214,21 @@ pub async fn source_spec(
     git_ref: &str,
     commit: Option<&str>,
 ) -> Result<pb::GitSourceSpec, CoreError> {
-    let parsed = GitUrl::parse(url).map_err(|e| CoreError::Conflict(e.to_string()))?;
     let s = secrets(state, org, resource).await?;
+    source_spec_with(state, org, &s, url, git_ref, commit).await
+}
+
+/// [`source_spec`] with given credentials (detection before a resource
+/// exists: none, or a GitHub installation token).
+pub async fn source_spec_with(
+    state: &AppState,
+    org: OrgId,
+    s: &Secrets,
+    url: &str,
+    git_ref: &str,
+    commit: Option<&str>,
+) -> Result<pb::GitSourceSpec, CoreError> {
+    let parsed = GitUrl::parse(url).map_err(|e| CoreError::Conflict(e.to_string()))?;
     Ok(pb::GitSourceSpec {
         url: url.to_owned(),
         r#ref: git_ref.to_owned(),
@@ -315,9 +328,23 @@ pub struct HostKeyProblem {
     pub message: String,
 }
 
-/// After an agent connected: records host keys it scanned on first use,
-/// or notes that the recorded ones were verified. A concurrent first use
-/// that recorded different keys is refused.
+/// Who a first-use host key is audited for ([`after_fetch_audited`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HostKeyAudit<'a> {
+    /// The caller.
+    pub caller: &'a crate::actor::Caller,
+    /// Project of the request.
+    pub project: kubeify_core::ProjectId,
+    /// Environment of the request.
+    pub environment: kubeify_core::EnvironmentId,
+    /// What fetched (e.g. `source.detect`).
+    pub via: &'static str,
+}
+
+/// After an agent connected: records host keys it scanned on first use
+/// (audited as Kubeify's own action, in the same transaction), or notes
+/// that the recorded ones were verified. A concurrent first use that
+/// recorded different keys is refused.
 pub async fn after_fetch(
     state: &AppState,
     org: OrgId,
@@ -325,6 +352,21 @@ pub async fn after_fetch(
     url: &str,
     presented: &[String],
     scanned: bool,
+) -> Result<Result<(), HostKeyProblem>, CoreError> {
+    after_fetch_audited(state, org, resource, url, presented, scanned, None).await
+}
+
+/// [`after_fetch`], auditing host keys recorded on first use for
+/// `audit`'s caller (else as Kubeify's own action), in the same
+/// transaction: a key is never trusted without its audit entry.
+pub async fn after_fetch_audited(
+    state: &AppState,
+    org: OrgId,
+    resource: Option<ResourceId>,
+    url: &str,
+    presented: &[String],
+    scanned: bool,
+    audit: Option<HostKeyAudit<'_>>,
 ) -> Result<Result<(), HostKeyProblem>, CoreError> {
     let Ok(parsed) = GitUrl::parse(url) else {
         return Ok(Ok(()));
@@ -350,7 +392,34 @@ pub async fn after_fetch(
         .begin()
         .await
         .map_err(kubeify_db::DbError::from)?;
-    db::record_host_keys(&mut tx, org, &parsed.host, port, &rows, resource).await?;
+    let added = db::record_host_keys(&mut tx, org, &parsed.host, port, &rows, resource).await?;
+    if added > 0 {
+        let name = parsed.known_hosts_name();
+        let mut target = crate::audit::AuditTarget::org(org, "git_host", &name, name.clone());
+        if let Some(a) = audit {
+            target = target.in_project(a.project).in_environment(a.environment);
+        }
+        let entry = crate::audit::AuditEntry::new("git_host_key.record", target).metadata(
+            serde_json::json!({
+                "via": audit.map_or("fetch", |a| a.via),
+                "resource_id": resource,
+                "keys": rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+            }),
+        );
+        match audit {
+            Some(a) => {
+                crate::audit::record(
+                    &mut tx,
+                    a.caller.actor.principal(),
+                    &a.caller.label,
+                    &a.caller.meta,
+                    entry,
+                )
+                .await?;
+            }
+            None => crate::audit::record_system(&mut tx, entry).await?,
+        }
+    }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
     let recorded: Vec<HostKey> = db::host_keys(&state.pool, org, &parsed.host, port)
         .await?

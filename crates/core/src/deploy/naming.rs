@@ -46,6 +46,11 @@ pub const ROLE_PROBE: &str = "probe";
 pub const ROLE_BUILD: &str = "build";
 /// Role of the BuildKit daemon.
 pub const ROLE_BUILDKIT: &str = "buildkit";
+/// Label marking a short-lived scratch build container by purpose
+/// ([`SCRATCH_DETECT`]), so leftovers can be swept.
+pub const LABEL_SCRATCH: &str = "kubeify.scratch";
+/// [`LABEL_SCRATCH`] of a source detection's container.
+pub const SCRATCH_DETECT: &str = "detect";
 /// Role of the managed registry.
 pub const ROLE_REGISTRY: &str = "registry";
 /// Role of a scheduled-job (cron) run container.

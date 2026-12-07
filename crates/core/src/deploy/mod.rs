@@ -30,6 +30,7 @@ pub mod origin;
 pub mod placement;
 pub mod policy;
 pub mod ports;
+pub mod railpack;
 pub mod spec;
 pub mod state;
 pub mod vars;

@@ -517,6 +517,120 @@ pub fn pick_builder(
     Err(BuilderError::NoneAvailable)
 }
 
+/// Most source detections (`SourceDetect`) one server runs at once; each
+/// takes a scratch container and a checkout.
+pub const MAX_DETECTIONS_PER_SERVER: u32 = 2;
+
+/// A server that might run a source detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectCandidate {
+    /// Server ID.
+    pub id: uuid::Uuid,
+    /// Online with Docker running (and not dedicated to another org).
+    pub ready: bool,
+    /// Carries `role=builder`.
+    pub builder_label: bool,
+    /// Its agent announces Railpack support
+    /// ([`super::railpack::CAPABILITY`]).
+    pub capable: bool,
+    /// Builds plus detections running there (fewest wins).
+    pub busy: u32,
+    /// Detections running there.
+    pub detections: u32,
+}
+
+/// Why no server can run a detection.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DetectServerError {
+    /// The chosen server is offline, unknown or has no Docker.
+    #[error("the chosen build server is offline or has no Docker")]
+    ChosenUnavailable,
+    /// The chosen server is not a build server and the environment does
+    /// not build on app servers.
+    #[error(
+        "the chosen server is not a build server (label role=builder) and this environment does not allow builds on app servers"
+    )]
+    ChosenNotBuilder,
+    /// The chosen server's agent predates Railpack.
+    #[error(
+        "the chosen build server's agent is too old to detect sources; update its agent (Servers, Update agent)"
+    )]
+    ChosenOutdated,
+    /// The chosen server runs as many detections as it may.
+    #[error("the chosen build server is already running {MAX_DETECTIONS_PER_SERVER} detections")]
+    ChosenBusy,
+    /// Every eligible server's agent predates Railpack.
+    #[error(
+        "every build server's agent is too old to detect sources; update the agents (Servers, Update agent)"
+    )]
+    Outdated,
+    /// Every eligible server runs as many detections as it may.
+    #[error("every build server is already running {MAX_DETECTIONS_PER_SERVER} detections")]
+    Busy,
+    /// No eligible server.
+    #[error(
+        "no build server is available: label an online server role=builder, or allow builds on app servers in this environment"
+    )]
+    NoneAvailable,
+}
+
+impl DetectServerError {
+    /// Stable code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ChosenOutdated | Self::Outdated => "agent_outdated",
+            Self::ChosenBusy | Self::Busy => "build_server_busy",
+            Self::ChosenNotBuilder => "build_server_not_eligible",
+            Self::ChosenUnavailable | Self::NoneAvailable => "build_server_unavailable",
+        }
+    }
+}
+
+/// Picks the server a source detection runs on. Eligible: ready, and
+/// labelled `role=builder` or `on_app_servers` (the environment builds on
+/// app servers); a chosen server must be eligible too. Of those, the
+/// agent must support Railpack and run fewer than
+/// [`MAX_DETECTIONS_PER_SERVER`] detections; the least busy (builds plus
+/// detections) wins, labelled servers first.
+pub fn pick_detect_server(
+    candidates: &[DetectCandidate],
+    chosen: Option<uuid::Uuid>,
+    on_app_servers: bool,
+) -> Result<uuid::Uuid, DetectServerError> {
+    let eligible = |c: &&DetectCandidate| c.ready && (c.builder_label || on_app_servers);
+    if let Some(id) = chosen {
+        let c = candidates
+            .iter()
+            .find(|c| c.id == id && c.ready)
+            .ok_or(DetectServerError::ChosenUnavailable)?;
+        if !eligible(&c) {
+            return Err(DetectServerError::ChosenNotBuilder);
+        }
+        if !c.capable {
+            return Err(DetectServerError::ChosenOutdated);
+        }
+        if c.detections >= MAX_DETECTIONS_PER_SERVER {
+            return Err(DetectServerError::ChosenBusy);
+        }
+        return Ok(c.id);
+    }
+    let pool: Vec<&DetectCandidate> = candidates.iter().filter(eligible).collect();
+    if pool.is_empty() {
+        return Err(DetectServerError::NoneAvailable);
+    }
+    let capable: Vec<&&DetectCandidate> = pool.iter().filter(|c| c.capable).collect();
+    if capable.is_empty() {
+        return Err(DetectServerError::Outdated);
+    }
+    capable
+        .iter()
+        .filter(|c| c.detections < MAX_DETECTIONS_PER_SERVER)
+        .min_by_key(|c| (!c.builder_label, c.busy, c.id))
+        .map(|c| c.id)
+        .ok_or(DetectServerError::Busy)
+}
+
 /// One SSH host key (`known_hosts` style).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1046,6 +1160,71 @@ mod tests {
             pick_builder(&only_app, Some(b1), app, false),
             Err(BuilderError::ChosenUnavailable)
         );
+    }
+
+    #[test]
+    fn detect_server_choice() {
+        let id = uuid::Uuid::from_u128;
+        let c = |n, ready, label, capable, busy, detections| DetectCandidate {
+            id: id(n),
+            ready,
+            builder_label: label,
+            capable,
+            busy,
+            detections,
+        };
+        let app = c(1, true, false, true, 0, 0);
+        let builder = c(2, true, true, true, 3, 1);
+        let old = c(3, true, true, false, 0, 0);
+        let full = c(4, true, true, true, 2, MAX_DETECTIONS_PER_SERVER);
+        let offline = c(5, false, true, true, 0, 0);
+        let all = [app, builder, old, full, offline];
+        // Automatic: a capable builder with room; never the app server
+        // unless the environment builds on app servers.
+        assert_eq!(pick_detect_server(&all, None, false), Ok(id(2)));
+        assert_eq!(
+            pick_detect_server(&all, None, true),
+            Ok(id(2)),
+            "labelled first"
+        );
+        assert_eq!(pick_detect_server(&[app, old], None, true), Ok(id(1)));
+        // An explicit server must be eligible like an automatic one.
+        assert_eq!(
+            pick_detect_server(&all, Some(id(1)), false),
+            Err(DetectServerError::ChosenNotBuilder)
+        );
+        assert_eq!(pick_detect_server(&all, Some(id(1)), true), Ok(id(1)));
+        assert_eq!(
+            pick_detect_server(&all, Some(id(3)), false),
+            Err(DetectServerError::ChosenOutdated)
+        );
+        assert_eq!(
+            pick_detect_server(&all, Some(id(4)), false),
+            Err(DetectServerError::ChosenBusy)
+        );
+        assert_eq!(
+            pick_detect_server(&all, Some(id(5)), false),
+            Err(DetectServerError::ChosenUnavailable)
+        );
+        assert_eq!(
+            pick_detect_server(&all, Some(id(9)), true),
+            Err(DetectServerError::ChosenUnavailable)
+        );
+        // Nothing usable.
+        assert_eq!(
+            pick_detect_server(&[old], None, false),
+            Err(DetectServerError::Outdated)
+        );
+        assert_eq!(
+            pick_detect_server(&[full, old], None, false),
+            Err(DetectServerError::Busy)
+        );
+        assert_eq!(
+            pick_detect_server(&[app, offline], None, false),
+            Err(DetectServerError::NoneAvailable)
+        );
+        assert_eq!(DetectServerError::Busy.code(), "build_server_busy");
+        assert_eq!(DetectServerError::Outdated.code(), "agent_outdated");
     }
 
     #[test]

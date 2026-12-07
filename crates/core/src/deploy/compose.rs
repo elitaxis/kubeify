@@ -1222,6 +1222,7 @@ fn parse_service(
             publish: p.host.map(|h| Publish {
                 host_port: (h != 0).then_some(h),
             }),
+            defaulted: false,
         });
     }
 

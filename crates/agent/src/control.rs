@@ -608,7 +608,13 @@ async fn reachable(endpoint: &str) -> bool {
 }
 
 fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
-    let mut caps = vec!["host_facts".to_owned(), "metrics".to_owned()];
+    let mut caps = vec![
+        "host_facts".to_owned(),
+        "metrics".to_owned(),
+        // Railpack builds (the `builder` of a build image) and
+        // `SourceDetect`.
+        kubeify_core::deploy::railpack::CAPABILITY.to_owned(),
+    ];
     caps.extend(mesh.capabilities());
     caps
 }

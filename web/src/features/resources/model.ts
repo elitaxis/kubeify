@@ -162,13 +162,22 @@ export function sourceSummary(spec: ResourceSpec): string {
   return repo ? `${repo.url}#${repo.ref}` : "Dockerfile"
 }
 
+// What a deploy was built with: the builder the build server reported (Railpack or the Dockerfile), else its source
+// type (a repository build reads "Git" until its build has run).
+export function deployBuildLabel(deployment: Pick<Deployment, "source_type" | "builder">): string {
+  if (deployment.builder === "railpack") return "Railpack"
+  if (deployment.builder === "dockerfile") return "Dockerfile"
+  return sourceTypeLabel(deployment.source_type)
+}
+
 export function sourceTypeLabel(type: string | null | undefined): string {
   switch (type) {
     case "image":
       return "Image"
+    // Built from a repository, before the build has said with what.
     case "dockerfile":
     case "git":
-      return "Dockerfile"
+      return "Git"
     case "compose":
       return "Compose"
     default:

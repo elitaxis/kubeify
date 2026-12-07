@@ -130,6 +130,7 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: mockRoutes.signIn, title: "Sign in", note: "Password, passkey, GitHub and SSO" },
   { href: mockRoutes.projects, title: "Projects", note: "The list, with a filter" },
   { href: mockRoutes.project, title: "Project overview", note: "Environments, approval, resources, Activity" },
+  { href: mockRoutes.create, title: "Add a resource", note: "The ranked list, detection, and Resume after a failed step" },
   { href: mockRoutes.app, title: "App resource", note: "Overview tab with the current deploy" },
   { href: mockRoutes.deployLog, title: "Deploy log", note: "A deploy in progress and its build output" },
   { href: mockRoutes.servers, title: "Servers", note: "Capacity at a glance" },

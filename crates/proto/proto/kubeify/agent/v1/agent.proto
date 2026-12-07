@@ -283,6 +283,9 @@ message Command {
     BuildCacheClear build_cache_clear = 62;
     RegistryEnsure registry_ensure = 63;
     RegistryGc registry_gc = 64;
+    // Fetches a repository and reports how it would build (Dockerfile or
+    // Railpack detection). Answered with `source_detected`.
+    SourceDetect source_detect = 65;
 
     // Operations (Phase 3). Tags 40+ are reserved for operations commands.
     // An interactive PTY (container exec or host shell); input arrives as
@@ -510,6 +513,7 @@ message CommandResult {
     BuildImageResult build_image = 61;
     RegistryStatus registry_status = 62;
     RegistryGcResult registry_gc = 63;
+    SourceDetected source_detected = 64;
 
     // Operations (Phase 3).
     ChannelClosed channel_closed = 40;
@@ -1140,6 +1144,40 @@ message BuildImageSpec {
   string target = 5;
   // Where to push (`registry/repository:tag`).
   string push_ref = 6;
+  // "" or "dockerfile": the Dockerfile; "auto": the Dockerfile when it
+  // exists, else Railpack; "railpack": Railpack (needs `BuildImage.railpack`).
+  // Railpack builds receive `build_args` and `BuildImage.secrets` as the
+  // variables of its plan (all mounted as BuildKit secrets).
+  string builder = 7;
+  // Railpack overrides of the detected commands ("" = detected).
+  string build_command = 8;
+  string start_command = 9;
+}
+
+// A pinned tool archive (`.tar.gz` holding one binary).
+message ToolDownload {
+  // Docker architecture name: amd64, arm64.
+  string arch = 1;
+  string url = 2;
+  // SHA-256 of the archive, lowercase hex. The agent refuses anything else.
+  string sha256 = 3;
+  // Path of the binary inside the archive.
+  string member = 4;
+}
+
+// Railpack (zero-config builds), every part pinned.
+message RailpackTools {
+  string version = 1;
+  // The CLI (`railpack prepare`), one entry per architecture.
+  repeated ToolDownload railpack = 2;
+  // The mise release the CLI shells out to (placed where it looks for it,
+  // so it never downloads one unchecked).
+  string mise_version = 3;
+  repeated ToolDownload mise = 4;
+  // BuildKit frontend image, pinned by digest.
+  string frontend_image = 5;
+  // Base images the plan names by tag -> pinned reference.
+  map<string, string> image_pins = 6;
 }
 
 message BuildRegistry {
@@ -1178,6 +1216,8 @@ message BuildImage {
   // The org the build runs for: each org builds on its own BuildKit daemon
   // (layer cache and cache mounts never cross orgs).
   string org_id = 12;
+  // Needed when an image's builder is "auto" or "railpack".
+  RailpackTools railpack = 13;
 }
 
 message BuiltImage {
@@ -1186,6 +1226,51 @@ message BuiltImage {
   string digest = 2;
   // push_ref pinned by digest.
   string pinned = 3;
+  // The builder used: "dockerfile" or "railpack". Agents of earlier
+  // releases leave it empty (they only build Dockerfiles).
+  string builder = 4;
+  // Dockerfile builds: the first TCP port the built stage `EXPOSE`s (0:
+  // none), for a resource whose port Kubeify chose.
+  uint32 exposed_port = 5;
+}
+
+// Fetches `source` (shallow) into a scratch container and reports what a
+// build would use: whether `dockerfile` exists under `context` and, unless
+// it does with builder "dockerfile"/"auto", what `railpack prepare` makes
+// of `context`. Nothing is built or kept.
+message SourceDetect {
+  GitSourceSpec source = 1;
+  string context = 2;
+  string dockerfile = 3;
+  // "auto", "dockerfile" or "railpack".
+  string builder = 4;
+  string build_command = 5;
+  string start_command = 6;
+  RailpackTools railpack = 7;
+  // Names the scratch container.
+  string request_id = 8;
+}
+
+message SourceDetected {
+  string commit = 1;
+  repeated string host_keys = 2;
+  bool host_keys_scanned = 3;
+  // The Dockerfile exists (a regular file inside the checkout).
+  bool dockerfile_found = 4;
+  // Its content (at most 512 KiB; empty when not found).
+  bytes dockerfile_content = 5;
+  // Railpack ran.
+  bool railpack_ran = 6;
+  // `railpack prepare` exit code and its info/plan files (at most 512 KiB
+  // each; empty when not written).
+  int32 railpack_exit_code = 7;
+  bytes railpack_info = 8;
+  bytes railpack_plan = 9;
+  // The last lines of its output (scrubbed), when it failed without an
+  // info file.
+  string railpack_output = 10;
+  // Railpack wrote a plan larger than 512 KiB (`railpack_plan` is empty).
+  bool railpack_plan_too_large = 11;
 }
 
 message BuildImageResult {

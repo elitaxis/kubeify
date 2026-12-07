@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE resources r\n           SET spec = jsonb_set(r.spec, '{ports,0,container_port}', to_jsonb($3::int)),\n               updated_at = now()\n           WHERE r.id = $1 AND r.deleted_at IS NULL\n             AND jsonb_typeof(r.spec->'ports') = 'array'\n             AND jsonb_array_length(r.spec->'ports') = 1\n             AND r.spec->'ports'->0->'defaulted' = 'true'::jsonb\n             AND (r.spec->'ports'->0->>'container_port')::int = $2\n             AND NOT EXISTS (\n                 SELECT 1 FROM deployments d\n                 WHERE d.id = r.current_deployment_id\n                   AND (d.config->'spec'->'ports'->0->'defaulted' = 'true'::jsonb\n                        OR EXISTS (\n                            SELECT 1\n                            FROM jsonb_array_elements(\n                                     CASE WHEN jsonb_typeof(d.config->'spec'->'ports') = 'array'\n                                          THEN d.config->'spec'->'ports'\n                                          ELSE '[]'::jsonb END) p\n                            WHERE (p->>'container_port')::int = $2)))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb2961a2e904e3e11e1b31d794258d39537328a42e3607cd9df82d0ef60e6bd3"
+}

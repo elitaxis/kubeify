@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, pick_builder};
 use kubeify_core::deploy::compose::{self, ComposeStack, InterpolationVar, ParseContext};
-use kubeify_core::deploy::spec::{COMPOSE_FILE_NAMES, ResourceSpec, Source};
+use kubeify_core::deploy::spec::{Builder, COMPOSE_FILE_NAMES, ResourceSpec, Source};
 use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger, naming};
 use kubeify_core::validate::ImageRef;
 use kubeify_core::{Error as CoreError, ServerId};
@@ -98,7 +98,19 @@ pub async fn parse_compose(
     ))
 }
 
-/// Picks the build server for a resource.
+/// Whether a build of `spec` may use Railpack (its builder is `auto` or
+/// `railpack`): only agents announcing
+/// [`kubeify_core::deploy::railpack::CAPABILITY`] can run it.
+#[must_use]
+pub fn needs_railpack(spec: &ResourceSpec) -> bool {
+    spec.builder().is_some_and(Builder::may_use_railpack)
+}
+
+/// Picks the build server for a resource: the least busy (builds plus
+/// source detections). For a build that may use Railpack, servers whose
+/// agent supports it are preferred; when none qualifies the choice falls
+/// back to the others, and the build then fails with "update the agent"
+/// ([`agent_outdated`]) rather than building something else.
 pub async fn choose_builder(
     state: &AppState,
     resource: &Resource,
@@ -110,11 +122,23 @@ pub async fn choose_builder(
     let servers = servers_db::list_servers(&state.pool, false)
         .await
         .map_err(db_err)?;
-    let busy: BTreeMap<ServerId, i64> = bdb::running_builds(&state.pool)
+    let mut busy: BTreeMap<ServerId, i64> = bdb::running_builds(&state.pool)
         .await
         .map_err(db_err)?
         .into_iter()
         .collect();
+    for (s, n) in bdb::running_detections(&state.pool).await.map_err(db_err)? {
+        *busy.entry(s).or_default() += n;
+    }
+    let capable: BTreeSet<ServerId> = if needs_railpack(spec) {
+        servers_db::with_capability(&state.pool, kubeify_core::deploy::railpack::CAPABILITY)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect()
+    } else {
+        servers.iter().map(|s| s.id).collect()
+    };
     let env_allows = bdb::builds_on_app_servers(&state.pool, resource.environment_id)
         .await
         .map_err(db_err)?;
@@ -137,14 +161,77 @@ pub async fn choose_builder(
             }
         })
         .collect();
+    let allow = spec.build.allow_app_server || env_allows;
+    let preferred: Vec<BuilderCandidate> = candidates
+        .iter()
+        .map(|c| BuilderCandidate {
+            ready: c.ready && capable.contains(&ServerId::from_uuid(c.id)),
+            ..*c
+        })
+        .collect();
     pick_builder(
-        &candidates,
+        &preferred,
         spec.build.server_id,
         app_server.as_uuid(),
-        spec.build.allow_app_server || env_allows,
+        allow,
     )
+    .or_else(|_| {
+        pick_builder(
+            &candidates,
+            spec.build.server_id,
+            app_server.as_uuid(),
+            allow,
+        )
+    })
     .map(ServerId::from_uuid)
     .map_err(fail)
+}
+
+/// The failure of a build that may use Railpack on a server whose agent
+/// cannot (`None` when it can).
+pub async fn agent_outdated(
+    state: &AppState,
+    spec: &ResourceSpec,
+    server: &servers_db::Server,
+) -> Result<Option<(String, String)>, kubeify_db::DbError> {
+    if !needs_railpack(spec) {
+        return Ok(None);
+    }
+    let capable =
+        servers_db::with_capability(&state.pool, kubeify_core::deploy::railpack::CAPABILITY)
+            .await?
+            .contains(&server.id);
+    Ok((!capable).then(|| outdated_failure(spec, &server.name, &server.agent_version)))
+}
+
+/// "This builder's agent is too old for Railpack builds; update it."
+#[must_use]
+pub fn outdated_failure(spec: &ResourceSpec, name: &str, version: &str) -> (String, String) {
+    let builder = spec.builder().unwrap_or_default();
+    (
+        "agent_outdated".to_owned(),
+        format!(
+            "the agent on build server {name}{} is too old for Railpack builds (builder {}); update that agent (Servers, {name}, Update agent), or set the builder to dockerfile",
+            if version.is_empty() {
+                String::new()
+            } else {
+                format!(" (version {version})")
+            },
+            builder.as_str()
+        ),
+    )
+}
+
+/// Whether a built image honours the builder it was asked for (`used` as
+/// the agent reported it; agents of earlier releases report none and build
+/// the Dockerfile whatever was asked).
+#[must_use]
+pub fn honours_builder(requested: Builder, used: &str) -> bool {
+    match requested {
+        Builder::Dockerfile => used.is_empty() || used == "dockerfile",
+        Builder::Railpack => used == "railpack",
+        Builder::Auto => used == "dockerfile" || used == "railpack",
+    }
 }
 
 fn dispatch_opts(d: &Deployment, what: &str, timeout: Duration) -> DispatchOptions {
@@ -234,6 +321,66 @@ struct ToBuild {
     context: String,
     args: BTreeMap<String, String>,
     target: String,
+    /// `dockerfile`, `auto` or `railpack`.
+    builder: Builder,
+    build_command: String,
+    start_command: String,
+}
+
+/// The pinned Railpack release, as the agent receives it
+/// (`kubeify_core::deploy::railpack`).
+#[must_use]
+pub fn railpack_tools() -> pb::RailpackTools {
+    use kubeify_core::deploy::railpack as rp;
+    let downloads = |tool: &str| {
+        rp::DOWNLOADS
+            .iter()
+            .filter(|d| d.tool == tool)
+            .map(|d| pb::ToolDownload {
+                arch: d.arch.to_owned(),
+                url: d.url.to_owned(),
+                sha256: d.sha256.to_owned(),
+                member: d.member.to_owned(),
+            })
+            .collect()
+    };
+    pb::RailpackTools {
+        version: rp::VERSION.to_owned(),
+        railpack: downloads("railpack"),
+        mise_version: rp::MISE_VERSION.to_owned(),
+        mise: downloads("mise"),
+        frontend_image: rp::FRONTEND_IMAGE.to_owned(),
+        image_pins: rp::IMAGE_PINS
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect(),
+    }
+}
+
+/// The port a Railpack app is told to listen on (`PORT`): the resource's
+/// first TCP container port, else [`kubeify_core::deploy::railpack::DEFAULT_PORT`].
+#[must_use]
+pub fn railpack_port(spec: &ResourceSpec) -> u16 {
+    spec.ports
+        .iter()
+        .find(|p| p.protocol == "tcp")
+        .map_or(kubeify_core::deploy::railpack::DEFAULT_PORT, |p| {
+            p.container_port
+        })
+}
+
+/// After a Railpack build: `PORT` in the release's runtime environment
+/// unless the user set it. Returns whether it was added.
+pub fn inject_port(bundle: &mut SecretBundle, spec: &ResourceSpec) -> bool {
+    use kubeify_core::deploy::railpack::PORT_VARIABLE;
+    if bundle.env.contains_key(PORT_VARIABLE) {
+        return false;
+    }
+    bundle
+        .env
+        .insert(PORT_VARIABLE.to_owned(), railpack_port(spec).to_string());
+    bundle.secret_env.retain(|n| n != PORT_VARIABLE);
+    true
 }
 
 /// Runs the build stage. `Ok(Err(end))` ends the deployment.
@@ -246,7 +393,7 @@ pub async fn run(
     stages: &mut Value,
     ctx: &JobContext,
 ) -> Result<Result<(), End>, JobError> {
-    let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
+    let mut spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
     let Some(source) = spec.source.clone() else {
         return Err(JobError::permanent("the deployment has no source"));
     };
@@ -274,9 +421,17 @@ pub async fn run(
         Err((c, m)) => return fail(c, m),
     };
     bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
-    let builder_name = servers_db::get_server(&state.pool, builder)
-        .await?
-        .map_or_else(|| builder.to_string(), |s| s.name);
+    let builder_row = servers_db::get_server(&state.pool, builder).await?;
+    let builder_name = builder_row
+        .as_ref()
+        .map_or_else(|| builder.to_string(), |s| s.name.clone());
+    // An agent of an earlier release would ignore the builder and build a
+    // Dockerfile (or fail on a missing one): say what to do instead.
+    if let Some(row) = &builder_row
+        && let Some((c, m)) = agent_outdated(state, &spec, row).await?
+    {
+        return fail(c, m);
+    }
     if ctx.attempt() == 1 {
         log(
             state,
@@ -434,6 +589,9 @@ pub async fn run(
             context: b.context.to_owned(),
             args,
             target: b.target.unwrap_or_default().to_owned(),
+            builder: b.builder,
+            build_command: b.build_command.unwrap_or_default().to_owned(),
+            start_command: b.start_command.unwrap_or_default().to_owned(),
         });
     }
     if let Some(stack) = &prepared.stack {
@@ -447,12 +605,18 @@ pub async fn run(
                     context: b.context.clone(),
                     args,
                     target: b.target.clone().unwrap_or_default(),
+                    builder: Builder::Dockerfile,
+                    build_command: String::new(),
+                    start_command: String::new(),
                 });
             }
         }
     }
 
     let mut built: Vec<Value> = Vec::new();
+    let mut built_with_railpack = false;
+    // The builder the main image resolved to, and its Dockerfile's port.
+    let mut main_build: Option<(kubeify_core::deploy::railpack::Resolved, Option<u16>)> = None;
     let mut pinned_by_component: BTreeMap<String, String> = BTreeMap::new();
     if builds.is_empty() {
         set_stage(
@@ -563,6 +727,15 @@ pub async fn run(
                     build_args: b.args.clone().into_iter().collect(),
                     target: b.target.clone(),
                     push_ref: format!("{}/{repo}:{tag}", target.address),
+                    // Omitted for Dockerfile builds: agents of earlier
+                    // releases build them exactly as before.
+                    builder: if b.builder.is_dockerfile() {
+                        String::new()
+                    } else {
+                        b.builder.as_str().to_owned()
+                    },
+                    build_command: b.build_command.clone(),
+                    start_command: b.start_command.clone(),
                 })
                 .collect(),
             secrets: bundle
@@ -576,6 +749,10 @@ pub async fn run(
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
+            railpack: builds
+                .iter()
+                .any(|b| b.builder.may_use_railpack())
+                .then(railpack_tools),
         }));
         set_stage(
             stages,
@@ -621,12 +798,50 @@ pub async fn run(
         }
         prepared.commit = Some(result.commit.clone());
         for img in &result.images {
+            let requested = builds
+                .iter()
+                .find(|b| b.component == img.component)
+                .map_or(Builder::Dockerfile, |b| b.builder);
+            if !honours_builder(requested, &img.builder) {
+                return fail(
+                    "builder_not_honoured".into(),
+                    format!(
+                        "the build server {builder_name} built{} with {} although the {} builder was asked for; its agent is probably too old for Railpack builds: update it (Servers, {builder_name}, Update agent)",
+                        if img.component.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", img.component)
+                        },
+                        if img.builder.is_empty() {
+                            "a Dockerfile"
+                        } else {
+                            img.builder.as_str()
+                        },
+                        requested.as_str()
+                    ),
+                );
+            }
+        }
+        for img in &result.images {
             let repo = target.repository(resource.org_id, resource.id, &img.component);
+            let used = if img.builder.is_empty() {
+                "dockerfile"
+            } else {
+                img.builder.as_str()
+            };
             built.push(json!({
                 "component": img.component, "registry": target.kind, "address": target.address,
                 "repository": repo, "tag": tag, "digest": img.digest, "pinned": img.pinned,
+                "builder": used,
             }));
             pinned_by_component.insert(img.component.clone(), img.pinned.clone());
+            if img.component.is_empty() && used == "railpack" {
+                built_with_railpack = true;
+            }
+            if img.component.is_empty() {
+                main_build = kubeify_core::deploy::railpack::Resolved::parse(used)
+                    .map(|r| (r, u16::try_from(img.exposed_port).ok().filter(|p| *p > 0)));
+            }
         }
         set_stage(stages, Stage::Build, StageState::Succeeded, None);
         set_stage(
@@ -651,8 +866,87 @@ pub async fn run(
     )
     .await?;
 
+    // A port Kubeify chose follows the builder until a release has served
+    // traffic on it: one compare-and-set on the stored spec (a port the
+    // user set meanwhile wins), whose result this release uses. Nothing is
+    // live on that port yet, so nothing moves under live traffic. After
+    // that the port is fixed; a build listening elsewhere only warns.
+    let mut moved_port = None;
+    if let Some((resolved, exposed)) = main_build {
+        let mut candidate = spec.clone();
+        let mut applied = false;
+        if let Some((old, new)) = candidate.reconcile_default_port(resolved, exposed) {
+            let mut tx = state
+                .pool
+                .begin()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            applied = db::reconcile_default_port(&mut tx, resource.id, old, new).await?;
+            tx.commit().await.map_err(kubeify_db::DbError::from)?;
+            if applied {
+                spec = candidate;
+                moved_port = Some(new);
+                if let Some(s) = resource.server_id {
+                    crate::routing::kick(state, s);
+                }
+                log(
+                    state,
+                    d.id,
+                    "system",
+                    &format!(
+                        "container port {new} (was {old}): {}; set a port on the resource to choose it yourself",
+                        if resolved == kubeify_core::deploy::railpack::Resolved::Railpack {
+                            "Railpack apps listen on PORT, 8080 by default".to_owned()
+                        } else {
+                            format!("the Dockerfile exposes {new}")
+                        }
+                    ),
+                )
+                .await;
+            }
+        }
+        if !applied
+            && resolved == kubeify_core::deploy::railpack::Resolved::Dockerfile
+            && let Some(listens) = exposed
+            && !spec
+                .ports
+                .iter()
+                .any(|p| p.protocol == "tcp" && p.container_port == listens)
+        {
+            let port = spec
+                .ports
+                .iter()
+                .find(|p| p.protocol == "tcp")
+                .map_or_else(|| "not set".to_owned(), |p| p.container_port.to_string());
+            log(
+                state,
+                d.id,
+                "system",
+                &format!(
+                    "warning: this build listens on {listens} (the Dockerfile's EXPOSE) but the app's port is {port}; change the port in Settings"
+                ),
+            )
+            .await;
+        }
+    }
+    // Railpack apps listen on $PORT (see `inject_port`).
+    if built_with_railpack && inject_port(&mut bundle, &spec) {
+        log(
+            state,
+            d.id,
+            "system",
+            &format!(
+                "Railpack build: the app listens on PORT={}",
+                railpack_port(&spec)
+            ),
+        )
+        .await;
+    }
     // Pin into the snapshot.
     let mut config = d.config.clone();
+    if let Some(new) = moved_port {
+        config["spec"]["ports"][0]["container_port"] = json!(new);
+    }
     config["commit"] = prepared.commit.clone().map_or(Value::Null, Value::String);
     config["build"] = json!({"server_id": builder.as_uuid(), "images": built});
     let image_digest = if let Some(stack) = &prepared.stack {

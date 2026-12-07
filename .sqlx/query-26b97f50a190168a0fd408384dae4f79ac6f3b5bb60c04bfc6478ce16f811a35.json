@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,\n                  html_url, archived, updated_at\n           FROM github_repositories WHERE installation_ref = $1 AND lower(full_name) = lower($2)",
+  "query": "SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,\n                  html_url, archived, updated_at, pushed_at\n           FROM github_repositories WHERE installation_ref = $1\n           ORDER BY CASE WHEN $2 THEN pushed_at END DESC NULLS LAST, lower(full_name)",
   "describe": {
     "columns": [
       {
@@ -101,12 +101,23 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "pushed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "pushed_at"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Text"
+        "Bool"
       ]
     },
     "nullable": [
@@ -118,8 +129,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "e430e38a348562132d9f30f5e32268e10777e4860a15e6ec442877b1fea141ff"
+  "hash": "26b97f50a190168a0fd408384dae4f79ac6f3b5bb60c04bfc6478ce16f811a35"
 }

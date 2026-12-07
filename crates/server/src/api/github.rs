@@ -197,6 +197,31 @@ pub struct GithubRepositoryView {
     pub html_url: String,
     /// Archived.
     pub archived: bool,
+    /// Last push to any branch (GitHub's `pushed_at`), recorded when the
+    /// repository list is synced and on push webhooks; `null` until known.
+    pub pushed_at: Option<String>,
+}
+
+/// How a repository list is ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositorySort {
+    /// By `owner/name` (default).
+    #[default]
+    Name,
+    /// Latest push first; repositories whose last push is unknown come
+    /// last, by name.
+    Pushed,
+}
+
+/// Repository list options.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RepositoryListQuery {
+    /// `name` (default) or `pushed` (latest push first).
+    #[serde(default)]
+    #[param(inline)]
+    pub sort: Option<RepositorySort>,
 }
 
 /// Repositories.
@@ -894,7 +919,7 @@ pub async fn sync_installations(
 /// Lists the repositories an installation can access (members).
 #[utoipa::path(
     get, path = "/api/v1/github/installations/{installation_id}/repositories", tag = "github", operation_id = "listGithubRepositories",
-    params(("installation_id" = Uuid, Path, description = "Kubeify installation ID")),
+    params(("installation_id" = Uuid, Path, description = "Kubeify installation ID"), RepositoryListQuery),
     responses(
         (status = 200, description = "Repositories.", body = GithubRepositoryList),
         (status = 404, description = "No such installation (or no access).", body = Problem, content_type = "application/problem+json"),
@@ -904,15 +929,26 @@ pub async fn list_repositories(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(installation_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<RepositoryListQuery>,
 ) -> Result<Json<GithubRepositoryList>, ApiError> {
     let (i, _) = load_installation(&state, &caller, installation_id).await?;
     caller.authorize(Permission::OrgRead, &org_target(i.org_id))?;
-    Ok(Json(repo_list(&state, i.id).await?))
+    Ok(Json(
+        repo_list(&state, i.id, q.sort.unwrap_or_default()).await?,
+    ))
 }
 
-async fn repo_list(state: &AppState, installation: Uuid) -> Result<GithubRepositoryList, ApiError> {
+async fn repo_list(
+    state: &AppState,
+    installation: Uuid,
+    sort: RepositorySort,
+) -> Result<GithubRepositoryList, ApiError> {
+    let order = match sort {
+        RepositorySort::Name => gdb::RepositoryOrder::Name,
+        RepositorySort::Pushed => gdb::RepositoryOrder::Pushed,
+    };
     Ok(GithubRepositoryList {
-        items: gdb::list_repositories(&state.pool, installation)
+        items: gdb::list_repositories(&state.pool, installation, order)
             .await?
             .into_iter()
             .map(|r| GithubRepositoryView {
@@ -922,6 +958,7 @@ async fn repo_list(state: &AppState, installation: Uuid) -> Result<GithubReposit
                 default_branch: r.default_branch,
                 html_url: r.html_url,
                 archived: r.archived,
+                pushed_at: r.pushed_at.map(rfc3339),
             })
             .collect(),
     })
@@ -957,7 +994,7 @@ pub async fn sync_repositories(
         .metadata(json!({"repositories": n})),
     )
     .await?;
-    Ok(Json(repo_list(&state, i.id).await?))
+    Ok(Json(repo_list(&state, i.id, RepositorySort::Name).await?))
 }
 
 // ------------------------------------------------------------- deliveries

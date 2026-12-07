@@ -785,6 +785,7 @@ async fn open(
             os_id: &agent.os_id,
             os_version: &agent.os_version,
             arch: &agent.arch,
+            capabilities: &hello.capabilities,
         },
     )
     .await

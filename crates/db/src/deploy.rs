@@ -340,6 +340,62 @@ pub async fn set_spec<'e>(
     Ok(())
 }
 
+/// Sets a resource's Kubeify-chosen port (`ports: [{.., "defaulted":
+/// true}]`, see `PortConfig::defaulted`) from `old` to `new` after a
+/// build resolved its builder, and moves the domains on `old` with it.
+/// One compare-and-set: it applies only while the stored spec still has
+/// exactly that defaulted port (a port the user set wins) and the live
+/// release neither used a defaulted port (once one served traffic on it,
+/// the port is fixed) nor serves on `old` (a port the user had set, then
+/// cleared: its domains still carry that release's traffic). Returns
+/// whether it applied.
+pub async fn reconcile_default_port(
+    conn: &mut PgConnection,
+    id: ResourceId,
+    old: u16,
+    new: u16,
+) -> Result<bool, DbError> {
+    let applied = sqlx::query!(
+        r#"UPDATE resources r
+           SET spec = jsonb_set(r.spec, '{ports,0,container_port}', to_jsonb($3::int)),
+               updated_at = now()
+           WHERE r.id = $1 AND r.deleted_at IS NULL
+             AND jsonb_typeof(r.spec->'ports') = 'array'
+             AND jsonb_array_length(r.spec->'ports') = 1
+             AND r.spec->'ports'->0->'defaulted' = 'true'::jsonb
+             AND (r.spec->'ports'->0->>'container_port')::int = $2
+             AND NOT EXISTS (
+                 SELECT 1 FROM deployments d
+                 WHERE d.id = r.current_deployment_id
+                   AND (d.config->'spec'->'ports'->0->'defaulted' = 'true'::jsonb
+                        OR EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements(
+                                     CASE WHEN jsonb_typeof(d.config->'spec'->'ports') = 'array'
+                                          THEN d.config->'spec'->'ports'
+                                          ELSE '[]'::jsonb END) p
+                            WHERE (p->>'container_port')::int = $2)))"#,
+        id as ResourceId,
+        i32::from(old),
+        i32::from(new),
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1;
+    if applied {
+        sqlx::query!(
+            "UPDATE domains SET target_port = $3, updated_at = now() WHERE resource_id = $1 AND target_port = $2",
+            id as ResourceId,
+            i32::from(old),
+            i32::from(new),
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(applied)
+}
+
 /// Points the resource at its new current release.
 pub async fn set_current_deployment<'e>(
     e: impl PgExecutor<'e>,

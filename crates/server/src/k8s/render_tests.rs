@@ -43,6 +43,7 @@ fn app_spec() -> ResourceSpec {
                 container_port: 8080,
                 protocol: "tcp".into(),
                 publish: None,
+                defaulted: false,
             },
             PortConfig {
                 container_port: 9000,
@@ -50,6 +51,7 @@ fn app_spec() -> ResourceSpec {
                 publish: Some(Publish {
                     host_port: Some(30900),
                 }),
+                defaulted: false,
             },
         ],
         replicas: 2,

@@ -333,6 +333,23 @@ pub async fn running_builds<'e>(e: impl PgExecutor<'e>) -> Result<Vec<(ServerId,
     Ok(rows.into_iter().map(|r| (r.server, r.n)).collect())
 }
 
+/// Source detections (`source_detect` agent commands) waiting or running,
+/// per server.
+pub async fn running_detections<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<(ServerId, i64)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT server_id AS "server!: ServerId", count(*) AS "n!"
+           FROM agent_commands
+           WHERE kind = 'source_detect' AND state IN ('pending', 'running')
+             AND (deadline IS NULL OR deadline > now())
+           GROUP BY server_id"#
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.server, r.n)).collect())
+}
+
 /// One deployment as registry garbage collection sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GcDeployment {

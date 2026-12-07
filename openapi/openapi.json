@@ -5834,6 +5834,70 @@
         }
       }
     },
+    "/api/v1/environments/{environment_id}/source/detect": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs on\na builder server; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
+        "description": "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
+        "operationId": "detectSource",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetectSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The result (also when nothing would build).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetectSourceResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:create (or resource:update on resource_id).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid or non-Git source, or a resource_id of another environment or repository.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/environments/{environment_id}/variables": {
       "get": {
         "tags": [
@@ -6686,6 +6750,20 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`name` (default) or `pushed` (latest push first).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "How a repository list is ordered.",
+              "enum": [
+                "name",
+                "pushed"
+              ]
             }
           }
         ],
@@ -24681,6 +24759,15 @@
         },
         "additionalProperties": false
       },
+      "Builder": {
+        "type": "string",
+        "description": "How a Git source is turned into an image (spec §5 \"Builds\").",
+        "enum": [
+          "auto",
+          "dockerfile",
+          "railpack"
+        ]
+      },
       "BuiltinRoleInfo": {
         "type": "object",
         "description": "A built-in role.",
@@ -27917,6 +28004,17 @@
             "format": "uuid",
             "description": "Server the images were built on."
           },
+          "builder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DetectedBuilder",
+                "description": "The builder the release's image was built with (`dockerfile` or\n`railpack`, as the build server reported it). `null` for image and\ncompose sources and before the build ran; redeploys and rollbacks\nshow their release's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "built_images": {
             "type": "array",
             "items": {
@@ -28932,6 +29030,149 @@
           }
         }
       },
+      "DetectProblem": {
+        "type": "object",
+        "description": "A problem, in plain language, with what to do.",
+        "required": [
+          "code",
+          "message",
+          "hint"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
+          },
+          "hint": {
+            "type": "string",
+            "description": "What to do about it."
+          },
+          "message": {
+            "type": "string",
+            "description": "What is wrong."
+          }
+        }
+      },
+      "DetectSourceRequest": {
+        "type": "object",
+        "description": "A source to detect. Build variables (the environment's and a\nresource's) are not applied: Railpack settings made through\n`RAILPACK_*` variables do not show in the result.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "build_server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The builder server to run on. Default: the least busy online server\nlabelled `role=builder` (any ready server when the environment\nallows builds on app servers). A chosen server must qualify the same\nway, and its agent must support Railpack."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "An existing resource of this environment whose stored Git\ncredentials (deploy key or HTTPS token) may be used, when its\nrepository URL is the one detected (`resource:update` on it)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source",
+            "description": "The source exactly as the resource would be created with it: `git`,\nor `dockerfile` with a `git` or `github` repository. Its `ref`,\n`context` (root directory), `dockerfile`, `builder` and Railpack\ncommands are used."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DetectSourceResponse": {
+        "type": "object",
+        "description": "How a source would build.",
+        "required": [
+          "requested_builder",
+          "problems",
+          "warnings"
+        ],
+        "properties": {
+          "builder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DetectedBuilder",
+                "description": "What a build would use; `null` when nothing would build (see\n`problems`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit the ref points to."
+          },
+          "dockerfile_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Dockerfile path (repository-relative) when it exists."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Suggested container port: the Dockerfile's first `EXPOSE`d TCP port,\nor for Railpack the port Kubeify gives the app (`PORT`, 8080 unless\nthe resource declares another).",
+            "minimum": 0
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DetectProblem"
+            },
+            "description": "Problems; empty when the source builds."
+          },
+          "railpack": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RailpackDetectionView",
+                "description": "What Railpack detected, when it ran."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requested_builder": {
+            "$ref": "#/components/schemas/Builder",
+            "description": "The source's builder setting detection followed (an omitted\n`builder` means `dockerfile`; the create flow sends `auto`)."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The builder server detection ran on."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DetectProblem"
+            },
+            "description": "Things that build but not as the source asks, or that detection\nleft out: `commands_ignored` (`auto` found the Dockerfile, so the\nbuild and start commands do not apply), `build_variables_not_applied`\n(the environment, the resource or the source has build variables)."
+          }
+        }
+      },
+      "DetectedBuilder": {
+        "type": "string",
+        "description": "The builder a source resolves to.",
+        "enum": [
+          "dockerfile",
+          "railpack"
+        ]
+      },
       "DnsCheck": {
         "type": "object",
         "description": "Result of a DNS check.",
@@ -29366,7 +29607,7 @@
       },
       "DockerfileSource": {
         "type": "object",
-        "description": "Build a Dockerfile from a repository.",
+        "description": "Build a repository with its Dockerfile or Railpack.",
         "required": [
           "repository"
         ],
@@ -29381,6 +29622,17 @@
               "type": "string"
             }
           },
+          "build_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Railpack only: replaces the detected build command."
+          },
+          "builder": {
+            "$ref": "#/components/schemas/Builder",
+            "description": "How the image is built: `auto` (the Dockerfile when it exists, else\nRailpack), `dockerfile` or `railpack`. Omitted means `dockerfile`\n(how every resource built before builders existed); new resources\nshould send `auto`."
+          },
           "context": {
             "type": "string",
             "description": "Build context path in the repository (default `.`)."
@@ -29392,6 +29644,13 @@
           "repository": {
             "$ref": "#/components/schemas/Repository",
             "description": "The repository."
+          },
+          "start_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Railpack only: replaces the detected start command."
           },
           "target": {
             "type": [
@@ -30706,7 +30965,7 @@
       },
       "GitSource": {
         "type": "object",
-        "description": "A generic Git URL built with its Dockerfile.",
+        "description": "A generic Git URL built with its Dockerfile or Railpack.",
         "required": [
           "url"
         ],
@@ -30721,6 +30980,17 @@
               "type": "string"
             }
           },
+          "build_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Railpack only: replaces the detected build command."
+          },
+          "builder": {
+            "$ref": "#/components/schemas/Builder",
+            "description": "How the image is built: `auto` (the Dockerfile when it exists, else\nRailpack), `dockerfile` or `railpack`. Omitted means `dockerfile`\n(how every resource built before builders existed); new resources\nshould send `auto`."
+          },
           "context": {
             "type": "string",
             "description": "Build context (default `.`)."
@@ -30732,6 +31002,13 @@
           "ref": {
             "type": "string",
             "description": "Branch, tag or commit SHA (default `main`)."
+          },
+          "start_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Railpack only: replaces the detected start command."
           },
           "target": {
             "type": [
@@ -31170,6 +31447,13 @@
           "private": {
             "type": "boolean",
             "description": "Private."
+          },
+          "pushed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last push to any branch (GitHub's `pushed_at`), recorded when the\nrepository list is synced and on push webhooks; `null` until known."
           },
           "repository_id": {
             "type": "integer",
@@ -36577,6 +36861,10 @@
             "description": "Container port.",
             "minimum": 0
           },
+          "defaulted": {
+            "type": "boolean",
+            "description": "Set by Kubeify, not typed: the port a resource that may build with\nRailpack got because it declared none. Each build sets it from the\nbuilder it resolved to (the Dockerfile's first `EXPOSE`d TCP port,\nelse Railpack's 8080). Editing the ports clears it."
+          },
           "protocol": {
             "type": "string",
             "description": "`tcp` (default) or `udp`."
@@ -37850,6 +38138,62 @@
           "usage": {
             "$ref": "#/components/schemas/Usage",
             "description": "Current usage."
+          }
+        }
+      },
+      "RailpackDetectionView": {
+        "type": "object",
+        "description": "What Railpack detected.",
+        "required": [
+          "providers",
+          "version"
+        ],
+        "properties": {
+          "build_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Build command it would run (after overrides)."
+          },
+          "framework": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Framework, e.g. `next`, `django`, `rails`."
+          },
+          "language_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolved version of the main language, e.g. `22.23.5`."
+          },
+          "package_manager": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Package manager, e.g. `npm`, `pnpm`, `uv`."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Providers (languages), e.g. `[\"node\"]`."
+          },
+          "start_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Command the container would start with (after overrides)."
+          },
+          "version": {
+            "type": "string",
+            "description": "Railpack version."
           }
         }
       },
@@ -41663,7 +42007,7 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/DockerfileSource",
-                "description": "Build a Dockerfile from a repository (any path, build args, target\nstage; secret build variables become BuildKit secrets)."
+                "description": "Build a repository (a GitHub App or any Git repository) with its\nDockerfile (any path, build args, target stage; secret build\nvariables become BuildKit secrets) or, with `builder` `auto` or\n`railpack`, with Railpack when there is no Dockerfile."
               },
               {
                 "type": "object",
@@ -41680,7 +42024,7 @@
                 }
               }
             ],
-            "description": "Build a Dockerfile from a repository (any path, build args, target\nstage; secret build variables become BuildKit secrets)."
+            "description": "Build a repository (a GitHub App or any Git repository) with its\nDockerfile (any path, build args, target stage; secret build\nvariables become BuildKit secrets) or, with `builder` `auto` or\n`railpack`, with Railpack when there is no Dockerfile."
           },
           {
             "allOf": [
@@ -41709,7 +42053,7 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/GitSource",
-                "description": "A generic Git URL built with its Dockerfile (shorthand for\n`dockerfile` with a `git` repository)."
+                "description": "A generic Git URL built with its Dockerfile or Railpack (shorthand\nfor `dockerfile` with a `git` repository)."
               },
               {
                 "type": "object",
@@ -41726,7 +42070,7 @@
                 }
               }
             ],
-            "description": "A generic Git URL built with its Dockerfile (shorthand for\n`dockerfile` with a `git` repository)."
+            "description": "A generic Git URL built with its Dockerfile or Railpack (shorthand\nfor `dockerfile` with a `git` repository)."
           }
         ],
         "description": "Where a resource's image comes from (spec §5 \"Sources\")."

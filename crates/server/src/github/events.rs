@@ -54,11 +54,9 @@ pub fn verify_signature(secret: &[u8], body: &[u8], header: Option<&str>) -> boo
 #[must_use]
 pub fn payload_time(event: &str, v: &Value) -> Option<i64> {
     match event {
-        "push" => match &v["repository"]["pushed_at"] {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => rfc3339(s),
-            _ => None,
-        },
+        "push" => {
+            pushed_at(&v["repository"]["pushed_at"]).map(time::OffsetDateTime::unix_timestamp)
+        }
         "pull_request" => v["pull_request"]["updated_at"].as_str().and_then(rfc3339),
         _ => None,
     }
@@ -246,6 +244,21 @@ pub struct RepoInfo {
     pub html_url: String,
     /// Archived.
     pub archived: bool,
+    /// Last push (`pushed_at`: RFC 3339 in API listings, Unix seconds in
+    /// push payloads; absent in installation events).
+    pub pushed_at: Option<time::OffsetDateTime>,
+}
+
+/// A `pushed_at` value as GitHub sends it (RFC 3339 string or Unix
+/// seconds).
+#[must_use]
+pub fn pushed_at(v: &Value) -> Option<time::OffsetDateTime> {
+    let secs = match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => rfc3339(s),
+        _ => None,
+    }?;
+    time::OffsetDateTime::from_unix_timestamp(secs).ok()
 }
 
 /// Parses a repository object.
@@ -263,6 +276,7 @@ pub fn repo(v: &Value) -> Option<RepoInfo> {
         clone_url: v["clone_url"].as_str().unwrap_or_default().to_owned(),
         html_url: v["html_url"].as_str().unwrap_or_default().to_owned(),
         archived: v["archived"].as_bool().unwrap_or(false),
+        pushed_at: pushed_at(&v["pushed_at"]),
     })
 }
 
@@ -304,6 +318,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn pushed_at_in_both_forms() {
+        let iso = pushed_at(&serde_json::json!("2026-12-01T09:30:00Z")).unwrap();
+        assert_eq!(iso.unix_timestamp(), 1_796_117_400);
+        let secs = pushed_at(&serde_json::json!(1_796_117_400_i64)).unwrap();
+        assert_eq!(iso, secs);
+        assert!(pushed_at(&Value::Null).is_none());
+        assert!(pushed_at(&serde_json::json!("yesterday")).is_none());
+        let r = repo(
+            &serde_json::json!({"id": 1, "full_name": "a/b", "pushed_at": "2026-12-01T09:30:00Z"}),
+        )
+        .unwrap();
+        assert_eq!(r.pushed_at, Some(iso));
+        let r = repo(&serde_json::json!({"id": 1, "full_name": "a/b"})).unwrap();
+        assert_eq!(r.pushed_at, None);
+    }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

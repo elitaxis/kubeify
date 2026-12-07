@@ -464,6 +464,7 @@ fn repo_writes(repos: &[events::RepoInfo]) -> Vec<RepositoryWrite<'_>> {
             clone_url: &r.clone_url,
             html_url: &r.html_url,
             archived: r.archived,
+            pushed_at: r.pushed_at,
         })
         .collect()
 }
@@ -643,6 +644,10 @@ async fn push(
     };
     if inst.suspended {
         return Ok(Outcome::Ignored("the installation is suspended".into()));
+    }
+    // The repository list sorts by last push (GitHub sets `pushed_at`).
+    if let Some(at) = events::pushed_at(&payload["repository"]["pushed_at"]) {
+        gdb::record_push(&state.pool, inst.id, p.repository_id, at).await?;
     }
     let candidates =
         gdb::resources_for_repository(&state.pool, inst.org_id, inst.id, p.repository_id).await?;

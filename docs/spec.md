@@ -191,6 +191,7 @@ Append-only, every mutating action and every secret read, with actor, IP, target
 ### Builds
 
 - BuildKit with layer caching, build secrets, and multi-arch support.
+- Zero-config builds with **Railpack** (pinned, MIT; its frontend's own `alpine:latest` helper is the one image Kubeify cannot pin): Git sources choose `builder` `auto` (the Dockerfile when present, else Railpack), `dockerfile` or `railpack`, with optional build/start commands; a detection endpoint shows what a repository would build with before it is created.
 - Builds run on a chosen build server (or any server with a `builder` label), never on a production node unless allowed.
 - Built images push to a registry: a Kubeify-managed private registry on the mesh by default, or an external one.
 - Live build logs streamed over WebSocket.

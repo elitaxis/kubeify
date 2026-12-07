@@ -635,6 +635,153 @@ async fn webhooks_sources_and_push_deploys() {
 
 /// The preview environment slug of pull request `n` of `acme/api` (501)
 /// with the `production` template.
+/// Repositories record GitHub's `pushed_at` (listing sync and push
+/// webhooks) and list latest push first on request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repositories_record_pushed_at() {
+    let c = setup().await;
+    let (api, inst) = (&c.api, &c.installation);
+    // Synced before GitHub reported any push time: unknown.
+    let repos = expect(
+        &api.get(&format!("/api/v1/github/installations/{inst}/repositories"))
+            .await,
+        200,
+    );
+    assert_eq!(repos["items"][0]["pushed_at"], Value::Null, "{repos}");
+    {
+        let mut r = c.mock.repos.lock().unwrap();
+        r[0]["pushed_at"] = json!("2026-11-01T10:00:00Z");
+        r.push(
+            json!({"id": 502, "full_name": "acme/web", "private": false, "default_branch": "main",
+            "clone_url": "https://git.test/acme/web.git", "html_url": "https://git.test/acme/web",
+            "archived": false, "pushed_at": "2026-12-01T09:30:00Z"}),
+        );
+        r.push(
+            json!({"id": 503, "full_name": "acme/aaa-never", "private": false,
+            "default_branch": "main", "clone_url": "https://git.test/acme/aaa-never.git",
+            "html_url": "https://git.test/acme/aaa-never", "archived": false, "pushed_at": null}),
+        );
+    }
+    expect(
+        &api.post(
+            &format!("/api/v1/github/installations/{inst}/repositories/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let names = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["full_name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let by_name = expect(
+        &api.get(&format!("/api/v1/github/installations/{inst}/repositories"))
+            .await,
+        200,
+    );
+    assert_eq!(names(&by_name), ["acme/aaa-never", "acme/api", "acme/web"]);
+    let pushed = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(
+        names(&pushed),
+        ["acme/web", "acme/api", "acme/aaa-never"],
+        "{pushed}"
+    );
+    assert_eq!(pushed["items"][0]["pushed_at"], "2026-12-01T09:30:00Z");
+    assert_eq!(pushed["items"][1]["pushed_at"], "2026-11-01T10:00:00Z");
+    assert_eq!(pushed["items"][2]["pushed_at"], Value::Null);
+    expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=size"
+        ))
+        .await,
+        422,
+    );
+
+    // A push webhook (Unix seconds, as GitHub sends them there) moves
+    // acme/api to the top; an older time never goes backwards. (Relative
+    // to now: GitHub's 90-day replay window refuses older events.)
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut payload = push_payload("develop", SHA1, "feat");
+    payload["repository"]["pushed_at"] = json!(now - 3_600);
+    let (s, ack, d) = c.hook.send("push", &payload).await;
+    assert_eq!(s, 202, "{ack}");
+    processed(api, &c.app, &d).await;
+    let pushed = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(names(&pushed)[0], "acme/api", "{pushed}");
+    let at = pushed["items"][0]["pushed_at"].as_str().unwrap().to_owned();
+    // (Within GitHub's 90-day replay window, older than the last push.)
+    payload["repository"]["pushed_at"] = json!(now - 7_200);
+    let (s, ack, d) = c.hook.send("push", &payload).await;
+    assert_eq!(s, 202, "{ack}");
+    processed(api, &c.app, &d).await;
+    let again = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(again["items"][0]["pushed_at"], at.as_str());
+
+    // A listing fetched before that push (GitHub still reports the old
+    // time) synced after the webhook keeps the newer time.
+    expect(
+        &api.post(
+            &format!("/api/v1/github/installations/{inst}/repositories/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let synced = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(names(&synced)[0], "acme/api", "{synced}");
+    assert_eq!(synced["items"][0]["pushed_at"], at.as_str(), "{synced}");
+    // A newer time from a listing still moves it forward.
+    c.mock.repos.lock().unwrap()[0]["pushed_at"] = json!(
+        (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/github/installations/{inst}/repositories/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let later = expect(
+        &api.get(&format!(
+            "/api/v1/github/installations/{inst}/repositories?sort=pushed"
+        ))
+        .await,
+        200,
+    );
+    assert_ne!(later["items"][0]["pushed_at"], at.as_str(), "{later}");
+}
+
 fn pslug(n: i64) -> String {
     kubeify_server::github::preview::preview_slug(n, "production", 501)
 }

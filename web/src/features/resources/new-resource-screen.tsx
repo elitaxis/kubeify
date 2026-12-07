@@ -2,8 +2,8 @@
 
 import type { Route } from "next"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -14,11 +14,12 @@ import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { Catalogue, CreateResourceRequest, DatabaseView, Engine, HealthCheck, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
+import type { Builder, Catalogue, CreateResourceRequest, DatabaseView, Engine, HealthCheck, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { slugify } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
 import { usePermissions } from "@/lib/workspace"
+import { PREFILL_KEY } from "@/features/create/model"
 import { resourceHref } from "./model"
 import { resourceTrail } from "./resource-screen"
 import { emptySource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
@@ -26,6 +27,69 @@ import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathError
 import styles from "./resources.module.css"
 
 type Kind = "app" | "service" | "database" | "volume"
+
+// The add panel's "More options" hands over what was entered in this tab's session storage, under a key of its
+// own (`?prefill=<id>`). A reload of this form keeps it; leaving the form inside the app drops it.
+const stashKey = (query: URLSearchParams) => {
+  const id = query.get("prefill")
+  return id && /^[\w-]+$/.test(id) ? `${PREFILL_KEY}:${id}` : null
+}
+
+const noSubscribe = () => () => {}
+const pendingDrops = new Map<string, number>()
+
+function readRaw(key: string | null): string | null {
+  if (!key) return null
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function readPrefill(query: URLSearchParams) {
+  const get = (name: string) => query.get(name) ?? ""
+  const builders: readonly string[] = ["auto", "dockerfile", "railpack"]
+  const build = {
+    dockerfile: get("dockerfile") || "Dockerfile",
+    context: get("context") || ".",
+    builder: (builders.includes(get("builder")) ? get("builder") : "auto") as Builder,
+    buildCommand: get("build_command"),
+    startCommand: get("start_command"),
+  }
+  const github = { installationId: get("installation"), repository: get("repository"), ref: get("ref") || "main", autoDeploy: get("auto_deploy") !== "false" }
+  let source: SourceDraft = emptySource
+  switch (get("source")) {
+    case "image":
+      source = { ...emptySource, type: "image", image: get("image") }
+      break
+    case "dockerfile":
+      source = { ...emptySource, ...build, type: "dockerfile", url: get("url"), ref: get("ref") || "main" }
+      break
+    case "github":
+      source = { ...emptySource, ...build, type: "github", githubBuild: "dockerfile", github }
+      break
+    case "github-compose":
+      source = { ...emptySource, type: "github", githubBuild: "compose", github, composePath: get("path") }
+      break
+    case "compose":
+      source = { ...emptySource, type: "compose", composeFrom: "inline", composeInline: get("inline") }
+      break
+    case "compose-repository":
+      source = { ...emptySource, type: "compose", composeFrom: "repository", url: get("url"), ref: get("ref") || "main", composePath: get("path") }
+      break
+  }
+  const port = Number(get("port"))
+  return {
+    name: get("name"),
+    source,
+    ports: Number.isInteger(port) && port > 0 && port < 65536 ? [{ container_port: port }] : [],
+    engine: (get("engine") || null) as Engine | null,
+    server: get("server") || "auto",
+    registry: { use: Boolean(get("registry_user")), server: get("registry_server"), username: get("registry_user"), password: "" },
+    version: get("version") || null,
+  }
+}
 
 const kindHelp: Record<Kind, string> = {
   app: "Something you build or pull and run, usually serving traffic.",
@@ -35,7 +99,43 @@ const kindHelp: Record<Kind, string> = {
 }
 
 export function NewResourceScreen({ projectId }: { projectId: string }) {
-  const { query, ready } = useLocationParams()
+  const { ready } = useLocationParams()
+  // The router's own query: right after a client-side navigation (the add panel's More options) it's already
+  // the new page's, while window.location may still be the previous one.
+  const search = useSearchParams()
+  // The handoff, read as an external store (the same answer however often React asks), merged over the query.
+  const key = stashKey(new URLSearchParams(search.toString()))
+  const raw = useSyncExternalStore(noSubscribe, () => readRaw(key), () => null)
+  const query = useMemo(() => {
+    const merged = new URLSearchParams(search.toString())
+    try {
+      const stash = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      for (const [name, value] of Object.entries(stash)) if (typeof value === "string" && value) merged.set(name, value)
+    } catch {
+      // Unreadable: the form starts from the URL alone.
+    }
+    return merged
+  }, [search, raw])
+  useEffect(() => {
+    if (!key) return
+    // A remount right after an unmount (React's development double mount) keeps the handoff.
+    window.clearTimeout(pendingDrops.get(key))
+    pendingDrops.delete(key)
+    return () => {
+      // Left inside the app (Back, the rail, Cancel, created): the handoff is done. A reload never gets here.
+      pendingDrops.set(
+        key,
+        window.setTimeout(() => {
+          pendingDrops.delete(key)
+          try {
+            sessionStorage.removeItem(key)
+          } catch {
+            // Nothing to clear.
+          }
+        }, 0),
+      )
+    }
+  }, [key])
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
   const environments = detail.data?.environments ?? []
@@ -76,6 +176,7 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
       environmentId={environment.id}
       initialKind={initialKind}
       canDeploy={perms.can("deploy:create")}
+      prefill={query}
     />
   )
 }
@@ -86,6 +187,7 @@ function NewResourceForm({
   environmentId,
   initialKind,
   canDeploy,
+  prefill,
 }: {
   projectId: string
   detail: ProjectDetail
@@ -93,26 +195,28 @@ function NewResourceForm({
   initialKind: Kind
   // Databases are created with their first deploy only for people who can deploy.
   canDeploy: boolean
+  prefill: URLSearchParams
 }) {
+  const [initial] = useState(() => readPrefill(prefill))
   const router = useRouter()
   const environment = detail.environments.find((env) => env.id === environmentId)!
   const servers = useApi<Server[]>("/servers")
   const catalogue = useApi<Catalogue>("/databases/catalogue")
   const [kind, setKind] = useState<Kind>(initialKind)
-  const [name, setName] = useState("")
+  const [name, setName] = useState(initial.name)
   const [slug, setSlug] = useState("")
-  const [source, setSource] = useState<SourceDraft>(emptySource)
-  const [registry, setRegistry] = useState({ use: false, server: "", username: "", password: "" })
-  const [serverId, setServerId] = useState<string>("auto")
-  const [ports, setPorts] = useState<PortConfig[]>([])
+  const [source, setSource] = useState<SourceDraft>(initial.source)
+  const [registry, setRegistry] = useState(initial.registry)
+  const [serverId, setServerId] = useState<string>(initial.server)
+  const [ports, setPorts] = useState<PortConfig[]>(initial.ports)
   const [health, setHealth] = useState<HealthCheck | null>(null)
   const [limits, setLimits] = useState<RuntimeLimits>({ replicas: 1, cpu_millicores: null, memory_mb: null, restart: "unless_stopped" })
   const [volumes, setVolumes] = useState<VolumeMount[]>([])
   const [files, setFiles] = useState<FileDraft[]>([])
   const [preDeploy, setPreDeploy] = useState<ResourceSpec["pre_deploy"]>(null)
   const [postDeploy, setPostDeploy] = useState<ResourceSpec["post_deploy"]>(null)
-  const [engine, setEngine] = useState<Engine | null>(null)
-  const [version, setVersion] = useState<string | null>(null)
+  const [engine, setEngine] = useState<Engine | null>(initial.engine)
+  const [version, setVersion] = useState<string | null>(initial.version)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [failure, setFailure] = useState<string | null>(null)
   const [pending, setPending] = useState(false)

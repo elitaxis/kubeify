@@ -40,7 +40,7 @@ import {
   resourceHref,
   shortCommit,
   shortDigest,
-  sourceTypeLabel,
+  deployBuildLabel,
   triggerLabel,
   triggerPast,
 } from "./model"
@@ -151,7 +151,7 @@ export function DeploymentTable({
             row.origin
               ? `${originShort(row.origin)} · ${row.origin.commit.slice(0, 7)}`
               : shortCommit(row.commit)
-                ? `${shortCommit(row.commit)} · ${sourceTypeLabel(row.source_type)}`
+                ? `${shortCommit(row.commit)} · ${deployBuildLabel(row)}`
                 : (shortDigest(row.image_digest) ?? row.image ?? undefined)
           }
           mono
