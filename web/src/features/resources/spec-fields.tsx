@@ -23,7 +23,16 @@ function num(value: number | null): number | undefined {
 }
 
 export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { value: PortConfig[]; onChange: (next: PortConfig[]) => void; errors?: FieldErrors; allocated?: { container_port: number; host_port: number }[] }) {
-  const update = (index: number, patch: Partial<PortConfig>) => onChange(value.map((port, at) => (at === index ? { ...port, ...patch } : port)))
+  // Ports go back exactly as read until edited; an edited port is the person's own, so Kubeify's `defaulted` mark goes.
+  const update = (index: number, patch: Partial<PortConfig>) =>
+    onChange(
+      value.map((port, at) => {
+        if (at !== index) return port
+        const next = { ...port, ...patch }
+        delete next.defaulted
+        return next
+      }),
+    )
   return (
     <div className={styles.listEditor}>
       {value.map((port, index) => {

@@ -38,7 +38,7 @@ const engines: CatalogueEngine[] = [
   { engine: "redis", label: "Redis", port: 6379, backup_method: "redis_rdb", versions: [{ version: "8", image: "redis:8", default: true }] },
 ]
 
-const base = { requested_builder: "auto" as const, commit: "4f2a91c0d1e2", server_id: null }
+const base = { requested_builder: "auto" as const, commit: "4f2a91c0d1e2", server_id: null, warnings: [] }
 const detections: Record<string, DetectSourceResponse> = {
   "larchwood/docs": {
     ...base,

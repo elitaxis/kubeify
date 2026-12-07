@@ -1,6 +1,6 @@
 "use client"
 
-import { CircleAlert, RefreshCw } from "lucide-react"
+import { CircleAlert, Info, RefreshCw } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -128,6 +128,7 @@ export function DetectCard({
   heading?: string
 }) {
   const done = detection?.status === "done" ? detection.result : null
+  const warnings = done && done.builder && done.problems.length === 0 ? done.warnings : []
   return (
     <section className={styles.detect} aria-labelledby="detect-heading" aria-busy={detection?.status === "detecting" || undefined}>
       <div className={styles.detectHead}>
@@ -201,6 +202,19 @@ export function DetectCard({
             </dl>
           ) : null}
         </div>
+      ) : null}
+      {warnings.length ? (
+        // It builds, but not quite as asked (commands only Railpack uses, build variables it left out): a quiet note.
+        <ul className={styles.detectWarnings} aria-label="Notes from detection">
+          {warnings.map((warning) => (
+            <li key={warning.code} data-code={warning.code}>
+              <Info aria-hidden="true" />
+              <span>
+                {warning.message} <span className={styles.quiet}>{warning.hint}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </section>
   )
