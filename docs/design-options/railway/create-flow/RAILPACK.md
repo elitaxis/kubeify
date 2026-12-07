@@ -64,9 +64,17 @@ output scrubbed of credentials. The scratch container has 1 GiB of memory
 (no swap), 2 CPUs and 512 processes; its workspace is a 512 MiB tmpfs
 (counted against that memory, no volume), and a repository whose
 checkout does not fit is a `workspace_full` problem ("too large to
-check"). Detection containers are labelled `kubeify.scratch=detect` and
+check"). Railpack's plan and info go into that workspace
+(`/workspace/.kubeify-railpack`), so nothing unbounded reaches the
+container's writable layer (only the pinned Railpack and mise binaries
+and mise's small version caches do; a tmpfs `/tmp` would need Docker's
+`exec` tmpfs option, API 1.46, newer than the Docker 24 Kubeify
+supports). Builds and Git lookups that fill the server's disk fail as
+`disk_full` instead. Detection containers are labelled `kubeify.scratch=detect` and
 swept on agent start (all from before it started) and every 5 minutes
-(older than 15 minutes), so a stalled Docker cannot leak them. At most 2
+(older than 15 minutes), so a stalled Docker cannot leak them; containers
+of earlier agents without the label are recognised by name
+(`kubeify-build-d<id>`, no org). At most 2
 detections per server (counted with builds when choosing the least busy
 server; the agent refuses a third). An explicit
 `build_server_id` must qualify like an automatic choice (labelled
@@ -77,12 +85,13 @@ retry after rotating a deploy key or token starts anew); this is per
 control-plane instance: identical requests on two instances run twice,
 wasted work bounded by the agent's cap. Build variables are **not**
 applied during detection; when the environment, the resource or the
-source has any, the result carries a `build_variables_not_applied`
-warning. A plan over 512 KiB is a `railpack_plan_too_large` problem.
+source has any (including shared groups attached to the resource), the
+result carries a `build_variables_not_applied` warning. A plan over 512 KiB is a `railpack_plan_too_large` problem.
 Using a resource's stored credentials (`resource_id`) and recording an SSH
 host key on first use are audited (`source.detect_with_credentials`,
 `git_host_key.record`, the latter in the transaction that trusts the
-key).
+key; builds, deploy previews and other fetches audit first-use keys too,
+as Kubeify's own action).
 
 ```
 POST /api/v1/environments/{environment_id}/source/detect   (resource:create)
@@ -102,18 +111,20 @@ token); GitHub sources use a short-lived installation token.
 with a non-Dockerfile builder and no ports gets `ports: [{container_port:
 8080, defaulted: true}]` (so domains work). The mark is Kubeify's: clients
 cannot set it, editing the ports clears it, sending back what was read
-keeps it. Each build sets a defaulted port from the builder it resolved
-to (the Dockerfile's first `EXPOSE`d TCP port, unchanged when it exposes
-none; Railpack: 8080) in that release's snapshot only, and only while the
-stored spec still has that defaulted port (a port the user sets during
-the build wins). When a release goes live (it becomes current, after a
-healthy rollout) the stored defaulted port and the domains on the old
-port move to the release's, in the transaction that makes it current; a
-failed rollout changes nothing, a rollback or redeploy brings its
-release's port back. Kubernetes renders a release's routes on its own
-port. During a Docker rolling update that changes the port, routes
-switch when the release goes live (a short window while old and new
-replicas listen on different ports). After a Railpack build, the release's runtime
+keeps it. Until a release has gone live on a defaulted port, each build
+sets it from the builder it resolved to (the Dockerfile's first
+`EXPOSE`d TCP port, unchanged when it exposes none; Railpack: 8080) with
+one compare-and-set on the stored spec (applies only while the spec
+still has exactly that defaulted port, so a port the user sets meanwhile
+wins), moving the domains on the old port in the same transaction; the
+release uses the result. Nothing is live on that port yet, so nothing
+moves under traffic. Once a release with a defaulted port has gone live
+the port is fixed: a later build listening elsewhere writes "this build
+listens on 3000 … but the app's port is 8080; change the port in
+Settings" to the build log and changes nothing, and rollbacks and
+redeploys never change ports. (An earlier round switched live ports at
+go-live; it was dropped: every variant raced with rollouts, routing
+sync and rollbacks.) After a Railpack build, the release's runtime
 environment gets `PORT=<first TCP container port>` unless the user set
 `PORT`. Dockerfile builds are otherwise unchanged. Deployments expose the
 builder the build used (`builder: dockerfile | railpack | null`, from

@@ -1796,8 +1796,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   320 s), identical requests share one run per instance (the key covers
   the credentials' values; across instances a duplicate is wasted work
   bounded by the agent cap), build variables not applied (a warning
-  says so), credential reuse and first-use host keys audited (the host
-  key in the same transaction as its trust). *Mixed
+  says so, shared groups included), credential reuse and first-use host
+  keys audited (in the transaction that trusts the key; every fetch path
+  audits first-use keys, builds and previews as Kubeify itself). Railpack's
+  plan and info are written into the tmpfs workspace (a tmpfs `/tmp`
+  would need Docker's `exec` tmpfs option, API 1.46, beyond the
+  supported Docker 24); containers of earlier agents are swept by name. *Mixed
   versions*: agents announce the `railpack` capability (stored per
   server); `auto`/`railpack` builds and detection need it ("update the
   agent" otherwise), and a result that ignored the requested builder is
@@ -1806,12 +1810,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   with `builder` or `ports[].defaulted` (`deny_unknown_fields`), so during
   a rolling control-plane update such resources should not be created or
   edited until every instance runs this release (upgrade notes in
-  `docs/install.md`). *Port*: the default port is marked `defaulted`; a
-  build sets it in its release's snapshot (Dockerfile: first `EXPOSE`d
-  TCP port; Railpack: 8080) unless the user set ports meanwhile, and the
-  stored port with the domains on it move only when that release goes
-  live, in the transaction that makes it current (a failed rollout keeps
-  traffic on the old port; a rollback restores its own). `auto` that finds the Dockerfile with
+  `docs/install.md`). *Port*: the default port is marked `defaulted` and
+  set from the resolved builder (Dockerfile: first `EXPOSE`d TCP port;
+  Railpack: 8080) only until a release with it has gone live: one
+  compare-and-set on the stored spec (a port the user sets wins) moves it
+  and the domains on it, and the release uses the result. Afterwards the
+  port is fixed; a build listening elsewhere only warns in the build log,
+  and rollbacks never change ports. *Why not move live ports*: a round
+  that switched them when a release went live kept racing (Kubernetes
+  rollbacks, a crash between success and the switch, the edge dropping
+  old replicas while routing still targeted the old port). `auto` that finds the Dockerfile with
   Railpack commands set warns (build log, detection `warnings`);
   `railpack` with several platforms is refused. *Not pinned*: Railpack
   v0.43.1's frontend hashes the secrets of a step listing only some of
