@@ -453,6 +453,10 @@ async fn seed_certificate(db: &TestDatabase, org: &str, names: &[&str]) -> Strin
 async fn later_phases_filters_and_access() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = first_owner(&db).await;
+    // The seeded ACME certificates have no material: the server's `certs`
+    // reconciler would order them, fail against the closed test directory
+    // and add `certificate.issue_failed` to the feed.
+    let _certs = common::hold_role(&db, kubeify_server::certs::ROLE).await;
     let s = start(&db, &[]).await;
     let o = Api::new(&s, Some(&owner));
     let p = expect(
@@ -752,9 +756,17 @@ async fn later_phases_filters_and_access() {
     got.sort();
     assert_eq!(got, ["certificate.issue", "domain.create"], "{domains}");
     let deploys = feed(&o, "&kind=deploys").await;
-    assert_eq!(actions(&deploys), ["pod.restart", "deployment.rollback"]);
+    assert_eq!(
+        actions(&deploys),
+        ["pod.restart", "deployment.rollback"],
+        "{deploys}"
+    );
     let backups = feed(&o, "&kind=backups").await;
-    assert_eq!(actions(&backups), ["restore.succeeded", "backup.succeeded"]);
+    assert_eq!(
+        actions(&backups),
+        ["restore.succeeded", "backup.succeeded"],
+        "{backups}"
+    );
     expect(
         &o.get(&format!("/api/v1/projects/{pid}/activity?kind=secrets"))
             .await,
@@ -770,7 +782,10 @@ async fn later_phases_filters_and_access() {
             .all(|i| i["actor"]["type"] == "system"),
         "{system}"
     );
-    assert!(actions(&system).contains(&"resource.kubernetes_drift".to_owned()));
+    assert!(
+        actions(&system).contains(&"resource.kubernetes_drift".to_owned()),
+        "{system}"
+    );
     let by_alice = feed(&o, &format!("&actor_id={}", alice.id)).await;
     let mut got = actions(&by_alice);
     got.sort();
@@ -797,7 +812,10 @@ async fn later_phases_filters_and_access() {
             .all(|i| i["environment_id"] == staging.as_str()),
         "{staging_only}"
     );
-    assert!(actions(&staging_only).contains(&"pod.restart".to_owned()));
+    assert!(
+        actions(&staging_only).contains(&"pod.restart".to_owned()),
+        "{staging_only}"
+    );
     // Combined with paging.
     let first = expect(
         &o.get(&format!(
@@ -806,7 +824,7 @@ async fn later_phases_filters_and_access() {
         .await,
         200,
     );
-    assert_eq!(actions(&first), ["pod.restart"]);
+    assert_eq!(actions(&first), ["pod.restart"], "{first}");
     let cursor = first["next_cursor"].as_str().unwrap();
     let second = expect(
         &o.get(&format!(
@@ -815,7 +833,7 @@ async fn later_phases_filters_and_access() {
         .await,
         200,
     );
-    assert_eq!(actions(&second), ["deployment.rollback"]);
+    assert_eq!(actions(&second), ["deployment.rollback"], "{second}");
     assert!(second["next_cursor"].is_null(), "{second}");
 
     // An environment-scoped viewer (production): no project-wide events, no
@@ -838,8 +856,14 @@ async fn later_phases_filters_and_access() {
             .all(|i| i["environment_id"] == prod.as_str()),
         "{page}"
     );
-    assert!(!actions(&page).contains(&"certificate.issue".to_owned()));
-    assert!(actions(&page).contains(&"domain.create".to_owned()));
+    assert!(
+        !actions(&page).contains(&"certificate.issue".to_owned()),
+        "{page}"
+    );
+    assert!(
+        actions(&page).contains(&"domain.create".to_owned()),
+        "{page}"
+    );
     let asked = feed(&e, &format!("&environment_id={staging}")).await;
     assert_eq!(asked["items"], json!([]), "{asked}");
     // A project the caller has no grant in at all.

@@ -123,6 +123,28 @@ pub async fn first_owner(db: &TestDatabase) -> (User, uuid::Uuid) {
     (owner, org.id.as_uuid())
 }
 
+/// A leader role held by the test; released on drop.
+pub struct HeldRole {
+    _leader: kubeify_db::LeaderHandle,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+/// Takes leader `role` (a module's `ROLE`) before the server starts, so the
+/// server's own leader loop for it never runs. Hold it in a test whose
+/// fixtures that loop would act on: `agents` marks hand-inserted `online`
+/// servers (no agent session) offline; `certs` orders certificates for
+/// hand-inserted ACME rows and records `certificate.issue_failed`.
+pub async fn hold_role(db: &TestDatabase, role: &str) -> HeldRole {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (mut leader, _election) =
+        kubeify_db::LeaderElection::new(&db.pool, role, "test").spawn(stop.clone());
+    leader.acquired().await.unwrap();
+    HeldRole {
+        _leader: leader,
+        _stop: stop.drop_guard(),
+    }
+}
+
 /// A small API client acting as one user.
 #[derive(Clone)]
 pub struct Api {
