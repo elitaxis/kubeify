@@ -15,6 +15,10 @@ interface PaletteCommandBase {
   keywords?: string[]
   icon?: LucideIcon
   shortcut?: string
+  // Keys shown for a shortcut that works outside the palette ("A", or "G" then "P").
+  keys?: string[]
+  // A quieter word after the label: where the command acts ("larchwood · production").
+  hint?: string
   disabled?: boolean
 }
 

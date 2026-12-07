@@ -1,0 +1,340 @@
+import type { Page, Route, WebSocketRoute } from "@playwright/test"
+
+// The running app against sample API answers: the larchwood project from docs/design-options/BRIEF.md with
+// production's five resources, their references (web → api → postgres, worker → postgres, nightly-report →
+// postgres), a pending approval and, optionally, deploy #1483 of api streaming its build log. Nothing here
+// reaches the real API. Used for the populated screenshots and for checks that need deploy state the agentless
+// e2e backend can't produce.
+
+export interface SampleOptions {
+  // api: deploy #1483 at Build, streaming its log (the request was approved). Otherwise it waits for approval.
+  apiDeploying?: boolean
+  // The signed-in person holds resource:delete in staging only; staging has a recently deleted resource.
+  envScopedDelete?: boolean
+}
+
+const MIN = 60_000
+const ORG = "0193b3f2-0000-7000-8000-00000000a001"
+const PROJECT = "0193b3f2-0000-7000-8000-00000000b001"
+const USER = "0193b3f2-0000-7000-8000-00000000c001"
+const SERVERS = { ams1: "0193b3f2-0000-7000-8000-00000000d001", ams2: "0193b3f2-0000-7000-8000-00000000d002", fra1: "0193b3f2-0000-7000-8000-00000000d003" }
+const ENV = { production: "0193b3f2-0000-7000-8000-00000000e001", staging: "0193b3f2-0000-7000-8000-00000000e002", preview: "0193b3f2-0000-7000-8000-00000000e003" }
+const RES = {
+  web: "0193b3f2-0000-7000-8000-00000000f001",
+  api: "0193b3f2-0000-7000-8000-00000000f002",
+  worker: "0193b3f2-0000-7000-8000-00000000f003",
+  postgres: "0193b3f2-0000-7000-8000-00000000f004",
+  nightly: "0193b3f2-0000-7000-8000-00000000f005",
+}
+const DEP = { d1483: "0193b3f2-0000-7000-8000-000000001483", d1482: "0193b3f2-0000-7000-8000-000000001482", d1481: "0193b3f2-0000-7000-8000-000000001481", d1300: "0193b3f2-0000-7000-8000-000000001300" }
+
+// A resource's twin in another environment gets its own ID: the environment's digit replaces one hex digit.
+export function envResourceId(resourceId: string, environmentId: string): string {
+  if (environmentId === ENV.production) return resourceId
+  return `${resourceId.slice(0, -5)}${environmentId.slice(-1)}${resourceId.slice(-4)}`
+}
+const REQUEST = "0193b3f2-0000-7000-8000-00000000aa01"
+
+export const sampleIds = { org: ORG, project: PROJECT, env: ENV, res: RES, dep: DEP }
+
+const ALL_PERMISSIONS = [
+  "project:read", "project:update", "project:delete", "environment:create", "environment:update", "environment:delete",
+  "resource:read", "resource:create", "resource:update", "resource:operate", "resource:delete",
+  "deploy:create", "deploy:rollback", "deploy:cancel", "deploy:approve", "log:read", "terminal:open",
+  "env:read", "env:write", "env:read_secret", "settings:manage", "member:read", "volume:read", "domain:read", "backup:read",
+]
+
+function iso(offsetMs: number, now: number) {
+  return new Date(now + offsetMs).toISOString()
+}
+
+function stages(now: number, finishedAgoMs: number, plan: [string, number][]) {
+  let at = now - finishedAgoMs - plan.reduce((sum, [, s]) => sum + s * 1000, 0)
+  return plan.map(([stage, seconds]) => {
+    const started = at
+    at += seconds * 1000
+    return { stage, state: seconds === 0 ? "skipped" : "succeeded", started_at: new Date(started).toISOString(), finished_at: new Date(at).toISOString(), message: "" }
+  })
+}
+
+const LOG = [
+  "#0 building with \"kubeify\" instance using docker-container driver",
+  "#1 [internal] load build definition from Dockerfile",
+  "#1 transferring dockerfile: 1.21kB done",
+  "#2 [internal] load metadata for docker.io/library/rust:1.86-slim",
+  "#2 DONE 0.6s",
+  "#3 [internal] load .dockerignore",
+  "#3 transferring context: 74B done",
+  "#4 [builder 1/9] FROM docker.io/library/rust:1.86-slim@sha256:3f1a",
+  "#4 CACHED",
+  "#5 [internal] load build context",
+  "#5 transferring context: 412.3kB 0.1s done",
+  "#6 [builder 2/9] WORKDIR /app",
+  "#6 CACHED",
+  "#7 [builder 3/9] RUN apt-get update && apt-get install -y pkg-config libssl-dev",
+  "#7 CACHED",
+  "#8 [builder 4/9] COPY Cargo.toml Cargo.lock ./",
+  "#8 CACHED",
+  "#9 [builder 5/9] COPY crates/*/Cargo.toml crates/",
+  "#9 CACHED",
+  "#10 [builder 6/9] RUN --mount=type=cache,target=/usr/local/cargo/registry cargo fetch",
+  "#10 CACHED",
+  "#11 [builder 7/9] COPY . .",
+  "#11 DONE 0.3s",
+  "#12 [builder 8/9] RUN --mount=type=cache,target=/app/target cargo build --release",
+  "#12 0.412    Compiling api-core v4.12.2 (/app/crates/core)",
+  "#12 18.902   Compiling api-tenancy v4.12.2 (/app/crates/tenancy)",
+  "#12 31.077 warning: unused import: `std::time::Instant`",
+  "#12 31.077  --> crates/tenancy/src/cache.rs:4:5",
+  "#12 31.078   |",
+  "#12 31.078 4 | use std::time::Instant;",
+  "#12 31.078   |     ^^^^^^^^^^^^^^^^^^",
+  "#12 31.079 warning: `api-tenancy` (lib) generated 1 warning",
+  "#12 44.215   Compiling api-http v4.12.2 (/app/crates/http)",
+  "#12 58.630   Compiling api v4.12.2 (/app/crates/api)",
+  "#12 69.898   Linking api (release, lto=thin)",
+]
+
+export function sampleData(now: number, options: SampleOptions = {}) {
+  const deploying = Boolean(options.apiDeploying)
+  const env = (id: string, name: string, slug: string, prot: boolean, preview = false) => ({
+    id, name, slug, protected: prot, preview, org_id: ORG, project_id: PROJECT, created_at: iso(-90 * 86400_000, now), updated_at: iso(-86400_000, now),
+  })
+  const environments = [env(ENV.production, "production", "production", true), env(ENV.staging, "staging", "staging", false), env(ENV.preview, "preview-482", "preview-482", false, true)]
+  const project = { id: PROJECT, org_id: ORG, name: "larchwood", slug: "larchwood", description: "", created_at: iso(-90 * 86400_000, now), updated_at: iso(-86400_000, now) }
+  const others = [
+    { id: "0193b3f2-0000-7000-8000-00000000b002", org_id: ORG, name: "harbor-api", slug: "harbor-api", description: "", created_at: iso(-60 * 86400_000, now), updated_at: iso(-86400_000, now) },
+    { id: "0193b3f2-0000-7000-8000-00000000b003", org_id: ORG, name: "atlas-docs", slug: "atlas-docs", description: "", created_at: iso(-50 * 86400_000, now), updated_at: iso(-86400_000, now) },
+    { id: "0193b3f2-0000-7000-8000-00000000b004", org_id: ORG, name: "billing", slug: "billing", description: "", created_at: iso(-40 * 86400_000, now), updated_at: iso(-86400_000, now) },
+  ]
+
+  const status = (state: string, summary: string, desired: number, healthy: number) => ({ state, summary, desired, healthy, running: desired, containers: [] })
+  const resource = (id: string, name: string, kind: string, image: string, server: string, deployedAgoMin: number, st: ReturnType<typeof status>, extra: Record<string, unknown> = {}) => ({
+    id, name, slug: name, kind, org_id: ORG, project_id: PROJECT, environment_id: ENV.production, server_id: server, description: "", desired_state: "running",
+    created_at: iso(-80 * 86400_000, now), updated_at: iso(-deployedAgoMin * MIN, now), status_at: iso(-MIN / 2, now), status: st,
+    current_deployment_id: `cur-${id}`, files: [], ports: [], placement: { mode: "pinned" },
+    spec: { source: { type: "image", image }, replicas: st.desired, ports: [{ name: "http", container_port: 8080 }] },
+    release: { current: { deployment_id: `cur-${id}`, number: 1, image, deployed_at: iso(-deployedAgoMin * MIN, now) }, latest: null },
+    ...extra,
+  })
+  const api = resource(RES.api, "api", "app", "ghcr.io/larchwood/api:4.12.1", SERVERS.ams1, 42, status("running", "Running, 3 of 3 healthy", 3, 3), {
+    current_deployment_id: DEP.d1482,
+    release: {
+      current: { deployment_id: DEP.d1482, number: 1482, image: "ghcr.io/larchwood/api:4.12.1", commit: "9c1e4b2d71a04f3b8c2e", deployed_at: iso(-42 * MIN, now) },
+      latest: deploying ? { deployment_id: DEP.d1483, number: 1483, state: "building", trigger: "deploy", created_at: iso(-76_000, now) } : null,
+    },
+  })
+  const resources = [
+    resource(RES.web, "web", "app", "ghcr.io/larchwood/web:2.8.0", SERVERS.ams2, 180, status("running", "Running, 2 of 2 healthy", 2, 2)),
+    api,
+    resource(RES.worker, "worker", "app", "ghcr.io/larchwood/worker:4.12.1", SERVERS.ams2, 42, status("degraded", "Degraded, 1 of 2 healthy", 2, 1)),
+    resource(RES.postgres, "postgres", "database", "postgres:17.2", SERVERS.ams1, 14 * 1440, status("running", "Running, primary + 1 replica", 2, 2)),
+    resource(RES.nightly, "nightly-report", "cron", "ghcr.io/larchwood/report:1.4.0", SERVERS.ams2, 9 * 60, { state: "stopped", summary: "Idle, next run 02:00 UTC", desired: 0, healthy: 0, running: 0, containers: [] }),
+  ]
+  const variables: Record<string, string[]> = {
+    [RES.web]: ["${{ api.URL }}"],
+    [RES.api]: ["${{ postgres.DATABASE_URL }}", "${{ environment.REGION }}"],
+    [RES.worker]: ["${{ postgres.DATABASE_URL }}"],
+    [RES.nightly]: ["${{ postgres.DATABASE_URL }}"],
+    [RES.postgres]: [],
+  }
+
+  const plan: [string, number][] = [["queued", 2], ["build", 108], ["push", 21], ["roll_out", 72], ["healthy", 30]]
+  const deployment = (id: string, number: number, agoMin: number, patch: Record<string, unknown> = {}) => ({
+    id, number, resource_id: RES.api, environment_id: ENV.production, server_id: SERVERS.ams1, release_id: RES.api, state: "succeeded", trigger: "deploy",
+    current: false, kept_previous: false, built_images: [], config_hash: "c0ffee", commit: "9c1e4b2d71a04f3b8c2e", image: "ghcr.io/larchwood/api:4.12.1",
+    image_digest: null, replicas: 3, requested_by: USER, requested_label: "tomasz", rollback_available: true, source_type: "dockerfile",
+    created_at: iso(-agoMin * MIN - 233_000, now), started_at: iso(-agoMin * MIN - 233_000, now), finished_at: iso(-agoMin * MIN, now), duration_seconds: 233,
+    stages: stages(now, agoMin * MIN, plan), origin: null,
+    ...patch,
+  })
+  const live = deployment(DEP.d1483, 1483, 0, {
+    state: "building", commit: "e71d0c38aa41b0c2", image: "ghcr.io/larchwood/api:4.12.2", requested_label: "mira", finished_at: null, duration_seconds: null,
+    created_at: iso(-76_000, now), started_at: iso(-76_000, now), rollback_available: false,
+    stages: [
+      { stage: "queued", state: "succeeded", started_at: iso(-76_000, now), finished_at: iso(-72_000, now), message: "" },
+      { stage: "build", state: "running", started_at: iso(-72_000, now), finished_at: null, message: "Building on ams-1" },
+      { stage: "push", state: "pending", started_at: null, finished_at: null, message: "" },
+      { stage: "roll_out", state: "pending", started_at: null, finished_at: null, message: "" },
+      { stage: "healthy", state: "pending", started_at: null, finished_at: null, message: "" },
+    ],
+  })
+  const deployments = [
+    ...(deploying ? [live] : []),
+    deployment(DEP.d1482, 1482, 42, { current: true, rollback_available: false }),
+    deployment(DEP.d1481, 1481, 26 * 60, { commit: "4b8e0aa19f2c", image: "ghcr.io/larchwood/api:4.12.0" }),
+    // Older production releases, so the panel's list (8 rows) is cut short.
+    ...[1480, 1479, 1478, 1477, 1476, 1475, 1474].map((number, index) =>
+      deployment(`0193b3f2-0000-7000-8000-00000000${number}`, number, (30 + index * 20) * 60, { commit: `${number}aa${index}0c1d2e3`, image: `ghcr.io/larchwood/api:4.11.${9 - index}` }),
+    ),
+  ]
+  // A production release older than any list the panel fetches, reachable only by its ID.
+  const ancient = deployment(DEP.d1300, 1300, 90 * 24 * 60, { commit: "13001300aa", image: "ghcr.io/larchwood/api:3.9.0" })
+  // staging's api has its own history: #212 runs, #211 is the roll-back target.
+  const stagingApi = envResourceId(RES.api, ENV.staging)
+  const stagingDeployments = [
+    deployment(`0193b3f2-0000-7000-8000-0000000a0212`, 212, 41, { resource_id: stagingApi, environment_id: ENV.staging, current: true, rollback_available: false, commit: "c212c212aa", image: "ghcr.io/larchwood/api:4.12.1", requested_label: "tomasz" }),
+    deployment(`0193b3f2-0000-7000-8000-0000000a0211`, 211, 26 * 60, { resource_id: stagingApi, environment_id: ENV.staging, commit: "c211c211aa", image: "ghcr.io/larchwood/api:4.12.0" }),
+    deployment(`0193b3f2-0000-7000-8000-0000000a0210`, 210, 50 * 60, { resource_id: stagingApi, environment_id: ENV.staging, commit: "c210c210aa", image: "ghcr.io/larchwood/api:4.11.9" }),
+  ]
+
+  const request = {
+    id: REQUEST, number: 31, org_id: ORG, project_id: PROJECT, environment_id: ENV.production, environment_name: "production", resource_id: RES.api, resource_name: "api", resource_slug: "api",
+    trigger: "deploy", state: "pending", approvals: 0, required_approvals: 1, requested_by: "0193b3f2-0000-7000-8000-00000000c002", requested_label: "mira",
+    created_at: iso(-7 * MIN, now), expires_at: iso(23 * 60 * MIN, now), config_hash: "c0ffee2", commit: null, image: "ghcr.io/larchwood/api:4.12.1", image_digest: null, replicas: 3,
+    reason: "", override_freeze: false, decisions: [], origin: null, base_deployment_id: DEP.d1482,
+    diff: { variables: [{ name: "WORKER_CONCURRENCY", change: "changed", before: "4", after: "8" }, { name: "DATABASE_POOL_SIZE", change: "changed", before: "10", after: "20" }] },
+    actions: { can_decide: true, can_cancel: false },
+  }
+
+  const actor = (label: string) => ({ type: "user", label })
+  const activity = [
+    { id: "a1", kind: "approvals", action: "deployment_request.create", actor: actor("mira"), environment_id: ENV.production, occurred_at: iso(-7 * MIN, now), target: { type: "resource", id: RES.api, label: "api" }, metadata: {} },
+    { id: "a2", kind: "deploys", action: "deployment.succeeded", actor: actor("tomasz"), environment_id: ENV.staging, occurred_at: iso(-41 * MIN, now), target: { type: "resource", id: "x", label: "api" }, metadata: { number: 212 } },
+    { id: "a3", kind: "config", action: "variable.update", actor: actor("ade"), environment_id: ENV.staging, occurred_at: iso(-50 * MIN, now), target: { type: "resource", id: "x", label: "api" }, metadata: { variable: "WORKER_CONCURRENCY" } },
+    { id: "a4", kind: "deploys", action: "deployment.failed", actor: actor("lin"), environment_id: ENV.production, occurred_at: iso(-20 * 60 * MIN, now), target: { type: "resource", id: RES.web, label: "web" }, metadata: { number: 88, error_code: "build_failed" } },
+    { id: "a5", kind: "backups", action: "restore.succeeded", actor: { type: "system", label: "kubeify" }, environment_id: ENV.staging, occurred_at: iso(-32 * 60 * MIN, now), target: { type: "resource", id: "y", label: "postgres" }, metadata: {} },
+  ]
+
+  const GB = 1024 ** 3
+  const server = (id: string, name: string, address: string, cores: number, memGb: number, cpu: number, mem: number, disk: number) => ({
+    id, name, hostname: name, agent_version: "1.0.0", arch: "x86_64", os_id: "debian", os_version: "13", enrolled_at: iso(-100 * 86400_000, now), enrolled_from: address,
+    connected_since: iso(-3 * 86400_000, now), last_seen_at: iso(-5000, now), is_control_plane: false, labels: { zone: name.slice(0, 3) }, status: "online", cert_not_after: iso(300 * 86400_000, now),
+    facts: {
+      agent_version: "1.0.0", cpu_cores: cores, cpu_model: "AMD EPYC", hostname: name, memory_total_bytes: memGb * GB, memory_available_bytes: memGb * GB * (1 - mem / 100),
+      disk_total_bytes: 200 * GB, disk_available_bytes: 200 * GB * (1 - disk / 100), uptime_seconds: 3 * 86400, time_sync: "synchronized", time_sync_service: "systemd-timesyncd",
+      os: { arch: "x86_64", cgroup_version: 2, id: "debian", kernel: "6.12", pretty_name: "Debian GNU/Linux 13", version: "13" },
+      docker: { api_version: "1.48", containerd_version: "2.1", containers_running: 10, containers_total: 12, error: "", images: 30, root_dir: "/var/lib/docker", state: "running", storage_driver: "overlay2", version: "29.9.3" },
+    },
+    facts_at: iso(-60_000, now),
+    metrics: { cpu_percent: cpu, memory_total_bytes: memGb * GB, memory_available_bytes: memGb * GB * (1 - mem / 100), disk_total_bytes: 200 * GB, disk_available_bytes: 200 * GB * (1 - disk / 100), at: iso(-8000, now) },
+  })
+  const servers = [server(SERVERS.ams1, "ams-1", "203.0.113.11", 4, 16, 31, 58, 41), server(SERVERS.ams2, "ams-2", "203.0.113.12", 4, 16, 47, 71, 63), server(SERVERS.fra1, "fra-1", "198.51.100.7", 2, 8, 12, 34, 88)]
+
+  const containers = ["2xk8q", "9wmtn", "r4j1d"].map((suffix, index) => ({
+    id: `c${index}`, name: `api-7f9c4-${suffix}`, replica: index + 1, state: "running", health: "healthy", restart_count: index === 2 ? 1 : 0,
+    cpu_percent: [12.4, 14.1, 11.5][index]!, memory_bytes: [312, 298, 305][index]! * 1024 ** 2, memory_limit_bytes: 512 * 1024 ** 2, image: "ghcr.io/larchwood/api:4.12.1",
+    deployment_id: DEP.d1482, exit_code: 0, started_at: iso(-42 * MIN, now),
+  }))
+
+  // Every environment's resources: staging has all five, preview-482 the first two, each with its own IDs.
+  const byEnv: Record<string, typeof resources> = { [ENV.production]: resources }
+  for (const environmentId of [ENV.staging, ENV.preview]) {
+    const copies = resources.map((resource) => ({
+      ...resource,
+      id: envResourceId(resource.id, environmentId),
+      environment_id: environmentId,
+      current_deployment_id: resource.id === RES.api && environmentId === ENV.staging ? stagingDeployments[0]!.id : resource.current_deployment_id,
+      status: { ...resource.status, state: "running", summary: "Running" },
+      release: { ...resource.release, latest: null },
+    }))
+    byEnv[environmentId] = environmentId === ENV.preview ? copies.slice(0, 2) : copies
+  }
+  const deletedInStaging = { ...resources[0]!, id: "0193b3f2-0000-7000-8000-0000000d0e1e", name: "old-cache", slug: "old-cache", environment_id: ENV.staging, deleted_at: iso(-86400_000, now), purge_after: iso(6 * 86400_000, now) }
+
+  return { environments, project, others, resources, byEnv, variables, deployments, stagingDeployments, ancient, live, request, activity, servers, containers, deploying, deletedInStaging }
+}
+
+function json(route: Route, body: unknown, status = 200) {
+  return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) })
+}
+
+export async function installSampleApi(page: Page, options: SampleOptions = {}): Promise<{ unmatched: string[]; sockets: string[]; openSockets: () => string[] }> {
+  const now = Date.now()
+  const data = sampleData(now, options)
+  const unmatched: string[] = []
+  const byId = new Map(Object.values(data.byEnv).flat().map((resource) => [resource.id, resource]))
+  const allDeployments = [...data.deployments, ...data.stagingDeployments, data.ancient]
+
+  await page.route(/\/api\/v1\//, async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.pathname.replace(/^\/api\/v1/, "")
+    const method = route.request().method()
+    let m: RegExpExecArray | null
+    // Adding a variable is kept for this page, so a new reference draws its edge.
+    if (method === "POST" && (m = /^\/resources\/([^/]+)\/variables$/.exec(path))) {
+      const body = route.request().postDataJSON() as { name: string; value?: string }
+      const value = body.value ?? ""
+      ;(data.variables[m[1]!] ??= []).push(...(value.match(/\$\{\{\s*[\w.-]+\s*\}\}/g) ?? []))
+      return json(route, { items: [{ id: `v-${body.name}`, name: body.name, value, references: [], secret: false, build: false, runtime: true, owner: { kind: "resource", id: m[1] }, created_at: iso(0, now), updated_at: iso(0, now) }], warnings: [] })
+    }
+    if (method !== "GET") return json(route, { title: "Sample data only" }, 409)
+    if (path === "/auth/session") return json(route, { authenticated: true, two_factor_setup_required: false, csrf_token: "sample", session_id: "s", user: { id: USER, email: "tomasz@larchwood.example", display_name: "Tomasz Wilk", email_verified: true, instance_admin: true } })
+    if (path === "/health") return json(route, { status: "ok" })
+    if (path === "/orgs") return json(route, { items: [{ id: ORG, name: "Larchwood", slug: "larchwood", is_default: true, created_at: iso(-100 * 86400_000, now), updated_at: iso(-100 * 86400_000, now) }] })
+    if (path === `/orgs/${ORG}/projects`) return json(route, { items: [data.project, ...data.others] })
+    if (path === "/me/permissions") {
+      const scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
+      return json(route, { user_id: USER, instance_admin: true, instance_permissions: ["instance:servers", "instance:settings"], permissions: scoped, held_anywhere: ALL_PERMISSIONS })
+    }
+    if (path === `/orgs/${ORG}/members` || path === `/orgs/${ORG}/roles` || path === `/projects/${PROJECT}/environments`) return json(route, { items: [] })
+    if (path === "/servers") return json(route, url.searchParams.get("removed") ? [] : data.servers)
+    if (path === "/clusters" || path === "/join-tokens") return json(route, [])
+    if (path === `/orgs/${ORG}/deployment-requests`) {
+      const resourceId = url.searchParams.get("resource_id")
+      const pending = data.deploying ? [] : [data.request]
+      return json(route, { items: resourceId && resourceId !== RES.api ? [] : pending })
+    }
+    if (path === `/projects/${PROJECT}`) return json(route, { project: data.project, environments: data.environments })
+    if (path === `/projects/${PROJECT}/activity`) return json(route, { items: data.activity, next_cursor: null })
+    if ((m = /^\/environments\/([^/]+)\/resources$/.exec(path))) {
+      if (url.searchParams.get("deleted")) return json(route, { items: options.envScopedDelete && m[1] === ENV.staging ? [data.deletedInStaging] : [] })
+      return json(route, { items: data.byEnv[m[1]!] ?? [] })
+    }
+    if ((m = /^\/environments\/([^/]+)\/freeze-windows$/.exec(path))) return json(route, { items: [], frozen: null })
+    if ((m = /^\/resources\/([^/]+)\/variables\/resolved$/.exec(path))) return json(route, { items: [], errors: [] })
+    if ((m = /^\/resources\/([^/]+)\/variables$/.exec(path))) return json(route, { items: (data.variables[m[1]!] ?? []).map((reference, index) => ({ id: `v${index}`, name: `VAR_${index}`, references: [reference], secret: false, build: false, runtime: true, value: reference, owner: { kind: "resource", id: m![1] }, created_at: iso(0, now), updated_at: iso(0, now) })) })
+    if ((m = /^\/resources\/([^/]+)$/.exec(path)) && byId.has(m[1]!)) return json(route, byId.get(m[1]!))
+    if ((m = /^\/resources\/([^/]+)\/deployments$/.exec(path))) {
+      const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : []
+      return json(route, { items: history.slice(0, Number(url.searchParams.get("limit") ?? 25)), next_before: null })
+    }
+    if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", diff: {} })
+    if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...byId.get(m[1]!)?.status, containers: m[1] === RES.api ? data.containers : [] } })
+    if ((m = /^\/resources\/([^/]+)\/log-settings$/.exec(path))) return json(route, { bytes: 18_400_000, lines: 96_412, dropped: 0, effective_max_bytes: 512 * 1024 ** 2, effective_retention_days: 14, settings: {} })
+    if ((m = /^\/resources\/([^/]+)\/logs$/.exec(path))) {
+      const lines = ["GET /healthz 200 0.4ms", "GET /v1/tenants/acme/invoices 200 12.8ms", "tenant cache hit ratio 0.94", "GET /v1/tenants/umbra/usage 200 9.1ms", "POST /v1/events 202 3.3ms", "slow query: tenants_by_domain 212ms"]
+      return json(route, { scan_limited: false, scanned: 60, next_before: null, items: Array.from({ length: 36 }, (_, index) => ({ seq: index + 1, at: iso(-(36 - index) * 5000, now), container: "api-7f9c4-2xk8q", replica: (index % 3) + 1, role: "replica", level: index % 11 === 5 ? "warn" : "info", stream: "stdout", line: lines[index % lines.length], deployment_id: DEP.d1482 })) })
+    }
+    if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs|domains)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
+    if ((m = /^\/deployments\/([^/]+)$/.exec(path))) {
+      const deployment = allDeployments.find((item) => item.id === m![1])
+      return deployment ? json(route, { deployment, config: null }) : json(route, { title: "Not found" }, 404)
+    }
+    if ((m = /^\/deployments\/([^/]+)\/logs$/.exec(path))) {
+      const after = Number(url.searchParams.get("after") ?? 0)
+      const lines = m[1] === DEP.d1483 ? LOG.slice(0, 30) : LOG
+      const items = after > 0 ? [] : lines.map((line, index) => ({ seq: index + 1, at: iso(-72_000 + index * 1500, now), line, stream: "stdout" }))
+      return json(route, { items, next_after: items.length ? items.length : after })
+    }
+    if ((m = /^\/deployments\/([^/]+)\/diff$/.exec(path))) return json(route, { from: DEP.d1482, to: m[1], diff: { image: { before: "ghcr.io/larchwood/api:4.12.1", after: "ghcr.io/larchwood/api:4.12.2" }, variables: [] } })
+    if ((m = /^\/deployments\/([^/]+)\/commit-statuses$/.exec(path))) return json(route, { items: [] })
+    unmatched.push(path)
+    return json(route, { title: "Not in the sample" }, 404)
+  })
+
+  // Deploy #1483's events: a snapshot, then the rest of the build log a line at a time.
+  const sockets: string[] = []
+  const open = new Set<WebSocketRoute>()
+  await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws: WebSocketRoute) => {
+    sockets.push(ws.url())
+    open.add(ws)
+    ws.send(JSON.stringify({ type: "snapshot", deployment: data.live }))
+    let next = 30
+    const timer = setInterval(() => {
+      if (next >= LOG.length) {
+        clearInterval(timer)
+        return
+      }
+      ws.send(JSON.stringify({ type: "logs", lines: [{ seq: next + 1, at: new Date().toISOString(), line: LOG[next], stream: "stdout" }] }))
+      next += 1
+    }, 400)
+    // One onClose: a second registration would replace the first.
+    ws.onClose(() => {
+      clearInterval(timer)
+      open.delete(ws)
+    })
+  })
+  await page.routeWebSocket(/\/resources\/[^/]+\/logs/, () => {})
+  return { unmatched, sockets, openSockets: () => [...open].map((ws) => ws.url()) }
+}

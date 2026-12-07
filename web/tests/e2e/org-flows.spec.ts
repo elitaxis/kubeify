@@ -24,14 +24,23 @@ test("create a project, then an environment in it", async ({ page }) => {
   await dialog(page).getByRole("button", { name: "Create project" }).click()
 
   await expect(page).toHaveURL(/\/projects\/[0-9a-f-]{36}$/)
-  await expect(page.getByRole("heading", { level: 1, name: project })).toBeVisible()
+  // The project page is its canvas, on the first environment; an empty one offers New resource.
+  await expect(page.getByRole("heading", { level: 1, name: `${project}, production` })).toBeAttached()
+  await expect(page.getByRole("region", { name: "Nothing in production yet" })).toBeVisible()
+  // Each environment's status lives in the environment switcher.
+  await page.getByRole("button", { name: /^Environment: production/ }).click()
+  await expect(page.getByRole("menuitemradio", { name: /staging/ })).toContainText("No resources")
+  await page.keyboard.press("Escape")
+
+  // The project is the crumb in the top bar; its menu lists the org's projects and leads to its settings.
+  const switcher = page.getByRole("button", { name: `Project: ${project}. Switch project` })
+  await switcher.click()
+  await expect(page.getByRole("menuitem", { name: project })).toHaveAttribute("aria-current", "page")
+  await page.getByRole("menuitem", { name: "Project settings" }).click()
+  await expect(page).toHaveURL(/\/projects\/[0-9a-f-]{36}\/settings$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Project settings" })).toBeVisible()
   const table = page.getByRole("table", { name: "Environments", exact: true })
   await expect(table.getByRole("row")).toHaveCount(3)
-  // Each environment's status lives in the band above the resources.
-  await expect(page.getByRole("navigation", { name: "Environments" }).getByText("No resources").first()).toBeVisible()
-
-  // The project shows up nested under Projects in the sidebar.
-  await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: project })).toHaveAttribute("aria-current", "true")
 
   await page.getByRole("button", { name: "New environment" }).click()
   await dialog(page).getByLabel("Name").fill(environment)

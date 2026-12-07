@@ -433,14 +433,18 @@ export function ResourceRequests({ orgId, resourceId }: { orgId: string; resourc
 }
 
 // Open requests of a project, above its Activity feed.
-export function ProjectRequests({ orgId, projectId }: { orgId: string; projectId: string }) {
-  const key = apiKey(`/orgs/${orgId}/deployment-requests`, { project_id: projectId, state: "pending", limit: 20 })
+export function projectRequestsKey(orgId: string, projectId: string): string {
+  return apiKey(`/orgs/${orgId}/deployment-requests`, { project_id: projectId, state: "pending", limit: 20 })
+}
+
+export function ProjectRequests({ orgId, projectId, id = "project-approvals" }: { orgId: string; projectId: string; id?: string }) {
+  const key = projectRequestsKey(orgId, projectId)
   const list = useApi<DeploymentRequestList>(key)
   usePolling(key, 30_000)
   const items = list.data?.items ?? []
   if (items.length === 0) return null
   return (
-    <Section id="project-approvals" title="Waiting for approval" description={String(items.length)}>
+    <Section id={id} title="Waiting for approval" description={String(items.length)}>
       <ul className={styles.list} aria-label="Deployment requests in this project">
         {items.map((request) => (
           <li key={request.id}>

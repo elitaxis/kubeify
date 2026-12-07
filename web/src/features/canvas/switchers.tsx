@@ -1,0 +1,105 @@
+"use client"
+
+import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
+import { Check, ChevronDown, ChevronsUpDown, Lock } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
+import { StatusDot, type Tone } from "@/components/ui/status"
+import styles from "./canvas.module.css"
+
+export interface EnvironmentChoice {
+  slug: string
+  name: string
+  protected: boolean
+  tone: Tone
+  // "1 of 5 degraded", "Frozen until 18:00", "Deploying"
+  summary: string
+  count?: number
+}
+
+// The environment switcher in the top bar: a menu of radio items, each with its status dot and the
+// protected lock. Choosing one is a route change; Escape returns focus to the button.
+export function EnvironmentSwitcher({ environments, current, onSelect }: { environments: readonly EnvironmentChoice[]; current: string; onSelect: (slug: string) => void }) {
+  const selected = environments.find((env) => env.slug === current) ?? environments[0]
+  if (!selected) return null
+  return (
+    <Menu>
+      <MenuTrigger className={styles.envButton} aria-label={`Environment: ${selected.name}${selected.protected ? ", protected" : ""}, ${selected.summary}`} data-focus-key="environment">
+        <StatusDot tone={selected.tone} />
+        <span translate="no">{selected.name}</span>
+        {selected.protected ? <Lock aria-hidden="true" className={styles.envLock} /> : null}
+        <ChevronDown aria-hidden="true" className={styles.envChevron} />
+      </MenuTrigger>
+      <MenuContent className={styles.envMenu} side="bottom" align="start" sideOffset={6}>
+        <MenuRadioGroup
+          value={selected.slug}
+          onValueChange={(value) => {
+            if (typeof value === "string" && value !== selected.slug) onSelect(value)
+          }}
+        >
+          <MenuGroupLabel className={styles.menuLabel}>Environments</MenuGroupLabel>
+          {environments.map((env) => (
+            <MenuRadioItem key={env.slug} value={env.slug} closeOnSelect className={styles.envItem} label={env.name}>
+              <MenuItemIndicator keepMounted className={styles.envCheck}>
+                {env.slug === selected.slug ? <Check aria-hidden="true" /> : null}
+              </MenuItemIndicator>
+              <span className={styles.envName}>
+                <StatusDot tone={env.tone} />
+                <span translate="no">{env.name}</span>
+                {env.protected ? (
+                  <>
+                    <Lock aria-hidden="true" className={styles.envLock} />
+                    <span className="visually-hidden">, protected</span>
+                  </>
+                ) : null}
+              </span>
+              {env.count !== undefined ? <span className={styles.envCount}>{env.count === 1 ? "1 resource" : `${env.count} resources`}</span> : <span />}
+              <span className={styles.envSummary}>
+                <span className="visually-hidden">, </span>
+                {env.summary}
+              </span>
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuContent>
+    </Menu>
+  )
+}
+
+export interface ProjectChoice {
+  id: string
+  name: string
+  href: Route
+}
+
+// The project crumb: a menu of the org's projects (it replaced the sidebar's nested project list).
+export function ProjectSwitcher({ projects, current, settingsHref }: { projects: readonly ProjectChoice[]; current: ProjectChoice; settingsHref?: Route }) {
+  return (
+    <Menu>
+      <MenuTrigger className={styles.crumbButton} aria-label={`Project: ${current.name}. Switch project`}>
+        <span translate="no">{current.name}</span>
+        <ChevronsUpDown aria-hidden="true" />
+      </MenuTrigger>
+      <MenuContent className={styles.envMenu} side="bottom" align="start" sideOffset={6}>
+        <MenuGroup>
+          <MenuGroupLabel className={styles.menuLabel}>Projects</MenuGroupLabel>
+          {projects.map((project) => (
+            <MenuItem key={project.id} className={styles.menuItem} render={<Link href={project.href} />} aria-current={project.id === current.id ? "page" : undefined}>
+              <span translate="no">{project.name}</span>
+              {project.id === current.id ? <Check aria-hidden="true" className={styles.menuCheck} /> : null}
+            </MenuItem>
+          ))}
+        </MenuGroup>
+        <MenuSeparator className={styles.menuSeparator} />
+        <MenuItem className={styles.menuItem} render={<Link href="/projects" />}>
+          All projects
+        </MenuItem>
+        {settingsHref ? (
+          <MenuItem className={styles.menuItem} render={<Link href={settingsHref} />}>
+            Project settings
+          </MenuItem>
+        ) : null}
+      </MenuContent>
+    </Menu>
+  )
+}

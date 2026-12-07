@@ -310,3 +310,248 @@
   color: var(--color-text-2);
   font-size: var(--text-xs);
 }
+
+/* The resource as a panel beside the project canvas: name, actions and window controls on one row,
+   status · type · image under it. Narrow panels move the actions to their own row. */
+.panelHead {
+  flex: none;
+  padding: 0.875rem var(--space-4) 0 var(--panel-gutter, var(--space-5));
+}
+
+.panelBack {
+  display: none;
+}
+
+.panelRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2rem;
+}
+
+.panelTitle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-md);
+  letter-spacing: -0.01em;
+}
+
+.panelTitle > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panelTitle:focus-visible {
+  outline-offset: 4px;
+}
+
+.panelIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-fill-hover);
+  color: var(--color-text-2);
+}
+
+.panelIcon svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.panelActions,
+.panelWindow {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.panelWindow {
+  gap: var(--space-1);
+  padding-left: var(--space-1);
+}
+
+.panelWindow::before {
+  content: "";
+  width: 1px;
+  height: 1rem;
+  margin-right: var(--space-1);
+  background: var(--color-border);
+}
+
+.panelMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) 0;
+  margin: var(--space-2) 0 0;
+  color: var(--color-text-2);
+}
+
+.panelMeta > * + *::before {
+  content: "·";
+  margin: 0 var(--space-2);
+  color: var(--color-text-3);
+}
+
+.panelImage {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@container resource-panel (max-width: 35rem) {
+  .panelRow {
+    flex-wrap: wrap;
+  }
+
+  .panelActions {
+    order: 3;
+    flex-basis: 100%;
+    margin-top: var(--space-2);
+  }
+
+  .panelWindow {
+    margin-left: auto;
+  }
+
+  .panelWindow::before,
+  .panelOptional {
+    display: none;
+  }
+}
+
+/* Sections stacked in a column are spaced by the column's gap alone. */
+.stack > section[aria-labelledby] + section {
+  margin-top: 0;
+}
+
+@container resource-panel (max-width: 35rem) {
+  .panelImage {
+    display: none;
+  }
+}
+
+@media (max-width: 56.25rem) {
+  .panelHead {
+    padding: 0 var(--space-4);
+  }
+
+  .panelBack {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    height: var(--control-height);
+    margin: 0 calc(var(--space-2) * -1);
+    padding: 0 var(--space-2);
+    border: 0;
+    background: none;
+    color: var(--color-text-2);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .panelBack svg {
+    width: 1rem;
+    height: 1rem;
+  }
+
+  .panelWindow {
+    display: none;
+  }
+
+  .panelActions {
+    display: flex;
+  }
+
+  .panelActions > :not([aria-haspopup]) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+
+/* The panel's Deployments tab: list, then the picked deploy (head, stages, log). */
+.panelDeployments {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.deployHead {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.deployHeadRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-height: 2rem;
+}
+
+.deployTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-sm);
+}
+
+.deployActions {
+  margin-left: auto;
+}
+
+.deployMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) 0;
+  margin-top: 2px;
+  color: var(--color-text-2);
+}
+
+.deployMeta > * + *::before {
+  content: "·";
+  margin: 0 var(--space-2);
+  color: var(--color-text-3);
+}
+
+.buildImage {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@container resource-panel (max-width: 35rem) {
+  .deployMeta {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .deployMeta > * + *::before {
+    content: none;
+  }
+}
+
+.panelLoading {
+  padding: var(--space-5) 0;
+}
+
+/* Inside the resource panel the overview's main column and aside stack. */
+@container resource-panel (max-width: 60rem) {
+  .split {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-7);
+  }
+}

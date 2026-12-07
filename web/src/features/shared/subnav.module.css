@@ -7,8 +7,16 @@
 
 .nav {
   position: sticky;
-  top: var(--space-5);
+  /* Below the shell's sticky top bar. */
+  top: calc(var(--topbar-height) + var(--space-5));
   display: grid;
+  /* Never taller than the room under the top bar, so it stays in view (scrolling itself if it must). */
+  max-height: calc(100dvh - var(--topbar-height) - 2 * var(--space-5));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Room for the links' hover fill past the left edge and their focus rings inside the scroll box. */
+  margin: calc(var(--space-1) * -1) calc(var(--space-2) * -1);
+  padding: var(--space-1) var(--space-2);
   gap: var(--space-5);
 }
 
@@ -71,6 +79,10 @@
   .nav {
     position: static;
     display: none;
+    max-height: none;
+    overflow: visible;
+    margin: 0;
+    padding: 0;
   }
 
   .body[data-index] .nav {

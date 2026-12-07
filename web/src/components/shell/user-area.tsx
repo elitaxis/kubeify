@@ -1,40 +1,35 @@
 "use client"
 
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
-import { ChevronsUpDown, UserRound } from "lucide-react"
+import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
+import { UserRound } from "lucide-react"
 import Link from "next/link"
 import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
-function Who({ account }: { account: Workspace["account"] }) {
-  return (
-    <>
-      <span className={styles.avatar} aria-hidden="true">
-        {account.initials}
-      </span>
-      <span className={styles.who}>
-        <span className={styles.whoName}>{account.name}</span>
-        <span className={styles.whoNote}>{account.email}</span>
-      </span>
-    </>
-  )
-}
-
-export function UserArea({ account, onSignOut, onNavigate }: { account?: Workspace["account"]; onSignOut?: () => void; onNavigate?: () => void }) {
+// The signed-in person as an avatar: at the bottom of the rail, at the end of the phone bar.
+export function UserArea({ account, onSignOut, placement = "rail" }: { account?: Workspace["account"]; onSignOut?: () => void; placement?: "rail" | "bar" }) {
   if (account && onSignOut) {
     return (
       <Menu onAction={(value) => (value === "sign-out" ? onSignOut() : undefined)}>
-        <MenuTrigger className={`${styles.account} ${styles.accountButton}`}>
-          <Who account={account} />
-          <ChevronsUpDown aria-hidden="true" className={styles.orgChevron} />
+        <MenuTrigger className={styles.accountButton}>
+          <span className={styles.avatar} aria-hidden="true">
+            {account.initials}
+          </span>
+          <span className="visually-hidden">Account: {account.name}</span>
         </MenuTrigger>
-        <MenuContent className={styles.menu} sideOffset={4} align="start" side="top">
-          <MenuItem className={styles.menuItem} render={<Link href="/account" onClick={onNavigate} />}>
-            Account
-          </MenuItem>
-          <MenuItem className={styles.menuItem} render={<Link href="/account/security" onClick={onNavigate} />}>
-            Security
-          </MenuItem>
+        <MenuContent className={styles.menu} sideOffset={8} align={placement === "rail" ? "end" : "end"} side={placement === "rail" ? "right" : "bottom"}>
+          <MenuGroup>
+            <MenuGroupLabel className={styles.menuWho}>
+              <span className={styles.whoName}>{account.name}</span>
+              <span className={styles.whoNote}>{account.email}</span>
+            </MenuGroupLabel>
+            <MenuItem className={styles.menuItem} render={<Link href="/account" />}>
+              Account
+            </MenuItem>
+            <MenuItem className={styles.menuItem} render={<Link href="/account/security" />}>
+              Security
+            </MenuItem>
+          </MenuGroup>
           <MenuSeparator className={styles.menuSeparator} />
           <MenuItem value="sign-out" className={styles.menuItem}>
             Sign out
@@ -45,19 +40,18 @@ export function UserArea({ account, onSignOut, onNavigate }: { account?: Workspa
   }
   if (account) {
     return (
-      <div className={styles.account}>
-        <Who account={account} />
-      </div>
+      <span className={styles.accountButton} role="img" aria-label={`Signed in as ${account.name}`}>
+        <span className={styles.avatar} aria-hidden="true">
+          {account.initials}
+        </span>
+      </span>
     )
   }
   return (
-    <div className={styles.account}>
+    <span className={styles.accountButton} role="img" aria-label="Not signed in">
       <span className={styles.avatar} data-empty="" aria-hidden="true">
         <UserRound />
       </span>
-      <span className={styles.who}>
-        <span className={styles.whoName}>Not signed in</span>
-      </span>
-    </div>
+    </span>
   )
 }

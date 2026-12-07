@@ -3,6 +3,7 @@
 import { Preferences } from "@ui-sdk/react/preferences"
 import { useEffect, type ReactNode } from "react"
 import { colorScheme, themeColors } from "./color-scheme"
+import { singleKeyShortcuts } from "./shortcut-keys"
 
 function syncThemeColorMeta(choice: string) {
   const metas = document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')
@@ -19,7 +20,7 @@ export function ThemePreferences({ children, nonce }: { children: ReactNode; non
   // Marks the page interactive, so tests and tooling never act on server HTML before React owns it.
   useEffect(() => document.documentElement.setAttribute("data-hydrated", ""), [])
   return (
-    <Preferences preferences={[colorScheme]} nonce={nonce}>
+    <Preferences preferences={[colorScheme, singleKeyShortcuts]} nonce={nonce}>
       {children}
     </Preferences>
   )

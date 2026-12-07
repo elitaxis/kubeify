@@ -21,12 +21,12 @@ import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
 import { actorLabel, GithubOrigin, originFromConfig, originShort } from "@/features/github/origin"
 import { LoadError } from "@/features/shared/load-error"
-import { api, apiFetch } from "@/lib/api"
+import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { CommitStatusList, DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
-import { socketUrl, useJsonStream } from "@/lib/stream"
+import { useDeploymentEvents } from "@/lib/stream"
 import { ConfigDiff } from "./config-diff"
 import {
   canRollBackTo,
@@ -44,6 +44,7 @@ import {
   triggerLabel,
   triggerPast,
 } from "./model"
+import { useResourceLinks } from "./links"
 import { resourceTrail, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -98,7 +99,22 @@ export function DeploymentsTab() {
   )
 }
 
-export function DeploymentTable({ rows, loading = false, footer }: { rows: readonly Deployment[]; loading?: boolean; footer?: ReactNode }) {
+export function DeploymentTable({
+  rows,
+  loading = false,
+  footer,
+  selectedId,
+  onSelect,
+  compact = false,
+}: {
+  rows: readonly Deployment[]
+  loading?: boolean
+  footer?: ReactNode
+  // In the panel a row picks the deploy shown under the list instead of opening its page.
+  selectedId?: string | null
+  onSelect?: (row: Deployment) => void
+  compact?: boolean
+}) {
   const { resource, environment, perms } = useResource()
   const [rollback, setRollback] = useState<Deployment | null>(null)
   const now = useNow(5000)
@@ -167,7 +183,10 @@ export function DeploymentTable({ rows, loading = false, footer }: { rows: reado
         columns={columns}
         rows={rows}
         rowKey={(row) => row.id}
-        rowHref={(row) => deploymentHref(resource.id, row.id)}
+        rowHref={onSelect ? undefined : (row) => deploymentHref(resource.id, row.id)}
+        onRowSelect={onSelect}
+        selectedKey={onSelect ? (selectedId ?? null) : undefined}
+        dense={compact}
         loading={loading}
         empty="No deployments yet. Deploy from the top of the page."
         footer={footer}
@@ -188,7 +207,12 @@ function useDeploymentLog(deploymentId: string, live: boolean, canRead: boolean)
     setLines((current) => {
       const seen = new Set(current.map((line) => line.id))
       const fresh = incoming.filter((line) => !seen.has(line.id))
-      return fresh.length ? [...current, ...fresh] : current
+      if (!fresh.length) return current
+      // Stored pages and streamed lines can arrive in either order (a stream joined late replays what it
+      // already had): keep them in line-number order.
+      const merged = [...current, ...fresh]
+      const seq = (line: LogLine) => Number(String(line.id).replace(/^\D+/, ""))
+      return merged.every((line, index) => index === 0 || seq(merged[index - 1]!) < seq(line)) ? merged : merged.sort((a, b) => seq(a) - seq(b))
     })
   }, [])
 
@@ -218,8 +242,9 @@ function useDeploymentLog(deploymentId: string, live: boolean, canRead: boolean)
   return { lines, append, ready: after !== null || !canRead, error, live }
 }
 
-export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
-  const { resource, project, environment, perms } = useResource()
+// One deployment with its log: the stored lines, then the events stream while it runs.
+function useLiveDeployment(deploymentId: string) {
+  const { resource, perms } = useResource()
   const key = `/deployments/${deploymentId}`
   const detail = useApi<DeploymentDetail>(key)
   const deployment = detail.data?.deployment
@@ -228,7 +253,7 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
   const log = useDeploymentLog(deploymentId, live, canLogs)
   const [progress, setProgress] = useState<string | null>(null)
 
-  const streamState = useJsonStream<DeploymentStreamMessage>(live ? socketUrl(`/deployments/${deploymentId}/events`) : null, (message) => {
+  const streamState = useDeploymentEvents<DeploymentStreamMessage>(live ? deploymentId : null, (message) => {
     if (message.type === "snapshot") {
       setCached(key, { ...(detail.data ?? { config: null }), deployment: message.deployment })
       if (!inFlight(message.deployment.state)) void invalidate(`/resources/${resource.id}`)
@@ -238,6 +263,12 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
       setProgress(message.message)
     }
   })
+  return { detail, deployment, live, canLogs, log, streaming: live && streamState === "open", progress: live ? progress : null }
+}
+
+export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
+  const { resource, project, environment } = useResource()
+  const { detail, deployment, canLogs, log, streaming, progress } = useLiveDeployment(deploymentId)
 
   const trail = [...resourceTrail(project, environment), { label: resource.name, href: resourceHref(resource.id) }, { label: "Deployments", href: resourceHref(resource.id, "deployments") }]
 
@@ -257,8 +288,97 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
       lines={log.lines}
       logsAllowed={canLogs}
       logError={log.error}
-      streaming={live && streamState === "open"}
-      progress={live ? progress : null}
+      streaming={streaming}
+      progress={progress}
+      origin={detail.data?.deployment.origin ?? originFromConfig(detail.data?.config)}
+    />
+  )
+}
+
+// The panel's Deployments tab: the resource's deployments in this environment, and under them the one
+// picked (the deploy in flight, else the current release) with its stages and live log.
+const PANEL_ROWS = 8
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function DeployNotFound({ name }: { name: string }) {
+  return (
+    <Notice tone="idle" title="Deploy not found">
+      It isn’t one of {name}’s deploys, or it no longer exists.
+    </Notice>
+  )
+}
+
+export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: string | null; onSelect: (id: string) => void }) {
+  const { resource, deployments } = useResource()
+  const links = useResourceLinks()
+  if (resource.kind === "volume") return <p className={styles.later}>Volumes aren’t deployed; apps that mount them are.</p>
+  // A deploy named in the URL is shown by its ID even when it's older than the list (or not this resource's,
+  // which says so); without one, the deploy in flight, else the current release.
+  const pickedId = selectedId ?? (deployments.find((item) => inFlight(item.state)) ?? deployments.find((item) => item.current) ?? deployments[0])?.id ?? null
+  const rows = deployments.slice(0, PANEL_ROWS)
+  return (
+    <PanelDeploymentsView
+      requests={<ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
+      rows={rows}
+      selectedId={pickedId}
+      onSelect={onSelect}
+      more={
+        deployments.length > rows.length ? (
+          <Link href={links.fullPage(resource.id, "deployments")} className="link muted">
+            All deployments of {resource.name}
+          </Link>
+        ) : undefined
+      }
+      detail={pickedId && !UUID.test(pickedId) ? <DeployNotFound name={resource.name} /> : pickedId ? <PanelDeployment key={pickedId} deploymentId={pickedId} /> : null}
+    />
+  )
+}
+
+// The tab's layout from loaded parts, so the gallery can render it with sample data.
+export function PanelDeploymentsView({
+  requests,
+  rows,
+  selectedId,
+  onSelect,
+  detail,
+  more,
+}: {
+  requests?: ReactNode
+  rows: readonly Deployment[]
+  selectedId: string | null
+  onSelect: (id: string) => void
+  detail: ReactNode
+  // A link to the whole history when the list is cut short.
+  more?: ReactNode
+}) {
+  return (
+    <div className={styles.panelDeployments}>
+      {requests}
+      <DeploymentTable rows={rows} selectedId={selectedId} onSelect={(row) => onSelect(row.id)} compact footer={more} />
+      {detail}
+    </div>
+  )
+}
+
+function PanelDeployment({ deploymentId }: { deploymentId: string }) {
+  const { resource } = useResource()
+  const { detail, deployment, canLogs, log, streaming, progress } = useLiveDeployment(deploymentId)
+  // 404, or an ID the API rejects as invalid input: either way there's no such deploy to show.
+  const missing = (detail.error instanceof ApiError && [400, 404, 422].includes(detail.error.status)) || (deployment && deployment.resource_id !== resource.id)
+  if (missing) return <DeployNotFound name={resource.name} />
+  if (!deployment) {
+    return detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="this deployment" /> : <SkeletonLines lines={5} label="Loading deployment…" />
+  }
+  return (
+    <DeploymentView
+      variant="panel"
+      deployment={deployment}
+      trail={[]}
+      lines={log.lines}
+      logsAllowed={canLogs}
+      logError={log.error}
+      streaming={streaming}
+      progress={progress}
       origin={detail.data?.deployment.origin ?? originFromConfig(detail.data?.config)}
     />
   )
@@ -275,7 +395,9 @@ export function DeploymentView({
   sampleDiff,
   topbarEnd,
   origin,
+  variant = "page",
 }: {
+  variant?: "page" | "panel"
   origin?: DeployOrigin | null
   deployment: Deployment
   trail: ComponentProps<typeof PageHeader>["trail"]
@@ -298,47 +420,80 @@ export function DeploymentView({
   const fetched = useApi<DeploymentDiff>(sampleDiff ? null : `/deployments/${deployment.id}/diff`)
   const diff = sampleDiff ? { data: sampleDiff, error: undefined, reload: fetched.reload } : fetched
 
+  const image = deployment.image ? shortDigest(deployment.image) : shortDigest(deployment.image_digest)
+  const identity = (
+    <>
+      {origin ? (
+        <span>
+          <GithubOrigin origin={origin} />
+        </span>
+      ) : commit ? (
+        <span>
+          <Ref>{commit}</Ref>
+        </span>
+      ) : null}
+      {image ? (
+        <span className={`mono ${styles.buildImage}`} title={deployment.image ?? undefined}>
+          {image}
+        </span>
+      ) : null}
+    </>
+  )
+  const actions =
+    live && perms.can("deploy:cancel") ? (
+      <Button onClick={() => setDialog("cancel")} size={variant === "panel" ? "sm" : undefined}>
+        <X aria-hidden="true" />
+        Cancel deploy
+      </Button>
+    ) : canRollBackTo(deployment) && perms.can("deploy:rollback") ? (
+      <Button onClick={() => setDialog("rollback")} size={variant === "panel" ? "sm" : undefined}>
+        Roll back to #{deployment.number}
+      </Button>
+    ) : undefined
+
   return (
     <>
-      <PageHeader
-        title={`Deploy #${deployment.number}`}
-        crumb={`#${deployment.number}`}
-        trail={trail}
-        topbarEnd={topbarEnd}
-        status={<Status tone={status.tone} label={status.label} detail={live ? `${elapsed} elapsed` : `took ${elapsed}`} />}
-        meta={
-          <>
-            <span>
-              {triggerPast[deployment.trigger] ?? deployment.trigger} by {actorLabel(deployment.requested_label)}
+      {variant === "panel" ? (
+        <div className={styles.deployHead} data-deploy-head="">
+          <div className={styles.deployHeadRow}>
+            <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
+            <span className={styles.muted}>
+              {(triggerPast[deployment.trigger] ?? deployment.trigger).toLowerCase()} by {actorLabel(deployment.requested_label)}
             </span>
-            {origin ? (
+            {deployment.current ? <Tag>Current</Tag> : null}
+            {actions ? <span className={styles.deployActions}>{actions}</span> : null}
+          </div>
+          <div className={styles.deployMeta}>
+            <span>
+              <Status tone={status.tone} label={status.label} detail={live ? `${elapsed} elapsed` : `took ${elapsed}`} />
+            </span>
+            {identity}
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          title={`Deploy #${deployment.number}`}
+          crumb={`#${deployment.number}`}
+          trail={trail}
+          topbarEnd={topbarEnd}
+          status={<Status tone={status.tone} label={status.label} detail={live ? `${elapsed} elapsed` : `took ${elapsed}`} />}
+          meta={
+            <>
               <span>
-                <GithubOrigin origin={origin} />
+                {triggerPast[deployment.trigger] ?? deployment.trigger} by {actorLabel(deployment.requested_label)}
               </span>
-            ) : commit ? (
-              <span>
-                <Ref>{commit}</Ref>
-              </span>
-            ) : null}
-            <span className="hide-narrow">{formatDateTime(deployment.created_at)}</span>
-            {deployment.current ? (
-              <span>
-                <Tag>Current</Tag>
-              </span>
-            ) : null}
-          </>
-        }
-        actions={
-          live && perms.can("deploy:cancel") ? (
-            <Button onClick={() => setDialog("cancel")}>
-              <X aria-hidden="true" />
-              Cancel deploy
-            </Button>
-          ) : canRollBackTo(deployment) && perms.can("deploy:rollback") ? (
-            <Button onClick={() => setDialog("rollback")}>Roll back to #{deployment.number}</Button>
-          ) : undefined
-        }
-      />
+              {identity}
+              <span className="hide-narrow">{formatDateTime(deployment.created_at)}</span>
+              {deployment.current ? (
+                <span>
+                  <Tag>Current</Tag>
+                </span>
+              ) : null}
+            </>
+          }
+          actions={actions}
+        />
+      )}
       <div className={styles.panel}>
         <div>
           <DeployStages label={`Deploy #${deployment.number} stages`} stages={deployStages(deployment.stages, now)} layout={live ? "steps" : "proportional"} />
@@ -366,7 +521,7 @@ export function DeploymentView({
             <LogViewer
               label={`Log for deploy #${deployment.number}`}
               lines={lines}
-              height="36rem"
+              height={variant === "panel" ? "26rem" : "36rem"}
               live={streaming}
               status={streaming ? "Streaming live · times in UTC" : live ? "Connecting… · times in UTC" : "Times in UTC"}
               fileName={`${resource.slug}-deploy-${deployment.number}`}
@@ -401,11 +556,13 @@ export function DeploymentView({
         }}
       />
       <RollbackDialog target={deployment} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} resource={resource} environment={environment} perms={perms} />
-      <p className={styles.note}>
-        <Link href={resourceHref(resource.id, "deployments")} className="link muted">
-          All deployments of {resource.name}
-        </Link>
-      </p>
+      {variant === "page" ? (
+        <p className={styles.note}>
+          <Link href={resourceHref(resource.id, "deployments")} className="link muted">
+            All deployments of {resource.name}
+          </Link>
+        </p>
+      ) : null}
     </>
   )
 }

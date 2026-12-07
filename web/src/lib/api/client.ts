@@ -39,7 +39,9 @@ async function readBody(response: Response): Promise<unknown> {
   if (type.includes("json")) {
     try {
       return await response.json()
-    } catch {
+    } catch (error) {
+      // Cancelled while the body was still arriving: that's an abort, not an empty answer.
+      if (error instanceof DOMException && error.name === "AbortError") throw error
       return undefined
     }
   }

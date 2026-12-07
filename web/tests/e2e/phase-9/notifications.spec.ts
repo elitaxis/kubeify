@@ -156,7 +156,7 @@ test("the delivery log shows sent, retried and failed messages", async ({ page }
 })
 
 test("a project mutes a channel for its own events", async ({ page }) => {
-  await open(page, `/projects/${projectId}`)
+  await open(page, `/projects/${projectId}/settings`)
   await page.getByRole("link", { name: "Edit notifications" }).click()
   await settledPage(page)
   await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/notifications$`))

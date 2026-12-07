@@ -55,12 +55,12 @@ test.beforeAll(async ({}, testInfo) => {
 
 test("an empty environment offers New resource; creating an image app lands on its page", async ({ page }) => {
   await signedIn(page, `/projects/${projectId}`)
-  await expect(page.getByRole("navigation", { name: "Environments" }).getByRole("link", { name: /production/ })).toBeVisible()
+  await expect(page.getByRole("button", { name: /^Environment: production/ })).toBeVisible()
   const empty = page.getByRole("region", { name: /Nothing in production yet/ })
   await expect(empty).toBeVisible()
   await review(page, "project-empty", phaseThreeShots)
 
-  await page.getByRole("link", { name: "New resource" }).click()
+  await empty.getByRole("button", { name: "New resource" }).click()
   await expect(page).toHaveURL(/\/new\?environment=production/)
   await settledPage(page)
   await review(page, "new-resource-app", phaseThreeShots)
@@ -83,9 +83,15 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(page.getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
   await review(page, "resource-overview-new", phaseThreeShots)
 
-  // The project's table and band now show it.
+  // The project's canvas shows it as a tile; the tile opens it beside the canvas, the table view lists it.
   await signedIn(page, `/projects/${projectId}`)
-  await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("link", { name: /web/ })).toBeVisible()
+  const tile = page.getByRole("group", { name: /production resources, canvas/ }).getByRole("button", { name: /^web\s*,/ })
+  await expect(tile).toContainText("Not deployed yet")
+  await tile.click()
+  await expect(page.locator("[data-canvas-panel]").getByRole("heading", { level: 2, name: "web" })).toBeFocused()
+  await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
+  await page.getByRole("radio", { name: "Table" }).click()
+  await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("button", { name: /web/ })).toBeVisible()
 })
 
 test("deploying shows the dry run first, then the deploy's honest state without an agent", async ({ page }) => {
@@ -313,7 +319,7 @@ test("a Viewer sees resources but no deploy, write, reveal or terminal controls"
   const page = await asViewer(browser)
   await signedIn(page, `/projects/${projectId}`)
   await expect(page.getByRole("link", { name: "New resource" })).toHaveCount(0)
-  await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("link", { name: /web/ })).toBeVisible()
+  await expect(page.getByRole("group", { name: /production resources, canvas/ }).getByRole("button", { name: /^web\s*,/ })).toBeVisible()
 
   await signedIn(page, `/resources/${appId}`)
   await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()

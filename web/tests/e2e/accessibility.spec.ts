@@ -54,12 +54,12 @@ for (const theme of ["light", "dark"] as const) {
       await expectNoViolations(page)
     })
 
-    test("the open mobile navigation has no axe violations", async ({ page }) => {
+    test("the phone tab bar and account menu have no axe violations", async ({ page }) => {
       await page.setViewportSize({ width: 390, height: 844 })
       await page.goto("/projects")
       await hydrated(page)
-      await page.getByRole("button", { name: "Open navigation" }).click()
-      await expect(page.getByRole("dialog", { name: "Navigation" })).toBeVisible()
+      await page.getByRole("banner").getByRole("button", { name: /^Account:/ }).click()
+      await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible()
       await page.waitForTimeout(400)
       await expectNoViolations(page)
     })

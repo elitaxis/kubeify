@@ -63,9 +63,9 @@ test.beforeAll(async () => {
   event("secret.read", production, web, {}, 5)
 })
 
-test("the overview shows the latest events and links to the whole feed", async ({ page }) => {
-  await open(page, `/projects/${projectId}`)
-  const feed = page.getByRole("region", { name: "Activity" })
+test("the approvals and activity panel shows the latest events and links to the whole feed", async ({ page }) => {
+  await open(page, `/projects/${projectId}?panel=activity`)
+  const feed = page.locator("[data-canvas-panel]").getByRole("region", { name: "Recent" })
   await expect(feed.locator("[data-activity] li")).toHaveCount(8)
   await expect(feed.getByText("couldn’t deploy")).toBeVisible()
   await feed.getByRole("link", { name: "View all" }).click()

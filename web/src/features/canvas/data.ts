@@ -1,0 +1,81 @@
+"use client"
+
+import { useMemo } from "react"
+import { inFlight, kindLabel, resourceStatus, shortCommit } from "@/features/resources/model"
+import { useApiMany } from "@/lib/data"
+import type { DeploymentRequest, DeploymentState, Resource } from "@/lib/api/types"
+import { formatRelative } from "@/lib/format"
+import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
+import { stageFromState } from "./tile"
+
+interface VariableRefs {
+  items: { references: string[] }[]
+}
+
+// Edges come from variable references: each resource's own variables (`/resources/{id}/variables`, the same
+// cache entries the Environment tab reads and invalidates), four requests at a time, each fetched once until
+// something changes it. References inside secret values aren't reported by the API, so a secret DATABASE_URL
+// draws no edge; people without env:read see no edges for that resource. `enabled` false (the phone list,
+// which draws no edges) fetches nothing.
+export function useReferenceEdges(resources: readonly Resource[], enabled = true): { edges: Edge[] } {
+  const keys = useMemo(() => (enabled ? resources.filter((item) => item.kind !== "volume").map((item) => `/resources/${item.id}/variables`) : []), [resources, enabled])
+  const snapshots = useApiMany<VariableRefs>(keys)
+  const byId: Record<string, string[]> = {}
+  for (const resource of resources) {
+    const items = snapshots.get(`/resources/${resource.id}/variables`)?.data?.items
+    if (items) byId[resource.id] = items.flatMap((variable) => variable.references)
+  }
+  const signature = JSON.stringify(byId)
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `signature` stands for `byId`
+  const edges = useMemo(() => edgesFromReferences(resources, byId), [resources, signature])
+  return { edges }
+}
+
+// What's running, in one mono line: the image's tag, else the commit.
+export function tileMeta(resource: Resource): string {
+  const image = resource.release?.current?.image ?? (resource.spec.source?.type === "image" ? resource.spec.source.image : null)
+  if (image) return shortImage(image)
+  const commit = shortCommit(resource.release?.current?.commit)
+  if (commit) return commit
+  const source = resource.spec.source
+  if (!source) return resource.kind === "volume" ? `${resource.spec.storage_mb ?? "—"} MB` : "No source"
+  if (source.type === "compose") return "Compose stack"
+  return source.type === "git" ? source.url.replace(/^https?:\/\//, "") : "Dockerfile"
+}
+
+export function shortAge(iso: string, now = Date.now()): string {
+  const minutes = Math.max(0, Math.round((now - Date.parse(iso)) / 60_000))
+  if (minutes < 1) return "now"
+  if (minutes < 60) return `${minutes} min`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`
+}
+
+// When the deploy started running. The list's release summary only carries `created_at` today; the events
+// stream's snapshot (which the tile switches to as soon as it answers) has `started_at`.
+function startedAt(latest: { created_at?: string | null; started_at?: string | null }): number {
+  return Date.parse(latest.started_at ?? latest.created_at ?? new Date(0).toISOString())
+}
+
+export function toNode(resource: Resource, request: DeploymentRequest | undefined, now: number): CanvasNode {
+  const status = resourceStatus(resource)
+  const latest = resource.release?.latest
+  const flying = latest && inFlight(latest.state as DeploymentState) ? latest : null
+  const stage = flying ? stageFromState(flying.state) : 0
+  return {
+    id: resource.id,
+    slug: resource.slug,
+    name: resource.name,
+    kind: resource.kind,
+    kindLabel: kindLabel[resource.kind],
+    meta: tileMeta(resource),
+    ago: resource.release?.current?.deployed_at ? formatRelative(resource.release.current.deployed_at, now || undefined) : undefined,
+    tone: status.tone,
+    status: status.label,
+    pending: request ? { age: shortAge(request.created_at, now || Date.now()) } : undefined,
+    deploymentId: flying?.deployment_id,
+    progress: flying
+      ? { number: flying.number, stage, done: STAGES.map((_, index) => index < stage), startedAt: startedAt(flying) }
+      : undefined,
+  }
+}

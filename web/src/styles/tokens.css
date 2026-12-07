@@ -31,6 +31,12 @@
   /* Edges that identify a control on their own (text inputs, switch track): 3:1 */
   --color-control-edge: light-dark(#8a8a85, #6a6a66);
 
+  /* Project canvas: the grid's dots are decoration; edges between tiles are graphics (3:1 on the canvas),
+     and the open resource's edges take text-2. */
+  --color-canvas-dot: light-dark(#dcdcd8, #2a2a28);
+  --color-edge: light-dark(#8a8a85, #6a6a66);
+  --color-edge-active: light-dark(#52524e, #acaca7);
+
   /* Text */
   --color-text: light-dark(#121212, #ededea);
   --color-text-2: light-dark(#52524e, #acaca7);
@@ -104,6 +110,7 @@
   --duration-slow: 220ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 
+  --rail-width: 3.5rem;
   --sidebar-width: 14.5rem;
   --topbar-height: 3rem;
   --page-max: 83rem;

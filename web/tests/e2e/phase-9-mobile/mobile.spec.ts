@@ -1,10 +1,9 @@
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import AxeBuilder from "@axe-core/playwright"
 import { expect, test, type Page } from "@playwright/test"
 import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
-import { settledPage } from "../support/ui"
+import { axeWithStaticChrome, settledPage } from "../support/ui"
 
 // Phones (Phase 9): every main screen at 375 px wide (and the drawer at 360) with touch. Each screen must not
 // scroll sideways, keep every control at least 44 px tall and wide (inline text links are exempt, WCAG 2.5.8),
@@ -15,7 +14,6 @@ const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-9/m
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
-const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 const serverId = randomUUID()
 const serverName = unique("pocket")
 let projectId = ""
@@ -108,7 +106,7 @@ async function phone(page: Page, name: string, fullPage = true) {
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme })
     await page.waitForTimeout(250)
-    const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze()
+    const results = await axeWithStaticChrome(page)
     expect.soft(
       results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(" ")) })),
       `${name} in ${colorScheme}`,
@@ -123,19 +121,18 @@ async function open(page: Page, url: string) {
   await settledPage(page)
 }
 
-test("the drawer navigates at 360 px and closes", async ({ page }) => {
+test("the tab bar navigates at 360 px", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 })
   await open(page, "/projects")
-  await page.getByRole("button", { name: "Open navigation" }).tap()
-  const drawer = page.getByRole("dialog", { name: "Navigation" })
-  await expect(drawer).toBeVisible()
-  const box = await drawer.boundingBox()
+  const tabs = page.getByRole("navigation", { name: "Main" })
+  await expect(tabs.getByRole("link")).toHaveText(["Projects", "Servers", "Backups", "Settings"])
+  const box = await tabs.boundingBox()
   expect(box?.width ?? 0).toBeLessThanOrEqual(360)
-  expect.soft(await smallTargets(page), "drawer targets").toEqual([])
-  await page.screenshot({ path: `${shots}drawer-light-360.png`, animations: "disabled" })
-  await drawer.getByRole("link", { name: "Servers" }).tap()
+  expect.soft(await smallTargets(page), "tab bar targets").toEqual([])
+  await page.screenshot({ path: `${shots}tab-bar-light-360.png`, animations: "disabled" })
+  await tabs.getByRole("link", { name: "Servers" }).tap()
   await expect(page).toHaveURL(/\/servers$/)
-  await expect(drawer).toBeHidden()
+  await expect(tabs.getByRole("link", { name: "Servers" })).toHaveAttribute("aria-current", "page")
 })
 
 test("projects, a project and its activity", async ({ page }) => {
@@ -174,7 +171,7 @@ test("a resource: overview, deployments, logs, terminal, environment, domains, s
 })
 
 test("dialogs open as full-width sheets", async ({ page }) => {
-  await open(page, `/projects/${projectId}`)
+  await open(page, `/projects/${projectId}/settings`)
   await page.getByRole("button", { name: "New environment" }).tap()
   const dialog = page.getByRole("dialog", { name: "New environment" })
   await expect(dialog).toBeVisible()

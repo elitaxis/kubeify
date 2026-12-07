@@ -1,0 +1,687 @@
+"use client"
+
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, CornerDownLeft, Database, FileText, History, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2 } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
+import { useRouter, useSearchParams } from "next/navigation"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
+import { usePageApprovals, usePageView } from "@/components/shell/shell-actions"
+import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
+import { TopbarPortal } from "@/components/shell/topbar-slot"
+import { useWorkspace } from "@/lib/workspace"
+import { buttonClass } from "@/components/ui/button-class"
+import { EmptyState } from "@/components/ui/empty-state"
+import { Segmented } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { StatusDot } from "@/components/ui/status"
+import { activityHref } from "@/features/activity/model"
+import { ActivityPreview } from "@/features/activity/project-activity"
+import { useFreezeStatus } from "@/features/deploy-controls/freeze"
+import { environmentSettingsHref, formatWhen, projectPolicyHref } from "@/features/deploy-controls/model"
+import { ProjectRequests, projectRequestsKey } from "@/features/deploy-controls/requests"
+import { newResourceHref, summarize, useAllResources } from "@/features/projects/project-overview"
+import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/links"
+import { inFlight, resourceHref } from "@/features/resources/model"
+import { LoadError } from "@/features/shared/load-error"
+import { ApiError } from "@/lib/api"
+import type { DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource } from "@/lib/api/types"
+import { useApi, useNow, usePolling } from "@/lib/data"
+import { plural } from "@/lib/format"
+import { useIsPhone } from "@/lib/media"
+import { navigate, useReplaceWhen } from "@/lib/navigation"
+import { usePermissions } from "@/lib/workspace"
+import { ProjectCanvas } from "./canvas"
+import { CanvasTable } from "./canvas-table"
+import { toNode, useReferenceEdges } from "./data"
+import type { CanvasNode } from "./model"
+import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
+import { PanelShell } from "./panel-shell"
+import { PhoneList } from "./phone-list"
+import { ResourcePanel } from "./resource-panel"
+import { EnvironmentSwitcher, ProjectSwitcher, type EnvironmentChoice } from "./switchers"
+import { kindIcon } from "./tile"
+import styles from "./canvas.module.css"
+
+const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "settings"] as const
+
+// Where the canvas is, all in the URL so every state can be shared and Back undoes it:
+// /projects/{id}?environment=production&view=table&resource=api&tab=logs&deployment=…&panel=activity
+export interface CanvasQuery {
+  environment: string
+  view?: "table" | null
+  resource?: string | null
+  tab?: string | null
+  deployment?: string | null
+  panel?: "activity" | null
+}
+
+export function canvasHref(projectId: string, query: CanvasQuery): Route {
+  const params = new URLSearchParams()
+  params.set("environment", query.environment)
+  if (query.view === "table") params.set("view", "table")
+  if (query.resource) {
+    params.set("resource", query.resource)
+    if (query.tab && query.tab !== "overview") params.set("tab", query.tab)
+    if (query.deployment) params.set("deployment", query.deployment)
+  } else if (query.panel === "activity") {
+    params.set("panel", "activity")
+  }
+  return `/projects/${projectId}?${params.toString()}` as Route
+}
+
+export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
+  const router = useRouter()
+  const search = useSearchParams()
+  const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
+  const project = detail.data?.project
+  const environments = useMemo(() => detail.data?.environments ?? [], [detail.data])
+  const wanted = search.get("environment")
+
+  if (detail.error && !detail.data) {
+    const missing = detail.error instanceof ApiError && detail.error.status === 404
+    return (
+      <>
+        <TopbarPortal slot="start">
+          <span className={styles.crumbCurrent}>{missing ? "Project not found" : "Project"}</span>
+        </TopbarPortal>
+        <div className={styles.pageNotice}>
+          <h1 className="visually-hidden">{missing ? "Project not found" : "Project"}</h1>
+          {missing ? (
+            <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
+          ) : (
+            <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
+          )}
+        </div>
+      </>
+    )
+  }
+
+  if (!project) {
+    return (
+      <div className={styles.pageNotice}>
+        <h1 className="visually-hidden">Project</h1>
+        <SkeletonLines lines={5} label="Loading project…" />
+      </div>
+    )
+  }
+
+  const selected = environments.find((env) => env.slug === wanted || env.id === wanted) ?? environments[0]
+  if (!selected) {
+    return (
+      <>
+        <ProjectCrumbs project={project} />
+        <div className={styles.pageNotice}>
+          <h1 className="visually-hidden">{project.name}</h1>
+          <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => router.push(`/projects/${project.id}/settings#environments` as Route) }}>
+            Resources live in an environment, like production or staging.
+          </EmptyState>
+        </div>
+      </>
+    )
+  }
+
+  return <CanvasWorkspace key={project.id} project={project} environments={environments} selected={selected} />
+}
+
+function ProjectCrumbs({ project, children }: { project: Project; children?: ReactNode }) {
+  const { projects } = useWorkspace()
+  const choices = useMemo(() => {
+    const list = projects.map((item) => ({ id: item.id, name: item.name, href: `/projects/${item.id}` as Route }))
+    return list.some((item) => item.id === project.id) ? list : [{ id: project.id, name: project.name, href: `/projects/${project.id}` as Route }, ...list]
+  }, [projects, project.id, project.name])
+  return (
+    <TopbarPortal slot="start">
+      <ProjectSwitcher projects={choices} current={{ id: project.id, name: project.name, href: `/projects/${project.id}` as Route }} settingsHref={`/projects/${project.id}/settings` as Route} />
+      {children}
+    </TopbarPortal>
+  )
+}
+
+function CanvasWorkspace({ project, environments, selected }: { project: Project; environments: Environment[]; selected: Environment }) {
+  const router = useRouter()
+  const search = useSearchParams()
+  const phone = useIsPhone()
+  const now = useNow(30_000)
+  const perms = usePermissions({ orgId: project.org_id, projectId: project.id, environmentId: selected.id })
+  const keys = useSingleKeyShortcuts()
+
+  // URL state
+  const view: "canvas" | "table" = search.get("view") === "table" ? "table" : "canvas"
+  const resourceSlug = search.get("resource")
+  const rawTab = search.get("tab") ?? "overview"
+  const tab = (TABS as readonly string[]).includes(rawTab) ? rawTab : "overview"
+  // An empty ?deployment= is the same as none.
+  const deploymentId = search.get("deployment") || null
+  const activityOpen = !resourceSlug && search.get("panel") === "activity"
+
+  const query = useMemo<CanvasQuery>(
+    () => ({ environment: selected.slug, view: view === "table" ? "table" : null, resource: resourceSlug, tab, deployment: deploymentId, panel: activityOpen ? "activity" : null }),
+    [selected.slug, view, resourceSlug, tab, deploymentId, activityOpen],
+  )
+  const href = useCallback((patch: Partial<CanvasQuery>) => canvasHref(project.id, { ...query, ...patch }), [project.id, query])
+
+  // Data
+  const key = `/environments/${selected.id}/resources`
+  const list = useApi<ItemList<Resource>>(key)
+  const resources = useMemo(() => list.data?.items ?? [], [list.data])
+  const flying = resources.some((item) => item.release?.latest && inFlight(item.release.latest.state as DeploymentState))
+  usePolling(key, flying ? 3000 : 15_000)
+  const all = useAllResources(environments)
+  const frozen = useFreezeStatus(environments.map((env) => env.id))
+  const requestsKey = projectRequestsKey(project.org_id, project.id)
+  const requests = useApi<DeploymentRequestList>(requestsKey)
+  usePolling(requestsKey, 30_000)
+  const pending = useMemo(() => requests.data?.items ?? [], [requests.data])
+  // Phones show a list without edges: nothing to fetch there.
+  const { edges } = useReferenceEdges(resources, !phone)
+
+  const nodes = useMemo<CanvasNode[]>(
+    () =>
+      resources.map((resource) =>
+        toNode(
+          resource,
+          pending.find((request) => request.resource_id === resource.id && request.environment_id === selected.id),
+          now,
+        ),
+      ),
+    [resources, pending, selected.id, now],
+  )
+  const open = useMemo(() => (resourceSlug ? resources.find((item) => item.slug === resourceSlug) : undefined), [resourceSlug, resources])
+  const openId = useMemo(() => open?.id ?? null, [open])
+
+  // While a resource is open, any navigation that stays in its panel (same project, environment and
+  // resource; only the tab or deploy changes) replaces the history entry instead of adding one.
+  useReplaceWhen(
+    resourceSlug
+      ? (target: string) => {
+          const url = new URL(target, window.location.href)
+          return url.pathname === `/projects/${project.id}` && url.searchParams.get("environment") === selected.slug && url.searchParams.get("resource") === resourceSlug
+        }
+      : null,
+  )
+
+  // A resource slug that doesn't exist in this environment (another environment was chosen): drop the panel.
+  useEffect(() => {
+    if (resourceSlug && list.data && !open) router.replace(href({ resource: null, tab: null, deployment: null }))
+  }, [resourceSlug, list.data, open, router, href])
+
+  const summary = summarize(list.data?.items)
+  const choices = environments.map<EnvironmentChoice>((env) => {
+    const s = summarize(env.id === selected.id ? list.data?.items : all[env.id])
+    const freeze = frozen[env.id]
+    return {
+      slug: env.slug,
+      name: env.name,
+      protected: env.protected,
+      tone: freeze ? "warning" : s.tone,
+      summary: freeze ? `Frozen until ${formatWhen(freeze.frozen_until)}` : s.status,
+      count: (env.id === selected.id ? list.data?.items : all[env.id])?.length,
+    }
+  })
+
+  // Focus that has to wait for the next render (the panel heading after opening, a tile after closing).
+  const pendingFocus = useRef<PendingFocus>(null)
+  const panelRef = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    applyPendingFocus(pendingFocus)
+  })
+
+  const openResource = useCallback(
+    (id: string, how: "pointer" | "keyboard" | "arrow" = "pointer", options: { tab?: string; focus?: PendingFocus } = {}) => {
+      const resource = resources.find((item) => item.id === id)
+      if (!resource) return
+      const target = href({ resource: resource.slug, tab: options.tab ?? (resourceSlug ? tab : "overview"), deployment: null, panel: null })
+      if (how === "arrow") {
+        router.replace(target, { scroll: false })
+        return
+      }
+      pendingFocus.current = options.focus ?? { kind: "heading" }
+      // Opening pushes; another tab of the resource already open stays in its entry (the policy below).
+      navigate(router, target, { scroll: false })
+    },
+    [resources, href, resourceSlug, tab, router],
+  )
+
+  const closePanel = useCallback(() => {
+    if (openId) pendingFocus.current = { kind: "node", id: openId }
+    else if (activityOpen) pendingFocus.current = { kind: "selector", selector: "[data-approvals-indicator]" }
+    // Replace, not push: Back after closing goes where you were before opening, not into the panel again.
+    router.replace(href({ resource: null, tab: null, deployment: null, panel: null }), { scroll: false })
+  }, [openId, activityOpen, router, href])
+
+  const [, setFocusTick] = useState(0)
+  const toggleActivity = useCallback(() => {
+    if (phone) {
+      // Phones have no side panel: the approvals are at the top of the list.
+      pendingFocus.current = { kind: "selector", selector: "[data-phone-approvals]" }
+      if (resourceSlug) router.replace(href({ resource: null, tab: null, deployment: null }), { scroll: false })
+      else setFocusTick((value) => value + 1)
+      return
+    }
+    if (activityOpen) {
+      closePanel()
+      return
+    }
+    pendingFocus.current = { kind: "selector", selector: "#activity-panel-title" }
+    router.push(href({ resource: null, tab: null, deployment: null, panel: "activity" }), { scroll: false })
+  }, [phone, activityOpen, closePanel, resourceSlug, router, href])
+
+  const setView = useCallback(
+    (next: "canvas" | "table") => {
+      if (openId) pendingFocus.current = { kind: "node", id: openId }
+      router.replace(href({ view: next === "table" ? "table" : null }), { scroll: false })
+    },
+    [openId, router, href],
+  )
+
+  const switchEnvironment = useCallback(
+    (slug: string) => {
+      router.push(canvasHref(project.id, { ...query, environment: slug, deployment: null }), { scroll: false })
+    },
+    [project.id, query, router],
+  )
+
+  usePageApprovals(pending.length, activityOpen, toggleActivity)
+  usePageView(view, () => setView(view === "table" ? "canvas" : "table"), !phone)
+
+  // Escape: leaves a text field inside the panel first, then closes the panel and returns to the tile.
+  useEffect(() => {
+    if (!openId && !activityOpen) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest("[role='dialog'][aria-modal='true']:not([data-canvas-panel]), [role='menu'], [role='listbox']")) return
+      if (target?.closest("input, textarea, select, [contenteditable='true'], .xterm")) {
+        if (target.closest("[data-canvas-panel]")) {
+          event.preventDefault()
+          panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]")?.focus()
+        }
+        return
+      }
+      event.preventDefault()
+      closePanel()
+    }
+    document.addEventListener("keydown", onKey)
+    return () => document.removeEventListener("keydown", onKey)
+  }, [openId, activityOpen, closePanel])
+
+  // Crossing the phone breakpoint with something open: keep focus on its counterpart (never on body),
+  // and fold an open activity panel into the list's approvals.
+  const lastFocus = useRef<{ node?: string; key?: string; inPanel: boolean } | null>(null)
+  useEffect(() => {
+    const onFocus = (event: FocusEvent) => {
+      const target = event.target as HTMLElement | null
+      if (!target || target === document.body) return
+      const node = target.closest<HTMLElement>("[data-node-id], [data-row-key]")
+      lastFocus.current = {
+        node: node?.dataset.nodeId ?? node?.dataset.rowKey,
+        key: target.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey,
+        inPanel: Boolean(target.closest("[data-canvas-panel]")),
+      }
+    }
+    document.addEventListener("focusin", onFocus)
+    return () => document.removeEventListener("focusin", onFocus)
+  }, [])
+  const wasPhone = useRef(phone)
+  useLayoutEffect(() => {
+    if (wasPhone.current === phone) return
+    wasPhone.current = phone
+    if (phone && activityOpen) {
+      router.replace(href({ panel: null }), { scroll: false })
+      pendingFocus.current = { kind: "selector", selector: "[data-phone-approvals], [data-phone-list-heading]" }
+      return
+    }
+    const active = document.activeElement
+    const heading = () => panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
+    // The panel just became a modal dialog: focus belongs inside it, whatever had it before.
+    if (phone && openId && !(active instanceof Node && panelRef.current?.contains(active))) {
+      heading()?.focus({ preventScroll: true })
+      return
+    }
+    if (visible(active) && active !== document.body) return
+    const last = lastFocus.current
+    let target: HTMLElement | null = null
+    if (last?.inPanel) target = panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
+    if (!target && last?.node) target = findVisible(`[data-node-id="${CSS.escape(last.node)}"], [data-row-key="${CSS.escape(last.node)}"]`)
+    if (!target && last?.key) target = findVisible(`[data-focus-key="${CSS.escape(last.key)}"]`)
+    if (!target && openId) target = panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
+    if (!target) target = findVisible("[data-phone-list-heading], [data-canvas-heading]") ?? document.getElementById("main")
+    target?.focus({ preventScroll: true })
+  }, [phone, activityOpen, openId, router, href])
+
+  // Panel width, for Fit and for the table's right edge.
+  const [inset, setInset] = useState(0)
+  useEffect(() => {
+    const el = panelRef.current
+    if (!el || phone || (!openId && !activityOpen)) {
+      setInset(0)
+      return
+    }
+    const observer = new ResizeObserver(() => setInset(el.offsetWidth))
+    observer.observe(el)
+    setInset(el.offsetWidth)
+    return () => observer.disconnect()
+  }, [phone, openId, activityOpen])
+
+  // Links from inside the panel stay in the panel.
+  const links = useMemo<ResourceLinks>(
+    () => ({
+      tab: (resourceId, next) => {
+        const resource = resources.find((item) => item.id === resourceId)
+        return resource ? canvasHref(project.id, { ...query, resource: resource.slug, tab: next ?? "overview", deployment: null, panel: null }) : resourceHref(resourceId, next)
+      },
+      deployment: (resourceId, id) => {
+        const resource = resources.find((item) => item.id === resourceId)
+        return resource
+          ? canvasHref(project.id, { ...query, resource: resource.slug, tab: "deployments", deployment: id, panel: null })
+          : (`/resources/${resourceId}/deployments/${id}` as Route)
+      },
+      fullPage: (resourceId, next) => resourceHref(resourceId, next && next !== "overview" ? next : undefined),
+    }),
+    [resources, project.id, query],
+  )
+
+  useCanvasCommands({ project, environments, selected, resources, perms, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity })
+
+  const canCreate = perms.can("resource:create")
+  const modal = phone && Boolean(openId)
+
+  // On phones the open panel is a modal dialog: the shell around it is inert.
+  useEffect(() => {
+    if (!modal) return
+    const chrome = document.querySelectorAll<HTMLElement>("[data-shell-chrome], [data-modal-inert]")
+    chrome.forEach((el) => el.setAttribute("inert", ""))
+    return () => chrome.forEach((el) => el.removeAttribute("inert"))
+  }, [modal])
+
+  const heading = `${selected.name} resources`
+  return (
+    <ResourceLinksProvider links={links}>
+      <ProjectCrumbs project={project}>
+        <EnvironmentSwitcher environments={choices} current={selected.slug} onSelect={switchEnvironment} />
+      </ProjectCrumbs>
+      <div className={styles.root} data-bleed="" style={{ "--panel-w": `${inset}px` } as CSSProperties}>
+        <div className={styles.stage} inert={modal || undefined} data-stage="">
+          <h1 className="visually-hidden" tabIndex={-1} data-canvas-heading="">
+            {project.name}, {selected.name}
+          </h1>
+          {list.error && !list.data ? (
+            <div className={styles.stageNotice}>
+              <LoadError error={list.error} onRetry={() => list.reload()} what="resources" />
+            </div>
+          ) : list.data && resources.length === 0 ? (
+            <div className={styles.stageNotice}>
+              <EmptyState
+                id="resources-empty"
+                title={`Nothing in ${selected.name} yet`}
+                action={canCreate ? { label: "New resource", onAction: () => router.push(newResourceHref(project.id, selected)) } : { label: "New resource", unavailableReason: "You can’t add resources to this environment." }}
+              >
+                Apps, databases, services and volumes live here.
+              </EmptyState>
+            </div>
+          ) : !list.data ? (
+            <div className={styles.stageNotice}>
+              <SkeletonLines lines={5} label="Loading resources…" />
+            </div>
+          ) : (
+            // One layout per breakpoint, so the hidden one never fetches or opens deploy streams.
+            phone ? (
+              <PhoneList project={project} environment={selected} environments={environments} nodes={nodes} summary={summary} onOpen={(id) => openResource(id, "pointer")} canCreate={canCreate} />
+            ) : (
+              <div className={styles.desktopOnly}>
+                {view === "canvas" ? (
+                  <ProjectCanvas label={`${heading}, canvas`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} insetRight={inset} resetKey={selected.id} />
+                ) : (
+                  <CanvasTable label={`Resources in ${selected.name}`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} />
+                )}
+                <div className={styles.header}>
+                  <Segmented
+                    aria-label="View"
+                    aria-keyshortcuts={keys ? "V" : undefined}
+                    data-focus-key="view"
+                    value={view}
+                    onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
+                    options={[
+                      { value: "canvas", label: "Canvas" },
+                      { value: "table", label: "Table" },
+                    ]}
+                  />
+                  {keys ? (
+                    <kbd aria-hidden="true" data-shortcut-hint="">
+                      V
+                    </kbd>
+                  ) : null}
+                  <span className={styles.headerFacts}>
+                    <span className={styles.headerEnv} translate="no">
+                      {selected.name}
+                    </span>
+                    <span>{plural(resources.length, "resource")}</span>
+                    <span className={styles.headerStatus}>
+                      <StatusDot tone={summary.tone} />
+                      {summary.status}
+                    </span>
+                  </span>
+                </div>
+                {canCreate ? (
+                  <Link href={newResourceHref(project.id, selected)} className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}>
+                    <Plus aria-hidden="true" />
+                    New resource
+                  </Link>
+                ) : null}
+                <div className={styles.hints} aria-hidden="true">
+                  <span>
+                    <kbd>
+                      <ArrowUp />
+                    </kbd>
+                    <kbd>
+                      <ArrowDown />
+                    </kbd>
+                    {view === "canvas" ? (
+                      <>
+                        <kbd>
+                          <ArrowLeft />
+                        </kbd>
+                        <kbd>
+                          <ArrowRight />
+                        </kbd>
+                      </>
+                    ) : null}{" "}
+                    select
+                  </span>
+                  <span>
+                    <kbd>
+                      <CornerDownLeft />
+                    </kbd>{" "}
+                    open
+                  </span>
+                  {openId || activityOpen ? (
+                    <span>
+                      <kbd>esc</kbd> close
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+        {open ? (
+          <PanelShell ref={panelRef} kind="resource" labelledBy="resource-panel-title" modal={modal}>
+            <ResourcePanel
+              key={open.id}
+              pendingFocus={pendingFocus}
+              resourceId={open.id}
+              tab={tab}
+              deploymentId={deploymentId}
+              chrome={{
+                headingId: "resource-panel-title",
+                onClose: closePanel,
+                expandHref: resourceHref(open.id, tab === "overview" ? undefined : tab),
+                backLabel: `${project.name} / ${selected.name}`,
+                tabHref: (next) => href({ tab: next, deployment: null }),
+              }}
+              onSelectDeployment={(id) => router.replace(href({ tab: "deployments", deployment: id }), { scroll: false })}
+            />
+          </PanelShell>
+        ) : activityOpen && !phone ? (
+          <PanelShell ref={panelRef} kind="activity" labelledBy="activity-panel-title" modal={false}>
+            <div className={styles.activityHead}>
+              <h2 id="activity-panel-title" tabIndex={-1} className={styles.activityTitle} data-panel-heading="">
+                Activity
+              </h2>
+              <span className={styles.quiet}>
+                <span translate="no">{project.name}</span> · all environments
+              </span>
+              <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={closePanel}>
+                <svg viewBox="0 0 24 24" aria-hidden="true" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className={styles.activityBody}>
+              <ProjectRequests orgId={project.org_id} projectId={project.id} id="panel-approvals" />
+              <ActivityPreview project={project} environments={environments} title="Recent" id="panel-activity" />
+            </div>
+          </PanelShell>
+        ) : null}
+      </div>
+    </ResourceLinksProvider>
+  )
+}
+
+function useCanvasCommands({
+  project,
+  environments,
+  selected,
+  resources,
+  perms,
+  view,
+  phone,
+  keys,
+  openResource,
+  switchEnvironment,
+  setView,
+  toggleActivity,
+}: {
+  project: Project
+  environments: readonly Environment[]
+  selected: Environment
+  resources: readonly Resource[]
+  perms: ReturnType<typeof usePermissions>
+  view: "canvas" | "table"
+  phone: boolean
+  keys: boolean
+  openResource: (id: string, how?: "pointer" | "keyboard" | "arrow", options?: { tab?: string; focus?: PendingFocus }) => void
+  switchEnvironment: (slug: string) => void
+  setView: (view: "canvas" | "table") => void
+  toggleActivity: () => void
+}) {
+  const where = `${project.name} · ${selected.name}`
+
+  const resourcesGroup = useMemo<PaletteGroup | null>(
+    () =>
+      resources.length === 0
+        ? null
+        : {
+            id: "canvas-resources",
+            label: "Resources",
+            order: 3,
+            commands: resources.map((resource) => ({
+              kind: "action" as const,
+              id: `open:${resource.id}`,
+              label: resource.name,
+              hint: where,
+              icon: kindIcon[resource.kind],
+              keywords: [resource.slug, resource.kind, "open", "resource"],
+              run: () => openResource(resource.id, "keyboard"),
+            })),
+          },
+    [resources, where, openResource],
+  )
+
+  const actionsGroup = useMemo<PaletteGroup | null>(() => {
+    const live = resources.filter((resource) => resource.kind !== "volume")
+    const commands: PaletteCommand[] = []
+    for (const resource of live) {
+      if (perms.can("deploy:create")) {
+        commands.push({
+          kind: "action",
+          id: `redeploy:${resource.id}`,
+          label: `${resource.current_deployment_id ? "Redeploy" : "Deploy"} ${resource.name}…`,
+          hint: selected.name,
+          icon: RotateCw,
+          keywords: ["deploy", "release", resource.slug],
+          // Opens the panel on the resource with focus on its deploy button: the dry run is never skipped.
+          run: () => openResource(resource.id, "keyboard", { tab: "overview", focus: { kind: "selector", selector: "[data-canvas-panel] [data-resource-action='deploy']" } }),
+        })
+      }
+      if (perms.can("deploy:rollback") && resource.current_deployment_id) {
+        commands.push({
+          kind: "action",
+          id: `rollback:${resource.id}`,
+          label: `Roll back ${resource.name}…`,
+          hint: selected.name,
+          icon: History,
+          keywords: ["rollback", "revert", resource.slug],
+          run: () => openResource(resource.id, "keyboard", { tab: "deployments", focus: { kind: "selector", selector: "[data-canvas-panel] [data-resource-action='rollback'], [data-canvas-panel] [data-panel-heading]" } }),
+        })
+      }
+      if (perms.can("terminal:open")) {
+        commands.push({
+          kind: "action",
+          id: `terminal:${resource.id}`,
+          label: `Open a terminal in ${resource.name}`,
+          hint: selected.name,
+          icon: SquareTerminal,
+          keywords: ["shell", "exec", "console", resource.slug],
+          run: () => openResource(resource.id, "keyboard", { tab: "terminal" }),
+        })
+      }
+    }
+    return commands.length ? { id: "canvas-actions", label: "Actions", order: 4, commands } : null
+  }, [resources, perms, selected.name, openResource])
+
+  const gotoGroup = useMemo<PaletteGroup>(() => {
+    const tabs: PaletteCommand[] = resources
+      .filter((resource) => resource.kind !== "volume")
+      .flatMap((resource) => [
+        ...(perms.can("log:read")
+          ? [{ kind: "action" as const, id: `logs:${resource.id}`, label: `${resource.name} logs`, icon: FileText, keywords: ["logs", "tail", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "logs" }) }]
+          : []),
+        { kind: "action" as const, id: `deployments:${resource.id}`, label: `${resource.name} deployments`, icon: Rocket, keywords: ["history", "rollback", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "deployments" }) },
+        { kind: "action" as const, id: `variables:${resource.id}`, label: `${resource.name} variables`, keywords: ["env", "environment", "secrets", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "environment" }) },
+      ])
+    return {
+      id: "canvas-goto",
+      label: project.name,
+      order: 6,
+      commands: [
+        { kind: "action", id: "approvals-activity", label: "Approvals and activity", icon: History, keys: keys ? ["A"] : undefined, keywords: ["approve", "reject", "requests", "feed", "history"], run: () => toggleActivity() },
+        // Phones show only the list, so there is no view to switch to.
+        ...(phone
+          ? []
+          : [{ kind: "action" as const, id: "toggle-view", label: view === "table" ? "Canvas view" : "Table view", icon: Table2, keys: keys ? ["V"] : undefined, keywords: ["canvas", "table", "list", "view"], run: () => setView(view === "table" ? "canvas" : "table") }]),
+        ...environments
+          .filter((env) => env.id !== selected.id)
+          .map((env) => ({ kind: "action" as const, id: `env:${env.id}`, label: `Switch to ${env.name}`, hint: "Environment", icon: ChevronRight, keywords: ["environment", env.slug], run: () => switchEnvironment(env.slug) })),
+        ...tabs,
+        ...(perms.can("resource:create")
+          ? [
+              { kind: "link" as const, id: "new-resource", label: `New resource in ${selected.name}`, href: newResourceHref(project.id, selected), icon: Plus, keywords: ["create", "app", "add"] },
+              { kind: "link" as const, id: "new-database", label: `New database in ${selected.name}`, href: newResourceHref(project.id, selected, "database"), icon: Database, keywords: ["postgres", "mysql", "redis"] },
+            ]
+          : []),
+        { kind: "link", id: "deploy-controls", label: `Deploy controls of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "quota"] },
+        { kind: "link", id: "previews", label: `Pull request previews of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
+        { kind: "link", id: "project-activity", label: `Activity of ${project.name}`, href: activityHref(project.id), keywords: ["history", "events", "changes", "who"] },
+        { kind: "link", id: "project-policy", label: `Runtime policy and quota of ${project.name}`, href: projectPolicyHref(project.id), icon: ShieldCheck, keywords: ["policy", "quota", "limits"] },
+        { kind: "link", id: "project-settings", label: `Settings of ${project.name}`, href: `/projects/${project.id}/settings` as Route, icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
+      ],
+    }
+  }, [resources, perms, project, environments, selected, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity])
+
+  useRegisterCommands(resourcesGroup)
+  useRegisterCommands(actionsGroup)
+  useRegisterCommands(gotoGroup)
+}

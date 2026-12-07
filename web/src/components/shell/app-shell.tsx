@@ -1,3 +1,5 @@
+"use client"
+
 import Link from "next/link"
 import type { ReactNode } from "react"
 import { BaseCommands } from "@/components/command/base-commands"
@@ -6,58 +8,73 @@ import { CommandRegistryProvider } from "@/components/command/registry"
 import { ToastViewport } from "@/components/ui/toast"
 import { AgentBridge } from "./agent-bridge"
 import { ApiStatus } from "./api-status"
-import { Brand, BrandMark } from "./brand"
-import { MobileNav } from "./mobile-nav"
-import { SidebarNav } from "./sidebar-nav"
+import { BrandMark } from "./brand"
+import { ShellActionsProvider } from "./shell-actions"
+import { ApprovalsIndicator, ShellShortcuts } from "./shell-shortcuts"
+import { RailNav, TabBar } from "./sidebar-nav"
+import { TopbarSlotProvider, useTopbarSlots } from "./topbar-slot"
 import { UserArea } from "./user-area"
 import { orgOptions, type Workspace } from "./workspace"
 import { WorkspaceSwitcher } from "./workspace-switcher"
 import styles from "./shell.module.css"
 
+// The rail (56px) beside a 48px top bar: org / page crumbs on the left, the page's own controls, the
+// approvals indicator and search on the right. Phones swap the rail for a tab bar at the bottom.
 export function AppShell({ children, workspace, commands }: { children: ReactNode; workspace?: Workspace; commands?: ReactNode }) {
+  const [slots, { start: startSlot, end: endSlot }] = useTopbarSlots()
   return (
     <CommandRegistryProvider>
-      <BaseCommands />
-      {commands}
-      <AgentBridge />
-      <CommandPalette>
-        <a href="#main" className={styles.skipLink}>
-          Skip to content
-        </a>
-        <div className={styles.shell}>
-          <aside className={styles.sidebar} aria-label="Sidebar">
-            <div className={styles.sidebarInner}>
-              {workspace ? (
-                <WorkspaceSwitcher org={workspace.org} orgs={orgOptions(workspace)} currentId={workspace.currentOrgId} onSelect={workspace.onSelectOrg} />
-              ) : (
-                <Brand className={styles.org} />
-              )}
-              <CommandPaletteTrigger variant="sidebar" />
-              <SidebarNav label="Main" workspace={workspace} />
-              <div className={styles.sidebarFooter}>
-                {workspace ? null : <ApiStatus className={styles.api} />}
-                <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} />
-              </div>
+      <ShellActionsProvider>
+        <BaseCommands />
+        {commands}
+        <AgentBridge />
+        <TopbarSlotProvider slots={slots}>
+          <CommandPalette>
+            <a href="#main" className={styles.skipLink} data-modal-inert="">
+              Skip to content
+            </a>
+            <div className={styles.shell}>
+              <aside className={styles.rail} aria-label="Sidebar" data-shell-chrome="">
+                {workspace ? (
+                  <WorkspaceSwitcher org={workspace.org} orgs={orgOptions(workspace)} currentId={workspace.currentOrgId} onSelect={workspace.onSelectOrg} />
+                ) : (
+                  <Link href="/projects" className={styles.org} aria-label="Kubeify" translate="no">
+                    <BrandMark />
+                  </Link>
+                )}
+                <RailNav workspace={workspace} />
+                <div className={styles.railFooter}>
+                  {workspace ? null : <ApiStatus className={styles.api} />}
+                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} />
+                </div>
+              </aside>
+              <header className={styles.topbar} data-shell-chrome="">
+                <Link href="/projects" className={styles.phoneMark} aria-label={workspace?.org ?? "Kubeify"} translate="no">
+                  <BrandMark />
+                </Link>
+                <div className={styles.crumbRow}>
+                  <Link href="/projects" className={styles.orgCrumb} translate="no">
+                    {workspace?.org ?? "Kubeify"}
+                  </Link>
+                  <div ref={startSlot} className={styles.slotStart} />
+                </div>
+                <div ref={endSlot} className={styles.slotEnd} />
+                <ApprovalsIndicator workspace={workspace} />
+                <CommandPaletteTrigger variant="topbar" />
+                <span className={styles.phoneAccount}>
+                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} placement="bar" />
+                </span>
+              </header>
+              <main id="main" tabIndex={-1} className={styles.main}>
+                {children}
+              </main>
+              <TabBar workspace={workspace} />
             </div>
-          </aside>
-          <div className={styles.column}>
-            <header className={styles.mobileBar}>
-              <Link href="/projects" className={styles.brand} translate="no">
-                <BrandMark />
-                <span>{workspace?.org ?? "Kubeify"}</span>
-              </Link>
-              <div className={styles.mobileActions}>
-                <CommandPaletteTrigger variant="icon" />
-                <MobileNav workspace={workspace} />
-              </div>
-            </header>
-            <main id="main" tabIndex={-1} className={styles.main}>
-              {children}
-            </main>
-          </div>
-        </div>
-      </CommandPalette>
-      <ToastViewport />
+          </CommandPalette>
+        </TopbarSlotProvider>
+        <ShellShortcuts workspace={workspace} />
+        <ToastViewport />
+      </ShellActionsProvider>
     </CommandRegistryProvider>
   )
 }

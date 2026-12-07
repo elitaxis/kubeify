@@ -57,7 +57,7 @@ test("first run: setup, TOTP enrollment, sign out, sign in with TOTP", async ({ 
 
   // Sign out from the account menu.
   await page.goto("/projects")
-  await page.getByRole("button", { name: new RegExp(`^${owner.name}`) }).click()
+  await page.getByRole("button", { name: `Account: ${owner.name}` }).click()
   await page.getByRole("menuitem", { name: "Sign out" }).click()
   await expect(page).toHaveURL(/\/login$/)
   await expect(page.getByRole("heading", { level: 1, name: "Sign in" })).toBeVisible()

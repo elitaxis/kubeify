@@ -79,3 +79,20 @@ test("Escape goes back a page, clears the search, then closes and returns focus 
   await expect(palette(page)).toBeHidden()
   await expect(trigger).toBeFocused()
 })
+
+test("reopening while the palette is still fading out starts with an empty search", async ({ page }) => {
+  // A long exit transition stands in for a slow machine, where a heavy page rendered by the command keeps
+  // the palette mounted for a while after it closes.
+  await page.addStyleTag({ content: ":root { --duration-base: 3s !important; }" })
+  await page.keyboard.press("Control+k")
+  await page.keyboard.type("serv")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(/\/servers$/)
+  await page.keyboard.press("Control+k")
+  const search = page.getByRole("combobox", { name: "Search commands" })
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue("")
+  await page.keyboard.type("backups")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(/\/backups$/)
+})

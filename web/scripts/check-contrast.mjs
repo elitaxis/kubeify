@@ -49,6 +49,12 @@ const pairs = [
   ["color-warn", "color-bg-sunken", UI, "dot in the sidebar: warning"],
   ["color-busy", "color-bg-sunken", UI, "dot in the sidebar: in progress"],
   ["color-bad", "color-surface", UI, "dot in a frame: failing"],
+  ["color-edge", "color-bg", UI, "canvas edge between tiles"],
+  ["color-edge-active", "color-bg", UI, "edge of the open resource"],
+  ["color-ok", "color-surface", UI, "dot on a canvas tile: healthy"],
+  ["color-warn", "color-surface", UI, "dot on a canvas tile: warning"],
+  ["color-busy", "color-surface", UI, "dot and stage bar on a canvas tile: in progress"],
+  ["color-ink", "color-surface", UI, "selected tile edge, finished stage bar"],
 ]
 
 function channel(value) {

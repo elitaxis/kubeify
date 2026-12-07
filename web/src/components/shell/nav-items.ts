@@ -6,21 +6,29 @@ export interface NavItem {
   label: string
   icon: LucideIcon
   keywords: string[]
+  // The second key of its `G` chord ("G then P").
+  chord: string
 }
 
 export const navItems: readonly NavItem[] = [
-  { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"] },
-  { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"] },
-  { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"] },
-  { href: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"] },
+  { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"], chord: "p" },
+  { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"], chord: "s" },
+  { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"], chord: "b" },
+  { href: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"], chord: "," },
 ]
 
-// Gallery screen mocks stand in for pages inside these sections, so the sidebar marks them the same way.
+export function chordLabel(key: string): string {
+  return key === "," ? "comma" : key.toUpperCase()
+}
+
+// Gallery screen mocks stand in for pages inside these sections, so the rail marks them the same way.
 const galleryAliases: Record<string, string> = {
   "/_gallery/screens/projects": "/projects",
   "/_gallery/screens/project": "/projects",
   "/_gallery/screens/app": "/projects",
   "/_gallery/screens/deploy-log": "/projects",
+  "/_gallery/screens/resource-sample": "/projects",
+  "/_gallery/screens/deployment-sample": "/projects",
   "/_gallery/screens/servers": "/servers",
   "/_gallery/screens/server": "/servers",
   "/_gallery/screens/server-pool": "/servers",
@@ -33,5 +41,7 @@ const galleryAliases: Record<string, string> = {
 
 export function isCurrentPath(pathname: string, href: string): boolean {
   const path = galleryAliases[pathname] ?? pathname
+  // Resources and deployments live inside projects.
+  if (href === "/projects" && path.startsWith("/resources/")) return true
   return path === href || path.startsWith(`${href}/`)
 }

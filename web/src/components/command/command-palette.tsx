@@ -21,12 +21,12 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
-import { Button } from "@ui-sdk/react/button"
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
 import { useRouter } from "next/navigation"
 import { useMemo, useState, type ReactNode } from "react"
 import { colorScheme } from "@/components/theme/color-scheme"
+import { navigate } from "@/lib/navigation"
 import { useCommandGroups, usePaletteController, type PaletteCommand, type PaletteContext } from "./registry"
 import styles from "./command-palette.module.css"
 
@@ -66,6 +66,7 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
         </CommandItemIcon>
       ) : null}
       <CommandItemText className={styles.itemText}>{command.label}</CommandItemText>
+      {command.hint ? <span className={styles.itemHint}>{command.hint}</span> : null}
       {current ? (
         <span className={styles.itemMeta}>
           <Check aria-hidden="true" />
@@ -74,27 +75,28 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
       ) : null}
       {command.shortcut ? (
         <CommandShortcut className={styles.shortcut} render={<kbd />} />
+      ) : command.keys ? (
+        <span className={styles.keys} aria-hidden="true">
+          {command.keys.map((key) => (
+            <kbd key={key}>{key}</kbd>
+          ))}
+        </span>
       ) : null}
       {command.kind === "page" ? <ChevronRight aria-hidden="true" className={styles.chevron} /> : null}
     </CommandItem>
   )
 }
 
-// The sidebar trigger is the dialog's one DialogTrigger (it names the dialog for agents and owns the
-// shortcut); the phone bar's button opens the same dialog through its controller.
-export function CommandPaletteTrigger({ variant }: { variant: "sidebar" | "icon" }) {
-  const palette = usePaletteController()
-  if (variant === "icon") {
-    return (
-      <Button className={styles.iconTrigger} aria-label="Search" onClick={() => void palette.open()}>
-        <Search aria-hidden="true" />
-      </Button>
-    )
-  }
+// The top bar's search is the dialog's one DialogTrigger (it names the dialog for agents and owns the
+// shortcut). On phones the same button shrinks to its icon.
+export function CommandPaletteTrigger({ variant = "topbar" }: { variant?: "topbar" }) {
   return (
-    <DialogTrigger shortcut="mod+k" className={styles.trigger}>
+    <DialogTrigger shortcut="mod+k" className={styles.trigger} data-variant={variant}>
       <Search aria-hidden="true" className={styles.triggerIcon} />
-      <span className={styles.triggerLabel}>Search</span>
+      <span className={styles.triggerLabel}>
+        <span className={styles.wide}>Search or jump to…</span>
+        <span className={styles.short}>Search</span>
+      </span>
       <DialogShortcut className={styles.triggerKbd} render={<kbd />} />
     </DialogTrigger>
   )
@@ -108,6 +110,13 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const { value: theme } = usePreference(colorScheme)
   const [open, setOpen] = useState(false)
   const [pages, setPages] = useState<string[]>([])
+  // Controlled so every open starts empty: the content stays mounted through its exit transition, and a
+  // Ctrl+K pressed before that ends (right after running a command that re-renders a heavy page) would
+  // otherwise reopen it with the last search still in the field.
+  const [query, setQuery] = useState("")
+  // The highlighted command, by identity. When the commands change under it (a resize past the phone
+  // breakpoint drops "Table view"), the highlight clears instead of jumping to another command.
+  const [highlight, setHighlight] = useState<string | null>(null)
 
   const allCommands = useMemo(() => groups.flatMap((group) => group.commands), [groups])
   const byId = useMemo(() => flatten(allCommands, new Map()), [allCommands])
@@ -115,7 +124,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const currentPage = pages.at(-1)
   const currentPageLabel = currentPage ? byId.get(currentPage)?.label.replace(/…$/, "") : undefined
 
-  const context: PaletteContext = { navigate: (href) => router.push(href) }
+  // Through the page's navigation policy: in the canvas, "api settings" with api open replaces, not pushes.
+  const context: PaletteContext = { navigate: (href) => navigate(router, href) }
 
   const runCommand = async (value: string) => {
     const command = byId.get(value)
@@ -133,6 +143,9 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
+        if (next) setQuery("")
+        // Opening highlights the first command, so Enter runs it right away.
+        setHighlight(next ? (groups[0]?.commands[0]?.id ?? null) : null)
         if (!next) setPages([])
       }}
     >
@@ -140,7 +153,23 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       <DialogBackdrop className={styles.backdrop} data-layer="" />
       <DialogContent className={styles.content} data-layer="">
         <DialogTitle className="visually-hidden">Command palette</DialogTitle>
-        <Command className={styles.command} pages={pages} onPagesChange={setPages} onAction={runCommand}>
+        <Command
+          className={styles.command}
+          pages={pages}
+          onPagesChange={setPages}
+          query={query}
+          onQueryChange={setQuery}
+          onAction={runCommand}
+          value={highlight !== null && !byId.has(highlight) ? null : highlight}
+          onValueChange={(next, details) => {
+            if (details.reason === "item-removed") {
+              details.cancel()
+              setHighlight(null)
+              return
+            }
+            setHighlight(next)
+          }}
+        >
           <div className={styles.searchRow}>
             {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
             <CommandInput
