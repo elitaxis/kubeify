@@ -8,7 +8,7 @@ import { useMemo, useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -47,7 +47,7 @@ export function RolesScreen() {
   return (
     <>
       <PageHeader
-        title="Roles"
+        title="Members"
         trail={trail}
         meta={roles.data ? <span>{plural(roles.data.items.filter((role) => !role.builtin).length, "custom role")}</span> : undefined}
         actions={

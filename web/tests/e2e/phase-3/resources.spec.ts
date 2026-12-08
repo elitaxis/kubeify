@@ -307,7 +307,7 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
 
   for (const [path, heading, shot] of [
     ["/settings/registry", "Registry and Git", "settings-registry-git"],
-    ["/settings/terminal-sessions", "Terminal sessions", "settings-terminal-sessions"],
+    ["/settings/terminal-sessions", "Security", "settings-terminal-sessions"],
     ["/settings/instance/registry", "Registry", "settings-instance-registry"],
     ["/settings/instance/operations", "Terminals and logs", "settings-instance-operations"],
   ] as const) {
@@ -338,11 +338,11 @@ test("a Viewer sees resources but no deploy, write, reveal or terminal controls"
   await expect(page.getByRole("button", { name: "Actions for LOG_LEVEL" })).toHaveCount(0)
   const secret = page.getByRole("table", { name: "Variables of web", exact: true }).getByRole("row", { name: /API_KEY/ })
   await expect(secret.getByRole("button", { name: "Reveal API_KEY" })).toBeDisabled()
-  await expect(secret).toContainText("Needs env:read_secret.")
+  await expect(secret).toContainText("Your role can’t reveal secrets.")
   await review(page, "viewer-environment", phaseThreeShots)
 
   await signedIn(page, `/resources/${appId}/terminal`)
-  await expect(page.getByText("Opening a terminal needs the terminal:open permission.")).toBeVisible()
+  await expect(page.getByText("Your role can’t open terminals here.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Open terminal" })).toHaveCount(0)
 
   await signedIn(page, `/resources/${appId}/settings`)

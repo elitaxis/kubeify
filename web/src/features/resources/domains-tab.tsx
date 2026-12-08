@@ -330,7 +330,7 @@ function NoDomains({
           {generatedAvailable || compose ? "" : " Generated names need a wildcard base, which an instance admin sets in Settings → Instance → Domains."}
         </p>
       ) : (
-        <p className={styles.muted}>No domains yet. Adding one needs domain:manage.</p>
+        <p className={styles.muted}>No domains yet. Ask an admin to add one.</p>
       )}
       {canGenerate || onAdd ? (
         <div className={styles.formActions}>

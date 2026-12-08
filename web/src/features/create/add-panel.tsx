@@ -190,7 +190,7 @@ export function AddPanel(props: AddPanelProps) {
   const denied = !perms.loading && !can.create ? (
     <div className={styles.denied}>
       <Notice tone="idle" title={`You can’t add resources to ${environment.name}`}>
-        Adding a resource needs <span className="mono">resource:create</span>, which your role here doesn’t include.
+        Your role here doesn’t include adding resources.
         {can.deploy ? " You can still deploy and roll back what’s here." : ""}
         <span className={styles.deniedActions}>
           {elsewhere ? (

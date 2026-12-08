@@ -92,7 +92,7 @@ export function GithubAppsScreen() {
             <EmptyState
               id="github-empty"
               title="Connect GitHub"
-              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Owners and admins (provider:manage) connect GitHub." }}
+              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Ask an owner or admin to connect it." }}
             >
               Kubeify creates a GitHub App for this organization in one step; you then install it on the repositories to deploy.
             </EmptyState>
@@ -586,7 +586,7 @@ function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: 
         {app.webhook_url ? <Copyable value={app.webhook_url} label="Webhook URL" variant="block" /> : <Notice tone="warning" title="No webhook URL">Set the panel’s public URL so GitHub can deliver events.</Notice>}
         <PublicUrlHint />
       </div>
-      {canManage ? <Deliveries app={app} /> : permsLoading ? null : <p className={styles.muted}>Recent deliveries are visible to owners and admins (provider:manage).</p>}
+      {canManage ? <Deliveries app={app} /> : permsLoading ? null : <p className={styles.muted}>Recent deliveries are visible to owners and admins.</p>}
     </Section>
   )
 }

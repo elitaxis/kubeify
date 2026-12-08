@@ -2,6 +2,7 @@
 
 import { Plus } from "lucide-react"
 import type { Route } from "next"
+import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -11,10 +12,12 @@ import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status, type Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { useServerAccess } from "@/features/servers/access"
+import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ItemList, Project } from "@/lib/api/types"
+import type { ItemList, Project, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
@@ -145,6 +148,26 @@ export function ProjectsScreen() {
     [],
   )
 
+  // Nothing deploys before a server joins, so with none in the pool the empty list says so first.
+  const servers = useApi<Server[]>(org ? "/servers" : null)
+  const serverAccess = useServerAccess()
+  const emptyBody =
+    servers.data?.length === 0 ? (
+      serverAccess.canManage ? (
+        <>
+          Apps run on your own servers, and none has joined yet.{" "}
+          <Link className="link" href={addServerHref()}>
+            Add a server
+          </Link>{" "}
+          first, or start a project now.
+        </>
+      ) : (
+        "Apps run on your own servers, and none has joined yet. Ask an instance admin to add one."
+      )
+    ) : (
+      "A project holds the environments, apps and databases for one product."
+    )
+
   const newProject = canCreate ? (
     <Button variant="primary" onClick={() => setCreating(true)}>
       <Plus aria-hidden="true" />
@@ -188,7 +211,7 @@ export function ProjectsScreen() {
               : { label: "New project", unavailableReason: "Only org admins can create projects." }
           }
         >
-          A project holds the environments, apps and databases for one product.
+          {emptyBody}
         </EmptyState>
       ) : (
         <div>
@@ -214,7 +237,7 @@ export function ProjectsScreen() {
               title="No projects yet"
               action={canCreate ? { label: "New project", onAction: () => setCreating(true) } : { label: "New project", unavailableReason: "Only org admins can create projects." }}
             >
-              A project holds the environments, apps and databases for one product.
+              {emptyBody}
             </EmptyState>
           ) : view === "deleted" ? (
             deleted.error ? (

@@ -2,11 +2,10 @@
 
 import type { Route } from "next"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
 import type { EnvironmentBuildSettings, Resource, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useServerAccess } from "./access"
-import { requestAddServer } from "./add-intent"
+import { addServerHref } from "./add-intent"
 import styles from "./servers.module.css"
 
 const BUILD_CODES = new Set(["no_build_server", "build_server_required", "build_server_unavailable"])
@@ -20,7 +19,6 @@ export function isBuildPlacementFailure(code: string | null | undefined): boolea
 // server" already chosen. Nothing for any other failure.
 export function BuildServerFix({ code, resource }: { code: string | null | undefined; resource: Pick<Resource, "id" | "server_id" | "project_id" | "environment_id"> }) {
   const relevant = isBuildPlacementFailure(code)
-  const router = useRouter()
   const { canManage } = useServerAccess()
   const settings = useApi<EnvironmentBuildSettings>(relevant && code === "no_build_server" ? `/environments/${resource.environment_id}/build-settings` : null)
   const appServer = useApi<Server>(relevant && code === "no_build_server" && resource.server_id ? `/servers/${resource.server_id}` : null)
@@ -37,16 +35,9 @@ export function BuildServerFix({ code, resource }: { code: string | null | undef
     </Link>
   )
   const addBuildServer = canManage ? (
-    <button
-      type="button"
-      className="link"
-      onClick={() => {
-        requestAddServer({ purpose: "builds" })
-        router.push("/servers" as Route)
-      }}
-    >
+    <Link className="link" href={addServerHref("builds")}>
       Add a build server
-    </button>
+    </Link>
   ) : null
 
   if (code === "build_server_unavailable") return buildSetting

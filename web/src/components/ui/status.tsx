@@ -35,7 +35,13 @@ export function statusSentence(label: string, detail: string | undefined): { lab
 export function Status({ tone, label, detail, live = false, className }: StatusProps) {
   const sentence = statusSentence(label, detail)
   return (
-    <span className={className ? `${styles.status} ${className}` : styles.status} data-tone={tone} role={live ? "status" : undefined}>
+    <span
+      className={className ? `${styles.status} ${className}` : styles.status}
+      data-tone={tone}
+      // Two sentences wrap instead of running off a narrow screen; a short "Running, 3 of 3" stays on one line.
+      data-sentences={sentence.joint === ". " || undefined}
+      role={live ? "status" : undefined}
+    >
       <StatusDot tone={tone} />
       <span className={styles.text}>
         {sentence.label}

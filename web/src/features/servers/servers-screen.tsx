@@ -1,7 +1,9 @@
 "use client"
 
 import { Plus } from "lucide-react"
-import { useCallback, useMemo, useState } from "react"
+import type { Route } from "next"
+import { useRouter, useSearchParams } from "next/navigation"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -14,9 +16,10 @@ import { ApiError } from "@/lib/api"
 import type { Server } from "@/lib/api/types"
 import { useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
+import { useWorkspace } from "@/lib/workspace"
 import shared from "@/features/shared/screens.module.css"
 import { MANAGE_REASON, useServerAccess } from "./access"
-import { useAddServerIntent, type AddServerOptions } from "./add-intent"
+import { addServerPurpose, requestAddServer, useAddServerIntent, type AddServerOptions } from "./add-intent"
 import { AddServerDialog } from "./add-server-dialog"
 import { JoinTokensSection } from "./join-tokens"
 import { POLL_MS, serverStatus, type ServerPurpose } from "./model"
@@ -34,6 +37,9 @@ export function isForbidden(error: unknown): boolean {
 
 export function ServersScreen() {
   const { canManage } = useServerAccess()
+  const permissionsLoaded = Boolean(useWorkspace().permissions.data)
+  const router = useRouter()
+  const linkedPurpose = addServerPurpose(useSearchParams().get("add"))
   const [view, setView] = useState<"current" | "removed">("current")
   const [query, setQuery] = useState("")
   const [adding, setAdding] = useState(false)
@@ -48,6 +54,13 @@ export function ServersScreen() {
     }, []),
     canManage,
   )
+  // `?add=1` (addServerHref) opens the dialog once and leaves the page's plain address in its place.
+  useEffect(() => {
+    // Before the org is known the permissions aren't even requested, so wait for their answer, not just "not loading".
+    if (!linkedPurpose || !permissionsLoaded) return
+    if (canManage) requestAddServer({ purpose: linkedPurpose })
+    router.replace("/servers" as Route, { scroll: false })
+  }, [linkedPurpose, permissionsLoaded, canManage, router])
   const openAdd = () => {
     setAddPurpose("apps")
     setAdding(true)

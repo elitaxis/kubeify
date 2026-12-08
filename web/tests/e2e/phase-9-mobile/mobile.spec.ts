@@ -79,7 +79,13 @@ async function smallTargets(page: Page): Promise<Small[]> {
       const named = labelledBy ? document.getElementById(labelledBy.split(" ")[0] ?? "") : null
       const label = element.closest("label") ?? (named?.tagName === "LABEL" ? named : null) ?? (element.id ? document.querySelector<HTMLElement>(`label[for="${CSS.escape(element.id)}"]`) : null)
       const toggle = /^(switch|checkbox|radio)$/.test(element.getAttribute("role") ?? "") || /checkbox|radio/.test((element as HTMLInputElement).type ?? "")
-      const target = label && toggle ? union(label.getBoundingClientRect(), box) : box
+      // A control can grow its hit area past its box with an absolutely placed ::after (the top bar's switchers:
+      // 28px tall, `inset: -8px 0`), which moves nothing; count what it adds.
+      const after = getComputedStyle(element, "::after")
+      const grows = after.content !== "none" && after.position === "absolute"
+      const out_ = (value: string) => (grows ? Math.max(0, -(parseFloat(value) || 0)) : 0)
+      const grown = { width: box.width + out_(after.left) + out_(after.right), height: box.height + out_(after.top) + out_(after.bottom) }
+      const target = label && toggle ? union(label.getBoundingClientRect(), box) : grown
       if (element.tagName === "A" && style.display === "inline") {
         const block = element.parentElement
         const sentence = block && (block.textContent ?? "").trim().length > (element.textContent ?? "").trim().length + 1

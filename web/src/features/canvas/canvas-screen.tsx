@@ -27,9 +27,12 @@ import { AddPanel } from "@/features/create/add-panel"
 import type { AwayResult, Bound, Outcome } from "@/features/create/flow"
 import { readAddQuery, writeAddQuery, type AddQuery } from "@/features/create/model"
 import type { GhostDraft } from "@/features/create/parts"
+import { NewEnvironmentDialog } from "@/features/projects/new-environment"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
 import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/links"
 import { inFlight, resourceHref } from "@/features/resources/model"
+import { useServerAccess } from "@/features/servers/access"
+import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
@@ -43,7 +46,6 @@ import { CanvasTable } from "./canvas-table"
 import { toNode, useReferenceEdges } from "./data"
 import type { CanvasNode } from "./model"
 import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
-import { NewEnvironmentDialog } from "./new-environment"
 import { PanelShell } from "./panel-shell"
 import { PhoneList } from "./phone-list"
 import { ResourcePanel } from "./resource-panel"
@@ -555,6 +557,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   // Nothing can run before a server joins: an empty environment says so first (New resource stays available).
   const servers = useApi<Server[]>("/servers")
   const noServers = servers.data?.length === 0
+  const serverAccess = useServerAccess()
   const newResourceButton = (
     <button
       type="button"
@@ -629,7 +632,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                     <EmptyState
                       id="resources-empty"
                       title="Add a server first"
-                      action={{ label: "Add server", onAction: () => router.push("/servers" as Route) }}
+                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask an instance admin to add one." }}
                     >
                       Apps and databases run on your own servers. Join one, then deploy here.
                     </EmptyState>
@@ -818,7 +821,7 @@ function useCanvasCommands({
   // Every way to add something, shown to everyone; without resource:create they say so instead of running.
   const addGroup = useMemo<PaletteGroup>(() => {
     const allowed = perms.can("resource:create")
-    const hint = allowed ? selected.name : "needs resource:create"
+    const hint = allowed ? selected.name : "your role can’t add here"
     const add = (id: string, label: string, icon: PaletteCommand["icon"], target: AddQuery, keywords: string[], extra: Partial<PaletteCommand> = {}): PaletteCommand => ({
       kind: "action",
       id,

@@ -40,11 +40,6 @@ function Mark({ tone }: { tone: DeployStage["tone"] }) {
   return <StatusDot tone={tone} />
 }
 
-// The resource model still marks a skipped stage by its duration text.
-function isSkipped(stage: DeployStage): boolean {
-  return stage.skipped ?? stage.duration === "Skipped"
-}
-
 // "Build and push skipped": the stages that didn't run, folded into the caption of the next one that did.
 function skippedNote(names: readonly string[]): string {
   const list = names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
@@ -61,7 +56,7 @@ function placeStages(stages: readonly DeployStage[]): Placed[] {
   const placed: Placed[] = []
   let waiting: string[] = []
   for (const stage of stages) {
-    if (isSkipped(stage)) {
+    if (stage.skipped) {
       waiting.push(stage.name)
       continue
     }

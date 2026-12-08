@@ -9,8 +9,8 @@ import { fieldErrors } from "@/lib/api/messages"
 import type { Environment } from "@/lib/api/types"
 import { slugify } from "@/lib/format"
 
-// "New environment…" from the environment switcher: the same fields as Project settings → Environments.
-// Once created, `onCreated` switches the canvas to it.
+// The one "New environment" dialog: the canvas's environment switcher ("New environment…", which then
+// switches to it) and Project settings → Environments both open it. Each opening starts empty.
 export function NewEnvironmentDialog({
   projectId,
   open,
@@ -26,18 +26,20 @@ export function NewEnvironmentDialog({
   const [slug, setSlug] = useState("")
   const [isProtected, setProtected] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [wasOpen, setWasOpen] = useState(open)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) {
+      setName("")
+      setSlug("")
+      setProtected(false)
+      setErrors({})
+    }
+  }
   return (
     <TaskDialog
       open={open}
-      onOpenChange={(next) => {
-        if (next) {
-          setName("")
-          setSlug("")
-          setProtected(false)
-          setErrors({})
-        }
-        onOpenChange(next)
-      }}
+      onOpenChange={onOpenChange}
       title="New environment"
       submitLabel="Create environment"
       submitDisabled={!name.trim()}

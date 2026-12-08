@@ -109,7 +109,7 @@ function ProjectRules({ projectId, rules, channels, catalogue }: { projectId: st
   return (
     <>
       <DataTable label="Channels for this project" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
-      {!rules.can_edit ? <p className={styles.note}>Changing these needs project:update or notification:manage.</p> : null}
+      {!rules.can_edit ? <p className={styles.note}>Ask an admin to change these.</p> : null}
       {editing ? (
         <ProjectRuleDialog
           key={editing.id}

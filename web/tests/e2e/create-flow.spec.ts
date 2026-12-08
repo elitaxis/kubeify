@@ -304,7 +304,7 @@ test.describe("add a resource", () => {
     await page.keyboard.press("Control+k")
     await page.keyboard.type("add postgres")
     await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toHaveAttribute("aria-disabled", "true")
-    await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toContainText("needs resource:create")
+    await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toContainText("your role can’t add here")
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
 
@@ -760,7 +760,7 @@ test.describe("council fixes", () => {
   test("without provider:manage the picker doesn't sync or wait; it says who can", async ({ page }) => {
     const sample = await open(page, canvas("staging", "&new=github"), { noRepos: true, noProviderManage: true })
     await expect(panel(page).getByText("No repositories are visible to Kubeify’s GitHub App")).toBeVisible()
-    await expect(panel(page).getByText(/Owners and admins \(provider:manage\)/)).toBeVisible()
+    await expect(panel(page).getByText(/Owners and admins can give the app access/)).toBeVisible()
     await expect(panel(page).getByText("Asking GitHub which repositories the app can see")).toHaveCount(0)
     await expect(panel(page).getByRole("button", { name: "Ask GitHub again" })).toHaveCount(0)
     await expect(panel(page).getByRole("link", { name: /Choose repositories on GitHub/ })).toHaveCount(0)

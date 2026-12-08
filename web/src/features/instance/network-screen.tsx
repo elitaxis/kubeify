@@ -41,7 +41,7 @@ export function NetworkScreen() {
         <RequireInstancePermission
           permission="instance:servers"
           title="You can’t change the private network."
-          reason="It needs the instance:servers permission, which instance admins have."
+          reason="Instance admins manage it."
         >
           <NetworkSettings />
         </RequireInstancePermission>

@@ -249,10 +249,15 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ### API changes in the UI flow audit (kit, servers, backups)
 
-- `EnvironmentBand` is removed (the top bar's environment switcher replaced it); `Tag` lives in `tag.tsx` (`environment-band.tsx` re-exports it until nothing imports it from there).
+- `EnvironmentBand` is removed (the top bar's environment switcher replaced it); `Tag` lives in `tag.tsx`; `EnvironmentSummary` moved to `features/projects/project-overview.tsx` beside `summarize`.
 - No side stripes: `DataTable`'s open row, `LogViewer`'s current match and proportional `DeployStages` lost their ink bars. `DeployStage`: new `skipped`.
 - `EmptyState`: `action` is optional, and takes `href`. `Notice`: new `dot`. `LoadError`: new `notFound` (`isNotFound`, `NotFoundNotice` in `features/shared/load-error.tsx`).
 - The first `Section layout="aside"` of a page or tab has no top rule (the tab strip or page head separates it).
+- `LogViewer`: `toolbar` takes the built-in search's place for a page that filters on the server (the Logs tab keeps its filters there, one search box), and `highlight` marks that filter's text. `DeployStage.skipped` is required for a skipped stage; the "Skipped" duration text no longer implies it.
+- Pages grouped as tabs under one settings entry share its name as their H1: Security (Runtime policy, Audit log, Terminal sessions) and Members (Members, Roles). The tab says which one.
+- Permission names (`domain:manage`) never appear in copy outside the role editor and API token scopes: say who can ("Ask an admin to …") or what's missing ("Your role can’t reveal secrets.").
+- `addServerHref(purpose?)` (`features/servers/add-intent.ts`) links to `/servers?add=1` (or `?add=builds`); the servers page opens Add server and replaces the address, so Back returns to the link's page. The empty canvas and the empty projects list use it when the org has no server.
+- `NewEnvironmentDialog` lives in `features/projects/new-environment.tsx`, shared by the environment switcher and Project settings. Search ranking (`rank`, `rankScore`) lives in `lib/rank.ts`, shared by the add list and the palette.
 
 ## Building a new screen
 

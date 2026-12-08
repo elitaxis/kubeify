@@ -82,7 +82,7 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Changing previews needs settings:manage here.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an admin to change previews.</p> : null}
       <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
       <div className={styles.pickerRow}>
         <FormField label="Most previews at once" description="1–50." error={errors.max_previews} disabled={off}>
@@ -94,7 +94,7 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
       </div>
       <SwitchField
         label="Include secrets"
-        description={canReadSecrets ? "Only for pull requests from this repository. Forks never get secrets." : "Needs env:read_secret. Only for pull requests from this repository; forks never get secrets."}
+        description={canReadSecrets ? "Only for pull requests from this repository. Forks never get secrets." : "Your role can’t read secrets. Only for pull requests from this repository; forks never get secrets."}
         checked={draft.include_secrets}
         onCheckedChange={(checked: boolean) => set({ include_secrets: checked })}
         disabled={off || (!canReadSecrets && !draft.include_secrets)}

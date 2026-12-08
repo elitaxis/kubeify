@@ -88,20 +88,32 @@
   overflow-wrap: anywhere;
 }
 
+/* Each item starts with its "·"; the line is pulled left by one separator and clipped there, so whatever starts a
+   line (the first item, or one that wrapped) never shows a dangling dot. 3px stay for focus rings. */
 .meta {
+  --separator: 1.25rem;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: var(--space-2);
   margin-top: var(--space-1);
+  margin-left: calc(-1 * var(--separator));
+  clip-path: inset(-0.5rem -0.5rem -0.5rem calc(var(--separator) - 3px));
   color: var(--color-text-2);
 }
 
-.meta > * + *::before {
+.meta > * {
+  position: relative;
+  margin-left: var(--separator);
+}
+
+/* Outside the item's own layout (a status is a flex row with its own gap). */
+.meta > *::before {
   content: "·";
-  display: inline-block;
-  margin-right: var(--space-2);
+  position: absolute;
+  left: calc(-1 * var(--separator));
+  width: var(--separator);
   color: var(--color-border-strong);
+  text-align: center;
 }
 
 .status {

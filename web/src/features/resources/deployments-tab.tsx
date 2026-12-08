@@ -9,7 +9,7 @@ import { Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
 import { ConfirmDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { BuildServerFix, isBuildPlacementFailure } from "@/features/servers/build-fix"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
@@ -565,7 +565,7 @@ export function DeploymentView({
         ) : null}
         <Section id="deploy-log" title="Log">
           {!logsAllowed ? (
-            <p className={styles.muted}>Reading logs needs the log:read permission.</p>
+            <p className={styles.muted}>You don’t have access to this resource’s logs.</p>
           ) : logError ? (
             <Notice tone="danger" title="Couldn’t load the log">{errorMessage(logError)}</Notice>
           ) : (

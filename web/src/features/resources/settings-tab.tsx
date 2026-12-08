@@ -496,7 +496,7 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
                 <SecretValue
                   label={`contents of ${file.path}`}
                   canReveal={perms.can("env:read_secret")}
-                  deniedReason="Needs env:read_secret."
+                  deniedReason="Your role can’t reveal secrets."
                   onReveal={async () => (await api.post<{ content: string }>(`/resources/${resource.id}/files/reveal`, { path: file.path })).content}
                 />
               </div>

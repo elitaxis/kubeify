@@ -28,13 +28,13 @@ export function OrgRuntimePolicyScreen() {
   const policy = useApi<RuntimePolicy>(org ? path : null)
   return (
     <>
-      <PageHeader title="Runtime policy" trail={[{ label: "Settings", href: "/settings" as Route }]} />
+      <PageHeader title="Security" trail={[{ label: "Settings", href: "/settings" as Route }]} />
       <SettingsBody>
         <Section
           id="runtime-policy"
           title="Defaults for every project"
           layout="aside"
-          description="Checked before any workload starts; a deploy that breaks a rule is refused and names it. Projects can be stricter; loosening a rule for one project needs settings:manage here."
+          description="Checked before any workload starts; a deploy that breaks a rule is refused and names it. Projects can be stricter; only people who can change these settings can loosen a rule for one project."
         >
           {policy.error && !policy.data ? (
             <LoadError error={policy.error} onRetry={() => policy.reload()} what="the runtime policy" />
@@ -71,9 +71,9 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Changing it needs settings:manage on the organization.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an admin to change it.</p> : null}
       <p className={styles.note}>
-        Privileged containers, the host network, host paths and runtime sockets give root on the machine, so turning those rules off takes effect only on servers and clusters an instance admin dedicated to this organization. On shared ones they always apply. Paths under /proc, /sys and /dev are never mounted.
+        Privileged containers, the host network, host paths and runtime sockets give root on the machine, so turning those rules off takes effect only on servers and clusters an instance admin made exclusive to this organization (Exclusive use, in the server’s settings). On shared ones they always apply. Paths under /proc, /sys and /dev are never mounted.
       </p>
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => (
@@ -176,7 +176,7 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Changing it needs settings:manage on this project.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an admin to change it.</p> : null}
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => {
           const orgValue = data.org[rule.key]

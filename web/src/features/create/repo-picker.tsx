@@ -100,7 +100,7 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
           >
             {canSync
               ? "The installation was asked for its list and reports none. On GitHub, open the app’s installation settings and give it access to the repositories to deploy, then ask again."
-              : "The installation lists none. Owners and admins (provider:manage) can give the app access to repositories on GitHub and sync the list; ask one of them."}
+              : "The installation lists none. Owners and admins can give the app access to repositories on GitHub and sync the list; ask one of them."}
           </Notice>
         )}
         {syncError ? (
