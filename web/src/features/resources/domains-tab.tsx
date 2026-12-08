@@ -309,7 +309,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   const why =
     reason === "no_generated_base" ? (
       instanceAdmin ? (
-        <UseSslipNames resourceId={resource.id} />
+        <UseSslipNames resourceId={resource.id} slug={resource.slug} />
       ) : orgPerms.can("settings:manage") ? (
         <>
           Generated names need a wildcard base. Set your organization’s own in{" "}
@@ -400,12 +400,12 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
 // For instance admins when no generated name can be made: one click turns on sslip.io names for the instance
 // (`PUT /instance/routing`), which only makes "Generate domain" available. Nothing is published until someone
 // generates a name or turns on an environment's switch. A wildcard base stays one link away.
-function UseSslipNames({ resourceId }: { resourceId: string }) {
+function UseSslipNames({ resourceId, slug }: { resourceId: string; slug: string }) {
   const [saving, setSaving] = useState(false)
   return (
     <>
       <p>
-        Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">web.203-0-113-7.sslip.io</span> work
+        Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{slug}.203-0-113-7.sslip.io</span> work
         without DNS setup; turning them on publishes nothing by itself.
       </p>
       <div className={styles.formActions}>
