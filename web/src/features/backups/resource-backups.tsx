@@ -6,6 +6,7 @@ import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
 import { TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, SelectInput, Segmented, SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -15,8 +16,8 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
-import { LoadError } from "@/features/shared/load-error"
-import { api, ApiError } from "@/lib/api"
+import { isNotFound, LoadError, NotFoundNotice } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
 import type { Resource } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { usePermissions } from "@/lib/workspace"
@@ -81,11 +82,11 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
   }
 
   if (!r) {
-    const missing = resource.error instanceof ApiError && resource.error.status === 404
+    const missing = isNotFound(resource.error)
     return (
       <>
         <PageHeader title={missing ? "Resource not found" : "Backups"} trail={[{ label: "Backups", href: backupRoutes.overview }]} />
-        {resource.error ? missing ? <Notice title="This resource doesn’t exist, or you don’t have access to it." /> : <LoadError error={resource.error} onRetry={() => resource.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading…" />}
+        {resource.error ? missing ? <NotFoundNotice href={backupRoutes.overview} label="Go to Backups" /> : <LoadError error={resource.error} onRetry={() => resource.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading…" />}
       </>
     )
   }
@@ -95,6 +96,11 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
   const backupable = canBackUp(r)
   const policyName = (id: string | null | undefined) => policies.data?.items.find((policy) => policy.id === id)?.name
   const orgDestinations = destinations.data?.items ?? []
+  // Archives need somewhere to go. Until there is a destination, the page is one step: add one. (Kubernetes CSI
+  // snapshots stay in the cluster, so a Kubernetes resource keeps the whole page and the notice.)
+  const needsDestination = backupable && !k8s.kubernetes && Boolean(destinations.data) && orgDestinations.length === 0
+  const hasHistory = (history.data?.items.length ?? 0) > 0 || Boolean(status || policyId)
+  const hasRestores = (restores.data?.items.length ?? 0) > 0
 
   return (
     <>
@@ -113,7 +119,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
           </>
         }
         actions={
-          perms.can("backup:create") && backupable ? (
+          perms.can("backup:create") && backupable && !needsDestination ? (
             <Button variant="primary" onClick={() => setBackingUp(true)} disabled={busy}>
               <Archive aria-hidden="true" />
               {busy ? "Backing up…" : "Back up now"}
@@ -124,10 +130,22 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
       <div className={styles.page}>
         {!backupable ? (
           <Notice title="Nothing to back up here.">This resource has no volumes of its own. Back up shared volumes from their volume resource, and databases from the database.</Notice>
+        ) : needsDestination ? (
+          <EmptyState
+            id="needs-destination"
+            title="Add a destination first"
+            action={
+              perms.can("provider:manage")
+                ? { label: "Add destination", href: `${backupRoutes.destinations}?new=1` as Route }
+                : { label: "Add destination", unavailableReason: "Ask an org admin to add one: it needs permission to manage providers." }
+            }
+          >
+            Backups of {r.name} need somewhere to go: S3-compatible storage, an SFTP server or a local folder.
+          </EmptyState>
         ) : destinations.data && orgDestinations.length === 0 ? (
           <NoDestinationNotice canManage={perms.can("provider:manage")} />
         ) : null}
-        {policies.error ? (
+        {needsDestination ? null : policies.error ? (
           <LoadError error={policies.error} onRetry={() => policies.reload()} what="schedules" />
         ) : backupable ? (
           <SchedulesSection
@@ -143,6 +161,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             onCreatingChange={setCreating}
           />
         ) : null}
+        {needsDestination && !hasHistory ? null : (
         <Section
           id="history"
           title="Backups"
@@ -181,9 +200,12 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             />
           )}
         </Section>
-        <Section id="restores" title="Restores into this resource" description={restores.data?.items.length ? String(restores.data.items.length) : undefined}>
-          {restores.error ? <LoadError error={restores.error} onRetry={() => restores.reload()} what="restores" /> : <RestoresTable rows={restores.data?.items ?? []} loading={restores.loading && !restores.data} now={now || undefined} empty="Nothing restored into it yet." showBackup />}
-        </Section>
+        )}
+        {needsDestination && !hasRestores ? null : (
+          <Section id="restores" title="Restores into this resource" description={restores.data?.items.length ? String(restores.data.items.length) : undefined}>
+            {restores.error ? <LoadError error={restores.error} onRetry={() => restores.reload()} what="restores" /> : <RestoresTable rows={restores.data?.items ?? []} loading={restores.loading && !restores.data} now={now || undefined} empty="Nothing restored into it yet." showBackup />}
+          </Section>
+        )}
         <p className={styles.note}>
           Settings for {r.name} are on its{" "}
           <Link className="link" href={resourceHref(r.id, "settings") as Route}>

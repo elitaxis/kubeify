@@ -85,6 +85,11 @@
   line-height: var(--leading-xs);
 }
 
+/* A page's closing footnote: clear of the last table's rule, closer than a new block. */
+.page > .note {
+  margin-top: var(--space-5);
+}
+
 .form {
   display: grid;
   gap: var(--space-4);

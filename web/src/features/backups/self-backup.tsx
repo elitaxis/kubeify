@@ -200,23 +200,17 @@ function WithCode({ text }: { text: string }) {
   )
 }
 
+// Every problem the same way: its own notice, the fix beside it.
 export function ProblemsNotice({ problems }: { problems: readonly SelfBackupProblem[] }) {
-  const [first, ...rest] = problems.map((problem) => splitProblem(problem.message))
-  if (!first) return null
+  const list = problems.map((problem) => splitProblem(problem.message))
+  if (list.length === 0) return null
   return (
-    <div className={styles.problems}>
-      <Notice tone="warning" title={first.title} live>
-        {first.fix ? <WithCode text={first.fix} /> : null}
-      </Notice>
-      {rest.length ? (
-        <ul className={styles.affected} aria-label="Other problems">
-          {rest.map((problem) => (
-            <li key={problem.title}>
-              <Status tone="warning" label={problem.title} detail={problem.fix?.replaceAll("`", "") ?? undefined} />
-            </li>
-          ))}
-        </ul>
-      ) : null}
+    <div className={styles.problems} role="status">
+      {list.map((problem) => (
+        <Notice key={problem.title} tone="warning" title={problem.title}>
+          {problem.fix ? <WithCode text={problem.fix} /> : null}
+        </Notice>
+      ))}
     </div>
   )
 }
