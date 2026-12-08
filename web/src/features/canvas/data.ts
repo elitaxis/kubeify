@@ -8,7 +8,7 @@ import { formatRelative } from "@/lib/format"
 import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
 import { stageFromState } from "./tile"
 import { composeServiceNames } from "@/features/create/model"
-import { domainsKey, publicDomain, routed } from "@/features/resources/address"
+import { domainsKey, exposure, exposureLabel, routed } from "@/features/resources/address"
 
 // A stack's services, when they're known: from its pasted file. A repository's file is only read at deploy, so
 // its tile lists none. Parsed once per file.
@@ -49,7 +49,7 @@ export function useReferenceEdges(resources: readonly Resource[], enabled = true
 
 // Each placed app's and service's domains (`/resources/{id}/domains`, the cache entries the panel's header and
 // Domains tab read and invalidate), four requests at a time, for the address on its tile. Unplaced ones have none,
-// so they're private without a request. `enabled` false (the phone list) fetches nothing.
+// so they need no request; a published port or the host's network still makes them public (see `exposure`). `enabled` false (the phone list) fetches nothing.
 export function useTileAddresses(resources: readonly Resource[], enabled = true): Readonly<Record<string, CanvasNode["address"]>> {
   const keys = useMemo(
     () => (enabled ? resources.filter((item) => routed(item) && item.server_id).map((item) => domainsKey(item.id)) : []),
@@ -60,14 +60,13 @@ export function useTileAddresses(resources: readonly Resource[], enabled = true)
   if (!enabled) return out
   for (const resource of resources) {
     if (!routed(resource)) continue
-    if (!resource.server_id) {
-      out[resource.id] = { kind: "private" }
-      continue
-    }
-    const list = snapshots.get(domainsKey(resource.id))?.data
+    const list = resource.server_id ? snapshots.get(domainsKey(resource.id))?.data : { domains: [] }
     if (!list) continue
-    const domain = publicDomain(list)
-    out[resource.id] = domain ? { kind: "public", host: `${domain.hostname}${domain.path_prefix === "/" ? "" : domain.path_prefix}` } : { kind: "private" }
+    const reach = exposure(resource, list)
+    out[resource.id] =
+      reach.kind === "public-domain"
+        ? { kind: "public", host: `${reach.domain.hostname}${reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}` }
+        : { kind: reach.kind === "private" ? "private" : "exposed", label: exposureLabel(reach) }
   }
   return out
 }

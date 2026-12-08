@@ -14,7 +14,7 @@ export interface CanvasNode {
   ago?: string
   // Where an app or service answers: its public host name, or private (the default, decision n56). Absent for
   // other kinds, and until its domains are known.
-  address?: { kind: "public"; host: string } | { kind: "private" }
+  address?: { kind: "public"; host: string } | { kind: "exposed"; label: string } | { kind: "private" }
   tone: Tone
   status: string
   // A compose stack's services, listed on its one tile.

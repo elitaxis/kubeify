@@ -25,7 +25,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
-import { domainsKey, publicDomain, routed, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, routed, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -526,18 +526,19 @@ function DeployCommands() {
 }
 
 // Where the app answers: its first own domain, else its generated name (opens in a new tab). Without one it is
-// private (decision n56), and publishing it is one click away for people who manage domains.
+// private (decision n56), and publishing it is one click away for people who manage domains; a published port or
+// the host's network makes it public at the server's address, which the header says instead.
 function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
   const placed = routed(resource) && Boolean(resource.server_id)
   const list = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
   const { generate, generating } = useGenerateDomain(resource)
   if (!routed(resource) || (placed && !list.data)) return null
-  const domain = publicDomain(list.data)
-  if (!domain) {
+  const reach = exposure(resource, list.data)
+  if (reach.kind !== "public-domain") {
     return (
       <span className={styles.address}>
-        Private
-        {canManage && list.data?.generated_available ? (
+        {exposureLabel(reach)}
+        {reach.kind === "private" && canManage && list.data?.generated_available ? (
           <>
             {" · "}
             <button type="button" className={`link ${styles.linkButton}`} onClick={() => void generate()} disabled={generating}>
@@ -548,6 +549,7 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
       </span>
     )
   }
+  const domain = reach.domain
   return (
     <span className={styles.address}>
       <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">

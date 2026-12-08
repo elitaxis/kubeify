@@ -38,7 +38,7 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
-import { domainsKey, publicDomain, routed } from "./address"
+import { domainsKey, exposure, exposureLabel, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -355,27 +355,33 @@ function Networking() {
   const ports = resource.spec.ports ?? []
   const probe = resource.spec.health_check?.probe
   const server = serverName(servers, resource.server_id)
-  // Apps and services are private until they get a domain (decision n56): say so instead of leaving it blank.
+  // Apps and services are private until they get a domain (decision n56), unless a published port or the host's
+  // network makes them reachable at the server's address: say which, instead of leaving it blank.
   const placed = routed(resource) && Boolean(resource.server_id)
   const domains = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
-  const domain = publicDomain(domains.data)
+  const reach = exposure(resource, domains.data)
   const where = environment?.name ?? "this environment"
   const items: DetailItem[] = [
     ...(routed(resource) && (!placed || domains.data)
       ? [
           {
             term: "Public",
-            value: domain ? (
-              <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">
-                {domain.hostname}
-                {domain.path_prefix === "/" ? "" : domain.path_prefix}
-                <span className="visually-hidden"> (opens in a new tab)</span>
-              </a>
-            ) : (
-              <span>
-                Private <span className={styles.muted}>· only resources in {where} reach it</span>
-              </span>
-            ),
+            value:
+              reach.kind === "public-domain" ? (
+                <a className="link mono" href={reach.domain.url} target="_blank" rel="noreferrer" translate="no">
+                  {reach.domain.hostname}
+                  {reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}
+                  <span className="visually-hidden"> (opens in a new tab)</span>
+                </a>
+              ) : reach.kind === "private" ? (
+                <span>
+                  Private <span className={styles.muted}>· only resources in {where} reach it</span>
+                </span>
+              ) : (
+                <span>
+                  {exposureLabel(reach)} <span className={styles.muted}>· at {server ? `${server}’s` : "the server’s"} address, without a domain</span>
+                </span>
+              ),
           },
         ]
       : []),

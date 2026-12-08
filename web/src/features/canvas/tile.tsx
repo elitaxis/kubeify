@@ -128,7 +128,8 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
             </span>
           ) : (
             <span className={styles.tileAddress}>
-              <span className="visually-hidden">, </span>Private
+              <span className="visually-hidden">, </span>
+              {node.address.kind === "exposed" ? node.address.label : "Private"}
             </span>
           )
         ) : null}
