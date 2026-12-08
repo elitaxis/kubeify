@@ -16,7 +16,7 @@ import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/d
 import { DetailList } from "@/components/ui/detail-list"
 import { ChangeList, DiffView } from "@/components/ui/diff-view"
 import { EmptyState } from "@/components/ui/empty-state"
-import { EnvironmentBand, Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { CheckboxField, CodeField, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { UsageMeter } from "@/components/ui/meter"
@@ -32,7 +32,7 @@ import { Status, type Tone } from "@/components/ui/status"
 import { TerminalFrame, TerminalPlaceholder } from "@/components/ui/terminal-frame"
 import { notify } from "@/components/ui/toast"
 import { Hint } from "@/components/ui/tooltip"
-import { activity, deployments, envAfter, envBefore, environments, mockRoutes, pendingChanges, references, resources, sampleLog, SAMPLE_NOTE, type SampleResource } from "./fixtures"
+import { activity, deployments, envAfter, envBefore, mockRoutes, pendingChanges, references, resources, sampleLog, SAMPLE_NOTE, type SampleResource } from "./fixtures"
 import { SampleTag } from "./sample-tag"
 import styles from "./gallery.module.css"
 
@@ -232,6 +232,16 @@ export function KitGallery() {
               ))}
             </ul>
           </Specimen>
+          <Specimen name="Status, with detail" note="The detail is quieter; a full sentence stays one">
+            <ul className={styles.legend}>
+              <li>
+                <Status tone="success" label="Running" detail="3 of 3 healthy" />
+              </li>
+              <li>
+                <Status tone="warning" label="No self-backup destination is configured." detail="Add an instance destination below." />
+              </li>
+            </ul>
+          </Specimen>
         </div>
       </Section>
 
@@ -344,6 +354,11 @@ export function KitGallery() {
           <Specimen name="DataTable" note="Sort from the headers; rowHref makes the whole row open a page">
             <DataTable label="Resources in production" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowHref={() => mockRoutes.app} defaultSort={{ key: "name", direction: "ascending" }} />
           </Specimen>
+          <Specimen name="DataTable, open row and pinned column" note="selectedKey marks the row whose details are open; a table wider than its frame keeps its first column in place">
+            <div className={styles.narrowTable}>
+              <DataTable label="Resources, narrow" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowHref={() => mockRoutes.app} selectedKey={resources[1]?.id} />
+            </div>
+          </Specimen>
           <Specimen name="DataTable, virtualized" note="240 deploys; only the rows in view render">
             <DataTable label="Deploy history" columns={deploymentColumns} rows={deployments} rowKey={(row) => row.id} height="20rem" dense footer={<span>{deployments.length} deploys</span>} />
           </Specimen>
@@ -406,6 +421,32 @@ export function KitGallery() {
               ]}
             />
           </Specimen>
+          <Specimen name="DeployStages, rollback and failure" note="Skipped stages fold into the next caption; a failed stage ends the line">
+            <div className={styles.stack}>
+              <DeployStages
+                label="Deploy #1484 stages"
+                layout="proportional"
+                stages={[
+                  { name: "Queued", tone: "success", duration: "0:01" },
+                  { name: "Build", tone: "idle", duration: "Skipped", skipped: true },
+                  { name: "Push", tone: "idle", duration: "Skipped", skipped: true },
+                  { name: "Roll out", tone: "success", duration: "0:48" },
+                  { name: "Healthy", tone: "success", duration: "0:20" },
+                ]}
+              />
+              <DeployStages
+                label="Deploy #1485 stages"
+                layout="proportional"
+                stages={[
+                  { name: "Queued", tone: "success", duration: "0:02" },
+                  { name: "Build", tone: "danger", duration: "0:54" },
+                  { name: "Push", tone: "idle" },
+                  { name: "Roll out", tone: "idle" },
+                  { name: "Healthy", tone: "idle" },
+                ]}
+              />
+            </div>
+          </Specimen>
         </div>
       </Section>
 
@@ -455,7 +496,7 @@ export function KitGallery() {
         </div>
       </Section>
 
-      <Section id="structure" title="Page structure" description="Topbar, page head, environments, tabs, sections">
+      <Section id="structure" title="Page structure" description="Topbar, page head, tabs, sections">
         <div className={styles.specimens}>
           <Specimen name="PageHeader" note="Breadcrumbs in the topbar; title, status and facts; the one primary action">
             <div className={styles.frame}>
@@ -473,8 +514,11 @@ export function KitGallery() {
               />
             </div>
           </Specimen>
-          <Specimen name="EnvironmentBand">
-            <EnvironmentBand current="production" environments={environments.map((env) => ({ ...env, href: mockRoutes.project }))} label="Sample environments" />
+          <Specimen name="Tag" note="A fixed property, never status">
+            <span className={styles.row}>
+              <Tag>Protected</Tag>
+              <Tag>Control plane</Tag>
+            </span>
           </Specimen>
           <Specimen name="ResourceTabs" note="Apps, databases and cron jobs">
             <ResourceTabs label="Resource" tabs={tabsFrom(RESOURCE_TABS)} value={tab} onValueChange={setTab}>

@@ -199,8 +199,18 @@
   color: inherit;
 }
 
+/* The current search hit: the whole line is tinted (over a warning or error tint, not instead of it)
+   and its number turns full strength. */
 .line[data-current] {
-  box-shadow: inset 2px 0 0 var(--color-ink);
+  background-image: linear-gradient(color-mix(in srgb, var(--color-text) 6%, transparent), color-mix(in srgb, var(--color-text) 6%, transparent));
+}
+
+.line[data-current] .number {
+  color: var(--color-text);
+}
+
+.line[data-current] .time {
+  color: var(--color-text-2);
 }
 
 .line[data-current] mark {

@@ -126,6 +126,30 @@ export function DataTable<T>({
     return virtual.connect(scroller.current)
   }, [isVirtual, virtual])
 
+  // Marks a table that's wider than its frame (its first column is then pinned) and one that's scrolled sideways.
+  // Written straight to the element so resizing and scrolling never re-render the rows.
+  useLayoutEffect(() => {
+    const wrap = scroller.current
+    const table = wrap?.querySelector("table")
+    if (!wrap || !table) return
+    const mark = () => {
+      const overflow = table.offsetWidth > wrap.clientWidth + 1
+      wrap.toggleAttribute("data-overflow", overflow)
+      wrap.toggleAttribute("data-scrolled", overflow && wrap.scrollLeft > 0)
+      if (overflow) wrap.style.setProperty("--table-width", `${table.offsetWidth}px`)
+    }
+    mark()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(mark)
+    observer.observe(wrap)
+    observer.observe(table)
+    wrap.addEventListener("scroll", mark, { passive: true })
+    return () => {
+      observer.disconnect()
+      wrap.removeEventListener("scroll", mark)
+    }
+  }, [])
+
   useLayoutEffect(() => {
     source.set(sorted)
     virtual.refresh()

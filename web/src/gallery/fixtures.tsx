@@ -56,12 +56,6 @@ export const projects: SampleProject[] = [
   { name: "billing", repo: "github.com/larchwood/billing", environments: "production, staging", resources: 4, tone: "progress", status: "Deploying ledger to staging", lastDeploy: "Now", lastDeployMinutes: 0 },
 ]
 
-export const environments = [
-  { name: "production", tone: "warning" as Tone, status: "1 of 5 degraded", detail: "5 resources", protectedEnv: true },
-  { name: "staging", tone: "success" as Tone, status: "All healthy", detail: "5 resources", protectedEnv: false },
-  { name: "preview-482", tone: "progress" as Tone, status: "Deploying", detail: "from pull request #482", protectedEnv: false },
-]
-
 export interface SampleResource {
   id: string
   name: string

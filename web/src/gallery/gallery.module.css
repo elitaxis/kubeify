@@ -208,3 +208,8 @@
     padding: 0 var(--space-4);
   }
 }
+
+/* A frame narrower than the table, to show its pinned first column. */
+.narrowTable {
+  max-width: 24rem;
+}

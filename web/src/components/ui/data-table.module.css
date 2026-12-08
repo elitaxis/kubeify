@@ -133,11 +133,18 @@
   background: var(--color-fill-hover);
 }
 
-/* The open row: the fill reaches past the shared left edge, with an ink mark at its start. */
+/* The open row: the fill reaches past the shared left edge, its quieter line and its chevron turn full
+   strength, so it reads as the open one (and not just the hovered one) without a mark or color. */
 .row[data-selected] > :first-child {
-  box-shadow:
-    calc(var(--space-3) * -1) 0 0 var(--color-fill-hover),
-    calc(var(--space-3) * -1 - 2px) 0 0 var(--color-ink);
+  box-shadow: calc(var(--space-3) * -1) 0 0 var(--color-fill-hover);
+}
+
+.row[data-selected] .secondary {
+  color: var(--color-text-2);
+}
+
+.row[data-selected] .chevron {
+  color: var(--color-text);
 }
 
 .row[data-selected] > :last-child {
@@ -170,6 +177,41 @@
   content: "";
   position: absolute;
   inset: 0;
+}
+
+/* A table wider than its frame scrolls sideways; the first column (the row's name or number) stays put,
+   so a focus move or a scroll never hides which row is which. */
+.wrap[data-overflow] :is(.th, .td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--table-bg, var(--color-bg));
+}
+
+.wrap[data-overflow][data-virtual] .th:first-child {
+  z-index: 3;
+}
+
+.wrap[data-overflow] .row[data-linked]:hover > :first-child,
+.wrap[data-overflow] .row[data-selected] > :first-child {
+  background: var(--color-fill-hover);
+}
+
+/* Once scrolled, a hairline marks where the pinned column ends. */
+.wrap[data-scrolled] :is(.th, .td):first-child::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--color-border);
+}
+
+/* The pinned cell is the link's containing block now; stretch the link's cover over the whole row. */
+.wrap[data-overflow] .rowLink::after {
+  right: auto;
+  width: var(--table-width, 100%);
 }
 
 .rowLink:focus-visible {

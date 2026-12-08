@@ -81,23 +81,51 @@
   font-weight: var(--weight-regular);
 }
 
-/* Proportional: a finished deploy, read left to right like a timeline. */
+/* Proportional: a finished deploy, read left to right like a timeline. One continuous track: the
+   stages that ran are one ink line, a failed one is in the failing color, the ones that never started
+   are the hairline. Each stage's name marks where it starts. */
 .stages[data-layout="proportional"] {
   grid-template-columns: var(--stage-columns);
-  column-gap: 2px;
+  column-gap: 0;
 }
 
 .stages[data-layout="proportional"] .stage {
-  padding-top: var(--space-2);
-  border-top: 2px solid var(--color-ink);
+  padding: var(--space-2) var(--space-3) 0 0;
 }
 
-.stages[data-layout="proportional"] .stage[data-tone="danger"] {
-  border-top-color: var(--color-bad);
+.stages[data-layout="proportional"] .stage::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 2px;
+  background: var(--color-ink);
 }
 
-.stages[data-layout="proportional"] .stage[data-tone="idle"] {
-  border-top-color: var(--color-border);
+.stages[data-layout="proportional"] .stage[data-tone="danger"]::before {
+  background: var(--color-bad);
+}
+
+.stages[data-layout="proportional"] .stage[data-tone="idle"]::before {
+  top: 1px;
+  height: 1px;
+  background: var(--color-border-strong);
+}
+
+.stages[data-layout="proportional"] .stage[data-tone="danger"] .name {
+  color: var(--color-bad-text);
+}
+
+.stages[data-layout="proportional"] .stage[data-tone="idle"] .name {
+  color: var(--color-text-3);
+  font-weight: var(--weight-regular);
+}
+
+.note {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
 @media (max-width: 56.25rem) {

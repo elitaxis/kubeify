@@ -47,6 +47,12 @@
   margin-top: 0;
 }
 
+/* The first settings row sits under a tab strip or page head that already separates it: no rule of its own. */
+.section[data-layout="aside"]:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
 .section[data-layout="aside"]:last-child {
   border-bottom: 1px solid var(--color-border);
 }

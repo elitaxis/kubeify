@@ -12,6 +12,10 @@
   text-overflow: ellipsis;
 }
 
+.detail {
+  color: var(--color-text-2);
+}
+
 .dot {
   display: inline-block;
   flex: none;
