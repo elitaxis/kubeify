@@ -2,6 +2,7 @@
 
 import { Plus } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
+import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
@@ -15,13 +16,14 @@ import { useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import shared from "@/features/shared/screens.module.css"
 import { MANAGE_REASON, useServerAccess } from "./access"
-import { useAddServerIntent } from "./add-intent"
+import { useAddServerIntent, type AddServerOptions } from "./add-intent"
 import { AddServerDialog } from "./add-server-dialog"
 import { JoinTokensSection } from "./join-tokens"
-import { POLL_MS, serverStatus } from "./model"
+import { POLL_MS, serverStatus, type ServerPurpose } from "./model"
 import { UpdatedAgo } from "./parts"
 import { ServersTable } from "./servers-table"
-import { ClustersSection } from "@/features/clusters/clusters-section"
+import styles from "./servers.module.css"
+import { ClusterDialogs, ClustersSection, useClusters, type ClusterDialog } from "@/features/clusters/clusters-section"
 
 export const SERVERS_KEY = "/servers"
 const REMOVED_KEY = "/servers?include_removed=true"
@@ -35,11 +37,21 @@ export function ServersScreen() {
   const [view, setView] = useState<"current" | "removed">("current")
   const [query, setQuery] = useState("")
   const [adding, setAdding] = useState(false)
+  const [addPurpose, setAddPurpose] = useState<ServerPurpose>("apps")
+  const [clusterDialog, setClusterDialog] = useState<ClusterDialog | null>(null)
+  const clusters = useClusters()
   const now = useNow(5000)
   useAddServerIntent(
-    useCallback(() => setAdding(true), []),
+    useCallback((options: AddServerOptions) => {
+      setAddPurpose(options.purpose ?? "apps")
+      setAdding(true)
+    }, []),
     canManage,
   )
+  const openAdd = () => {
+    setAddPurpose("apps")
+    setAdding(true)
+  }
 
   const list = useApi<Server[]>(SERVERS_KEY)
   usePolling(SERVERS_KEY, POLL_MS)
@@ -62,11 +74,24 @@ export function ServersScreen() {
   const forbidden = isForbidden(list.error)
   const empty = !loading && !list.error && servers.length === 0 && view === "current"
 
+  // No clusters (a Docker-only install): Kubernetes stays out of the page until someone asks for it here.
+  const noClusters = Boolean(clusters.data && clusters.data.length === 0)
   const addServer = canManage ? (
-    <Button variant="primary" onClick={() => setAdding(true)}>
-      <Plus aria-hidden="true" />
-      Add server
-    </Button>
+    <>
+      {noClusters ? (
+        <ActionMenu
+          label="More actions"
+          items={[
+            { id: "create-cluster", label: "Create a Kubernetes cluster…", onSelect: () => setClusterDialog("create") },
+            { id: "import-cluster", label: "Import a Kubernetes cluster…", onSelect: () => setClusterDialog("import") },
+          ]}
+        />
+      ) : null}
+      <Button variant="primary" onClick={openAdd}>
+        <Plus aria-hidden="true" />
+        Add server
+      </Button>
+    </>
   ) : null
 
   return (
@@ -99,13 +124,13 @@ export function ServersScreen() {
           Servers run your apps and databases.
         </EmptyState>
       ) : (
-        <div>
+        <div className={styles.blocks}>
           {empty ? (
-            <EmptyState id="servers-empty" title="No servers yet" action={{ label: "Add server", onAction: () => setAdding(true) }}>
+            <EmptyState id="servers-empty" title="No servers yet" action={{ label: "Add server", onAction: openAdd }}>
               Run one command on a Linux server with Docker to connect it.
             </EmptyState>
           ) : (
-            <>
+            <div>
               <div className={shared.toolbar}>
                 <SearchInput className={shared.filter} aria-label="Filter servers" placeholder="Filter servers" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
                 <Segmented
@@ -129,13 +154,14 @@ export function ServersScreen() {
                   empty={query ? "No servers match this filter." : view === "removed" ? "No removed servers." : "No servers yet."}
                 />
               )}
-            </>
+            </div>
           )}
-          {view === "current" ? <ClustersSection canManage={canManage} servers={servers} /> : null}
+          {view === "current" ? <ClustersSection canManage={canManage} onDialog={setClusterDialog} /> : null}
           {canManage ? <JoinTokensSection /> : null}
         </div>
       )}
-      {canManage ? <AddServerDialog open={adding} onOpenChange={setAdding} /> : null}
+      {canManage ? <AddServerDialog key={addPurpose} defaultPurpose={addPurpose} open={adding} onOpenChange={setAdding} /> : null}
+      {canManage ? <ClusterDialogs dialog={clusterDialog} onDialogChange={setClusterDialog} servers={servers} /> : null}
     </>
   )
 }

@@ -2,7 +2,7 @@
 
 import type { Route } from "next"
 import Link from "next/link"
-import { useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
@@ -40,8 +40,20 @@ export function labelsFromText(list: readonly string[]): { labels: Record<string
   return { labels }
 }
 
+// The one-line join command, broken before the pipe and the join step so no line starts mid-flag. Still valid
+// shell if someone selects it by hand; Copy gives the original line.
+export function joinCommandDisplay(command: string): string {
+  return command.replace(/ \| /, " \\\n  | ").replace(/ (join --server )/, " \\\n  $1")
+}
+
+// "87:89:26:…:E8:CE": enough to compare by eye; Copy gives the whole fingerprint.
+export function shortFingerprint(fingerprint: string): string {
+  const parts = fingerprint.split(":")
+  return parts.length > 6 ? `${parts.slice(0, 3).join(":")}:…:${parts.slice(-2).join(":")}` : fingerprint
+}
+
 // The result step: the command once, its expiry, then the server as it joins.
-function JoinCommand({ token }: { token: CreatedJoinToken }) {
+function JoinCommand({ token, onJoined }: { token: CreatedJoinToken; onJoined: (server: Server) => void }) {
   const now = useNow(1000)
   const left = new Date(token.expires_at).getTime() - now
   const tokens = useApi<JoinToken[]>(JOIN_TOKENS_KEY)
@@ -52,23 +64,25 @@ function JoinCommand({ token }: { token: CreatedJoinToken }) {
   const watching = !joined && left > 0 && stored?.state !== "revoked"
   usePolling(watching ? JOIN_TOKENS_KEY : null, WATCH_MS)
   usePolling(joinedId && !joined ? SERVERS_KEY : null, WATCH_MS)
+  // The list behind the dialog shares this cache: refresh it the moment the token reports a server.
+  useEffect(() => {
+    if (joinedId) void invalidate(SERVERS_KEY)
+  }, [joinedId])
+  useEffect(() => {
+    if (joined) onJoined(joined)
+  }, [joined, onJoined])
 
   return (
     <div className={styles.joinResult}>
       <p className={styles.joinLead}>Run this as root on the new server. It works once; it isn’t shown again after you close this.</p>
-      <Copyable value={token.command} label="join command" variant="block" />
+      <Copyable value={token.command} display={joinCommandDisplay(token.command)} label="join command" variant="block" />
       {token.shared ? <p className={styles.joinMeta}>Joins as a shared server: no host shell and no privileged workloads on it.</p> : null}
       <p className={styles.joinMeta}>
-        The agent pins the CA <span className="mono">{token.ca_fingerprint}</span>.
+        The agent pins the CA <Copyable value={token.ca_fingerprint} display={shortFingerprint(token.ca_fingerprint)} label="CA fingerprint" />
       </p>
       <div className={styles.joinStatus}>
         {joined ? (
-          <>
-            <Status tone="success" label={`${joined.name} joined`} live />
-            <Link href={`/servers/${joined.id}` as Route} className={buttonClass({ variant: "secondary", size: "sm" })}>
-              Open {joined.name}
-            </Link>
-          </>
+          <Status tone="success" label={`${joined.name} joined`} live />
         ) : joinedId ? (
           <Status tone="progress" label="Enrolled, loading the server…" live />
         ) : stored?.state === "revoked" ? (
@@ -88,10 +102,10 @@ function JoinCommand({ token }: { token: CreatedJoinToken }) {
   )
 }
 
-export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }: { open: boolean; onOpenChange: (open: boolean) => void; defaultPurpose?: ServerPurpose }) {
   const [name, setName] = useState("")
   const [labels, setLabels] = useState<string[]>([])
-  const [purpose, setPurpose] = useState<ServerPurpose>("apps")
+  const [purpose, setPurpose] = useState<ServerPurpose>(defaultPurpose)
   const [ttl, setTtl] = useState("900")
   // Untouched: shared when the instance has more than one org.
   const [sharedChoice, setSharedChoice] = useState<boolean | null>(null)
@@ -99,16 +113,19 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
   const shared = sharedChoice ?? (orgs.data?.items.length ?? 0) > 1
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [created, setCreated] = useState<CreatedJoinToken | null>(null)
+  const [joined, setJoined] = useState<Server | null>(null)
   const [generation, setGeneration] = useState(0)
+  const onJoined = useCallback((server: Server) => setJoined(server), [])
 
   const reset = () => {
     setName("")
     setLabels([])
-    setPurpose("apps")
+    setPurpose(defaultPurpose)
     setTtl("900")
     setSharedChoice(null)
     setErrors({})
     setCreated(null)
+    setJoined(null)
     setGeneration((value) => value + 1)
   }
 
@@ -116,14 +133,28 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) reset()
+        if (!next) {
+          if (created) void invalidate(SERVERS_KEY)
+          reset()
+        }
         onOpenChange(next)
       }}
       title="Add server"
       description={created ? undefined : "Creates a single-use command that connects a Linux server running Docker."}
       submitLabel="Create join command"
       size="lg"
-      footer={created ? <DialogDone /> : undefined}
+      footer={
+        joined ? (
+          <>
+            <DialogDone label="Done" variant="secondary" />
+            <Link href={`/servers/${joined.id}` as Route} className={buttonClass({ variant: "primary" })} onClick={() => onOpenChange(false)}>
+              Open {joined.name}
+            </Link>
+          </>
+        ) : created ? (
+          <DialogDone />
+        ) : undefined
+      }
       onSubmit={async () => {
         setErrors({})
         const parsed = labelsFromText(labels)
@@ -151,7 +182,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
       }}
     >
       {created ? (
-        <JoinCommand token={created} />
+        <JoinCommand token={created} onJoined={onJoined} />
       ) : (
         <>
           <FormField label="Name" description="Leave empty to use the server’s host name." error={errors.name || undefined}>
@@ -164,7 +195,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
           </FormField>
           <CheckboxField
             label="Other orgs’ apps or builds may run here"
-            description="Turns off the host shell and privileged workloads (privileged containers, host paths, the host network) on this server. Leave it off only for a server one org uses, or one you will dedicate."
+            description="Turns off the host shell and privileged workloads (privileged containers, host paths, the host network) on this server. Leave it off only for a server one org uses, or one you’ll make exclusive to an org."
             checked={shared}
             onCheckedChange={setSharedChoice}
           />

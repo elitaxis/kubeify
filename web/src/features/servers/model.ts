@@ -113,9 +113,19 @@ export function dockerVersion(server: Server): string | null {
 export type ServerPurpose = Server["purpose"]
 
 export const PURPOSE_OPTIONS: { value: ServerPurpose; label: string; description: string }[] = [
-  { value: "apps", label: "Runs apps", description: "Apps, databases and cron jobs run here. It builds its own apps when there’s no build server." },
-  { value: "builds", label: "Dedicated build server", description: "Builds only. It takes builds first, and nothing else can run here." },
+  { value: "apps", label: "Runs apps", description: "Apps, databases and cron jobs run here. It builds its own apps while no build server is online." },
+  { value: "builds", label: "Dedicated build server", description: "Builds every server’s apps, first in line, and runs nothing else." },
 ]
+
+// Where this server's apps are built, in words: "On build-1 (build server)", "Here", or, for a build server, everyone's.
+export function buildsLine(server: Pick<Server, "id" | "purpose">, servers: readonly Pick<Server, "id" | "name" | "purpose" | "status" | "removed_at">[] | undefined): string {
+  if (server.purpose === "builds") return "Every server’s builds, first in line"
+  if (!servers) return "Its own apps, unless a build server is online"
+  const online = servers.filter((other) => other.id !== server.id && other.purpose === "builds" && other.status === "online" && !other.removed_at)
+  if (online.length === 1) return `On ${online[0]!.name} (build server)`
+  if (online.length > 1) return `On a build server (${online.length} online)`
+  return "Its own apps, here"
+}
 
 export function isBuildServer(server: Pick<Server, "purpose">): boolean {
   return server.purpose === "builds"

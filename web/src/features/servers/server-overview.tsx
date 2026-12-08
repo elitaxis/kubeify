@@ -1,5 +1,7 @@
 "use client"
 
+import type { Route } from "next"
+import Link from "next/link"
 import { useId, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -7,7 +9,7 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { DiffView } from "@/components/ui/diff-view"
 import { ConfirmDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
@@ -16,7 +18,7 @@ import { Status } from "@/components/ui/status"
 import { errorMessage } from "@/lib/api/messages"
 import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
 import { formatDate, formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
-import { bytes, DISK_WARN, diskRatio, duration, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
+import { buildsLine, bytes, DISK_WARN, diskRatio, duration, isBuildServer, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
 import { MANAGE_REASON } from "./access"
 import { ago, UpdatedAgo } from "./parts"
 import styles from "./servers.module.css"
@@ -47,6 +49,10 @@ export interface ServerOverviewProps {
   onPing?: () => Promise<PingResult>
   // Absent when the person can't rotate mesh keys.
   onRotateKey?: () => Promise<void>
+  // The pool, to say which build server builds this one's apps. Unknown: a hedged line.
+  pool?: readonly Server[]
+  // The Purpose setting, for people who may change it.
+  purposeHref?: Route
 }
 
 const gb = (value: number) => bytes(value)
@@ -272,7 +278,7 @@ export const eventNames: Record<string, { label: string; tone?: "warning" | "dan
   mesh_address_rejected: { label: "Tailnet address refused", tone: "warning" },
   mesh_auth_key_sent: { label: "Tailscale key handed out" },
   pending_expired: { label: "Removed: never connected", tone: "warning" },
-  dedication_conflict: { label: "Other orgs' resources on a dedicated server", tone: "warning" },
+  dedication_conflict: { label: "Other orgs' resources on a server exclusive to one org", tone: "warning" },
   removed: { label: "Removed" },
   decommissioned: { label: "Agent stopped" },
 }
@@ -549,7 +555,30 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
   )
 }
 
-export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing, onRotateKey }: ServerOverviewProps) {
+// What the server runs and where its apps build (n54).
+function Purpose({ server, pool, purposeHref }: { server: Server; pool?: readonly Server[]; purposeHref?: Route }) {
+  const items: DetailItem[] = [
+    { term: "Runs", value: isBuildServer(server) ? "Builds only" : "Apps, databases and cron jobs" },
+    { term: "Builds", value: buildsLine(server, pool) },
+  ]
+  return (
+    <Section
+      id="purpose"
+      title="Purpose"
+      actions={
+        purposeHref ? (
+          <Link href={purposeHref} className="link muted">
+            Change
+          </Link>
+        ) : undefined
+      }
+    >
+      <DetailList items={items} termWidth="7rem" label="Purpose" />
+    </Section>
+  )
+}
+
+export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing, onRotateKey, pool, purposeHref }: ServerOverviewProps) {
   const list = server.status === "online" ? warnings(server, now) : []
   const pendingNote = server.status === "pending"
   return (
@@ -572,6 +601,7 @@ export function ServerOverview({ server, now, metrics, events, mesh, firewall, o
           <Events events={events} />
         </div>
         <div className={styles.stack}>
+          {server.removed_at ? null : <Purpose server={server} pool={pool} purposeHref={purposeHref} />}
           <Connection server={server} now={now} onPing={onPing} />
           <HostFacts server={server} />
         </div>

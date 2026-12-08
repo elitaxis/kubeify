@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import { useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
@@ -13,7 +13,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
-import { LoadError } from "@/features/shared/load-error"
+import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { PingResult, RotationRequested, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
@@ -21,7 +21,7 @@ import { apiKey, invalidate, setCached, useApi, useNow, usePolling } from "@/lib
 import shared from "@/features/shared/screens.module.css"
 import { MANAGE_REASON, useServerAccess } from "./access"
 import { labelsFromText } from "./add-server-dialog"
-import { dockerVersion, labelList, osName, POLL_MS, PURPOSE_OPTIONS, sameLabels, serverStatus, type ServerPurpose } from "./model"
+import { dockerVersion, isBuildServer, labelList, osName, POLL_MS, PURPOSE_OPTIONS, sameLabels, serverStatus, type ServerPurpose } from "./model"
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
@@ -59,6 +59,11 @@ export function ServerHeader({
           {server.is_control_plane ? (
             <span>
               <Tag>Control plane</Tag>
+            </span>
+          ) : null}
+          {isBuildServer(server) ? (
+            <span>
+              <Tag>Build server</Tag>
             </span>
           ) : null}
           <UpdatedAgo at={updatedAt} failed={failed} />
@@ -211,7 +216,7 @@ function PurposeSection({ server, canManage }: { server: Server; canManage: bool
           }
         }}
       >
-        <RadioField label="Purpose" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
+        <RadioField label="Use it for" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
         {error ? (
           <p className={shared.error} role="alert">
             {error}
@@ -235,6 +240,7 @@ function OverviewTab({ server, canManage, now }: { server: Server; canManage: bo
   const eventsKey = apiKey(`/servers/${server.id}/events`, { limit: 20 })
   const meshKey = live && canManage ? `/servers/${server.id}/mesh` : null
   const firewallKey = live && canManage ? `/servers/${server.id}/firewall` : null
+  const pool = useApi<Server[]>(live ? "/servers" : null)
   const metrics = useApi<ServerMetrics[]>(metricsKey)
   const events = useApi<ServerEvent[]>(eventsKey)
   const mesh = useApi<ServerMesh>(meshKey)
@@ -254,6 +260,8 @@ function OverviewTab({ server, canManage, now }: { server: Server; canManage: bo
       mesh={meshKey ? mesh : undefined}
       firewall={firewallKey ? firewall : undefined}
       onPing={live ? () => api.post<PingResult>(`/servers/${server.id}/ping`) : undefined}
+      pool={pool.data}
+      purposeHref={canManage ? (`/servers/${server.id}/settings#server-purpose-title` as Route) : undefined}
       onRotateKey={
         meshKey
           ? async () => {
@@ -276,11 +284,12 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
   const server = detail.data
 
   if (!server) {
+    const missing = isNotFound(detail.error)
     return (
       <>
-        <PageHeader title={detail.error ? "Server" : "Loading…"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
+        <PageHeader title={detail.error ? (missing ? "Server not found" : "Server") : "Loading…"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
         {detail.error ? (
-          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this server" />
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this server" notFound={{ what: "Server", href: "/servers" as Route, label: "Go to Servers" }} />
         ) : (
           <SkeletonLines lines={6} label="Loading server…" />
         )}

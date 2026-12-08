@@ -6,8 +6,10 @@ import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { useReauth } from "@/features/account/reauth"
@@ -16,7 +18,7 @@ import { agentConnected, containerLabel, containerTone, formatBytes, resourceHre
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { HostShellTicket, OperationsSettings, Server, ServerContainer, ServerContainers } from "@/lib/api/types"
+import type { HostShellTicket, MyPermissions, OperationsSettings, Server, ServerContainer, ServerContainers } from "@/lib/api/types"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import { socketUrl } from "@/lib/stream"
@@ -137,38 +139,56 @@ export function WorkloadsTab({ server }: { server: Server }) {
   )
 }
 
+// Who may open a host shell, as the API decides it: an instance admin with the server pool (instance:servers)
+// who also holds host_shell:open in some org (Owner and Admin do).
+export function hostShellAccess(permissions: MyPermissions | undefined, instanceAdmin: boolean): "allowed" | "not-admin" | "no-role" | "unknown" {
+  if (!instanceAdmin) return "not-admin"
+  if (!permissions) return "unknown"
+  if (!permissions.instance_permissions.includes("instance:servers")) return "not-admin"
+  return permissions.held_anywhere.includes("host_shell:open") ? "allowed" : "no-role"
+}
+
+const OPERATIONS_SETTINGS = "/settings/instance/operations#host-shell-title" as Route
+
 export function HostShellTab({ server }: { server: Server }) {
   const { permissions, instanceAdmin } = useWorkspace()
-  const canOpen = instanceAdmin && Boolean(permissions.data?.instance_permissions.includes("host_shell:open"))
+  const access = hostShellAccess(permissions.data, instanceAdmin)
   const canSettings = Boolean(permissions.data?.instance_permissions.includes("instance:settings"))
   const operations = useApi<OperationsSettings>(canSettings ? "/instance/operations" : null)
   const { run, dialog } = useReauth()
 
   if (server.removed_at) return <p className={styles.later}>This server was removed.</p>
+  if (access === "unknown" || (canSettings && !operations.data && !operations.error)) return <SkeletonLines lines={2} label="Loading…" />
   if (operations.data && !operations.data.host_shell_enabled) {
     return (
-      <Notice
-        title="Host shells are turned off on this instance."
-        action={
-          <Link href={"/settings/instance/operations" as Route} className="link">
-            Operations settings
-          </Link>
-        }
-      />
+      <EmptyState id="host-shell-off" title="Host shells are off" action={{ label: "Turn on host shells", href: OPERATIONS_SETTINGS }}>
+        This instance doesn’t allow root shells on its servers.
+      </EmptyState>
+    )
+  }
+  if (access === "not-admin") {
+    return (
+      <EmptyState id="host-shell-admins" title="Host shells are for instance admins">
+        A root shell on {server.name} can only be opened by an instance admin.
+      </EmptyState>
+    )
+  }
+  if (access === "no-role") {
+    return (
+      <EmptyState id="host-shell-role" title="Your roles don’t include host shells">
+        Opening one needs the Owner or Admin role in an organization, or a custom role with <span className="mono">host_shell:open</span>.
+      </EmptyState>
     )
   }
 
-  const reason = !instanceAdmin ? "Only instance admins can open a host shell." : !canOpen ? "Opening a host shell needs the host_shell:open permission." : undefined
-
   return (
     <div className={styles.panelStack}>
-      <Notice tone="danger" title={`Root shell on ${server.name}. Everything is audited.`}>
+      <Notice dot={false} title={`Root shell on ${server.name}. Everything is audited.`}>
         Commands run as root on the host, outside every container. Confirm it’s you before it opens.
       </Notice>
       <TerminalSession
         target={["root", server.name]}
         connectLabel="Open host shell"
-        disabledReason={reason}
         open={async ({ cols, rows }) => {
           const ticket = await run((proof) => api.post<HostShellTicket>(`/servers/${server.id}/host-shell/tickets`, proof))
           return socketUrl(`/servers/${server.id}/host-shell`, { ticket: ticket.ticket, cols, rows })

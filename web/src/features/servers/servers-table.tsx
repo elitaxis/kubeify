@@ -11,6 +11,13 @@ import { bytes, DISK_WARN, diskRatio, dockerVersion, isBuildServer, MEMORY_WARN,
 import { ago, LabelTags } from "./parts"
 import styles from "./servers.module.css"
 
+// What the server is for, when it isn't just running apps: the first words under its name.
+function role(server: Server): string | null {
+  if (isBuildServer(server)) return "Build server"
+  if (server.is_control_plane) return "Control plane"
+  return null
+}
+
 function size(server: Server): string | null {
   const facts = server.facts
   if (!facts) return null
@@ -63,7 +70,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
       cell: (row) => (
         <StackedCell
           primary={<span translate="no">{row.name}</span>}
-          secondary={[osShort(row), size(row)].filter(Boolean).join(" · ")}
+          secondary={[role(row), osShort(row), size(row)].filter(Boolean).join(" · ")}
           hideSecondaryOnNarrow
         />
       ),
@@ -78,7 +85,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
     const labels: Column<Server> = {
       key: "labels",
       header: "Labels",
-      cell: (row) => <LabelTags labels={row.labels} empty={row.is_control_plane ? null : none} />,
+      cell: (row) => <LabelTags labels={row.labels} empty={none} />,
       hideOnNarrow: true,
     }
     if (removed) {
@@ -92,16 +99,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
     return [
       name,
       status,
-      {
-        ...labels,
-        cell: (row) => (
-          <span className={styles.tags}>
-            {row.is_control_plane ? <span className={styles.role}>Control plane</span> : null}
-            {isBuildServer(row) ? <span className={styles.role}>Build server</span> : null}
-            <LabelTags labels={row.labels} empty={row.is_control_plane || isBuildServer(row) ? null : none} />
-          </span>
-        ),
-      },
+      labels,
       { key: "cpu", header: "CPU", cell: (row) => meter(`CPU on ${row.name}`, row.metrics ? row.metrics.cpu_percent / 100 : undefined), sortValue: (row) => row.metrics?.cpu_percent ?? -1, hideOnNarrow: true },
       { key: "memory", header: "Memory", cell: (row) => meter(`Memory on ${row.name}`, row.metrics ? memoryRatio(row.metrics) : undefined, MEMORY_WARN), sortValue: (row) => (row.metrics ? memoryRatio(row.metrics) : -1), hideOnNarrow: true },
       { key: "disk", header: "Disk", cell: (row) => meter(`Disk on ${row.name}`, row.metrics ? diskRatio(row.metrics) : undefined, DISK_WARN), sortValue: (row) => (row.metrics ? diskRatio(row.metrics) : -1), hideOnNarrow: true },

@@ -253,7 +253,8 @@ export function ServerPoolSample() {
 export function ServerHostSample() {
   const now = useNow(5000)
   const [tab, setTab] = useState("overview")
-  const host = useMemo(() => samplePool(now)[2]!, [now])
+  const pool = useMemo(() => samplePool(now), [now])
+  const host = pool[2]!
   const metrics = useMemo(() => history(now, host.metrics!), [now, host])
   if (!now) return null
   return (
@@ -271,6 +272,8 @@ export function ServerHostSample() {
               firewall={{ data: firewall(now) }}
               onPing={() => new Promise((resolve) => setTimeout(() => resolve({ round_trip_ms: 38 }), 300))}
               onRotateKey={() => new Promise((resolve) => setTimeout(resolve, 300))}
+              pool={pool}
+              purposeHref={sampleRoutes.host}
             />
           ) : (
             <p>Workloads, updates, the host shell and settings are shown on a real server.</p>

@@ -154,8 +154,13 @@ test("the palette lists Add server and opens the dialog from anywhere", async ({
 test("an unknown server says so", async ({ page }) => {
   await page.goto("/servers/0193b3f2-0000-7000-8000-00000000dead")
   await settledPage(page)
-  await expect(page.getByText("Couldn’t load this server")).toBeVisible()
-  await expect(page.getByRole("link", { name: "Servers" }).first()).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Server not found" })).toBeVisible()
+  await expect(page.getByRole("link", { name: "Go to Servers" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0)
+  // An ID that isn't one is the same dead link, not an error to retry.
+  await page.goto("/servers/not-a-server")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "Server not found" })).toBeVisible()
 })
 
 test("people without instance:servers can look but not add or revoke", async ({ browser }) => {

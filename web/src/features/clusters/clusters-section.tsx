@@ -39,13 +39,20 @@ const columns: readonly Column<Cluster>[] = [
   { key: "envs", header: "Environments", cell: (c) => c.environment_count, align: "end", hideOnNarrow: true },
 ]
 
-// The Clusters part of the Servers area: Kubernetes clusters Kubeify provisioned on these
-// servers, or imported.
-export function ClustersSection({ canManage, servers }: { canManage: boolean; servers: readonly Server[] }) {
+export type ClusterDialog = "create" | "import"
+
+export function useClusters() {
   const list = useApi<Cluster[]>(CLUSTERS_KEY)
   usePolling(CLUSTERS_KEY, POLL_MS * 2)
-  const [dialog, setDialog] = useState<"create" | "import" | null>(null)
+  return list
+}
+
+// The Clusters part of the Servers area: Kubernetes clusters Kubeify provisioned on these servers, or imported.
+// A Docker-only install has none, so it shows nothing; the Servers page's More actions menu offers both then.
+export function ClustersSection({ canManage, onDialog }: { canManage: boolean; onDialog: (dialog: ClusterDialog) => void }) {
+  const list = useClusters()
   const clusters = list.data ?? []
+  if (!list.error && clusters.length === 0) return null
   return (
     <Section
       id="clusters"
@@ -54,10 +61,10 @@ export function ClustersSection({ canManage, servers }: { canManage: boolean; se
       actions={
         canManage ? (
           <span className={styles.actions}>
-            <Button size="sm" onClick={() => setDialog("import")}>
+            <Button size="sm" onClick={() => onDialog("import")}>
               Import cluster
             </Button>
-            <Button size="sm" onClick={() => setDialog("create")}>
+            <Button size="sm" onClick={() => onDialog("create")}>
               Create cluster
             </Button>
           </span>
@@ -67,23 +74,19 @@ export function ClustersSection({ canManage, servers }: { canManage: boolean; se
       {list.error && !list.data ? (
         <LoadError error={list.error} onRetry={() => list.reload()} what="clusters" />
       ) : (
-        <DataTable
-          label="Clusters"
-          columns={columns}
-          rows={clusters}
-          rowKey={(c) => c.id}
-          loading={list.loading && !list.data}
-          rowHref={(c) => `/servers/clusters/${c.id}` as Route}
-          empty="No clusters. Kubernetes mode runs on a k3s cluster Kubeify creates on these servers, or one you import."
-        />
+        <DataTable label="Clusters" columns={columns} rows={clusters} rowKey={(c) => c.id} rowHref={(c) => `/servers/clusters/${c.id}` as Route} />
       )}
-      {canManage ? (
-        <>
-          <ImportClusterDialog open={dialog === "import"} onOpenChange={(open) => setDialog(open ? "import" : null)} />
-          <CreateClusterDialog open={dialog === "create"} onOpenChange={(open) => setDialog(open ? "create" : null)} servers={servers} />
-        </>
-      ) : null}
     </Section>
+  )
+}
+
+// Create and import, opened from the section's buttons or the Servers page's More actions menu.
+export function ClusterDialogs({ dialog, onDialogChange, servers }: { dialog: ClusterDialog | null; onDialogChange: (dialog: ClusterDialog | null) => void; servers: readonly Server[] }) {
+  return (
+    <>
+      <ImportClusterDialog open={dialog === "import"} onOpenChange={(open) => onDialogChange(open ? "import" : null)} />
+      <CreateClusterDialog open={dialog === "create"} onOpenChange={(open) => onDialogChange(open ? "create" : null)} servers={servers} />
+    </>
   )
 }
 

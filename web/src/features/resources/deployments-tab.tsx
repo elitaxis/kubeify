@@ -10,6 +10,7 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/environment-band"
+import { BuildServerFix, isBuildPlacementFailure } from "@/features/servers/build-fix"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -504,7 +505,7 @@ export function DeploymentView({
           ) : null}
         </div>
         {deployment.state === "failed" ? (
-          <Notice tone="danger" title={deployment.error_message || "The deploy failed."}>
+          <Notice tone="danger" title={deployment.error_message || "The deploy failed."} action={isBuildPlacementFailure(deployment.error_code) ? <BuildServerFix code={deployment.error_code} resource={resource} /> : undefined}>
             {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
           </Notice>
         ) : null}

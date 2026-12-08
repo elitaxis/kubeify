@@ -34,12 +34,6 @@
   margin-left: 0;
 }
 
-.role {
-  color: var(--color-text-2);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
-}
-
 .countdown {
   color: var(--color-text-2);
   font-family: var(--font-mono);
@@ -47,7 +41,12 @@
   white-space: nowrap;
 }
 
-.after {
+/* The Servers page: the list (or its empty state), clusters and join commands, 40px apart. */
+.blocks {
+  min-width: 0;
+}
+
+.blocks > * + * {
   margin-top: var(--space-7);
 }
 
@@ -230,4 +229,11 @@
   display: grid;
   gap: var(--space-4);
   min-width: 0;
+}
+
+/* The ways out of a deploy nothing could build, side by side in a notice's action slot. */
+.fixes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
 }

@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { DataTable, type Column } from "@/components/ui/data-table"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { Section } from "@/components/ui/section"
 import { notify } from "@/components/ui/toast"
@@ -73,7 +73,12 @@ export function JoinTokensSection() {
       {
         key: "name",
         header: "Server name",
-        cell: (row) => (row.server_name ? <span translate="no">{row.server_name}</span> : <span className={styles.muted}>Its host name</span>),
+        cell: (row) => (
+          <StackedCell
+            primary={row.server_name ? <span translate="no">{row.server_name}</span> : <span className={styles.muted}>Its host name</span>}
+            secondary={row.purpose === "builds" ? "Build server" : undefined}
+          />
+        ),
         sortValue: (row) => row.server_name ?? "",
       },
       { key: "labels", header: "Labels", cell: (row) => <LabelTags labels={row.labels} empty={<span className={styles.faint}>—</span>} />, hideOnNarrow: true },
@@ -99,7 +104,7 @@ export function JoinTokensSection() {
   }
   if (active.length === 0) return null
   return (
-    <Section id="join-tokens" title="Unused join commands" description={String(active.length)} className={styles.after}>
+    <Section id="join-tokens" title="Unused join commands" description={String(active.length)}>
       <DataTable label="Unused join commands" columns={columns} rows={active} rowKey={(row) => row.id} defaultSort={{ key: "expires", direction: "ascending" }} dense />
     </Section>
   )
