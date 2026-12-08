@@ -628,6 +628,22 @@
   font-size: var(--text-mono);
 }
 
+/* On touch screens the input is 44px tall: the toggle's tap area fills its end (44×44) without growing the button. */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .logQuery :global(input) {
+    padding-right: 3rem;
+  }
+
+  .regexToggle::after {
+    content: "";
+    position: absolute;
+    inset: calc((var(--control-height) - 1.625rem) / -2) -3px;
+    min-width: var(--control-height);
+    right: -3px;
+    left: auto;
+  }
+}
+
 .regexToggle[aria-pressed="true"] {
   background: var(--color-fill-hover);
   color: var(--color-text);
