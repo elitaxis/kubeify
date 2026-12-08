@@ -1,7 +1,7 @@
 "use client"
 
 import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
-import { Check, ChevronDown, ChevronsUpDown, Lock } from "lucide-react"
+import { Check, ChevronDown, ChevronsUpDown, Lock, Plus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { StatusDot, type Tone } from "@/components/ui/status"
@@ -19,7 +19,18 @@ export interface EnvironmentChoice {
 
 // The environment switcher in the top bar: a menu of radio items, each with its status dot and the
 // protected lock. Choosing one is a route change; Escape returns focus to the button.
-export function EnvironmentSwitcher({ environments, current, onSelect }: { environments: readonly EnvironmentChoice[]; current: string; onSelect: (slug: string) => void }) {
+export function EnvironmentSwitcher({
+  environments,
+  current,
+  onSelect,
+  onNew,
+}: {
+  environments: readonly EnvironmentChoice[]
+  current: string
+  onSelect: (slug: string) => void
+  // "New environment…" at the end of the menu (people who may create one).
+  onNew?: () => void
+}) {
   const selected = environments.find((env) => env.slug === current) ?? environments[0]
   if (!selected) return null
   return (
@@ -61,6 +72,15 @@ export function EnvironmentSwitcher({ environments, current, onSelect }: { envir
             </MenuRadioItem>
           ))}
         </MenuRadioGroup>
+        {onNew ? (
+          <>
+            <MenuSeparator className={styles.menuSeparator} />
+            <MenuItem className={`${styles.menuItem} ${styles.menuAction}`} onClick={onNew}>
+              <Plus aria-hidden="true" className={styles.menuIcon} />
+              New environment…
+            </MenuItem>
+          </>
+        ) : null}
       </MenuContent>
     </Menu>
   )
