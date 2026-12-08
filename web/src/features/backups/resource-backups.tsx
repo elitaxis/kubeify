@@ -85,7 +85,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
     const missing = isNotFound(resource.error)
     return (
       <>
-        <PageHeader title={missing ? "Resource not found" : "Backups"} trail={[{ label: "Backups", href: backupRoutes.overview }]} />
+        <PageHeader title={missing ? "Resource not found" : "Backups"} trail={missing ? [{ label: "Backups", href: backupRoutes.overview }] : undefined} />
         {resource.error ? missing ? <NotFoundNotice href={backupRoutes.overview} label="Go to Backups" /> : <LoadError error={resource.error} onRetry={() => resource.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading…" />}
       </>
     )
@@ -106,15 +106,14 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
     <>
       <PageHeader
         title={r.name}
-        crumb="Backups"
-        trail={[
-          { label: "Backups", href: backupRoutes.overview },
-          { label: r.name, href: resourceHref(r.id) },
-        ]}
+        trail={[{ label: "Backups", href: backupRoutes.overview }]}
         status={<Status tone={line.tone} label={line.label} />}
         meta={
           <>
             <span>{kindLabel[r.kind]}</span>
+            <Link className="link" href={resourceHref(r.id)}>
+              Open {r.name}
+            </Link>
             {k8s.kubernetes ? <span className="hide-narrow">Kubernetes{k8s.status?.namespace ? ` · ${k8s.status.namespace}` : ""}</span> : null}
           </>
         }
