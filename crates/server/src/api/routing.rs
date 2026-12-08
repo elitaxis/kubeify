@@ -136,7 +136,13 @@ pub struct DomainList {
     /// org has a base (a wildcard base, or sslip.io-style names and a
     /// public address for its server).
     pub generated_available: bool,
-    /// Its environment gives apps a generated name automatically.
+    /// Why a generated name cannot be made now, when it cannot: the
+    /// `reason` the generate endpoint would answer with (`no_generated_base`,
+    /// `no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when
+    /// `generated_available`.
+    pub generated_unavailable: Option<String>,
+    /// Its environment gives apps a generated name automatically (an
+    /// explicit opt-in; off for every new environment).
     pub auto_domains: bool,
 }
 
@@ -217,13 +223,17 @@ pub async fn list_domains(
         Some(s) => Some(server_routing_view(&state, s).await?),
         None => None,
     };
-    let generated_available = generated_blocker(&state, &r).await?.is_ok();
+    let generated_unavailable = generated_blocker(&state, &r)
+        .await?
+        .err()
+        .map(|(reason, _)| reason.to_owned());
     Ok(Json(DomainList {
         domains: list.iter().map(DomainView::from).collect(),
         ports,
         compose,
         routing,
-        generated_available,
+        generated_available: generated_unavailable.is_none(),
+        generated_unavailable,
         auto_domains: db::auto_domains(&state.pool, r.environment_id).await?,
     }))
 }
@@ -1135,8 +1145,8 @@ pub struct EnvironmentRouting {
     /// Every app with a TCP port gets a generated name (under the wildcard
     /// base, or an sslip.io-style name when enabled), except one whose
     /// generated name was removed by hand. Services get one only on
-    /// request. On by default for environments created while a base
-    /// exists (decision n55).
+    /// request. Off for every new environment: apps are private until
+    /// someone generates or adds a domain, or turns this on (decision n56).
     pub auto_domains: bool,
     /// Read-only (ignored on `PUT`): the org has a base for generated
     /// names (its own or the instance's wildcard base, or sslip.io-style
