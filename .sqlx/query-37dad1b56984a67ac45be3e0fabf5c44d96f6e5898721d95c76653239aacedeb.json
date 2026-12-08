@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH first AS (\n               SELECT CASE WHEN d.https_redirect THEN 'https://' ELSE 'http://' END\n                      || d.hostname AS url\n                 FROM domains d JOIN resources r ON r.id = d.resource_id\n                WHERE d.environment_id = $1 AND d.kind IN ('preview', 'generated')\n                  AND r.deleted_at IS NULL\n                ORDER BY (r.kind = 'app') DESC, r.created_at, d.created_at LIMIT 1\n           )\n           UPDATE github_previews g SET url = first.url, updated_at = now()\n             FROM first\n            WHERE g.environment_id = $1 AND g.state = 'active'\n              AND g.url IS DISTINCT FROM first.url",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "37dad1b56984a67ac45be3e0fabf5c44d96f6e5898721d95c76653239aacedeb"
+}

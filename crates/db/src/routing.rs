@@ -621,18 +621,27 @@ pub async fn preview_hostname<'e>(
     .await?)
 }
 
-/// Fills the URL of active previews of `env` that have none (or another
-/// one). Returns how many changed.
-pub async fn set_preview_url(
-    conn: &mut PgConnection,
-    env: EnvironmentId,
-    url: &str,
-) -> Result<u64, DbError> {
+/// Points the URL of active previews of `env` at the environment's first
+/// preview or generated name (the same choice as [`preview_hostname`] and
+/// [`repoint_preview_url`]; `http` when it is served over plain HTTP), so
+/// a preview whose resources get their names one by one always ends on the
+/// same one. Leaves them alone while the environment has none. Returns how
+/// many changed.
+pub async fn set_preview_url(conn: &mut PgConnection, env: EnvironmentId) -> Result<u64, DbError> {
     Ok(sqlx::query!(
-        r#"UPDATE github_previews SET url = $2, updated_at = now()
-           WHERE environment_id = $1 AND state = 'active' AND url IS DISTINCT FROM $2"#,
+        r#"WITH first AS (
+               SELECT CASE WHEN d.https_redirect THEN 'https://' ELSE 'http://' END
+                      || d.hostname AS url
+                 FROM domains d JOIN resources r ON r.id = d.resource_id
+                WHERE d.environment_id = $1 AND d.kind IN ('preview', 'generated')
+                  AND r.deleted_at IS NULL
+                ORDER BY (r.kind = 'app') DESC, r.created_at, d.created_at LIMIT 1
+           )
+           UPDATE github_previews g SET url = first.url, updated_at = now()
+             FROM first
+            WHERE g.environment_id = $1 AND g.state = 'active'
+              AND g.url IS DISTINCT FROM first.url"#,
         env as EnvironmentId,
-        url,
     )
     .execute(conn)
     .await?

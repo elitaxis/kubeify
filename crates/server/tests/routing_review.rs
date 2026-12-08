@@ -1613,3 +1613,118 @@ async fn removing_a_preview_name_repoints_the_preview_url() {
     assert_eq!(url().await, None);
     s.shutdown().await;
 }
+
+/// A preview whose resources get their names in one pass points at the
+/// same name as when one is removed later: the first app's (apps before
+/// services, then by creation), not whichever was named last.
+#[tokio::test]
+async fn a_preview_url_names_the_first_app() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"preview_base_domain": "gen.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "pr-web", server).await;
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Named after the app in the same pass: a service, then another app.
+    resource(
+        &api,
+        &env,
+        "pr-worker",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let api_app = resource(
+        &api,
+        &env,
+        "pr-api",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    sqlx::query(
+        "WITH a AS (INSERT INTO github_apps (id, org_id, state, name, web_url, api_url)
+                    VALUES (gen_random_uuid(), $1, 'pending', 'app', 'https://github.com',
+                            'https://api.github.com') RETURNING id),
+              i AS (INSERT INTO github_installations (id, app_ref, org_id, installation_id,
+                                                      account_login, account_type)
+                    SELECT gen_random_uuid(), a.id, $1, 1, 'acme', 'Organization' FROM a
+                    RETURNING id)
+         INSERT INTO github_previews (id, org_id, project_id, template_environment_id,
+                                      environment_id, installation_ref, repository_id,
+                                      repository, pull_request, head_sha, state)
+         SELECT gen_random_uuid(), $1, e.project_id, e.id, e.id, i.id, 1, 'acme/app', 1, 'abc',
+                'active'
+           FROM i, environments e WHERE e.id = $2::uuid",
+    )
+    .bind(org)
+    .bind(&env)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let host_of = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT hostname FROM domains WHERE resource_id = $1::uuid AND kind = 'preview'",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE environment_id = $1::uuid")
+        .bind(&env)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 3, "every resource of the preview is named");
+    let url: Option<String> = sqlx::query_scalar("SELECT url FROM github_previews")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let web_host = host_of(web.clone()).await;
+    assert_eq!(url, Some(format!("https://{web_host}")));
+    assert_eq!(
+        kubeify_db::routing::preview_hostname(
+            &db.pool,
+            kubeify_core::EnvironmentId::from_uuid(env.parse().unwrap())
+        )
+        .await
+        .unwrap(),
+        Some(web_host)
+    );
+    // Removing it moves the URL to the next app, as before.
+    let id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM domains WHERE resource_id = $1::uuid")
+            .bind(&web)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    expect(&api.delete(&format!("/api/v1/domains/{id}"), None).await, 204);
+    let url: Option<String> = sqlx::query_scalar("SELECT url FROM github_previews")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(url, Some(format!("https://{}", host_of(api_app).await)));
+    s.shutdown().await;
+}

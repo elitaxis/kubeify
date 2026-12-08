@@ -679,8 +679,7 @@ pub async fn insert_generated(
     )
     .await?;
     if c.preview {
-        let scheme = if sslip { "http" } else { "https" };
-        db::set_preview_url(&mut *tx, c.environment_id, &format!("{scheme}://{host}")).await?;
+        db::set_preview_url(&mut *tx, c.environment_id).await?;
     }
     Ok(Some(Generated {
         id,
