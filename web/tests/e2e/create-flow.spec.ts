@@ -558,7 +558,7 @@ test.describe("council fixes", () => {
     await expect(page.getByLabel("compose.yaml")).toHaveValue(COMPOSE_OK)
   })
 
-  test("detection: main → dev → main keeps Deploy off until the new answer; the picked server is sent", async ({ page }) => {
+  test("detection: main → dev → main keeps Deploy off until the new answer; the picked server is sent as a hint", async ({ page }) => {
     const sample = await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { detectMs: 1200 })
     await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
     const branch = panel(page).getByRole("textbox", { name: "Branch" })
@@ -572,7 +572,7 @@ test.describe("council fixes", () => {
     await panel(page).getByRole("combobox", { name: "Runs on" }).click()
     await page.getByRole("option", { name: "ams-2" }).click()
     await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
-    expect(sample.made.detections.at(-1)).toMatchObject({ build_server_id: sampleIds.servers.ams2 })
+    expect(sample.made.detections.at(-1)).toMatchObject({ app_server_id: sampleIds.servers.ams2 })
   })
 
   test("a create that finishes after the panel was closed doesn't move the view; a toast links to it", async ({ page }) => {
