@@ -282,8 +282,6 @@ pub async fn create_project(
         )
         .await
         .map_err(|e| conflict_on_unique(e, "environment", s.as_str()))?;
-        // Generated names on by default when the org has a base (n55).
-        kubeify_db::routing::default_auto_domains(m.conn(), org.id, env.id).await?;
         let view = EnvironmentView::from(env);
         entries.push(
             AuditEntry::new("environment.create", environment_audit(&view))
@@ -583,8 +581,6 @@ pub async fn create_environment(
     )
     .await
     .map_err(|e| conflict_on_unique(e, "environment", slug.as_str()))?;
-    // Generated names on by default when the org has a base (n55).
-    kubeify_db::routing::default_auto_domains(m.conn(), p.org_id, env.id).await?;
     let view = EnvironmentView::from(env);
     m.commit(
         AuditEntry::new("environment.create", environment_audit(&view))

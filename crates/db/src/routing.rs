@@ -496,32 +496,6 @@ pub async fn base_available<'e>(e: impl PgExecutor<'e>, org: OrgId) -> Result<bo
     .await?)
 }
 
-/// Turns generated names on for a new environment when its org has a base
-/// for them ([`base_available`]) — decision n55. Without a base the
-/// environment stays off, so a base configured later never exposes apps
-/// of environments created before it. Returns whether it turned them on.
-pub async fn default_auto_domains(
-    conn: &mut PgConnection,
-    org: OrgId,
-    env: EnvironmentId,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query!(
-        r#"INSERT INTO environment_routing (environment_id, auto_domains)
-           SELECT $2, TRUE
-           WHERE EXISTS (SELECT 1 FROM org_routing_settings
-                         WHERE org_id = $1 AND preview_base_domain IS NOT NULL)
-              OR EXISTS (SELECT 1 FROM routing_settings
-                         WHERE singleton AND (preview_base_domain IS NOT NULL OR sslip_enabled))
-           ON CONFLICT (environment_id) DO NOTHING"#,
-        org as OrgId,
-        env as EnvironmentId,
-    )
-    .execute(conn)
-    .await?
-    .rows_affected()
-        > 0)
-}
-
 /// Records that someone removed a resource's generated name (so the
 /// environment's automatic names leave it alone), or clears that when one
 /// is generated on request.
