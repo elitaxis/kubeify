@@ -249,7 +249,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ### API changes in the UI flow audit (kit, servers, backups)
 
-- `EnvironmentBand` is removed (the top bar's environment switcher replaced it); `Tag` lives in `tag.tsx` (`environment-band.tsx` re-exports it until nothing imports it from there).
+- `EnvironmentBand` is removed (the top bar's environment switcher replaced it); `Tag` lives in `tag.tsx`; `EnvironmentSummary` moved to `features/projects/project-overview.tsx` beside `summarize`.
 - No side stripes: `DataTable`'s open row, `LogViewer`'s current match and proportional `DeployStages` lost their ink bars. `DeployStage`: new `skipped`.
 - `EmptyState`: `action` is optional, and takes `href`. `Notice`: new `dot`. `LoadError`: new `notFound` (`isNotFound`, `NotFoundNotice` in `features/shared/load-error.tsx`).
 - The first `Section layout="aside"` of a page or tab has no top rule (the tab strip or page head separates it).

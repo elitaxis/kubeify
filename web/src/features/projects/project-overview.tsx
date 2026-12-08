@@ -2,7 +2,7 @@
 
 import type { Route } from "next"
 import { useEffect, useState } from "react"
-import type { EnvironmentSummary } from "@/components/ui/environment-band"
+import type { Tone } from "@/components/ui/status"
 import { apiFetch } from "@/lib/api"
 import type { Environment, ItemList, Resource } from "@/lib/api/types"
 import { plural } from "@/lib/format"
@@ -15,8 +15,15 @@ export function environmentHref(projectId: string, environment: Environment): Ro
   return `/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route
 }
 
+// An environment's state in one sentence, as the environment switcher and canvas header show it.
+export interface EnvironmentSummary {
+  tone: Tone
+  status: string
+  detail?: string
+}
+
 // One summary per environment: the worst state among its resources leads.
-export function summarize(resources: readonly Resource[] | undefined): Pick<EnvironmentSummary, "tone" | "status" | "detail"> {
+export function summarize(resources: readonly Resource[] | undefined): EnvironmentSummary {
   if (!resources) return { tone: "idle", status: "Loading…" }
   const live = resources.filter((item) => item.kind !== "volume")
   if (live.length === 0) return { tone: "idle", status: resources.length ? "Volumes only" : "No resources", detail: resources.length ? plural(resources.length, "resource") : undefined }
