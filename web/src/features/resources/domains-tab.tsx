@@ -16,8 +16,8 @@ import type { HostCertStatus } from "@/features/certs/types"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
-import { invalidate, useApi } from "@/lib/data"
+import type { DnsCheck, Domain, DomainList, EnvironmentRouting } from "@/lib/api/types"
+import { invalidate, setCached, useApi } from "@/lib/data"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -223,7 +223,7 @@ function DomainsPanel() {
                 <Status tone="success" label="Edge up to date" />
               ) : null
             ) : null}
-            {canManage ? (
+            {canManage && !(list.data?.domains.length === 0 && resource.server_id) ? (
               <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
                 <Plus aria-hidden="true" />
                 Add domain
@@ -234,6 +234,8 @@ function DomainsPanel() {
       >
         {list.error ? (
           <LoadError error={list.error} onRetry={() => list.reload()} what="domains" />
+        ) : list.data && list.data.domains.length === 0 && resource.server_id ? (
+          <NoDomains ports={list.data.ports} compose={list.data.compose} onAdd={canManage ? () => setEditing("new") : undefined} reload={() => list.reload()} />
         ) : (
           <DataTable
             label={`Domains of ${resource.name}`}
@@ -244,9 +246,9 @@ function DomainsPanel() {
             empty={resource.server_id ? "No domains yet. Point a DNS record at the server, then add the name here." : "Domains need the resource to be placed on a server first."}
           />
         )}
-        <p className={`${styles.note} ${styles.after}`}>
-          Changes apply to the server’s edge router within seconds, without a deploy or a restart. Certificates are issued and renewed automatically once the name resolves to the server.
-        </p>
+        {list.data?.domains.length ? (
+          <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
+        ) : null}
       </Section>
       {editing ? (
         <DomainDialog
@@ -273,6 +275,78 @@ function DomainsPanel() {
             await refresh()
           }}
         />
+      ) : null}
+    </div>
+  )
+}
+
+// No domains yet: a generated name is one click away (Railway-style), with your own name as the alternative.
+// Generated names are an environment setting (every app with a port gets one), and they need a wildcard base or
+// sslip.io-style names from an instance admin; when none appears, say so instead of waiting forever.
+function NoDomains({ ports, compose, onAdd, reload }: { ports: readonly number[]; compose: boolean; onAdd?: () => void; reload: () => Promise<void> }) {
+  const { resource, environment, perms } = useResource()
+  const key = `/environments/${resource.environment_id}/routing`
+  const routing = useApi<EnvironmentRouting>(key)
+  const [waiting, setWaiting] = useState(false)
+  const canGenerate = perms.can("domain:manage")
+  const envName = environment?.name ?? "this environment"
+  const portless = !compose && ports.length === 0
+
+  // Names are made in the background within seconds: look a few times, then give up and explain.
+  useEffect(() => {
+    if (!waiting) return
+    let tries = 0
+    const timer = window.setInterval(() => {
+      tries += 1
+      void reload()
+      if (tries >= 8) {
+        window.clearInterval(timer)
+        setWaiting(false)
+      }
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [waiting, reload])
+
+  const generate = async () => {
+    try {
+      const next = await api.put<EnvironmentRouting>(key, { auto_domains: true })
+      setCached(key, next)
+      notify.success(`Generated domains on in ${envName}`, { description: `Every app in ${envName} gets a name.` })
+      setWaiting(true)
+    } catch (caught) {
+      notify.error("Couldn’t generate a domain", { description: errorMessage(caught) })
+    }
+  }
+
+  const on = routing.data?.auto_domains === true
+  return (
+    <div className={styles.emptyBlock}>
+      {portless ? (
+        <p className={styles.muted}>No domains. {resource.name} has no port to route to; add one in Settings first.</p>
+      ) : waiting ? (
+        <Status tone="progress" label="Generating a domain…" live />
+      ) : on ? (
+        <p className={styles.muted}>
+          No domains yet. Generated names are on in {envName}, but none was made: they need a wildcard base or sslip.io-style names, which an instance admin sets in
+          Settings → Instance → Domains.
+        </p>
+      ) : (
+        <p className={styles.muted}>No domains yet. Generate one, or point a DNS record at the server and add your own.</p>
+      )}
+      {!portless && !waiting && (canGenerate || onAdd) ? (
+        <div className={styles.formActions}>
+          {canGenerate && routing.data && !on ? (
+            <Button variant="primary" size="sm" onClick={() => void generate()}>
+              Generate a domain
+            </Button>
+          ) : null}
+          {onAdd ? (
+            <Button size="sm" onClick={onAdd}>
+              <Plus aria-hidden="true" />
+              Add domain
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   )

@@ -346,7 +346,7 @@ test.describe("canvas", () => {
   test("single-key shortcuts can be turned off; Ctrl+K stays; they never fire while typing", async ({ page }) => {
     await openCanvas(page, "&resource=api&tab=logs")
     // While typing in a field, A, V and G then S stay text.
-    const filter = panel(page).getByPlaceholder("Filter lines")
+    const filter = panel(page).getByLabel("Show only lines matching")
     await filter.click()
     await page.keyboard.type("avgs")
     await expect(filter).toHaveValue("avgs")

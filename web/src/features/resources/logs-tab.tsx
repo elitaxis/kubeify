@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, SearchInput, Segmented, SelectInput, SwitchField } from "@/components/ui/forms"
+import { buttonClass } from "@/components/ui/button-class"
+import { FormField, NumberField, SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { notify } from "@/components/ui/toast"
+import { Hint } from "@/components/ui/tooltip"
 import { apiFetch, api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ContainerList, LogStreamMessage, LogUsage, ResourceLogPage } from "@/lib/api/types"
@@ -81,12 +83,26 @@ function LogsPanel() {
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }))
 
   return (
-    <div className={styles.panel}>
-      <div className={styles.toolbar} role="group" aria-label="Log filters">
-        <div className={styles.grow}>
-          <SearchInput aria-label="Filter lines" placeholder={filters.regex ? "Regular expression" : "Filter lines"} value={filters.q} onValueChange={(value: string) => set({ q: value })} spellCheck={false} />
+    <div className={styles.logs}>
+      <div className={styles.logFilters} role="group" aria-label="Log filters">
+        <div className={styles.logQuery}>
+          <SearchInput
+            aria-label="Show only lines matching"
+            placeholder={filters.regex ? "Only lines matching a regular expression" : "Only lines containing"}
+            value={filters.q}
+            onValueChange={(value: string) => set({ q: value })}
+            spellCheck={false}
+          />
+          <Hint
+            hint={filters.regex ? "Regular expression on" : "Match a regular expression"}
+            aria-label="Regular expression"
+            aria-pressed={filters.regex}
+            className={`${buttonClass({ variant: "ghost", size: "sm" })} ${styles.regexToggle}`}
+            onClick={() => set({ regex: !filters.regex })}
+          >
+            <span aria-hidden="true">.*</span>
+          </Hint>
         </div>
-        <SwitchField label="Regex" checked={filters.regex} onCheckedChange={(checked: boolean) => set({ regex: checked })} />
         <Segmented
           aria-label="Stream"
           value={filters.stream}

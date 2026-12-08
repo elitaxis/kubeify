@@ -416,10 +416,20 @@
     flex-wrap: wrap;
   }
 
+  /* Its own row: Roll back and Redeploy share the width, More actions at the end. */
   .panelActions {
     order: 3;
     flex-basis: 100%;
     margin-top: var(--space-2);
+  }
+
+  .panelActions > :not([aria-haspopup]) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .panelActions > [aria-haspopup] {
+    order: 1;
   }
 
   .panelWindow {
@@ -554,4 +564,97 @@
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-7);
   }
+}
+
+/* Wraps the deployments table so a rollback can put focus back on the new deploy's row. */
+.tableWrap {
+  min-width: 0;
+}
+
+/* "2 saved changes not deployed" after a rollback: a quiet way to apply them, in the warning's color. */
+.driftButton {
+  color: var(--color-warn-text);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 3px;
+}
+
+.driftButton:hover {
+  text-decoration-color: currentColor;
+}
+
+.driftButton:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* Logs tab: one row of filters right above the viewer, the storage note under it. */
+.logs {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.logFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.logFilters > * {
+  min-width: 0;
+}
+
+.logQuery {
+  display: flex;
+  flex: 1 1 16rem;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.logQuery > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The regex switch as a ".*" toggle beside the filter it changes. */
+.regexToggle {
+  min-width: 2rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+}
+
+.regexToggle[aria-pressed="true"] {
+  background: var(--color-fill-hover);
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px var(--color-border-strong);
+}
+
+/* A note under a table: a 12px gap from its last rule, so the text never touches it. */
+.tableNote {
+  margin: 0;
+  padding-top: var(--space-3);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+/* An empty list's one line and its actions, between hairlines like a table's empty row. */
+.emptyBlock {
+  display: grid;
+  gap: var(--space-3);
+  justify-items: start;
+  padding: var(--space-4) 0;
+  border-block: 1px solid var(--color-border);
+}
+
+.emptyBlock > p {
+  margin: 0;
+}
+
+.address {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
