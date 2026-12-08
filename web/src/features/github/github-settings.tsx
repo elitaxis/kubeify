@@ -11,7 +11,7 @@ import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -49,6 +49,20 @@ export function PublicUrlHint() {
         Install guide
       </a>
     </p>
+  )
+}
+
+// What to do when the server has no public URL yet (the manifest flow answers 409): instance admins get the
+// place to set the panel domain, everyone else whom to ask.
+export function PublicAddressFix() {
+  const { instanceAdmin } = useWorkspace()
+  return instanceAdmin ? (
+    <>
+      Set the panel domain in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Instance → Domains</Link>, re-run <span className="mono">kubeify install --host</span> with that domain,
+      then try again.
+    </>
+  ) : (
+    <>Ask an instance admin to set the panel’s public address, then try again.</>
   )
 }
 
@@ -92,7 +106,7 @@ export function GithubAppsScreen() {
             <EmptyState
               id="github-empty"
               title="Connect GitHub"
-              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Owners and admins (provider:manage) connect GitHub." }}
+              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Ask an owner or admin to connect it." }}
             >
               Kubeify creates a GitHub App for this organization in one step; you then install it on the repositories to deploy.
             </EmptyState>
@@ -200,7 +214,7 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
             </a>
           }
         >
-          GitHub has to reach Kubeify over HTTPS. Set server.public_base_url, then try again.
+          GitHub has to reach Kubeify over HTTPS. <PublicAddressFix />
         </Notice>
       ) : null}
       <FormField label="GitHub organization" description="Leave empty to create the app under your own GitHub account." error={errors.organization}>
@@ -586,7 +600,7 @@ function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: 
         {app.webhook_url ? <Copyable value={app.webhook_url} label="Webhook URL" variant="block" /> : <Notice tone="warning" title="No webhook URL">Set the panel’s public URL so GitHub can deliver events.</Notice>}
         <PublicUrlHint />
       </div>
-      {canManage ? <Deliveries app={app} /> : permsLoading ? null : <p className={styles.muted}>Recent deliveries are visible to owners and admins (provider:manage).</p>}
+      {canManage ? <Deliveries app={app} /> : permsLoading ? null : <p className={styles.muted}>Recent deliveries are visible to owners and admins.</p>}
     </Section>
   )
 }

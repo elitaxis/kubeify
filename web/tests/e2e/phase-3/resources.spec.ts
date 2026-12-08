@@ -161,6 +161,7 @@ test("variables: add, mask a secret and reveal it, edit with a preview, import .
   await dialog.getByLabel("Name").fill("LOG_LEVEL")
   await dialog.locator('[contenteditable="true"]').fill("info")
   await dialog.getByRole("button", { name: "Add variable" }).click()
+  await expect(dialog).toBeHidden()
   await expect(variables.getByRole("row", { name: /LOG_LEVEL/ })).toContainText("info")
 
   await page.getByRole("button", { name: "Add variable" }).click()
@@ -279,7 +280,14 @@ test("a database is created from the catalogue and shows a masked connection", a
 
 test("the remaining tabs: logs, terminal and domains", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/domains`)
-  await expect(page.getByRole("table", { name: "Domains of web" })).toBeVisible()
+  // No domains: the app is private (the default, decision n56), at the address other resources use. Without a
+  // wildcard base it is published under your own name.
+  const domains = page.getByRole("region", { name: "Domains" })
+  await expect(domains.getByText(/^Private\. Only resources in production can reach web/)).toBeVisible()
+  await expect(domains.getByText("web:80", { exact: true })).toBeVisible()
+  await expect(domains.getByText(/^Generated names need a wildcard base/)).toBeVisible()
+  await expect(domains.getByRole("button", { name: "Generate domain" })).toHaveCount(0)
+  await expect(domains.getByRole("button", { name: "Add custom domain" })).toBeVisible()
   await review(page, "resource-domains", phaseThreeShots)
 
   await page.goto(`/resources/${appId}/logs`)
@@ -304,7 +312,7 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
 
   for (const [path, heading, shot] of [
     ["/settings/registry", "Registry and Git", "settings-registry-git"],
-    ["/settings/terminal-sessions", "Terminal sessions", "settings-terminal-sessions"],
+    ["/settings/terminal-sessions", "Security", "settings-terminal-sessions"],
     ["/settings/instance/registry", "Registry", "settings-instance-registry"],
     ["/settings/instance/operations", "Terminals and logs", "settings-instance-operations"],
   ] as const) {
@@ -335,11 +343,11 @@ test("a Viewer sees resources but no deploy, write, reveal or terminal controls"
   await expect(page.getByRole("button", { name: "Actions for LOG_LEVEL" })).toHaveCount(0)
   const secret = page.getByRole("table", { name: "Variables of web", exact: true }).getByRole("row", { name: /API_KEY/ })
   await expect(secret.getByRole("button", { name: "Reveal API_KEY" })).toBeDisabled()
-  await expect(secret).toContainText("Needs env:read_secret.")
+  await expect(secret).toContainText("Your role can’t reveal secrets.")
   await review(page, "viewer-environment", phaseThreeShots)
 
   await signedIn(page, `/resources/${appId}/terminal`)
-  await expect(page.getByText("Opening a terminal needs the terminal:open permission.")).toBeVisible()
+  await expect(page.getByText("Your role can’t open terminals here.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Open terminal" })).toHaveCount(0)
 
   await signedIn(page, `/resources/${appId}/settings`)

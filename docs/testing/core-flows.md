@@ -53,8 +53,10 @@ Hub once).
    conversion) → Install on GitHub (new tab, back to the setup URL) → Sync
    from GitHub → the installation lists `acme/api`. A project and an app
    built from `acme/api` that deploys on push; the mock delivers a signed
-   `push`; deploy #1 of the pushed commit appears, by `octocat`, and ends
-   saying no build server is available; the delivery is on the app's page.
+   `push`; deploy #1 of the pushed commit appears, by `octocat`, and builds
+   on the app's own server (the only one, [n54](../decisions.md#n54)) until
+   the clone, which the mock does not serve; the delivery is on the app's
+   page.
    Building from Git (clone with the scoped installation token, BuildKit,
    the managed registry) is `crates/server/tests/github_e2e.rs`, which runs
    it in Docker-in-Docker with an HTTPS Git server ([n43](../decisions.md#n43)).

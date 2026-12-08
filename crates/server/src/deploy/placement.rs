@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use kubeify_core::deploy::build::ServerPurpose;
 use kubeify_core::deploy::placement::{self, Candidate};
 use kubeify_core::deploy::ports::{self as core_ports, PortAllocError};
 use kubeify_core::deploy::spec::{Placement, ResourceSpec};
@@ -17,8 +18,26 @@ fn conflict(msg: impl Into<String>) -> ApiError {
     CoreError::Conflict(msg.into()).into()
 }
 
-/// Picks the server for a resource: the requested one (must exist and not
-/// be removed), or the best online one.
+/// The `422` for placing a resource on a dedicated build server.
+#[must_use]
+pub fn builds_only(name: &str) -> ApiError {
+    ApiError::invalid_field(
+        "placement/server_id",
+        "server_builds_only",
+        format!(
+            "{name} is a dedicated build server and runs builds only; choose another server, or \
+             change its purpose in Servers"
+        ),
+    )
+}
+
+/// Picks the server for a resource: the requested one (must exist, not be
+/// removed and not be a dedicated build server), or the best online one
+/// that runs apps. The chosen server's row stays share-locked until the
+/// caller's transaction ends, so a concurrent change of its purpose
+/// (`PATCH /servers/{id}`, which locks the row for update) either waits
+/// for the resource to exist and then sees it, or finishes first and is
+/// seen here.
 pub async fn pick(
     conn: &mut PgConnection,
     org: kubeify_core::OrgId,
@@ -27,13 +46,16 @@ pub async fn pick(
 ) -> Result<ServerId, ApiError> {
     if let Some(id) = placement.server_id {
         let id = ServerId::from_uuid(id);
-        return match servers_db::get_server(&mut *conn, id).await? {
+        return match servers_db::share_lock_server(&mut *conn, id).await? {
             Some(s) if s.removed_at.is_none() && s.dedicated_org_id.is_some_and(|o| o != org) => {
                 Err(ApiError::invalid_field(
                     "placement/server_id",
                     "server_dedicated",
                     "this server is dedicated to another org",
                 ))
+            }
+            Some(s) if s.removed_at.is_none() && s.purpose == ServerPurpose::Builds => {
+                Err(builds_only(&s.name))
             }
             Some(s) if s.removed_at.is_none() => Ok(s.id),
             _ => Err(ApiError::invalid_field(
@@ -43,6 +65,33 @@ pub async fn pick(
             )),
         };
     }
+    let chosen = pick_automatic(conn, org, placement, spec).await?;
+    // The list above was read without locks: confirm the choice under the
+    // share lock (it may have just become a build server, been dedicated
+    // to another org or been removed).
+    match servers_db::share_lock_server(&mut *conn, chosen).await? {
+        Some(s)
+            if s.removed_at.is_none()
+                && s.purpose != ServerPurpose::Builds
+                && s.dedicated_org_id.is_none_or(|o| o == org) =>
+        {
+            Ok(s.id)
+        }
+        _ => Err(conflict(
+            "cannot place the resource: the server picked for it changed while it was being \
+             created (it became a build server, was dedicated to another org or was removed); \
+             try again",
+        )),
+    }
+}
+
+/// The best online server that runs apps for `org` (unlocked read).
+async fn pick_automatic(
+    conn: &mut PgConnection,
+    org: kubeify_core::OrgId,
+    placement: &Placement,
+    spec: &ResourceSpec,
+) -> Result<ServerId, ApiError> {
     let servers = servers_db::list_servers(&mut *conn, false).await?;
     let placed = db::placed_specs(&mut *conn).await?;
     let mut reserved: BTreeMap<ServerId, (u64, u32)> = BTreeMap::new();
@@ -54,10 +103,12 @@ pub async fn pick(
         e.0 += mem;
         e.1 += 1;
     }
-    // Servers dedicated to another org never take this org's resources.
+    // Servers dedicated to another org never take this org's resources,
+    // and dedicated build servers take none.
     let candidates: Vec<Candidate> = servers
         .iter()
         .filter(|s| s.dedicated_org_id.is_none_or(|o| o == org))
+        .filter(|s| s.purpose != ServerPurpose::Builds)
         .map(|s| {
             let facts = s.facts.clone().unwrap_or_default();
             let labels: BTreeMap<String, String> =
@@ -74,8 +125,22 @@ pub async fn pick(
             }
         })
         .collect();
-    placement::pick(&candidates, &placement.labels, spec.reserved_memory_bytes())
-        .map_err(|e| conflict(format!("cannot place the resource: {e}")))
+    placement::pick(&candidates, &placement.labels, spec.reserved_memory_bytes()).map_err(|e| {
+        let only_builders = servers.iter().any(|s| {
+            s.purpose == ServerPurpose::Builds
+                && s.status == ServerStatus::Online
+                && s.dedicated_org_id.is_none_or(|o| o == org)
+        });
+        if matches!(e, placement::PlacementError::NoServers) && only_builders {
+            conflict(
+                "cannot place the resource: every online server is a dedicated build server, \
+                 which runs builds only; add a server that runs apps, or change a server's \
+                 purpose in Servers",
+            )
+        } else {
+            conflict(format!("cannot place the resource: {e}"))
+        }
+    })
 }
 
 /// Ports in use on a server's host outside Kubeify's allocations: what its

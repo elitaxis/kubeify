@@ -31,6 +31,7 @@ export function BaseCommands() {
       id: "preferences",
       label: "Preferences",
       order: 100,
+      catalog: true,
       commands: [
         {
           kind: "page",

@@ -818,6 +818,20 @@ async fn node_dedication(
     };
     let mut fields = Fields::default();
     for (i, s) in servers.iter().enumerate() {
+        // A dedicated build server runs builds only: pods would run there
+        // (n54).
+        if s.purpose == kubeify_core::deploy::build::ServerPurpose::Builds {
+            fields.push(
+                &format!("nodes[{i}]"),
+                "server_builds_only",
+                format!(
+                    "{} is a dedicated build server and runs builds only; change its purpose in \
+                     Servers before adding it to a cluster",
+                    s.name
+                ),
+            );
+            continue;
+        }
         if let Some((code, msg)) =
             crate::deploy::dedication::check_join(m.conn(), s.id, &s.name, s.dedicated_org_id, org)
                 .await?

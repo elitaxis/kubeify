@@ -1,12 +1,13 @@
 "use client"
 
-import { Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Play, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
+import { Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Play, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { createContext, use, useMemo, useState, type ReactNode } from "react"
+import { createContext, use, useEffect, useMemo, useState, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
+import { Copyable } from "@/components/ui/copyable"
 import { buttonClass } from "@/components/ui/button-class"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField } from "@/components/ui/forms"
@@ -16,13 +17,15 @@ import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { shortImage } from "@/features/canvas/model"
 import { ReleaseDialog, RollbackDialog as ReleaseRollbackDialog } from "@/features/deploy-controls/trigger"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
+import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -79,11 +82,19 @@ export function useResourceData(resourceId: string) {
   const deploymentsKey = resource && resource.kind !== "volume" ? apiKey(`${key}/deployments`, { limit: 25 }) : null
   const deployments = useApi<DeploymentList>(deploymentsKey)
   const previewKey = resource && resource.kind !== "volume" ? `${key}/deploy/preview` : null
-  const preview = useApi<DeployPreview>(previewKey)
+  const previewData = useApi<DeployPreview>(previewKey)
   const database = useApi<DatabaseView>(resource?.kind === "database" ? `/databases/${resourceId}` : null)
   const busy = deployments.data?.items.some((item) => inFlight(item.state)) ?? false
   usePolling(key, busy ? 3000 : 10_000)
   usePolling(deploymentsKey, busy ? 3000 : 30_000)
+  // The dry run compares against the release that was current when it ran. Once another release becomes
+  // current (the first deploy finishes, a rollback, a deploy from elsewhere), it answers a stale question:
+  // hide it (`freshPreview`) and ask again.
+  const preview = freshPreview(previewData.data, resource)
+  const stale = previewData.data !== undefined && resource !== undefined && preview === undefined
+  useEffect(() => {
+    if (stale && previewKey) void invalidate(previewKey)
+  }, [stale, previewKey])
 
   const value = useMemo<ResourceContextValue | null>(
     () =>
@@ -96,13 +107,28 @@ export function useResourceData(resourceId: string) {
             perms,
             servers: servers.data ?? [],
             deployments: deployments.data?.items ?? [],
-            preview: preview.data,
+            preview,
             reload: () => invalidate(key, `/databases/${resourceId}`),
           }
         : null,
-    [resource, projectDetail.data, database.data, perms, servers.data, deployments.data, preview.data, key, resourceId],
+    [resource, projectDetail.data, database.data, perms, servers.data, deployments.data, preview, key, resourceId],
   )
   return { detail, value }
+}
+
+// A dry run is only an answer about the release that is current now: one made before the first release
+// finished (against nothing, so every field "changed") or before a rollback is dropped. Compared with the
+// resource's own current release, so it holds however long the deployment history is.
+export function freshPreview(preview: DeployPreview | undefined, resource: Pick<Resource, "release"> | undefined): DeployPreview | undefined {
+  if (!preview || !resource) return undefined
+  return (preview.current_deployment_id ?? null) === (resource.release?.current?.deployment_id ?? null) ? preview : undefined
+}
+
+// What the current release runs, when it is a rollback: the release it went back to.
+export function rolledBackTo(deployments: readonly Deployment[]): Deployment | undefined {
+  const current = deployments.find((item) => item.current)
+  if (current?.trigger !== "rollback") return undefined
+  return deployments.find((item) => item.id === current.source_deployment_id)
 }
 
 export function ResourceScreen({ resourceId, tab, children }: { resourceId: string; tab: ResourceTab; children: ReactNode }) {
@@ -174,7 +200,7 @@ export function ResourceFrame({
   )
 }
 
-type HeaderDialog = "deploy" | "rollback" | "scale" | "stop" | null
+type HeaderDialog = "deploy" | "apply" | "rollback" | "scale" | "stop" | null
 
 export function previousRelease(deployments: readonly Deployment[]): Deployment | undefined {
   return deployments.find(canRollBackTo)
@@ -186,11 +212,18 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
   const status = resourceStatus(resource)
   const current = deployments.find((item) => item.current)
   const target = previousRelease(deployments)
+  const back = rolledBackTo(deployments)
   const changes = current && preview?.changed ? countChanges(preview.diff) : 0
+  // After a rollback the saved configuration differs from what runs on purpose: the primary keeps running the
+  // rollback (Redeploy) and applying the saved changes is a quiet, explicit choice.
+  const drift = back ? changes : 0
+  const pending = back ? 0 : changes
+  const forward = target ? isForward(target, deployments) : false
   const canDeploy = perms.can("deploy:create") && resource.kind !== "volume"
   const canOperate = perms.can("resource:operate") && resource.kind !== "volume"
   const server = serverName(servers, resource.server_id)
   const compose = resource.spec.source?.type === "compose"
+  const address = usePublicAddress(resource, perms.can("domain:manage"))
 
   const operate = async (action: "restart" | "start" | "stop") => {
     try {
@@ -220,17 +253,34 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
         {menu.length > 0 ? <ActionMenu label={`More actions for ${resource.name}`} items={menu} /> : null}
         {perms.can("deploy:rollback") && target ? (
           <Button onClick={() => setDialog("rollback")} data-resource-action="rollback">
-            <Undo2 aria-hidden="true" />
-            Roll back to #{target.number}
+            {forward ? <Redo2 aria-hidden="true" /> : <Undo2 aria-hidden="true" />}
+            {forward ? "Return" : "Roll back"} to #{target.number}
           </Button>
         ) : null}
         {canDeploy ? (
           <Button variant="primary" onClick={() => setDialog("deploy")} data-resource-action="deploy">
             {current ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
-            {!current ? "Deploy" : changes > 0 ? "Deploy changes" : "Redeploy"}
+            {!current ? "Deploy" : pending > 0 ? "Deploy changes" : "Redeploy"}
           </Button>
         ) : null}
       </>
+    ) : null
+  const changeNote =
+    pending > 0 ? (
+      <span className={styles.warning}>{pending === 1 ? "1 change not deployed" : `${pending} changes not deployed`}</span>
+    ) : drift > 0 && back ? (
+      <span>
+        Rolled back to #{back.number},{" "}
+        {canDeploy ? (
+          <button type="button" className={`${styles.linkButton} ${styles.driftButton}`} onClick={() => setDialog("apply")}>
+            {drift === 1 ? "1 saved change not deployed" : `${drift} saved changes not deployed`}
+          </button>
+        ) : (
+          <span className={styles.warning}>{drift === 1 ? "1 saved change not deployed" : `${drift} saved changes not deployed`}</span>
+        )}
+      </span>
+    ) : back ? (
+      <span>Rolled back to #{back.number}</span>
     ) : null
   const kind = database ? `${database.engine} ${database.version}` : kindLabel[resource.kind]
   const image = current?.image ?? resource.release?.current?.image ?? (resource.kind !== "volume" && resource.kind !== "database" ? sourceSummary(resource.spec) : undefined)
@@ -263,9 +313,14 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
           <div className={styles.panelMeta}>
             <Status tone={status.tone} label={status.label} />
             <span>{kind}</span>
-            {image ? <span className={`mono ${styles.panelImage}`}>{image}</span> : null}
+            {address}
+            {image ? (
+              <span className={styles.panelImage}>
+                <Copyable value={image} label="image" display={shortImage(image)} />
+              </span>
+            ) : null}
             {server ? <span className={styles.panelOptional}>on {server}</span> : null}
-            {changes > 0 ? <span className={styles.warning}>{changes === 1 ? "1 change not deployed" : `${changes} changes not deployed`}</span> : null}
+            {changeNote}
           </div>
         </div>
       ) : (
@@ -277,15 +332,17 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
           meta={
             <>
               <span>{kind}</span>
+              {address}
               {resource.kind !== "volume" && resource.kind !== "database" ? <span className="mono hide-narrow">{sourceSummary(resource.spec)}</span> : null}
               {server ? <span className="hide-narrow">on {server}</span> : null}
-              {changes > 0 ? <span className={styles.warning}>{changes === 1 ? "1 change not deployed" : `${changes} changes not deployed`}</span> : null}
+              {changeNote}
             </>
           }
           actions={actions ?? undefined}
         />
       )}
       <DeployDialog open={dialog === "deploy"} onOpenChange={(open) => setDialog(open ? "deploy" : null)} />
+      <DeployDialog apply open={dialog === "apply"} onOpenChange={(open) => setDialog(open ? "apply" : null)} />
       {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
       <ScaleDialog open={dialog === "scale"} onOpenChange={(open) => setDialog(open ? "scale" : null)} />
       <ConfirmDialog
@@ -303,11 +360,15 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
 
 // Deploy (or redeploy) with the dry run first: what changes against the running release (spec §10).
 // The deploy controls answer inside the dialog: a request in a protected environment, or the refusal's rule.
-export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+// After a rollback, Deploy (the header's primary and the palette) redeploys the rolled-back release; `apply`
+// deploys the saved configuration instead (the header's "N saved changes not deployed").
+export function DeployDialog({ open, onOpenChange, apply = false }: { open: boolean; onOpenChange: (open: boolean) => void; apply?: boolean }) {
   const { resource, environment, perms, deployments, preview } = useResource()
   const current = deployments.find((item) => item.current)
-  const changed = !current || Boolean(preview?.changed)
+  const back = rolledBackTo(deployments)
+  const changed = !current || (Boolean(preview?.changed) && (!back || apply))
   const commit = preview?.diff && typeof preview.diff === "object" ? (preview.diff as Record<string, { before?: unknown; after?: unknown }>).commit : undefined
+  const saved = preview?.changed ? countChanges(preview.diff) : 0
 
   return (
     <ReleaseDialog
@@ -320,9 +381,13 @@ export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChan
       description={
         !current
           ? "Starts the first release with the configuration below."
-          : changed
-            ? "These changes go live with this deploy. The current release keeps serving until the new one is healthy."
-            : `Nothing changed since #${current.number}. Redeploying starts it again from the same image.`
+          : changed && back
+            ? `Replaces the rollback to #${back.number} with your saved configuration. The current release keeps serving until the new one is healthy.`
+            : changed
+              ? "These changes go live with this deploy. The current release keeps serving until the new one is healthy."
+              : back
+                ? `Runs #${back.number}’s image and configuration again, as the rollback did.${saved > 0 ? ` Your saved configuration isn’t applied (${saved === 1 ? "1 change" : `${saved} changes`}).` : ""}`
+                : `Nothing changed since #${current.number}. Redeploying starts it again from the same image.`
       }
       submitLabel={!current ? "Deploy" : changed ? "Deploy changes" : "Redeploy"}
       action={{ path: changed ? "deploy" : "redeploy" }}
@@ -340,8 +405,25 @@ export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChan
 }
 
 function RollbackDialog({ target, open, onOpenChange }: { target: Deployment; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { resource, environment, perms } = useResource()
-  return <ReleaseRollbackDialog target={target} open={open} onOpenChange={onOpenChange} resource={resource} environment={environment} perms={perms} />
+  const { resource, environment, perms, deployments } = useResource()
+  return (
+    <ReleaseRollbackDialog
+      target={target}
+      forward={isForward(target, deployments)}
+      open={open}
+      onOpenChange={onOpenChange}
+      resource={resource}
+      environment={environment}
+      perms={perms}
+    />
+  )
+}
+
+// Whether going to `target` moves forward: after rolling back to #1, the release before the rollback (#2) is newer
+// than what runs.
+export function isForward(target: Deployment, deployments: readonly Deployment[]): boolean {
+  const running = rolledBackTo(deployments) ?? deployments.find((item) => item.current)
+  return running !== undefined && target.number > running.number
 }
 
 function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
@@ -405,6 +487,7 @@ function DeployCommands() {
   const { resource, perms, deployments } = useResource()
   const [dialog, setDialog] = useState<"deploy" | "rollback" | null>(null)
   const target = previousRelease(deployments)
+  const forward = target ? isForward(target, deployments) : false
   const group = useMemo<PaletteGroup | null>(
     () =>
       resource.kind === "volume"
@@ -418,11 +501,20 @@ function DeployCommands() {
                 ? [{ kind: "action" as const, id: "resource:deploy", label: `Deploy or redeploy ${resource.name}…`, icon: RotateCw, keywords: ["redeploy", "release"], run: () => setDialog("deploy") }]
                 : []),
               ...(perms.can("deploy:rollback") && target
-                ? [{ kind: "action" as const, id: "resource:rollback", label: `Roll back ${resource.name} to #${target.number}…`, icon: Undo2, keywords: ["rollback", "revert"], run: () => setDialog("rollback") }]
+                ? [
+                    {
+                      kind: "action" as const,
+                      id: "resource:rollback",
+                      label: `${forward ? "Return" : "Roll back"} ${resource.name} to #${target.number}…`,
+                      icon: forward ? Redo2 : Undo2,
+                      keywords: ["rollback", "revert"],
+                      run: () => setDialog("rollback"),
+                    },
+                  ]
                 : []),
             ],
           },
-    [resource.kind, resource.name, perms, target],
+    [resource.kind, resource.name, perms, target, forward],
   )
   useRegisterCommands(group)
   return (
@@ -430,6 +522,55 @@ function DeployCommands() {
       <DeployDialog open={dialog === "deploy"} onOpenChange={(open) => setDialog(open ? "deploy" : null)} />
       {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
     </>
+  )
+}
+
+// Where the app answers: its first own domain, else its generated name (opens in a new tab). Without one it is
+// private (decision n56), and publishing it is one click away for people who manage domains; a published port or
+// the host's network makes it public at the server's address, which the header says instead.
+function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
+  const placed = routed(resource) && Boolean(resource.server_id)
+  // The domain list is only needed for "Generate domain" (whether a name can be made) and, from an older control
+  // plane, to resolve the exposure here.
+  const fallback = needsDomainsForExposure(resource)
+  const list = useApi<DomainList>(placed && (fallback || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
+  const { generate, generating } = useGenerateDomain(resource)
+  if (!routed(resource) || (placed && fallback && !list.data)) return null
+  const reach = exposure(resource, list.data)
+  if (reach.kind !== "public-domain") {
+    return (
+      <span className={styles.address}>
+        {exposureLabel(reach)}
+        {reach.kind === "private" && canManage && list.data?.generated_available ? (
+          <>
+            {" · "}
+            <button type="button" className={`link ${styles.linkButton}`} onClick={() => void generate()} disabled={generating}>
+              {generating ? "Generating…" : "Generate domain"}
+            </button>
+          </>
+        ) : null}
+      </span>
+    )
+  }
+  const domain = reach.domain
+  if (isWildcard(domain)) {
+    return (
+      <span className={styles.address}>
+        Public on{" "}
+        <span className="mono" translate="no">
+          {domain.hostname}
+        </span>
+      </span>
+    )
+  }
+  return (
+    <span className={styles.address}>
+      <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">
+        {domain.hostname}
+        {domain.path_prefix === "/" ? "" : domain.path_prefix}
+        <span className="visually-hidden"> (opens in a new tab)</span>
+      </a>
+    </span>
   )
 }
 

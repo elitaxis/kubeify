@@ -88,20 +88,32 @@
   overflow-wrap: anywhere;
 }
 
+/* Each item starts with its "·"; the line is pulled left by one separator and clipped there, so whatever starts a
+   line (the first item, or one that wrapped) never shows a dangling dot. 3px stay for focus rings. */
 .meta {
+  --separator: 1.25rem;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: var(--space-2);
   margin-top: var(--space-1);
+  margin-left: calc(-1 * var(--separator));
+  clip-path: inset(-0.5rem -0.5rem -0.5rem calc(var(--separator) - 3px));
   color: var(--color-text-2);
 }
 
-.meta > * + *::before {
+.meta > * {
+  position: relative;
+  margin-left: var(--separator);
+}
+
+/* Outside the item's own layout (a status is a flex row with its own gap). */
+.meta > *::before {
   content: "·";
-  display: inline-block;
-  margin-right: var(--space-2);
+  position: absolute;
+  left: calc(-1 * var(--separator));
+  width: var(--separator);
   color: var(--color-border-strong);
+  text-align: center;
 }
 
 .status {
@@ -140,8 +152,14 @@
     margin-left: 0;
   }
 
-  .actions > * {
-    flex: 1;
+  /* Two classes, so this beats the button's own `flex: none`. An icon-only button (More actions, named by its
+     aria-label since it has no text) keeps its size. */
+  .head .actions > * {
+    flex: 1 1 0;
+  }
+
+  .head .actions > [aria-label] {
+    flex: none;
   }
 }
 
@@ -155,5 +173,41 @@
     display: inline-flex;
     align-items: center;
     min-height: var(--control-height);
+  }
+}
+
+/* Phones: the trail fits the bar instead of scrolling out of it (a clipped crumb read as a stray "/ |"). Only the
+   way up one level and the page itself stay, each shortened with an ellipsis when long; the parent stays a 44 px
+   target. The earlier levels are one tap further up. */
+@media (max-width: 56.25rem) {
+  .crumbs {
+    overflow: hidden;
+  }
+
+  .crumb:not(:nth-last-child(-n + 2)) {
+    display: none;
+  }
+
+  .crumb:nth-last-child(2)::before {
+    content: none;
+  }
+
+  .crumbList,
+  .crumb,
+  .crumbText {
+    min-width: 0;
+  }
+
+  .crumbLink {
+    min-width: 2.75rem;
+  }
+
+  .crumbLink > span:first-child,
+  .crumbText > span:first-child,
+  .current {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }

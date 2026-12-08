@@ -42,7 +42,8 @@ deploy/test/load/remote-load.sh root@<disposable-host> <its-public-name> \
 Per organization (×3): 2 projects, 14 image apps (whoami and
 nginx-alpine with HTTP health checks; every fifth with 2 replicas; 4 with a
 domain), 2 inline compose stacks (whoami + a busybox worker; compose
-releases are resolved by the build service, so `build.allow_app_server`),
+releases are resolved by the build service, so `build.allow_app_server`,
+which is the default since [n54](../decisions.md#n54)),
 2 databases (Postgres 17, Redis 8), 2 cron jobs on nginx apps. Placement is
 round-robin over the 5 nodes. Total: **54 resources** (42 apps, 6 compose,
 6 databases) + 6 cron jobs.
@@ -195,7 +196,8 @@ connections stayed under a quarter of the limit.
 - **The test host is the bottleneck, not Kubeify**: 6 Docker daemons and
   ~70 containers on 4 vCPUs; the control plane used a few percent of a core
   except at the start of the deploy storm (41 % peak).
-- Inline compose stacks need a build server (their release is resolved by
-  the build service): without a `role=builder` server, set
-  `build.allow_app_server` — the first dry run failed all 6 stacks with a
-  clear `no_build_server` error.
+- Inline compose stacks went through the build service (their release is
+  resolved there): before [n54](../decisions.md#n54), without a
+  `role=builder` server, they needed `build.allow_app_server` — the first
+  dry run failed all 6 stacks with a clear `no_build_server` error. Since
+  n54 they resolve on their own server by default.

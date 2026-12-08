@@ -1,0 +1,89 @@
+import { expect, test } from "@playwright/test"
+import { hydrated } from "./helpers"
+import { settledPage } from "./support/ui"
+
+// Settings: an overview of the organization's pages, related pages as tabs, the instance's own list one step
+// in, and personal preferences under Account. Every old address still opens its page.
+
+test("the overview lists the organization's pages with what's in them; each row opens its page", async ({ page }) => {
+  await page.goto("/settings")
+  await settledPage(page)
+  const rows = page.getByRole("list", { name: "Organization settings" }).getByRole("link")
+  await expect(rows).toHaveText([/^Organization/, /^Members\s*\d+ (person|people)/, /^GitHub/, /^Notifications/, /^Security\s*Runtime policy/, /^Domains and certificates/, /^Registry and Git/, /^Instance\s*Kubeify/])
+  // The top bar names the org only: the page title is right below.
+  await expect(page.getByRole("banner").getByText("Settings", { exact: true })).toBeHidden()
+  await rows.filter({ hasText: /^Security/ }).click()
+  await expect(page).toHaveURL(/\/settings\/runtime-policy$/)
+  const tabs = page.getByRole("tablist", { name: "Security" })
+  await expect(tabs.getByRole("tab")).toHaveText(["Runtime policy", "Audit log", "Terminal sessions"])
+  await tabs.getByRole("tab", { name: "Audit log" }).click()
+  await expect(page).toHaveURL(/\/settings\/audit$/)
+  await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Security" })).toHaveAttribute("aria-current", "page")
+  await page.goBack()
+  await expect(page).toHaveURL(/\/settings\/runtime-policy$/)
+})
+
+test("old addresses keep working and mark their new place", async ({ page }) => {
+  // Pages that are tabs of one entry take its name as their title; the selected tab says which one.
+  for (const [path, heading, entry, tab] of [
+    ["/settings/roles", "Members", "Members", "Roles"],
+    ["/settings/terminal-sessions", "Security", "Security", "Terminal sessions"],
+    ["/settings/certificates", "Certificates", "Domains and certificates", null],
+    ["/settings/org", "Organization", "Overview", null],
+  ] as const) {
+    await page.goto(path)
+    await hydrated(page)
+    await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible()
+    if (tab) await expect(page.getByRole("tablist", { name: heading }).getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true")
+    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: entry, exact: true })).toHaveAttribute("aria-current", "page")
+  }
+})
+
+test("instance settings sit one step in, with their own list and names that don't clash", async ({ page }) => {
+  await page.goto("/settings")
+  await hydrated(page)
+  const org = page.getByRole("navigation", { name: "Settings" })
+  await expect(org.getByRole("link", { name: "Mail" })).toHaveCount(0)
+  await org.getByRole("link", { name: "Instance" }).click()
+  await expect(page).toHaveURL(/\/settings\/instance\/overview$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Instance" })).toBeVisible()
+  await expect(page.getByRole("definition").filter({ hasText: /^\d+\.\d+/ }).first()).toBeVisible()
+  const instance = page.getByRole("navigation", { name: "Instance settings" })
+  await expect(instance.getByRole("link", { name: "Panel and generated domains" })).toBeVisible()
+  await expect(instance.getByRole("link", { name: "Certificates and ACME" })).toBeVisible()
+  await page.goto("/settings/instance/mail")
+  await hydrated(page)
+  await expect(page.getByRole("navigation", { name: "Instance settings" }).getByRole("link", { name: "Mail" })).toHaveAttribute("aria-current", "page")
+  await page.getByRole("navigation", { name: "Instance settings" }).getByRole("link", { name: "Settings" }).click()
+  await expect(page).toHaveURL(/\/settings$/)
+})
+
+test("preferences live under Account, and the avatar marks Account pages", async ({ page }) => {
+  await page.goto("/account/preferences")
+  await hydrated(page)
+  await expect(page.getByRole("radiogroup", { name: "Theme" })).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Single-key shortcuts" })).toBeVisible()
+  const account = page.getByRole("complementary", { name: "Sidebar" }).getByRole("button", { name: /^Account:/ })
+  await expect(account).toHaveAccessibleName(/\(current section\)$/)
+  await expect(page.getByRole("navigation", { name: "Main" }).locator('[aria-current="page"]')).toHaveCount(0)
+  await account.click()
+  await expect(page.getByRole("menuitem", { name: "Preferences" })).toBeVisible()
+  await expect(page.getByRole("menuitem", { name: /^Kubeify \d/ })).toBeDisabled()
+  await page.keyboard.press("Escape")
+  await page.goto("/projects")
+  await hydrated(page)
+  await expect(page.getByRole("complementary", { name: "Sidebar" }).getByRole("button", { name: /^Account:/ })).not.toHaveAccessibleName(/current/)
+})
+
+test.describe("phones", () => {
+  test.use({ viewport: { width: 390, height: 844 } })
+
+  test("the Settings index is the overview, not a second list of links", async ({ page }) => {
+    await page.goto("/settings")
+    await settledPage(page)
+    await expect(page.getByRole("list", { name: "Organization settings" })).toBeVisible()
+    await expect(page.getByRole("navigation", { name: "Settings" })).toBeHidden()
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(overflow).toBeLessThanOrEqual(0)
+  })
+})

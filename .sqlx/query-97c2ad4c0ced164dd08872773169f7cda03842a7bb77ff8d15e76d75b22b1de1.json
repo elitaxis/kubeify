@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM org_routing_settings\n                          WHERE org_id = $1 AND preview_base_domain IS NOT NULL)\n               OR EXISTS (SELECT 1 FROM routing_settings\n                          WHERE singleton AND (preview_base_domain IS NOT NULL OR sslip_enabled))\n               AS \"available!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "available!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "97c2ad4c0ced164dd08872773169f7cda03842a7bb77ff8d15e76d75b22b1de1"
+}

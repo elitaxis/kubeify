@@ -18,7 +18,7 @@ const WAIT_MS = 12_000
 // ?new=github: choose one of the installations' repositories (the palette's "Deploy a repository" lands here).
 // An installation that lists none yet is asked again (sync, then polling) before the panel says plainly that
 // nothing is visible and how to grant access.
-export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepContext; deployedIn: Readonly<Record<string, string[]>>; keys: boolean; onChoose: (repo: string) => void }) {
+export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; deployedIn: Readonly<Record<string, string[]>>; onChoose: (repo: string) => void }) {
   const [since, setSince] = useState<number | null>(null)
   const now = useNow(1000)
   const waiting = since !== null && now - since < WAIT_MS
@@ -100,7 +100,7 @@ export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepConte
           >
             {canSync
               ? "The installation was asked for its list and reports none. On GitHub, open the app’s installation settings and give it access to the repositories to deploy, then ask again."
-              : "The installation lists none. Owners and admins (provider:manage) can give the app access to repositories on GitHub and sync the list; ask one of them."}
+              : "The installation lists none. Owners and admins can give the app access to repositories on GitHub and sync the list; ask one of them."}
           </Notice>
         )}
         {syncError ? (
@@ -124,7 +124,6 @@ export function RepoPicker({ ctx, deployedIn, keys, onChoose }: { ctx: StepConte
       environment={ctx.environment.name}
       githubAccount={github.active.length === 1 ? github.active[0]!.account_login : undefined}
       autoFocus={false}
-      keys={keys}
     />
   )
 }

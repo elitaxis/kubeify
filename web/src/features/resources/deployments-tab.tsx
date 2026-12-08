@@ -2,14 +2,15 @@
 
 import { X } from "lucide-react"
 import Link from "next/link"
-import { useCallback, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
 import { ConfirmDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
+import { BuildServerFix, isBuildPlacementFailure } from "@/features/servers/build-fix"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -19,7 +20,7 @@ import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
-import { actorLabel, GithubOrigin, originFromConfig, originShort } from "@/features/github/origin"
+import { GithubOrigin, originFromConfig, originShort } from "@/features/github/origin"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -44,8 +45,9 @@ import {
   triggerLabel,
   triggerPast,
 } from "./model"
+import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
-import { resourceTrail, useResource } from "./resource-screen"
+import { isForward, resourceTrail, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
 const PAGE = 25
@@ -115,10 +117,24 @@ export function DeploymentTable({
   onSelect?: (row: Deployment) => void
   compact?: boolean
 }) {
-  const { resource, environment, perms } = useResource()
+  const { resource, environment, perms, deployments } = useResource()
   const [rollback, setRollback] = useState<Deployment | null>(null)
   const now = useNow(5000)
   const canRollback = perms.can("deploy:rollback")
+  const actor = useActorName(resource.org_id)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  // The deploy leading the list when a rollback dialog opened: a different one on close means it started.
+  const leadAtOpen = useRef<string | undefined>(undefined)
+  const openRollback = (row: Deployment) => {
+    leadAtOpen.current = rows[0]?.id
+    setRollback(row)
+  }
+  const closeRollback = () => {
+    const lead = rows[0]?.id
+    const started = lead !== undefined && lead !== leadAtOpen.current
+    setRollback(null)
+    if (started && wrapRef.current) focusRow(wrapRef.current, lead)
+  }
 
   const columns: Column<Deployment>[] = [
     { key: "number", header: "Deploy", cell: (row) => `#${row.number}`, sortValue: (row) => row.number, width: "6rem" },
@@ -159,7 +175,7 @@ export function DeploymentTable({
         />
       ),
     },
-    { key: "by", header: "By", cell: (row) => actorLabel(row.requested_label), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
+    { key: "by", header: "By", cell: (row) => actor(row), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
     { key: "when", header: "When", cell: (row) => formatRelative(row.created_at, now || undefined), muted: true, sortValue: (row) => row.created_at, hideOnNarrow: true },
     { key: "took", header: "Took", cell: (row) => formatDuration(deploymentDuration(row, now)), align: "end", muted: true, width: "6rem" },
     ...(canRollback
@@ -170,14 +186,19 @@ export function DeploymentTable({
             align: "end" as const,
             width: "3rem",
             cell: (row: Deployment) =>
-              canRollBackTo(row) ? <ActionMenu label={`Actions for deploy #${row.number}`} items={[{ id: "rollback", label: `Roll back to #${row.number}…`, onSelect: () => setRollback(row) }]} /> : null,
+              canRollBackTo(row) ? (
+                <ActionMenu
+                  label={`Actions for deploy #${row.number}`}
+                  items={[{ id: "rollback", label: `${isForward(row, deployments) ? "Return" : "Roll back"} to #${row.number}…`, onSelect: () => openRollback(row) }]}
+                />
+              ) : null,
           },
         ]
       : []),
   ]
 
   return (
-    <>
+    <div ref={wrapRef} className={styles.tableWrap}>
       <DataTable
         label={`Deployments of ${resource.name}`}
         columns={columns}
@@ -192,10 +213,38 @@ export function DeploymentTable({
         footer={footer}
       />
       {rollback ? (
-        <RollbackDialog target={rollback} open onOpenChange={(open) => (open ? undefined : setRollback(null))} resource={resource} environment={environment} perms={perms} />
+        <RollbackDialog
+          target={rollback}
+          forward={isForward(rollback, deployments)}
+          open
+          onOpenChange={(open) => (open ? undefined : closeRollback())}
+          resource={resource}
+          environment={environment}
+          perms={perms}
+        />
       ) : null}
-    </>
+    </div>
   )
+}
+
+// After a rollback started from a row's menu, the dialog hands focus back to that row's menu button, in the
+// last column of a table that scrolls sideways, which scrolls the deploy numbers out of view. Put focus on the
+// new deploy's row (its first cell) and the table back at its start instead; the dialog restores focus a frame
+// or two after closing, so keep at it briefly unless the person has moved on.
+function focusRow(wrap: HTMLElement, key: string) {
+  const until = performance.now() + 800
+  const step = () => {
+    const row = wrap.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(key)}"]`)
+    const active = document.activeElement
+    if (row && active !== row && (active === document.body || active === null || wrap.contains(active))) {
+      row.focus({ preventScroll: true })
+    }
+    for (let node: HTMLElement | null = row?.parentElement ?? null; node && node !== wrap.parentElement; node = node.parentElement) {
+      if (node.scrollLeft > 0) node.scrollLeft = 0
+    }
+    if (performance.now() < until) requestAnimationFrame(step)
+  }
+  requestAnimationFrame(step)
 }
 
 // Collects a deployment's log: the stored lines first, then the live stream until it finishes.
@@ -410,9 +459,11 @@ export function DeploymentView({
   sampleDiff?: DeploymentDiff
   topbarEnd?: ReactNode
 }) {
-  const { resource, environment, perms } = useResource()
+  const { resource, environment, perms, deployments } = useResource()
   const [dialog, setDialog] = useState<"cancel" | "rollback" | null>(null)
   const now = useNow(1000)
+  const actor = useActorName(resource.org_id)
+  const forward = isForward(deployment, deployments)
   const status = deploymentStatus(deployment)
   const live = inFlight(deployment.state)
   const elapsed = formatDuration(deploymentDuration(deployment, now))
@@ -447,7 +498,7 @@ export function DeploymentView({
       </Button>
     ) : canRollBackTo(deployment) && perms.can("deploy:rollback") ? (
       <Button onClick={() => setDialog("rollback")} size={variant === "panel" ? "sm" : undefined}>
-        Roll back to #{deployment.number}
+        {forward ? "Return" : "Roll back"} to #{deployment.number}
       </Button>
     ) : undefined
 
@@ -458,7 +509,7 @@ export function DeploymentView({
           <div className={styles.deployHeadRow}>
             <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
             <span className={styles.muted}>
-              {(triggerPast[deployment.trigger] ?? deployment.trigger).toLowerCase()} by {actorLabel(deployment.requested_label)}
+              {(triggerPast[deployment.trigger] ?? deployment.trigger).toLowerCase()} by {actor(deployment)}
             </span>
             {deployment.current ? <Tag>Current</Tag> : null}
             {actions ? <span className={styles.deployActions}>{actions}</span> : null}
@@ -480,7 +531,7 @@ export function DeploymentView({
           meta={
             <>
               <span>
-                {triggerPast[deployment.trigger] ?? deployment.trigger} by {actorLabel(deployment.requested_label)}
+                {triggerPast[deployment.trigger] ?? deployment.trigger} by {actor(deployment)}
               </span>
               {identity}
               <span className="hide-narrow">{formatDateTime(deployment.created_at)}</span>
@@ -504,7 +555,7 @@ export function DeploymentView({
           ) : null}
         </div>
         {deployment.state === "failed" ? (
-          <Notice tone="danger" title={deployment.error_message || "The deploy failed."}>
+          <Notice tone="danger" title={deployment.error_message || "The deploy failed."} action={isBuildPlacementFailure(deployment.error_code) ? <BuildServerFix code={deployment.error_code} resource={resource} /> : undefined}>
             {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
           </Notice>
         ) : null}
@@ -514,7 +565,7 @@ export function DeploymentView({
         ) : null}
         <Section id="deploy-log" title="Log">
           {!logsAllowed ? (
-            <p className={styles.muted}>Reading logs needs the log:read permission.</p>
+            <p className={styles.muted}>You don’t have access to this resource’s logs.</p>
           ) : logError ? (
             <Notice tone="danger" title="Couldn’t load the log">{errorMessage(logError)}</Notice>
           ) : (
@@ -555,7 +606,7 @@ export function DeploymentView({
           await invalidate(`/deployments/${deployment.id}`, `/resources/${resource.id}`)
         }}
       />
-      <RollbackDialog target={deployment} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} resource={resource} environment={environment} perms={perms} />
+      <RollbackDialog target={deployment} forward={forward} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} resource={resource} environment={environment} perms={perms} />
       {variant === "page" ? (
         <p className={styles.note}>
           <Link href={resourceHref(resource.id, "deployments")} className="link muted">

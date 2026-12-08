@@ -1,0 +1,129 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"resource_id: ResourceId\", r.org_id AS \"org_id: OrgId\",\n                  r.project_id AS \"project_id: ProjectId\",\n                  r.environment_id AS \"environment_id: EnvironmentId\",\n                  r.slug AS resource_slug, en.slug AS environment_slug, p.slug AS project_slug,\n                  r.server_id AS \"server_id!: ServerId\", r.spec,\n                  EXISTS (SELECT 1 FROM github_previews g\n                          WHERE g.environment_id = r.environment_id AND g.state = 'active')\n                      AS \"preview!\"\n           FROM resources r\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           LEFT JOIN environment_routing er ON er.environment_id = r.environment_id\n           WHERE r.deleted_at IS NULL AND en.deleted_at IS NULL AND p.deleted_at IS NULL\n             AND r.server_id IS NOT NULL AND r.kind IN ('app', 'service')\n             AND NOT r.generated_domain_declined\n             AND ((COALESCE(er.auto_domains, FALSE) AND r.kind = 'app')\n                  OR EXISTS (SELECT 1 FROM github_previews g\n                             WHERE g.environment_id = r.environment_id AND g.state = 'active'))\n             AND NOT EXISTS (SELECT 1 FROM domains d\n                             WHERE d.resource_id = r.id AND d.kind IN ('generated', 'preview'))\n           ORDER BY r.created_at\n           LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "environment_slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "project_slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "server_id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "spec",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "preview!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "b51c65b82c8e0b482c5e47d6396f9b6b886cfc19fb735c95f63069433aaae6e5"
+}

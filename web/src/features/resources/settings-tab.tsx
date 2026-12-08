@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import { useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { notify } from "@/components/ui/toast"
@@ -13,6 +13,7 @@ import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { BuildSettings, Resource, ResourceSpec } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
+import { isBuildServer } from "@/features/servers/model"
 import { CronJobs } from "./cron-jobs"
 import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { FileBrowser } from "./file-browser"
@@ -169,16 +170,14 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
 function BuildSection({ canEdit }: { canEdit: boolean }) {
   const { resource, servers } = useResource()
   const build: BuildSettings = resource.spec.build ?? {}
-  const [serverId, setServerId] = useState(build.server_id ?? "any")
-  const [allowApp, setAllowApp] = useState(build.allow_app_server ?? false)
+  const [serverId, setServerId] = useState(build.server_id ?? "auto")
   const [cache, setCache] = useState<number | null>(build.cache_mb ?? 4096)
   const [timeout, setTimeoutSeconds] = useState<number | null>(build.timeout_seconds ?? 1800)
   const [platforms, setPlatforms] = useState((build.platforms ?? []).join(", "))
   const [clearing, setClearing] = useState(false)
   const { save, errors, pending } = useSpecSave()
   const next: BuildSettings = {
-    server_id: serverId === "any" ? null : serverId,
-    allow_app_server: allowApp,
+    server_id: serverId === "auto" ? null : serverId,
     cache_mb: cache ?? 0,
     timeout_seconds: timeout ?? 1800,
     platforms: platforms
@@ -186,26 +185,33 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
       .map((item) => item.trim())
       .filter(Boolean),
   }
-  const dirty = JSON.stringify(next) !== JSON.stringify({ server_id: build.server_id ?? null, allow_app_server: build.allow_app_server ?? false, cache_mb: build.cache_mb ?? 4096, timeout_seconds: build.timeout_seconds ?? 1800, platforms: build.platforms ?? [] })
-  const online = servers.filter((server) => server.status === "online")
+  const dirty = JSON.stringify(next) !== JSON.stringify({ server_id: build.server_id ?? null, cache_mb: build.cache_mb ?? 4096, timeout_seconds: build.timeout_seconds ?? 1800, platforms: build.platforms ?? [] })
+  // Dedicated build servers first; a chosen server that went offline stays
+  // listed so the form still shows it.
+  const choices = servers
+    .filter((server) => !server.removed_at && (server.status === "online" || server.id === build.server_id))
+    .sort((a, b) => Number(isBuildServer(b)) - Number(isBuildServer(a)))
   return (
-    <Section id="build" title="Build" description="Builds never run on this app’s own server unless you allow it." layout="aside">
+    <Section id="build" title="Build" description="Builds run on a dedicated build server when you have one, else on this app’s own server." layout="aside">
       <form
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ build: next })
+          // allow_app_server no longer does anything; keep what's stored.
+          void save({ build: { ...next, allow_app_server: build.allow_app_server ?? false } })
         }}
       >
         <FormField label="Build server" error={errorAt(errors, "build/server_id")} disabled={!canEdit}>
           <SelectInput
-            options={[{ value: "any", label: "Any build server (role=builder)" }, ...online.map((server) => ({ value: server.id, label: server.name }))]}
+            options={[
+              { value: "auto", label: "Automatic (a build server if you have one, else this app’s server)" },
+              ...choices.map((server) => ({ value: server.id, label: isBuildServer(server) ? `${server.name} (build server)` : server.name })),
+            ]}
             value={serverId}
-            onValueChange={(value) => setServerId(value ?? "any")}
+            onValueChange={(value) => setServerId(value ?? "auto")}
             disabled={!canEdit}
           />
         </FormField>
-        <SwitchField label="Allow building on this app’s server" description="Only when no build server is available." checked={allowApp} onCheckedChange={(checked: boolean) => setAllowApp(checked)} disabled={!canEdit} />
         <div className={styles.formRow}>
           <FormField label="Cache (MB)" description="0 turns the cache off." error={errorAt(errors, "build/cache_mb")} disabled={!canEdit}>
             <NumberField value={cache} onValueChange={(value: number | null) => setCache(value)} min={0} step={512} format={{ useGrouping: false }} disabled={!canEdit} />
@@ -316,9 +322,19 @@ function PlacementSection({ canEdit }: { canEdit: boolean }) {
           void save({}, { placement: { ...resource.placement, server_id: serverId === "auto" ? null : serverId } })
         }}
       >
-        <FormField label="Server" description="Moving it redeploys it on the new server; data in volumes doesn’t move." error={errorAt(errors, "placement/server_id")} disabled={!canEdit}>
+        <FormField
+          label="Server"
+          description={`Moving it redeploys it on the new server; data in volumes doesn’t move.${servers.some(isBuildServer) ? " Dedicated build servers run builds only." : ""}`}
+          error={errorAt(errors, "placement/server_id")}
+          disabled={!canEdit}
+        >
           <SelectInput
-            options={[{ value: "auto", label: "Automatic" }, ...servers.filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))]}
+            options={[
+              { value: "auto", label: "Automatic" },
+              ...servers
+                .filter((server) => !server.removed_at)
+                .map((server) => (isBuildServer(server) ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true } : { value: server.id, label: server.name })),
+            ]}
             value={serverId}
             onValueChange={(value) => setServerId(value ?? "auto")}
             disabled={!canEdit}
@@ -480,7 +496,7 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
                 <SecretValue
                   label={`contents of ${file.path}`}
                   canReveal={perms.can("env:read_secret")}
-                  deniedReason="Needs env:read_secret."
+                  deniedReason="Your role can’t reveal secrets."
                   onReveal={async () => (await api.post<{ content: string }>(`/resources/${resource.id}/files/reveal`, { path: file.path })).content}
                 />
               </div>

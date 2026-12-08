@@ -5,9 +5,11 @@ import { Api, sql } from "./support/backend"
 // Every Phase 1 screen not already covered by a flow: axe in both themes and screenshots.
 const signedIn = [
   { path: "/projects", heading: "Projects", shot: "projects" },
-  { path: "/settings", heading: "Settings", shot: "settings-preferences" },
-  { path: "/settings/org", heading: "General", shot: "settings-org" },
+  { path: "/settings", heading: "Settings", shot: "settings-overview" },
+  { path: "/account/preferences", heading: "Preferences", shot: "account-preferences" },
+  { path: "/settings/org", heading: "Organization", shot: "settings-org" },
   { path: "/settings/roles/new", heading: "New role", shot: "role-new-empty" },
+  { path: "/settings/instance/overview", heading: "Instance", shot: "instance-overview" },
   { path: "/settings/instance", heading: "Sign-in and registration", shot: "instance-access" },
   { path: "/settings/instance/providers", heading: "Sign-in providers", shot: "instance-providers" },
   { path: "/settings/instance/mail", heading: "Mail", shot: "instance-mail" },

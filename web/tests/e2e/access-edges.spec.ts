@@ -126,7 +126,7 @@ test("an instance admin in a single org can still delete it when others exist", 
   const page = await signedInAs(browser, member.statePath)
   await page.goto("/settings/org")
   await settledPage(page)
-  await expect(page.getByRole("heading", { level: 1, name: "General" })).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Organization" })).toBeVisible()
   await expect(page.getByText("This is the only organization.")).toHaveCount(0)
   await page.getByRole("button", { name: "Delete organization" }).click()
   const confirm = page.getByRole("alertdialog")

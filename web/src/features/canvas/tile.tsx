@@ -120,6 +120,19 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
       <span className={styles.tileFoot}>
         <StatusDot tone={node.tone} />
         <span className={styles.tileStatus}>{node.status}</span>
+        {node.address ? (
+          node.address.kind === "public" ? (
+            <span className={`mono ${styles.tileAddress}`} translate="no">
+              <span className="visually-hidden">, at </span>
+              {node.address.host}
+            </span>
+          ) : (
+            <span className={styles.tileAddress}>
+              <span className="visually-hidden">, </span>
+              {node.address.kind === "exposed" ? node.address.label : "Private"}
+            </span>
+          )
+        ) : null}
       </span>
       {node.pending ? (
         <span className={styles.tilePending}>

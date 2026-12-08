@@ -28,7 +28,10 @@ test("instance admins change the key rotation interval on the Private network pa
 
   await page.goto("/settings")
   await settledPage(page)
-  await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Private network" }).click()
+  // Instance settings have their own list, one step in from the organization's.
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Instance" }).click()
+  await expect(page).toHaveURL(/\/settings\/instance\/overview$/)
+  await page.getByRole("navigation", { name: "Instance settings" }).getByRole("link", { name: "Private network" }).click()
   await expect(page).toHaveURL(/\/settings\/instance\/network$/)
   await expect(page.getByRole("heading", { level: 1, name: "Private network" })).toBeVisible()
   await expect(page.getByRole("definition").filter({ hasText: "WireGuard (built in)" })).toBeVisible()
@@ -208,7 +211,7 @@ test("people who aren't instance admins don't get the page", async ({ browser },
   await settledPage(page)
   // The gate follows the effective instance:servers permission and says why in one line.
   await expect(page.getByText("You can’t change the private network.")).toBeVisible()
-  await expect(page.getByText("It needs the instance:servers permission, which instance admins have.")).toBeVisible()
+  await expect(page.getByText("Instance admins manage it.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0)
   const response = await page.request.get("/api/v1/mesh")
   expect(response.status()).toBe(403)

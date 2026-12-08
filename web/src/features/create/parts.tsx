@@ -7,9 +7,10 @@ import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
-import type { Environment, Server } from "@/lib/api/types"
+import { isBuildServer } from "@/features/servers/model"
+import type { Builder, Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { dotenvNames, PREFILL_KEY } from "./model"
+import { builderLabel, dotenvNames, PREFILL_KEY } from "./model"
 import type { FlowState, StepView } from "./flow"
 import styles from "./create.module.css"
 
@@ -63,6 +64,15 @@ export function EnvironmentSelect({ environments, current, onSelect }: { environ
   )
 }
 
+// "Build and run" folded: "root / · Auto" (the path is the one thing in it people copy).
+export function BuildSummary({ root, builder }: { root: string; builder: Builder }) {
+  return (
+    <>
+      root <span className="mono">{root.trim() || "/"}</span> · {builder === "auto" ? "Auto" : builderLabel[builder]}
+    </>
+  )
+}
+
 // A folded section: its title and a one-line summary of what's inside.
 export function Fold({ title, summary, children, defaultOpen = false, id }: { title: string; summary: ReactNode; children: ReactNode; defaultOpen?: boolean; id?: string }) {
   return (
@@ -80,13 +90,13 @@ export function Fold({ title, summary, children, defaultOpen = false, id }: { ti
 export function VariablesFold({ value, onChange, canWrite, hint, open = false }: { value: string; onChange: (value: string) => void; canWrite: boolean; hint?: ReactNode; open?: boolean }) {
   const count = useMemo(() => dotenvNames(value).length, [value])
   return (
-    <Fold title="Variables" summary={!canWrite ? "Needs env:write" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
+    <Fold title="Variables" summary={!canWrite ? "Your role can’t set them" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
       {canWrite ? (
         <FormField label="KEY=value, one per line" description={hint ?? <>References like <span className="mono">{"${{ postgres.DATABASE_URL }}"}</span> resolve at deploy time.</>}>
           <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
         </FormField>
       ) : (
-        <p className={styles.note}>Setting variables needs env:write here, which your role doesn’t include. Add them later in its Environment tab, or ask an admin.</p>
+        <p className={styles.note}>Your role can’t set variables here. Ask an admin to add them in its Environment tab later.</p>
       )}
     </Fold>
   )
@@ -98,11 +108,22 @@ export function ServerFold({ value, onChange, error }: { value: string; onChange
   const chosen = list.find((server) => server.id === value)
   return (
     <Fold title="Server" summary={chosen ? chosen.name : "Automatic, most free memory"} defaultOpen={Boolean(error)}>
-      <FormField label="Runs on" description="Each resource runs on one server; its replicas share it. Detection and builds use it too." error={error}>
+      <FormField
+        label="Runs on"
+        description={`Each resource runs on one server; its replicas share it. It builds there too unless you have a build server.${list.some(isBuildServer) ? " Dedicated build servers run builds only." : ""}`}
+        error={error}
+      >
         <SelectInput
           value={value}
           onValueChange={(next) => onChange(next ?? "auto")}
-          options={[{ value: "auto", label: "Automatic (most free memory)" }, ...list.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` }))]}
+          options={[
+            { value: "auto", label: "Automatic (most free memory)" },
+            ...list.map((server) =>
+              isBuildServer(server)
+                ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true }
+                : { value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` },
+            ),
+          ]}
         />
       </FormField>
     </Fold>

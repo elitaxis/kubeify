@@ -5,6 +5,7 @@
 //! The cryptography and the gRPC session live in `kubeify-server`
 //! (`ca`, `agents`); this module only persists rows.
 
+use kubeify_core::deploy::build::ServerPurpose;
 use kubeify_core::{
     AgentCommandId, CaCertificateId, InstanceId, JoinTokenId, OrgId, ServerId, UserId,
 };
@@ -330,6 +331,8 @@ pub struct Server {
     pub removed_by: Option<UserId>,
     /// Org the server is dedicated to (`None`: the shared pool).
     pub dedicated_org_id: Option<OrgId>,
+    /// What the server is for (apps, or builds only).
+    pub purpose: ServerPurpose,
 }
 
 struct ServerRow {
@@ -362,6 +365,7 @@ struct ServerRow {
     removed_at: Option<OffsetDateTime>,
     removed_by: Option<UserId>,
     dedicated_org_id: Option<OrgId>,
+    purpose: String,
 }
 
 impl TryFrom<ServerRow> for Server {
@@ -397,6 +401,7 @@ impl TryFrom<ServerRow> for Server {
             removed_at: r.removed_at,
             removed_by: r.removed_by,
             dedicated_org_id: r.dedicated_org_id,
+            purpose: parse_purpose(&r.purpose)?,
         })
     }
 }
@@ -432,6 +437,12 @@ pub struct NewServer<'a> {
     pub join_token_id: JoinTokenId,
     /// Token creator.
     pub created_by: Option<UserId>,
+    /// What the server is for.
+    pub purpose: ServerPurpose,
+}
+
+fn parse_purpose(s: &str) -> Result<ServerPurpose, DbError> {
+    ServerPurpose::parse(s).ok_or_else(|| DbError::Decode(format!("unknown server purpose '{s}'")))
 }
 
 /// Inserts a server (status `pending`).
@@ -439,8 +450,8 @@ pub async fn insert_server(conn: &mut PgConnection, s: &NewServer<'_>) -> Result
     sqlx::query!(
         r#"INSERT INTO servers (id, name, is_control_plane, labels, hostname, machine_id,
                                 agent_version, os_id, os_version, arch, enrolled_from, mesh,
-                                join_token_id, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
+                                join_token_id, created_by, purpose)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"#,
         s.id as ServerId,
         s.name,
         s.is_control_plane,
@@ -455,6 +466,7 @@ pub async fn insert_server(conn: &mut PgConnection, s: &NewServer<'_>) -> Result
         s.mesh,
         s.join_token_id as JoinTokenId,
         s.created_by as Option<UserId>,
+        s.purpose.as_str(),
     )
     .execute(conn)
     .await?;
@@ -486,7 +498,7 @@ pub async fn get_server<'e>(
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE id = $1"#,
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1"#,
         id as ServerId,
     )
     .fetch_optional(e)
@@ -505,7 +517,32 @@ pub async fn lock_server(conn: &mut PgConnection, id: ServerId) -> Result<Option
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE id = $1 FOR UPDATE"#,
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1 FOR UPDATE"#,
+        id as ServerId,
+    )
+    .fetch_optional(conn)
+    .await?
+    .map(TryInto::try_into)
+    .transpose()
+}
+
+/// Reads a server row under a share lock, which waits for (and then
+/// sees) a concurrent [`lock_server`] holder's change and keeps it from
+/// changing the row until the caller's transaction ends: placement uses it
+/// so a resource cannot land on a server that is becoming a build server.
+pub async fn share_lock_server(
+    conn: &mut PgConnection,
+    id: ServerId,
+) -> Result<Option<Server>, DbError> {
+    sqlx::query_as!(
+        ServerRow,
+        r#"SELECT id AS "id: ServerId", name, status, is_control_plane, labels, hostname, machine_id,
+           agent_version, os_id, os_version, arch, facts, facts_at, enrolled_from, mesh,
+           cert_serial, cert_not_after, session_instance AS "session_instance: InstanceId",
+           session_id, session_started_at, last_seen_at,
+           join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
+           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1 FOR SHARE"#,
         id as ServerId,
     )
     .fetch_optional(conn)
@@ -528,7 +565,7 @@ pub async fn list_servers<'e>(
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId" FROM servers WHERE ($1 OR removed_at IS NULL)
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE ($1 OR removed_at IS NULL)
          ORDER BY is_control_plane DESC, lower(name), id"#,
         include_removed,
     )
@@ -555,6 +592,115 @@ pub async fn update_server_meta(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Sets what a server is for.
+pub async fn set_purpose(
+    conn: &mut PgConnection,
+    id: ServerId,
+    purpose: ServerPurpose,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE servers SET purpose = $2, updated_at = now() WHERE id = $1",
+        id as ServerId,
+        purpose.as_str(),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Live resources placed on a server (deleted ones excluded), by slug,
+/// and deployments in flight there: what keeps it from becoming a
+/// dedicated build server.
+pub async fn workloads_placed_on<'e>(
+    e: impl PgExecutor<'e>,
+    id: ServerId,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT slug AS "slug!" FROM resources WHERE server_id = $1 AND deleted_at IS NULL
+           UNION
+           SELECT r.slug FROM deployments d JOIN resources r ON r.id = d.resource_id
+           WHERE d.server_id = $1 AND d.state IN ('queued', 'building', 'pushing', 'deploying')
+           ORDER BY 1"#,
+        id as ServerId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Who would be left without a place to run apps if `except` stopped
+/// running them (see [`apps_remain_without`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppsRemain {
+    /// Every org that could use `except` keeps a server or cluster.
+    Yes,
+    /// Nothing else runs apps at all.
+    Nowhere,
+    /// Other servers or clusters run apps, but only for other orgs: these
+    /// orgs (names, sorted) would have none.
+    NotFor(Vec<String>),
+}
+
+/// Whether every org that could run apps on `except` would still have
+/// somewhere to run them without it: another non-removed server whose
+/// purpose is `apps`, or a cluster that is not being deleted (Kubernetes
+/// mode runs apps on clusters; unreachable ones count, like offline
+/// servers, since they run apps again once back). A server or cluster
+/// dedicated to an org counts only for that org: a shared `except` needs
+/// a shared replacement or one dedicated to each org, a dedicated `except`
+/// one shared or dedicated to its own org.
+///
+/// Takes the purpose lock first, so two servers becoming build servers at
+/// the same time cannot both see the other as the remaining app server.
+pub async fn apps_remain_without(
+    conn: &mut PgConnection,
+    except: ServerId,
+) -> Result<AppsRemain, DbError> {
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended('kubeify.server_purpose', 0))")
+        .execute(&mut *conn)
+        .await?;
+    let r = sqlx::query!(
+        r#"WITH targets AS (
+               SELECT dedicated_org_id AS org FROM servers
+                WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps'
+               UNION ALL
+               SELECT dedicated_org_id FROM clusters
+                WHERE deleted_at IS NULL AND status <> 'deleting'
+           )
+           SELECT EXISTS (SELECT 1 FROM targets) AS "any!",
+                  EXISTS (SELECT 1 FROM targets WHERE org IS NULL) AS "shared!""#,
+        except as ServerId,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if r.shared {
+        return Ok(AppsRemain::Yes);
+    }
+    if !r.any {
+        return Ok(AppsRemain::Nowhere);
+    }
+    let left: Vec<String> = sqlx::query_scalar!(
+        r#"WITH targets AS (
+               SELECT dedicated_org_id AS org FROM servers
+                WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps'
+               UNION ALL
+               SELECT dedicated_org_id FROM clusters
+                WHERE deleted_at IS NULL AND status <> 'deleting'
+           ), mine AS (SELECT dedicated_org_id AS org FROM servers WHERE id = $1)
+           SELECT o.name AS "name!" FROM orgs o, mine
+            WHERE (mine.org IS NULL OR mine.org = o.id)
+              AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.org = o.id)
+            ORDER BY o.name"#,
+        except as ServerId,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(if left.is_empty() {
+        AppsRemain::Yes
+    } else {
+        AppsRemain::NotFor(left)
+    })
 }
 
 /// Marks a server removed and revokes its certificates. Returns false if it
@@ -921,6 +1067,47 @@ pub struct JoinTokenRow {
     pub used_by_server_id: Option<ServerId>,
     /// Revocation time.
     pub revoked_at: Option<OffsetDateTime>,
+    /// What the enrolled server is for.
+    pub purpose: ServerPurpose,
+}
+
+/// A join token row as stored.
+#[derive(Debug, Clone)]
+struct TokenRow {
+    id: JoinTokenId,
+    ca_fingerprint: Vec<u8>,
+    join_address: String,
+    server_name: Option<String>,
+    labels: Value,
+    is_control_plane: bool,
+    created_by: Option<UserId>,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    used_at: Option<OffsetDateTime>,
+    used_by_server_id: Option<ServerId>,
+    revoked_at: Option<OffsetDateTime>,
+    purpose: String,
+}
+
+impl TryFrom<TokenRow> for JoinTokenRow {
+    type Error = DbError;
+    fn try_from(r: TokenRow) -> Result<Self, DbError> {
+        Ok(Self {
+            id: r.id,
+            ca_fingerprint: r.ca_fingerprint,
+            join_address: r.join_address,
+            server_name: r.server_name,
+            labels: r.labels,
+            is_control_plane: r.is_control_plane,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            used_at: r.used_at,
+            used_by_server_id: r.used_by_server_id,
+            revoked_at: r.revoked_at,
+            purpose: parse_purpose(&r.purpose)?,
+        })
+    }
 }
 
 /// A join token to create.
@@ -944,6 +1131,8 @@ pub struct NewJoinToken<'a> {
     pub created_by: Option<UserId>,
     /// Expiry.
     pub expires_at: OffsetDateTime,
+    /// What the enrolled server is for.
+    pub purpose: ServerPurpose,
 }
 
 /// Inserts a join token.
@@ -951,14 +1140,14 @@ pub async fn insert_join_token(
     conn: &mut PgConnection,
     t: &NewJoinToken<'_>,
 ) -> Result<JoinTokenRow, DbError> {
-    Ok(sqlx::query_as!(
-        JoinTokenRow,
+    sqlx::query_as!(
+        TokenRow,
         r#"INSERT INTO join_tokens (id, secret_hash, ca_fingerprint, join_address, server_name,
-                                    labels, is_control_plane, created_by, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                    labels, is_control_plane, created_by, expires_at, purpose)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            RETURNING id AS "id: JoinTokenId", ca_fingerprint, join_address, server_name, labels,
            is_control_plane, created_by AS "created_by: UserId", created_at, expires_at, used_at,
-           used_by_server_id AS "used_by_server_id: ServerId", revoked_at"#,
+           used_by_server_id AS "used_by_server_id: ServerId", revoked_at, purpose"#,
         t.id as JoinTokenId,
         t.secret_hash,
         t.ca_fingerprint,
@@ -968,9 +1157,11 @@ pub async fn insert_join_token(
         t.is_control_plane,
         t.created_by as Option<UserId>,
         t.expires_at,
+        t.purpose.as_str(),
     )
     .fetch_one(conn)
-    .await?)
+    .await?
+    .try_into()
 }
 
 /// Recent join tokens, newest first.
@@ -978,15 +1169,18 @@ pub async fn list_join_tokens<'e>(
     e: impl PgExecutor<'e>,
     limit: i64,
 ) -> Result<Vec<JoinTokenRow>, DbError> {
-    Ok(sqlx::query_as!(
-        JoinTokenRow,
+    sqlx::query_as!(
+        TokenRow,
         r#"SELECT id AS "id: JoinTokenId", ca_fingerprint, join_address, server_name, labels,
            is_control_plane, created_by AS "created_by: UserId", created_at, expires_at, used_at,
-           used_by_server_id AS "used_by_server_id: ServerId", revoked_at FROM join_tokens ORDER BY created_at DESC, id DESC LIMIT $1"#,
+           used_by_server_id AS "used_by_server_id: ServerId", revoked_at, purpose FROM join_tokens ORDER BY created_at DESC, id DESC LIMIT $1"#,
         limit,
     )
     .fetch_all(e)
-    .await?)
+    .await?
+    .into_iter()
+    .map(TryInto::try_into)
+    .collect()
 }
 
 /// A join token by ID.
@@ -994,15 +1188,17 @@ pub async fn get_join_token<'e>(
     e: impl PgExecutor<'e>,
     id: JoinTokenId,
 ) -> Result<Option<JoinTokenRow>, DbError> {
-    Ok(sqlx::query_as!(
-        JoinTokenRow,
+    sqlx::query_as!(
+        TokenRow,
         r#"SELECT id AS "id: JoinTokenId", ca_fingerprint, join_address, server_name, labels,
            is_control_plane, created_by AS "created_by: UserId", created_at, expires_at, used_at,
-           used_by_server_id AS "used_by_server_id: ServerId", revoked_at FROM join_tokens WHERE id = $1"#,
+           used_by_server_id AS "used_by_server_id: ServerId", revoked_at, purpose FROM join_tokens WHERE id = $1"#,
         id as JoinTokenId,
     )
     .fetch_optional(e)
-    .await?)
+    .await?
+    .map(TryInto::try_into)
+    .transpose()
 }
 
 /// Revokes an unused, unexpired, unrevoked token. Returns whether it did.
@@ -1030,18 +1226,20 @@ pub async fn consume_join_token(
     conn: &mut PgConnection,
     secret_hash: &[u8],
 ) -> Result<Option<JoinTokenRow>, DbError> {
-    Ok(sqlx::query_as!(
-        JoinTokenRow,
+    sqlx::query_as!(
+        TokenRow,
         r#"UPDATE join_tokens SET used_at = now()
            WHERE secret_hash = $1 AND used_at IS NULL AND revoked_at IS NULL
              AND expires_at > now()
            RETURNING id AS "id: JoinTokenId", ca_fingerprint, join_address, server_name, labels,
            is_control_plane, created_by AS "created_by: UserId", created_at, expires_at, used_at,
-           used_by_server_id AS "used_by_server_id: ServerId", revoked_at"#,
+           used_by_server_id AS "used_by_server_id: ServerId", revoked_at, purpose"#,
         secret_hash,
     )
     .fetch_optional(conn)
-    .await?)
+    .await?
+    .map(TryInto::try_into)
+    .transpose()
 }
 
 /// Records the join question's answer chosen for a token (see the

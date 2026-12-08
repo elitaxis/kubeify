@@ -350,13 +350,29 @@ pub fn dedicated_elsewhere(message: String) -> ApiError {
 }
 
 /// Refuses work of `org` on a target dedicated to another org
-/// ([`foreign_dedication`]).
+/// ([`foreign_dedication`]), and on a dedicated build server, which runs
+/// builds only (`409`, `reason: server_builds_only`; a resource restored
+/// onto one, n54).
 pub async fn admit(
     pool: &sqlx::PgPool,
     org: OrgId,
     environment: kubeify_core::EnvironmentId,
     server: Option<ServerId>,
 ) -> Result<(), ApiError> {
+    if let Some(id) = server
+        && let Some(s) = kubeify_db::servers::get_server(pool, id).await?
+        && s.purpose == kubeify_core::deploy::build::ServerPurpose::Builds
+    {
+        return Err(refusal(
+            format!(
+                "server {} is a dedicated build server and runs builds only: move this resource \
+                 to another server (its Settings, Server) and deploy it again, or change the \
+                 server's purpose in Servers",
+                s.name
+            ),
+            "server_builds_only",
+        ));
+    }
     match foreign_dedication(pool, org, environment, server).await? {
         Some(m) => Err(dedicated_elsewhere(m)),
         None => Ok(()),

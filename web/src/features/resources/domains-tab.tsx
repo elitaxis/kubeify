@@ -1,10 +1,13 @@
 "use client"
 
 import { Plus, X } from "lucide-react"
-import { useEffect, useState, type CSSProperties } from "react"
+import type { Route } from "next"
+import Link from "next/link"
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { Copyable } from "@/components/ui/copyable"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -14,11 +17,15 @@ import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
 import { LoadError } from "@/features/shared/load-error"
+import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
+import type { DnsCheck, Domain, DomainList, RoutingSettings, WouldPublish } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
-import { useResource } from "./resource-screen"
+import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
+import { useResourceLinks } from "./links"
+import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
 type WwwRedirect = "none" | "www_to_apex" | "apex_to_www"
@@ -100,7 +107,9 @@ function DomainsPanel() {
   const names = [...new Set((list.data?.domains ?? []).map((d) => d.hostname))].slice(0, 100)
   const certs = useApi<{ items: HostCertStatus[] }>(names.length ? `/orgs/${resource.org_id}/certificates/status?hostnames=${encodeURIComponent(names.join(","))}` : null)
   const certFor = (hostname: string) => certs.data?.items.find((item) => item.hostname === hostname)
-  const applying = Boolean(routing && !routing.in_sync && !routing.last_error)
+  const count = list.data?.domains?.length ?? 0
+  // The edge's state concerns this resource's names: with none, there's nothing for it to apply here.
+  const applying = Boolean(count > 0 && routing && !routing.in_sync && !routing.last_error)
 
   // While the edge catches up, look again every few seconds.
   useEffect(() => {
@@ -200,7 +209,7 @@ function DomainsPanel() {
       : []),
   ]
 
-  const refresh = () => invalidate(key, `/orgs/${resource.org_id}/certificates/status`)
+  const refresh = () => refreshDomains(resource)
 
   return (
     <div className={styles.panel}>
@@ -216,14 +225,14 @@ function DomainsPanel() {
         description={list.data ? String(list.data.domains.length) : undefined}
         actions={
           <span className={styles.inline}>
-            {routing ? (
+            {routing && count > 0 ? (
               applying ? (
                 <Status tone="progress" label="Applying" live />
               ) : routing.in_sync && routing.revision > 0 ? (
                 <Status tone="success" label="Edge up to date" />
               ) : null
             ) : null}
-            {canManage ? (
+            {canManage && !(list.data && (list.data.domains ?? []).length === 0) ? (
               <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
                 <Plus aria-hidden="true" />
                 Add domain
@@ -234,6 +243,8 @@ function DomainsPanel() {
       >
         {list.error ? (
           <LoadError error={list.error} onRetry={() => list.reload()} what="domains" />
+        ) : list.data && (list.data.domains ?? []).length === 0 ? (
+          <NoDomains list={list.data} onAdd={canManage ? () => setEditing("new") : undefined} />
         ) : (
           <DataTable
             label={`Domains of ${resource.name}`}
@@ -241,12 +252,12 @@ function DomainsPanel() {
             rows={list.data?.domains ?? []}
             rowKey={(row) => row.id}
             loading={list.loading && !list.data}
-            empty={resource.server_id ? "No domains yet. Point a DNS record at the server, then add the name here." : "Domains need the resource to be placed on a server first."}
+            empty="No domains."
           />
         )}
-        <p className={`${styles.note} ${styles.after}`}>
-          Changes apply to the server’s edge router within seconds, without a deploy or a restart. Certificates are issued and renewed automatically once the name resolves to the server.
-        </p>
+        {list.data?.domains?.length ? (
+          <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
+        ) : null}
       </Section>
       {editing ? (
         <DomainDialog
@@ -276,6 +287,204 @@ function DomainsPanel() {
       ) : null}
     </div>
   )
+}
+
+// No domains: the app is private, which is the default (decision n56), not a problem. Say who can reach it and
+// at what address, with publishing one click away: a generated name when the org has a base for one, or your own
+// name. When a name can't be generated, one line says why and who fixes it where; an instance admin can turn on
+// sslip.io names right here (saying first what that publishes in other environments). A published port or the host's network already
+// makes it public at the server's address, so then it says that instead of "private".
+function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
+  const { resource, project, environment, perms, servers } = useResource()
+  const { instanceAdmin } = useWorkspace()
+  const orgPerms = usePermissions({ orgId: resource.org_id })
+  const links = useResourceLinks()
+  const { generate, generating } = useGenerateDomain(resource)
+  const reason = list.generated_available ? null : (list.generated_unavailable ?? null)
+  const canGenerate = perms.can("domain:manage") && list.generated_available
+  const placed = Boolean(resource.server_id)
+  const portless = reason === "no_port"
+  const address = privateAddress(resource)
+  const where = environment?.name ?? "this environment"
+  const reach = exposure(resource, list)
+  const server = serverName(servers, resource.server_id)
+  // The name sslip.io would give this app: the same `<resource>-<environment>-<project>` label as every generated
+  // name, under an example address.
+  const sslipExample = `${generatedLabel([resource.slug, environment?.slug, project?.slug])}.203-0-113-7.sslip.io`
+  const sslip = useSslipNames(resource.id, reason === "no_generated_base" && instanceAdmin)
+
+  const why =
+    reason === "no_generated_base" ? (
+      instanceAdmin ? (
+        <>
+          Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{sslipExample}</span> work without DNS setup;
+          turning them on {publishesNow(sslip.waiting) ?? "also names apps already waiting for one"}. Or{" "}
+          <Link className="link" href={"/settings/instance/domains" as Route}>
+            set a wildcard base
+          </Link>
+          .
+        </>
+      ) : orgPerms.can("settings:manage") ? (
+        <>
+          Generated names need a wildcard base. Set your organization’s own in{" "}
+          <Link className="link" href={"/settings/certificates#generated-domains" as Route}>
+            Settings → Domains and certificates
+          </Link>
+          , or ask an instance admin for one.
+        </>
+      ) : (
+        "Generated names need a wildcard base, which an org or instance admin sets up. Ask one of them."
+      )
+    ) : reason === "no_public_address" ? (
+      instanceAdmin && resource.server_id ? (
+        <>
+          sslip.io names are made from the server’s public IP address, and {server ?? "its server"} has none Kubeify can use. Set it in{" "}
+          <Link className="link" href={`/servers/${resource.server_id}/settings#server-routing` as Route}>
+            {server ?? "the server"} → Settings
+          </Link>
+          .
+        </>
+      ) : (
+        "sslip.io names need the server’s public IP address, which an instance admin sets in the server’s settings."
+      )
+    ) : portless ? (
+      <>
+        {resource.name} has no port to publish. Add one in <Link className="link" href={links.tab(resource.id, "settings")}>Settings</Link>.
+      </>
+    ) : reason === "not_placed" ? (
+      "Deploy it first: domains route to the server it runs on."
+    ) : reason === "compose" ? (
+      "A compose stack is published per service: add a domain that names the service."
+    ) : null
+
+  if (!routed(resource)) {
+    return <p className={styles.muted}>{onAdd ? "No domains yet. Point a DNS record at the server, then add the name here." : "No domains."}</p>
+  }
+  const at = server ? `${server}’s address` : "the server’s address"
+  // One row of actions with one primary: a generated name when one can be made, else (for instance admins, with no
+  // base) sslip.io names; your own name beside it.
+  const primary = canGenerate ? (
+    <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
+      {generating ? "Generating…" : "Generate domain"}
+    </Button>
+  ) : sslip.enabled ? (
+    sslip.button
+  ) : null
+  return (
+    <div className={styles.emptyBlock}>
+      {reach.kind === "public-port" ? (
+        <p>
+          <strong>{exposureLabel(reach)}.</strong> Anyone who can reach {at} can open {servicesPhrase(reach.services) ?? resource.name} there, without a domain
+          {address ? (
+            <>
+              ; resources in {where} use <Copyable value={address} label="private address" />
+            </>
+          ) : null}
+          .
+        </p>
+      ) : reach.kind === "public-host-network" ? (
+        <p>
+          <strong>{exposureLabel(reach)}.</strong> {sharing(resource.name, reach.services)} the server’s network, so every port it listens on is open at {at}.
+        </p>
+      ) : (
+        <p>
+          <strong>Private.</strong> Only resources in {where} can reach {resource.name}
+          {address ? (
+            <>
+              , at <Copyable value={address} label="private address" />
+            </>
+          ) : (
+            "."
+          )}
+        </p>
+      )}
+      {why ? (
+        <div className={styles.reason}>
+          <p>{why}</p>
+        </div>
+      ) : null}
+      {placed && !portless && (primary || onAdd) ? (
+        <div className={styles.formActions}>
+          {primary}
+          {onAdd ? (
+            <Button variant={primary ? "secondary" : "primary"} size="sm" onClick={onAdd}>
+              <Plus aria-hidden="true" />
+              Add custom domain
+            </Button>
+          ) : null}
+        </div>
+      ) : !onAdd && !primary ? (
+        <p className={styles.muted}>Someone who can manage domains can publish it.</p>
+      ) : null}
+      {sslip.dialog}
+    </div>
+  )
+}
+
+// The label every generated name starts with (`names::label` on the server): the parts lowercased, anything but
+// letters and digits made a dash, joined with dashes, at most 63 characters.
+function generatedLabel(parts: readonly (string | undefined)[]): string {
+  const label = parts
+    .map((part) =>
+      (part ?? "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, ""),
+    )
+    .filter(Boolean)
+    .join("-")
+  return (label || "app").slice(0, 63).replace(/-+$/, "")
+}
+
+// "web shares" for a single workload, "The agent service shares" for a stack's services on the host's network.
+function sharing(name: string, services: readonly string[]): string {
+  const phrase = servicesPhrase(services)
+  if (!phrase) return `${name} shares`
+  return `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)} ${services.length === 1 ? "shares" : "share"}`
+}
+
+// For instance admins when no generated name can be made: one click turns on sslip.io names for the instance
+// (`PUT /instance/routing`), which makes "Generate domain" available. It also names, within seconds, every app already
+// waiting for one in any org (environments that publish every app, pull request previews): the API counts them, and
+// the action says so and asks first.
+function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean; waiting?: WouldPublish; button: ReactNode; dialog: ReactNode } {
+  const settings = useApi<RoutingSettings>(enabled ? "/instance/routing" : null)
+  const waiting = settings.data?.would_publish?.sslip
+  const [saving, setSaving] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const turnOn = async () => {
+    await api.put("/instance/routing", { sslip_enabled: true })
+    notify.success("sslip.io names are on", {
+      description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name.` : "Nothing else was published.",
+    })
+    await invalidate(domainsKey(resourceId), "/instance/routing")
+  }
+  const button = (
+    <Button
+      variant="primary"
+      size="sm"
+      disabled={saving || !settings.data}
+      aria-busy={saving || undefined}
+      onClick={async () => {
+        if (waiting?.resources) {
+          setConfirming(true)
+          return
+        }
+        setSaving(true)
+        try {
+          await turnOn()
+        } catch (caught) {
+          notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
+        } finally {
+          setSaving(false)
+        }
+      }}
+    >
+      Use sslip.io names
+    </Button>
+  )
+  const dialog = waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use sslip.io names" onConfirm={turnOn} /> : null
+  return { enabled, waiting, button, dialog }
 }
 
 function DomainDialog({

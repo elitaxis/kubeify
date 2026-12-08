@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n53`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n56`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -24,13 +24,13 @@ semantics, event names) are not repeated here; they are in the notes.
 | HA (§1) | The bundled Postgres is single-node; several control-plane instances need an external HA Postgres, and a second instance is added by hand. | D10, [n32](#n32) |
 | Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
 | Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
-| Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
+| Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). Builds run on a dedicated build server (a server purpose, builds only) when one is online, else on the app's own server; an environment can require a build server instead (the spec's "never on a production node unless allowed" is that opt-in). | [n5](#n5), [n54](#n54) |
 | Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. | [n13](#n13), [n14](#n14), [n15](#n15) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -1847,3 +1847,192 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   them in `alpine:latest` (`build_graph.go`); no plan names it, so it
   cannot be pinned without vendoring the frontend (not done); the build
   log notes when a plan takes that path.
+- <a id="n54"></a>**2026-12-07, spec §5 "Builds" (build placement; owner's
+  rule: "A server can build on it without being a build server. A server
+  can also be a dedicated build server").** Before this, a Git build ran
+  only on a server labelled `role=builder` unless the resource set
+  `build.allow_app_server` or the environment `builds_on_app_servers` (no
+  UI, default off), so a one-server install that connected GitHub failed
+  its first deploy with `no_build_server`. (1) *The rule*
+  (`pick_builder`): `build.server_id`, else the least busy ready dedicated
+  build server other than the app's server, else the app's own server
+  (Kubernetes mode, which has no app server: the least busy ready server).
+  Source detection (`pick_detect_server`) follows it: build servers first,
+  else any ready server. (2) *Opting out*: an environment can **require a
+  build server** (Settings → Builds). Stored as the existing
+  `environments.builds_on_app_servers` (the API keeps the field; `false`
+  means "require"), its default flipped to `TRUE` and every existing row
+  set `TRUE` by migration: before, a `FALSE` row could only fail a build
+  when no builder was free (with one free, builders came first and still
+  do), so flipping turns those failures into builds and changes nothing
+  else. When required, automatic choice stops at build servers
+  (`no_build_server`) and a chosen server must be one
+  (`build_server_required`, replacing `build_on_app_server_not_allowed`).
+  `build.allow_app_server` is still accepted and stored (specs are
+  `deny_unknown_fields`, older clients send it) but no longer read: the
+  default already allows it, and an exception the UI cannot show would
+  undermine the environment's requirement. (3) *Dedicated build server*: a
+  server property, `servers.purpose` `apps`/`builds` (also on join tokens,
+  so Add server sets it), not the `role=builder` label. *Why a column*: a
+  dedicated build server now refuses workloads, and that refusal needs one
+  checked, audited transition (refused while resources run there); a free
+  text label is replaced wholesale by `PATCH labels` and by any typo, and
+  would make "builds only" depend on label hygiene. Labels stay for
+  placement (`zone=ams`). (4) *Builds only*: explicit placement on a build
+  server is `422 placement/server_id server_builds_only`; automatic
+  placement skips build servers (and says so when only build servers are
+  online); a build server cannot be a cluster node (`server_builds_only`
+  per node; making a node one is `409 server_in_cluster`); deploys, starts
+  and scales of a resource that ended up on one (restored, or placed by a
+  control plane of the previous release during a rolling update) are
+  refused with `409 server_builds_only`. Kubeify's own containers
+  (edge, registry, BuildKit, detection) still run there. (5) *Becoming one*:
+  `PATCH /servers/{id} {purpose: builds}` is refused (`409 reason:
+  workloads_present`, naming them) while a live resource of any org is
+  placed there (stopped ones count: starting them would run apps there) or
+  a deployment is in flight there; deleted resources do not count (a
+  restore onto it cannot deploy, see (4)). Back to `apps` is always
+  allowed. (6) *Migration*: servers labelled `role=builder` with no live
+  resource and no cluster membership become `builds` and lose the label;
+  labelled servers that host workloads stay `apps` with the label (now
+  meaningless): their apps' builds move to the apps' own servers until an
+  admin moves the workloads and changes the purpose. Unused join tokens
+  with `role=builder` enroll build servers. *Rolling update*: a previous
+  release ignores `purpose` and could place an app on a build server;
+  instances of this release refuse its deploys there, as in (4).
+  *Amended 2026-12-08 (council R1):* the conversion also skips the
+  control-plane host and converts only when another server is left to run
+  apps; the `builds_on_app_servers` flip skips orgs that still have a
+  dedicated build server after the conversion (shared or dedicated to
+  them), whose owners chose isolation; `PATCH {purpose: builds}` is also
+  refused with `409 last_app_server` when no other non-removed server runs
+  apps and the install has no cluster; and placement share-locks the
+  chosen server row so it cannot race a purpose change (upgrade notes in
+  `docs/install.md`). *Amended 2026-12-08 (council R2):* a server or
+  cluster dedicated to an org counts only for that org, in both the
+  migration's "another server is left" check and `last_app_server`: a
+  shared server needs a shared replacement or one dedicated to every org,
+  a dedicated one a replacement shared or dedicated to its org; the
+  refusal names the orgs that would be left without one. Clusters count
+  unless deleted or being deleted (unreachable ones too, like offline
+  servers).
+- <a id="n55"></a>**2026-12-08, spec §6 "Domains" (an app gets an address by
+  default; UI audit F07).** Before, generated names were an environment
+  switch (`environment_routing.auto_domains`), off by default, for every
+  app *and service* with a TCP port; the Domains tab's "Generate a domain"
+  flipped that switch for the whole environment and polled, and a
+  non-admin could not tell whether a base existed. (1) *Model*: the
+  environment setting stays, and a resource can get its name on request:
+  `POST /resources/{id}/domains/generate` (`domain:manage` on the
+  resource) inserts the same `<resource>-<environment>-<project>` name
+  synchronously and returns it (`200` with the existing one; `409` with a
+  `reason` when it cannot: `no_generated_base`, `no_port`, `not_placed`,
+  `compose`, `kind_not_routed`, `name_taken`). The button no longer
+  changes anything but the resource it is on. `GET /resources/{id}/domains`
+  says whether that would work (`generated_available`) and whether the
+  environment is automatic; `GET /environments/{id}/routing` adds
+  read-only `base_available` for anyone who can read the environment (a
+  yes/no, not the base). (2) *Default*: an environment created through
+  the API (project create, `POST /projects/{id}/environments`) starts with
+  automatic names on when its org has a base at that moment (its own or
+  the instance's wildcard base, or sslip.io-style names turned on,
+  n15). Without a base it stays off, and configuring a base later turns
+  nothing on. Pull request previews are unchanged (they always got
+  names). (3) *Existing environments keep their setting*: their apps were
+  deployed when only names someone added were public, and some of them
+  listen on HTTP for other resources only (admin panels, internal APIs);
+  flipping them would publish those at guessable names without anyone
+  asking. They get the one-click button instead. (4) *What is named
+  automatically*: apps (kind `app`) placed on a server with a TCP port,
+  routed to the first one. Services, whose kind says "not expected to
+  receive public traffic", get a name only on request — also in
+  environments that had the switch on (their existing names stay;
+  narrowing exposure needs no migration). Databases (their own public
+  switch), volumes, cron jobs and compose stacks (a domain names a
+  service) never. A port is the only "is this HTTP" signal Kubeify has; an
+  app with a Railpack-defaulted port that serves nothing gets a name that
+  answers 502, which exposes nothing. (5) *Removing sticks*: deleting a
+  `generated` or `preview` name sets `resources.generated_domain_declined`
+  and automatic generation skips the resource; generating one on request
+  clears it (before, a removed name came back within seconds, so an app
+  could not be made private again while the switch was on). Expand
+  migration `20280103120000`; during a rolling update the previous
+  release's routing leader ignores the column and may recreate a removed
+  name once, and still names services of automatic environments.
+  (6) *Security*: a generated name turns a container port that was
+  reachable only inside the environment into one reachable from the
+  internet, at a name derived from public-ish slugs (and, for sslip.io
+  names, from the server's IP, served over plain HTTP too). What limits
+  that: only environments created after a base exists (the people
+  creating them see the setting in Environment → Settings → Domains), only
+  apps, never databases or services by default, never resources whose
+  name was removed, every name audited (`domain.generate`: by the system
+  for automatic ones, by the caller on request), shown on the Domains tab
+  and in the panel header, and removable in one action. What it does not
+  limit: an internal app in a new environment is public until someone
+  removes the name or makes it a service; teams that want nothing public
+  by default turn the environment switch off (or leave the base unset).
+  Routing options of generated names (basic auth, IP allow-list) work as
+  for custom names.
+
+- <a id="n56"></a>**2026-12-08, spec §6 "Domains" (private by default;
+  supersedes part (2) of [n55](#n55)).** Decided by the owner: every app
+  is private by default. Only the other resources of its environment
+  reach it, at its private address (`<slug>:<port>`: the slug is its alias
+  on the environment's Docker network and its Kubernetes Service name in
+  the environment's namespace, the same address the Overview already
+  showed), until someone links a custom domain or generates one. Nothing
+  gets a public address because time passed or a setting was on by
+  default; Railway works the same way (a private address, and "Generate
+  domain" one click away). (1) *Default*: environments created through
+  the API (project create, `POST /projects/{id}/environments`) start with
+  `auto_domains` off whatever base the org has (its own, the instance's,
+  or sslip.io-style names). n55's default (on when a base existed) never
+  shipped in a release, so no install has environments it turned on and
+  nothing is migrated; settings people chose stay as they are. (2) *Kept
+  from n55*: the one-click `POST /resources/{id}/domains/generate`,
+  `generated_available`, `resources.generated_domain_declined` (a removed
+  name stays removed), and the environment switch as an explicit opt-in
+  that names every app with a TCP port (services only on request).
+  `GET /resources/{id}/domains` adds `generated_unavailable`, the reason
+  generate would give when it cannot (`no_generated_base`,
+  `no_public_address` when sslip.io-style names are on but the server has
+  no usable public IP, `no_port`, `not_placed`, `compose`,
+  `kind_not_routed`), so the Domains tab can say in one line why and where
+  to fix it. (3) *Other exposure paths checked*:
+  compose short ports (`"80"`, `expose`) stay internal and only a host
+  side (`"8080:80"`, `published`) publishes; image and Git creates never
+  set `publish`; one-click databases are created with `public` off;
+  Kubernetes renders ClusterIP Services, with a NodePort/LoadBalancer
+  Service only for explicitly published ports and IngressRoutes only for
+  domains; there are no server-side templates. An app with a published
+  host port or `host_network` is reachable at the server's address without
+  a domain, so the UI labels it "Public on port N" or "Public (host
+  network)", never "Private". Pull request previews keep
+  their generated names (posting a URL on the pull request is what they
+  are for). (4) *UI*: no domain reads as a calm "Private" state, not an
+  error: the Domains tab names who can reach the app and its private
+  address, with "Generate domain" as the primary action when a name can
+  be generated and "Add custom domain" beside it; the resource header,
+  the Overview and the canvas tile show the public host name or
+  "Private". UI audit F07 ("generated domain on first deploy by default")
+  is superseded. *Amended 2026-12-08 (council R2):* the server resolves
+  the exposure (`Resource.exposure`: `public-domain` with the name,
+  `public-port` with the ports, `public-host-network`, `private`; plus the
+  compose services responsible) from the domains, allocated and requested
+  published ports, `host_network`, and a compose stack's services
+  (`network_mode: host`, a host side to a port; from the running release,
+  else the inline file), so a stack whose service shares the host's
+  network no longer reads "Private". The UI reads that field everywhere
+  and falls back to its own reading only for a control plane that does
+  not send it. *Also amended (council R2):* turning on sslip.io-style
+  names or saving a wildcard base (the instance's or an org's) names,
+  within seconds, every app already waiting for one: apps of environments
+  whose "publish every app" switch is on (it can be on with no base) and
+  pull request previews, in any org for the instance settings. The copy
+  said "publishes nothing"; now `GET /instance/routing` (`would_publish`:
+  `sslip`, `base`, across orgs, for instance admins) and
+  `GET /orgs/{id}/routing` (`would_publish`, that org; example names only
+  of resources the caller may read) count them, the actions say "publishes
+  nothing now" or ask "This publishes N apps in M environments now: …"
+  first.

@@ -11,8 +11,8 @@ import { plainVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
 import { DetectCard, detectionBlock, useDetection, type DetectInput } from "./detect"
 import type { RepoChoice } from "./github"
-import { buildSummary, freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
-import { EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
+import { freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
+import { BuildSummary, EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
 interface BuildDraft {
@@ -83,7 +83,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   // SSH repositories are read with the resource's deploy key, which is generated in its Settings once it exists.
   // Nothing is detected for someone who can't add a resource here.
   const input: DetectInput | null =
-    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, buildServerId: draft.server === "auto" ? null : draft.server } : null
+    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, appServerId: draft.server === "auto" ? null : draft.server } : null
   const { detection, retry } = useDetection(input)
   const what = mode === "github" && repo ? `${repo.full_name}@${draft.branch.trim() || "?"}` : `${nameFromUrl(draft.url) || "the repository"}@${draft.branch.trim() || "?"}`
 
@@ -247,11 +247,11 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
 
         <div className={styles.folds}>
         <fieldset className={styles.group} disabled={created}>
-        <Fold title="Build and run" summary={buildSummary(draft.root, draft.builder)}>
+        <Fold title="Build and run" summary={<BuildSummary root={draft.root} builder={draft.builder} />}>
           {rootField}
-          <FormField label="Builder" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
+          <FormField label="Build with" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
             <Segmented
-              aria-label="Builder"
+              aria-label="Build with"
               value={draft.builder}
               onValueChange={(next: string | null) => next && set({ builder: next as Builder })}
               options={[

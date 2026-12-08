@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, SearchInput, Segmented, SelectInput, SwitchField } from "@/components/ui/forms"
+import { buttonClass } from "@/components/ui/button-class"
+import { FormField, NumberField, SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { notify } from "@/components/ui/toast"
+import { Hint } from "@/components/ui/tooltip"
 import { apiFetch, api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ContainerList, LogStreamMessage, LogUsage, ResourceLogPage } from "@/lib/api/types"
@@ -66,7 +68,7 @@ function filterQuery(filters: Filters) {
 export function LogsTab() {
   const { resource, perms } = useResource()
   if (resource.kind === "volume") return <p className={styles.later}>Volumes don’t write logs.</p>
-  if (!perms.can("log:read")) return <p className={styles.later}>Reading logs needs the log:read permission.</p>
+  if (!perms.can("log:read")) return <p className={styles.later}>You don’t have access to this resource’s logs. Ask an admin for it.</p>
   return <LogsPanel />
 }
 
@@ -79,14 +81,31 @@ function LogsPanel() {
   const q = useDebounced(filters.q, 400)
   const applied = useMemo(() => ({ ...filters, q }), [filters, q])
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }))
+  const [feed, setFeed] = useState<Feed>({ lines: [], status: "Connecting…" })
 
-  return (
-    <div className={styles.panel}>
-      <div className={styles.toolbar} role="group" aria-label="Log filters">
-        <div className={styles.grow}>
-          <SearchInput aria-label="Filter lines" placeholder={filters.regex ? "Regular expression" : "Filter lines"} value={filters.q} onValueChange={(value: string) => set({ q: value })} spellCheck={false} />
-        </div>
-        <SwitchField label="Regex" checked={filters.regex} onCheckedChange={(checked: boolean) => set({ regex: checked })} />
+  // The server-side filters live in the viewer's toolbar, in place of its own search: one search box. The box
+  // comes first so on phones it shares a row with Follow and download, and the choices take the row below.
+  const filterBar = (
+    <>
+      <div className={styles.logQuery}>
+        <SearchInput
+          aria-label="Show only lines matching"
+          placeholder={filters.regex ? "Only lines matching a regular expression" : "Only lines containing"}
+          value={filters.q}
+          onValueChange={(value: string) => set({ q: value })}
+          spellCheck={false}
+        />
+        <Hint
+          hint={filters.regex ? "Regular expression on" : "Match a regular expression"}
+          aria-label="Regular expression"
+          aria-pressed={filters.regex}
+          className={`${buttonClass({ variant: "ghost", size: "sm" })} ${styles.regexToggle}`}
+          onClick={() => set({ regex: !filters.regex })}
+        >
+          <span aria-hidden="true">.*</span>
+        </Hint>
+      </div>
+      <div className={styles.logFilters} role="group" aria-label="Log filters">
         <Segmented
           aria-label="Stream"
           value={filters.stream}
@@ -114,17 +133,49 @@ function LogsPanel() {
           <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => set({ range: value ?? "live" })} />
         </div>
       </div>
+    </>
+  )
+
+  // One viewer for every filter: the sources below start over when the filters change (they're keyed by them),
+  // while the viewer and the filter input in its toolbar stay mounted, so typing never loses focus.
+  return (
+    <div className={styles.logs}>
       {applied.range === "live" ? (
-        <LiveLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} />
+        <LiveLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} onFeed={setFeed} />
       ) : (
-        <HistoryLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} />
+        <HistoryLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} onFeed={setFeed} />
       )}
+      <LogViewer
+        label={`Logs of ${resource.name}`}
+        lines={feed.lines}
+        height="clamp(20rem, 62vh, 48rem)"
+        live={feed.live}
+        status={feed.status}
+        fileName={`${resource.slug}-logs`}
+        toolbar={filterBar}
+        highlight={applied.regex ? undefined : applied.q}
+      />
+      {feed.more ? (
+        <div>
+          <Button size="sm" disabled={feed.more.loading} onClick={feed.more.load}>
+            Load older
+          </Button>
+        </div>
+      ) : null}
       <LogSettings />
     </div>
   )
 }
 
-function LiveLogs({ filters, showReplica }: { filters: Filters; showReplica: boolean }) {
+// What a log source hands the viewer: its lines, the footer's status, and (history) a way to load older lines.
+interface Feed {
+  lines: readonly LogLine[]
+  status: string
+  live?: boolean
+  more?: { loading: boolean; load: () => void }
+}
+
+function LiveLogs({ filters, showReplica, onFeed }: { filters: Filters; showReplica: boolean; onFeed: (feed: Feed) => void }) {
   const { resource } = useResource()
   const [lines, setLines] = useState<LogLine[]>([])
   const [skipped, setSkipped] = useState(0)
@@ -145,26 +196,17 @@ function LiveLogs({ filters, showReplica }: { filters: Filters; showReplica: boo
     },
     { reconnect: true },
   )
-  return (
-    <>
-      {skipped > 0 ? (
-        <Notice tone="warning" title={`Some lines were skipped (${skipped.toLocaleString("en-US")})`}>
-          The stream couldn’t keep up. Pick a time range to search the history.
-        </Notice>
-      ) : null}
-      <LogViewer
-        label={`Logs of ${resource.name}`}
-        lines={lines}
-        height="clamp(20rem, 62vh, 48rem)"
-        live={state === "open"}
-        status={state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…"}
-        fileName={`${resource.slug}-logs`}
-      />
-    </>
-  )
+  useEffect(() => {
+    onFeed({ lines, live: state === "open", status: state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…" })
+  }, [lines, state, onFeed])
+  return skipped > 0 ? (
+    <Notice tone="warning" title={`Some lines were skipped (${skipped.toLocaleString("en-US")})`}>
+      The stream couldn’t keep up. Pick a time range to search the history.
+    </Notice>
+  ) : null
 }
 
-function HistoryLogs({ filters, showReplica }: { filters: Filters; showReplica: boolean }) {
+function HistoryLogs({ filters, showReplica, onFeed }: { filters: Filters; showReplica: boolean; onFeed: (feed: Feed) => void }) {
   const { resource } = useResource()
   const [lines, setLines] = useState<LogLine[]>([])
   const [cursor, setCursor] = useState<string | null | undefined>(undefined)
@@ -199,18 +241,14 @@ function HistoryLogs({ filters, showReplica }: { filters: Filters; showReplica: 
     return () => window.clearTimeout(timer)
   }, [load])
 
+  useEffect(() => {
+    onFeed({ lines, status: loading ? "Searching…" : "History · times in UTC", more: cursor ? { loading, load: () => void load(cursor) } : undefined })
+  }, [lines, loading, cursor, load, onFeed])
+
   return (
     <>
       {error ? <Notice tone="danger" title="Couldn’t search the logs">{errorMessage(error)}</Notice> : null}
       {limited ? <Notice tone="warning" title="The search stopped early">It looked at its limit of lines. Load older to keep searching, or narrow the range.</Notice> : null}
-      <LogViewer label={`Logs of ${resource.name}`} lines={lines} height="clamp(20rem, 62vh, 48rem)" status={loading ? "Searching…" : "History · times in UTC"} fileName={`${resource.slug}-logs`} />
-      {cursor ? (
-        <div>
-          <Button size="sm" disabled={loading} onClick={() => void load(cursor)}>
-            Load older
-          </Button>
-        </div>
-      ) : null}
     </>
   )
 }

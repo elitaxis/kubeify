@@ -75,6 +75,59 @@ pub struct ProjectView {
     /// When a deleted project is permanently removed.
     #[serde(with = "time::serde::rfc3339::option")]
     pub purge_after: Option<OffsetDateTime>,
+    /// What its resources are doing (live project lists only; absent
+    /// elsewhere).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ProjectStatusSummary>,
+}
+
+/// What a project's resources are doing, across every environment, counting
+/// only resources the caller may read (`resource:read`, as the resource
+/// lists filter). Each app, service and database counts in exactly one of
+/// `running`, `degraded`, `failed`, `deploying`, `stopped`, `not_deployed`
+/// and `unknown`; volumes and cron jobs have no running state and count
+/// only in `resources`.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct ProjectStatusSummary {
+    /// Live resources the caller can read (every kind).
+    pub resources: u32,
+    /// Running with every replica healthy.
+    pub running: u32,
+    /// Running with some replicas unhealthy or missing.
+    pub degraded: u32,
+    /// Wanted running but nothing runs, or the first deploy failed.
+    pub failed: u32,
+    /// A deployment is queued or in progress.
+    pub deploying: u32,
+    /// Stopped on purpose.
+    pub stopped: u32,
+    /// Created, never deployed.
+    pub not_deployed: u32,
+    /// Deployed, but no status reported yet (or its server is not
+    /// reporting).
+    pub unknown: u32,
+    /// When the most recently deployed current release finished deploying.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_deployed_at: Option<OffsetDateTime>,
+    /// The resource that needs attention most: the first `failed`, else
+    /// `degraded`, else `deploying` one (by environment age, then name).
+    /// `null` when none does.
+    pub attention: Option<ProjectAttention>,
+}
+
+/// One resource a project summary points at.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProjectAttention {
+    /// `failed`, `degraded` or `deploying`.
+    pub state: String,
+    /// Resource.
+    pub resource_id: Uuid,
+    /// Its display name.
+    pub resource_name: String,
+    /// Its environment.
+    pub environment_id: Uuid,
+    /// The environment's display name.
+    pub environment_name: String,
 }
 
 impl From<Project> for ProjectView {
@@ -89,6 +142,7 @@ impl From<Project> for ProjectView {
             updated_at: p.updated_at,
             deleted_at: p.deleted_at,
             purge_after: p.purge_after,
+            summary: None,
         }
     }
 }

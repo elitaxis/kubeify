@@ -17,6 +17,7 @@ interface JoinToken {
   state: string
   server_name: string | null
   labels: Record<string, string>
+  purpose: "apps" | "builds"
 }
 
 test.beforeAll(async ({}, testInfo) => {
@@ -56,6 +57,24 @@ test("an empty pool offers one primary action: Add server", async ({ page }) => 
   await review(page, "servers-empty", phaseTwoShots)
 })
 
+test("a link to /servers?add=1 opens Add server, and Back returns to where it was", async ({ page }) => {
+  // The empty canvas and the empty projects list link here while the pool is empty.
+  await page.goto("/settings")
+  await settledPage(page)
+  await page.goto("/servers?add=1")
+  await expect(page.getByRole("dialog", { name: "Add server" })).toBeVisible()
+  // The dialog opens once: the address drops the parameter, so a reload doesn't reopen it.
+  await expect(page).toHaveURL(/\/servers$/)
+  await expect(page.getByRole("dialog", { name: "Add server" }).getByRole("radio", { name: "Runs apps" })).toBeChecked()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("dialog", { name: "Add server" })).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/settings$/)
+
+  await page.goto("/servers?add=builds")
+  await expect(page.getByRole("dialog", { name: "Add server" }).getByRole("radio", { name: "Dedicated build server" })).toBeChecked()
+})
+
 test("Add server shows the join command once, then it can be revoked", async ({ page }) => {
   const name = unique("ams")
   await page.goto("/servers")
@@ -66,7 +85,8 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   await dialog.getByLabel("Name").fill(name)
   const labels = dialog.getByRole("textbox", { name: "Labels" })
   await labels.click()
-  await page.keyboard.type("role=builder zone=ams")
+  await page.keyboard.type("zone=ams tier=edge")
+  await dialog.getByRole("radio", { name: "Dedicated build server" }).click()
   await dialog.getByRole("radio", { name: "1 hour" }).click()
   await review(page, "add-server-form", phaseTwoShots)
   await dialog.getByRole("button", { name: "Create join command" }).click()
@@ -88,7 +108,8 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   const tokens = await owner.get<JoinToken[]>("/join-tokens")
   const stored = tokens.find((token) => token.server_name === name)!
   expect(stored.state).toBe("active")
-  expect(stored.labels).toEqual({ role: "builder", zone: "ams" })
+  expect(stored.labels).toEqual({ tier: "edge", zone: "ams" })
+  expect(stored.purpose).toBe("builds")
   const secret = /'(kbj1_[^']+)'/.exec(shown)?.[1] ?? ""
   expect(secret).not.toBe("")
   expect(JSON.stringify(tokens)).not.toContain(secret)
@@ -104,7 +125,7 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   const unused = page.getByRole("table", { name: "Unused join commands" })
   const row = unused.getByRole("row").filter({ hasText: name })
   await expect(row).toBeVisible()
-  await expect(row).toContainText("role=builder")
+  await expect(row).toContainText("zone=ams")
   await review(page, "servers-join-commands", phaseTwoShots)
 
   // Revoking asks first; cancelling keeps the command.
@@ -151,8 +172,13 @@ test("the palette lists Add server and opens the dialog from anywhere", async ({
 test("an unknown server says so", async ({ page }) => {
   await page.goto("/servers/0193b3f2-0000-7000-8000-00000000dead")
   await settledPage(page)
-  await expect(page.getByText("Couldn’t load this server")).toBeVisible()
-  await expect(page.getByRole("link", { name: "Servers" }).first()).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Server not found" })).toBeVisible()
+  await expect(page.getByRole("link", { name: "Go to Servers" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0)
+  // An ID that isn't one is the same dead link, not an error to retry.
+  await page.goto("/servers/not-a-server")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "Server not found" })).toBeVisible()
 })
 
 test("people without instance:servers can look but not add or revoke", async ({ browser }) => {

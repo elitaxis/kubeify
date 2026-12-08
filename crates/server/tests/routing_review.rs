@@ -1095,3 +1095,975 @@ async fn routing_settings_writes_never_deadlock() {
     }
     s.shutdown().await;
 }
+
+/// A resource in `env` (returns its ID).
+async fn resource(
+    api: &Api,
+    env: &str,
+    slug: &str,
+    kind: &str,
+    ports: Value,
+    server: ServerId,
+) -> String {
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": slug, "slug": slug, "kind": kind,
+                   "placement": {"server_id": server.to_string()},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"},
+                            "ports": ports}}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The routing state of environment `env`.
+async fn env_routing(api: &Api, env: &str) -> Value {
+    expect(
+        &api.get(&format!("/api/v1/environments/{env}/routing"))
+            .await,
+        200,
+    )
+}
+
+/// A new project's default environment and one added to it (their IDs).
+async fn new_environments(api: &Api, org: &str, name: &str) -> (String, String) {
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": name}),
+        )
+        .await,
+        201,
+    );
+    let pid = p["project"]["id"].as_str().unwrap();
+    let added = expect(
+        &api.post(
+            &format!("/api/v1/projects/{pid}/environments"),
+            json!({"name": "staging"}),
+        )
+        .await,
+        201,
+    );
+    (
+        p["environments"][0]["id"].as_str().unwrap().to_owned(),
+        added["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Decision n56 (private by default, replacing n55's default): every
+/// environment starts with generated names off, whatever base the org has;
+/// an app stays private until a name is generated on request, a custom
+/// domain is added or someone turns the environment's switch on. Services
+/// get a name only on request; a removed name stays removed.
+#[tokio::test]
+async fn apps_stay_private_until_a_domain_is_generated() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    // The test runs the generation pass itself.
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let generated = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT hostname FROM domains WHERE resource_id = $1::uuid AND kind = 'generated'
+                 ORDER BY hostname",
+            )
+            .bind(rid)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let domain_count = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM domains WHERE resource_id = $1::uuid",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let pass = || async {
+        kubeify_server::routing::ensure_generated(s.state())
+            .await
+            .unwrap();
+    };
+
+    // Before any base: off, and nothing can be generated.
+    let (old_env, _) = new_environments(&api, &org.to_string(), "old").await;
+    let legacy = resource(
+        &api,
+        &old_env,
+        "legacy",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    assert_eq!(
+        env_routing(&api, &old_env).await,
+        json!({"auto_domains": false, "base_available": false})
+    );
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{legacy}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_available"], false, "{list}");
+    assert_eq!(list["generated_unavailable"], "no_generated_base", "{list}");
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_generated_base", "{refused}");
+
+    // sslip.io-style names on: new environments still start off.
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": true}))
+            .await,
+        200,
+    );
+    let (sslip_env, sslip_added) = new_environments(&api, &org.to_string(), "sslip").await;
+    for env in [&sslip_env, &sslip_added] {
+        assert_eq!(
+            env_routing(&api, env).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "sslip.io names turn nothing on"
+        );
+    }
+    // The server has no public address to make an sslip.io name from: the
+    // reason says so instead of "no base".
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{legacy}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_available"], false, "{list}");
+    assert_eq!(list["generated_unavailable"], "no_public_address", "{list}");
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_public_address", "{refused}");
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": false}))
+            .await,
+        200,
+    );
+
+    // An org base: still off.
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org}/routing"),
+            json!({"preview_base_domain": "apps.org.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    let (org_env, org_added) = new_environments(&api, &org.to_string(), "orgbase").await;
+    for env in [&org_env, &org_added] {
+        assert_eq!(
+            env_routing(&api, env).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "an org base turns nothing on"
+        );
+    }
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org}/routing"),
+            json!({"preview_base_domain": null}),
+        )
+        .await,
+        200,
+    );
+
+    // The instance's wildcard base: existing and new environments off.
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"preview_base_domain": "apps.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(
+        env_routing(&api, &old_env).await,
+        json!({"auto_domains": false, "base_available": true})
+    );
+    let (env, added) = new_environments(&api, &org.to_string(), "shop").await;
+    for e in [&env, &added] {
+        assert_eq!(
+            env_routing(&api, e).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "an instance base turns nothing on"
+        );
+    }
+
+    // A placed app with a port stays private: no domain of any kind.
+    let web = resource(
+        &api,
+        &env,
+        "web",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let cache = resource(
+        &api,
+        &env,
+        "cache",
+        "service",
+        json!([{"container_port": 6379}]),
+        server,
+    )
+    .await;
+    let worker = resource(&api, &env, "worker", "app", json!([]), server).await;
+    pass().await;
+    for rid in [&web, &cache, &worker, &legacy] {
+        assert_eq!(domain_count(rid.clone()).await, 0, "{rid} stays private");
+    }
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{web}/domains")).await,
+        200,
+    );
+    assert_eq!(list["domains"], json!([]), "{list}");
+    assert_eq!(list["auto_domains"], false, "{list}");
+    assert_eq!(list["generated_available"], true, "{list}");
+    assert_eq!(list["generated_unavailable"], Value::Null, "{list}");
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{worker}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_unavailable"], "no_port", "{list}");
+
+    // On request: the app, a service, and an app of the older environment.
+    let made = expect(
+        &api.post(
+            &format!("/api/v1/resources/{web}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(
+        made["hostname"], "web-production-shop.apps.t3.net",
+        "{made}"
+    );
+    assert_eq!(made["kind"], "generated", "{made}");
+    let again = expect(
+        &api.post(
+            &format!("/api/v1/resources/{web}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(again["id"], made["id"], "{again}");
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{cache}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{worker}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_port", "{refused}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'domain.generate' AND actor_user_id = $1",
+    )
+    .bind(owner.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3, "generated on request is the caller's action");
+
+    // Turning the switch on is the explicit opt-in: apps get names, a
+    // service still only on request.
+    let store = resource(
+        &api,
+        &added,
+        "store",
+        "app",
+        json!([{"container_port": 8080}]),
+        server,
+    )
+    .await;
+    let queue = resource(
+        &api,
+        &added,
+        "queue",
+        "service",
+        json!([{"container_port": 5672}]),
+        server,
+    )
+    .await;
+    pass().await;
+    assert!(generated(store.clone()).await.is_empty(), "off: private");
+    let r = expect(
+        &api.put(
+            &format!("/api/v1/environments/{added}/routing"),
+            json!({"auto_domains": true}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(r["auto_domains"], true, "{r}");
+    pass().await;
+    assert_eq!(
+        generated(store.clone()).await,
+        vec!["store-staging-shop.apps.t3.net"]
+    );
+    assert!(generated(queue.clone()).await.is_empty());
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{store}/domains")).await,
+        200,
+    );
+    assert_eq!(list["auto_domains"], true, "{list}");
+
+    // Removing the automatic name keeps it removed; generating brings it back.
+    let id = list["domains"][0]["id"].as_str().unwrap();
+    let (st, _) = api.delete(&format!("/api/v1/domains/{id}"), None).await;
+    assert_eq!(st.as_u16(), 204);
+    pass().await;
+    assert!(
+        generated(store.clone()).await.is_empty(),
+        "a removed name stays removed"
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{store}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(
+        generated(store.clone()).await,
+        vec!["store-staging-shop.apps.t3.net"]
+    );
+
+    // Anyone who can read the environment sees whether a base exists, but
+    // generating needs domain:manage.
+    let viewer = common::user(&db, "viewer@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
+    let v = Api::new(&s, Some(&viewer));
+    assert_eq!(env_routing(&v, &env).await["base_available"], true);
+    expect(
+        &v.post(
+            &format!("/api/v1/resources/{worker}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        403,
+    );
+    s.shutdown().await;
+}
+
+/// Removing a preview's name stays removed (the routing pass does not
+/// bring it back), and the pull request's preview URL moves to the
+/// environment's next generated name, or is cleared, instead of naming a
+/// host that no longer answers.
+#[tokio::test]
+async fn removing_a_preview_name_repoints_the_preview_url() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "pr-web", server).await;
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worker = resource(
+        &api,
+        &env,
+        "pr-worker",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (rid, host, https) in [
+        (&web, "web.pr-1.t3.net", true),
+        (&worker, "worker.pr-1.t3.net", false),
+    ] {
+        let (st, d) = add_domain(&api, rid, host).await;
+        assert_eq!(st, 201, "{d}");
+        let id = d["id"].as_str().unwrap().to_owned();
+        sqlx::query("UPDATE domains SET kind = 'preview', https_redirect = $2 WHERE id = $1::uuid")
+            .bind(&id)
+            .bind(https)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // An active preview of a pull request, its URL on the app's name.
+    sqlx::query(
+        "WITH a AS (INSERT INTO github_apps (id, org_id, state, name, web_url, api_url)
+                    VALUES (gen_random_uuid(), $1, 'pending', 'app', 'https://github.com',
+                            'https://api.github.com') RETURNING id),
+              i AS (INSERT INTO github_installations (id, app_ref, org_id, installation_id,
+                                                      account_login, account_type)
+                    SELECT gen_random_uuid(), a.id, $1, 1, 'acme', 'Organization' FROM a
+                    RETURNING id)
+         INSERT INTO github_previews (id, org_id, project_id, template_environment_id,
+                                      environment_id, installation_ref, repository_id,
+                                      repository, pull_request, head_sha, state, url)
+         SELECT gen_random_uuid(), $1, e.project_id, e.id, e.id, i.id, 1, 'acme/app', 1, 'abc',
+                'active', 'https://web.pr-1.t3.net'
+           FROM i, environments e WHERE e.id = $2::uuid",
+    )
+    .bind(org)
+    .bind(&env)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let url = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT url FROM github_previews")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    let declined = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT generated_domain_declined FROM resources WHERE id = $1::uuid",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    expect(
+        &api.delete(&format!("/api/v1/domains/{}", ids[0]), None)
+            .await,
+        204,
+    );
+    assert!(
+        declined(web.clone()).await,
+        "a removed preview name stays removed"
+    );
+    assert_eq!(url().await.as_deref(), Some("http://worker.pr-1.t3.net"));
+    // The routing pass leaves the app without a name.
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE resource_id = $1::uuid")
+        .bind(&web)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    expect(
+        &api.delete(&format!("/api/v1/domains/{}", ids[1]), None)
+            .await,
+        204,
+    );
+    assert_eq!(url().await, None);
+    s.shutdown().await;
+}
+
+/// A preview whose resources get their names in one pass points at the
+/// same name as when one is removed later: the first app's (apps before
+/// services, then by creation), not whichever was named last.
+#[tokio::test]
+async fn a_preview_url_names_the_first_app() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"preview_base_domain": "gen.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "pr-web", server).await;
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Named after the app in the same pass: a service, then another app.
+    resource(
+        &api,
+        &env,
+        "pr-worker",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let api_app = resource(
+        &api,
+        &env,
+        "pr-api",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    sqlx::query(
+        "WITH a AS (INSERT INTO github_apps (id, org_id, state, name, web_url, api_url)
+                    VALUES (gen_random_uuid(), $1, 'pending', 'app', 'https://github.com',
+                            'https://api.github.com') RETURNING id),
+              i AS (INSERT INTO github_installations (id, app_ref, org_id, installation_id,
+                                                      account_login, account_type)
+                    SELECT gen_random_uuid(), a.id, $1, 1, 'acme', 'Organization' FROM a
+                    RETURNING id)
+         INSERT INTO github_previews (id, org_id, project_id, template_environment_id,
+                                      environment_id, installation_ref, repository_id,
+                                      repository, pull_request, head_sha, state)
+         SELECT gen_random_uuid(), $1, e.project_id, e.id, e.id, i.id, 1, 'acme/app', 1, 'abc',
+                'active'
+           FROM i, environments e WHERE e.id = $2::uuid",
+    )
+    .bind(org)
+    .bind(&env)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let host_of = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT hostname FROM domains WHERE resource_id = $1::uuid AND kind = 'preview'",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE environment_id = $1::uuid")
+        .bind(&env)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 3, "every resource of the preview is named");
+    let url: Option<String> = sqlx::query_scalar("SELECT url FROM github_previews")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let web_host = host_of(web.clone()).await;
+    assert_eq!(url, Some(format!("https://{web_host}")));
+    assert_eq!(
+        kubeify_db::routing::preview_hostname(
+            &db.pool,
+            kubeify_core::EnvironmentId::from_uuid(env.parse().unwrap())
+        )
+        .await
+        .unwrap(),
+        Some(web_host)
+    );
+    // Removing it moves the URL to the next app, as before.
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM domains WHERE resource_id = $1::uuid")
+        .bind(&web)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    expect(
+        &api.delete(&format!("/api/v1/domains/{id}"), None).await,
+        204,
+    );
+    let url: Option<String> = sqlx::query_scalar("SELECT url FROM github_previews")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(url, Some(format!("https://{}", host_of(api_app).await)));
+    s.shutdown().await;
+}
+
+/// The resource view's resolved exposure (decision n56): private by
+/// default; a published port, the host's network or a domain make it
+/// public, and so do a compose stack's services (`network_mode: host`, a
+/// host side to a port), which the stack's own spec does not show.
+#[tokio::test]
+async fn the_resource_view_resolves_its_exposure() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "web", server).await;
+    let view = |rid: String| {
+        let api = api.clone();
+        async move {
+            expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200)["exposure"].clone()
+        }
+    };
+    assert_eq!(
+        view(web.clone()).await,
+        json!({"kind": "private", "domain": null, "ports": [], "services": []})
+    );
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A domain: its own name before a generated one. A wildcard alone
+    // still makes it public (every name under it routes here); it is shown
+    // only until a plain name exists.
+    let (st, d) = add_domain(&api, &web, "*.shop.t3.net").await;
+    assert_eq!(st, 201, "{d}");
+    let v = view(web.clone()).await;
+    assert_eq!(v["kind"], "public-domain", "{v}");
+    assert_eq!(v["domain"]["hostname"], "*.shop.t3.net", "{v}");
+    let (st, d) = add_domain(&api, &web, "shop.t3.net").await;
+    assert_eq!(st, 201, "{d}");
+    let v = view(web.clone()).await;
+    assert_eq!(v["kind"], "public-domain", "{v}");
+    assert_eq!(v["domain"]["hostname"], "shop.t3.net", "{v}");
+    assert_eq!(v["domain"]["url"], "https://shop.t3.net", "{v}");
+    // The environment's list carries it too.
+    let list = expect(
+        &api.get(&format!("/api/v1/environments/{env}/resources"))
+            .await,
+        200,
+    );
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == web.as_str())
+        .unwrap();
+    assert_eq!(item["exposure"]["kind"], "public-domain", "{item}");
+
+    // A published port: public at the server's address.
+    let published = resource(
+        &api,
+        &env,
+        "panel",
+        "app",
+        json!([{"container_port": 80, "publish": {"host_port": 18080}}]),
+        server,
+    )
+    .await;
+    let v = view(published).await;
+    assert_eq!(v["kind"], "public-port", "{v}");
+    assert_eq!(v["ports"], json!([18080]), "{v}");
+
+    // A compose stack: short ports stay internal...
+    let stack = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "stack", "slug": "stack", "kind": "app",
+                   "placement": {"server_id": server.to_string()},
+                   "spec": {"source": {"type": "compose", "inline":
+                       "services:\n  web:\n    image: nginx\n    ports: ['80']\n"}}}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(view(stack.clone()).await["kind"], "private");
+    // ...a service on the host's network makes it public (the runtime
+    // policy may allow it), though the stack's own spec says nothing.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{source,inline}', to_jsonb($2::text))
+          WHERE id = $1::uuid",
+    )
+    .bind(&stack)
+    .bind(
+        "services:\n  web:\n    image: nginx\n    ports: ['80']\n  agent:\n    image: agent\n    \
+         network_mode: host\n",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = view(stack.clone()).await;
+    assert_eq!(
+        v,
+        json!({"kind": "public-host-network", "domain": null, "ports": [],
+               "services": ["agent"]})
+    );
+    let spec = expect(&api.get(&format!("/api/v1/resources/{stack}")).await, 200)["spec"].clone();
+    assert_ne!(spec["host_network"], true, "{spec}");
+    // ...and so does a published port of a service.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{source,inline}', to_jsonb($2::text))
+          WHERE id = $1::uuid",
+    )
+    .bind(&stack)
+    .bind("services:\n  web:\n    image: nginx\n    ports: ['8081:80']\n")
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = view(stack).await;
+    assert_eq!(
+        v,
+        json!({"kind": "public-port", "domain": null, "ports": [8081], "services": ["web"]})
+    );
+    s.shutdown().await;
+}
+
+/// What turning on sslip.io-style names or setting a base would publish
+/// now (decision n56): the apps of environments that publish every app
+/// (on with no base) and have no name yet, counted per scope. Instance
+/// admins see every org's; an org's own count names only resources the
+/// caller may read, and never another org's.
+#[tokio::test]
+async fn settings_say_what_a_base_would_publish() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    // The test runs the generation pass itself.
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{server}/routing"),
+            json!({"public_address": "198.51.99.40"}),
+        )
+        .await,
+        200,
+    );
+    let org_b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let publish_every_app = |env: String| {
+        let api = api.clone();
+        async move {
+            expect(
+                &api.put(
+                    &format!("/api/v1/environments/{env}/routing"),
+                    json!({"auto_domains": true}),
+                )
+                .await,
+                200,
+            );
+        }
+    };
+    // Org A: two environments that publish every app (one app each, and a
+    // service that waits for a request), one that does not.
+    let (prod, staging) = new_environments(&api, &org_a.to_string(), "shop").await;
+    publish_every_app(prod.clone()).await;
+    publish_every_app(staging.clone()).await;
+    resource(
+        &api,
+        &prod,
+        "web",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    resource(
+        &api,
+        &prod,
+        "queue",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    resource(
+        &api,
+        &staging,
+        "orders",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let (quiet, _) = new_environments(&api, &org_a.to_string(), "quiet").await;
+    resource(
+        &api,
+        &quiet,
+        "calm",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    // Org B: one.
+    let (b_env, _) = new_environments(&api, &org_b, "bravo").await;
+    publish_every_app(b_env.clone()).await;
+    resource(
+        &api,
+        &b_env,
+        "secret-app",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    for scope in ["sslip", "base"] {
+        let w = &instance["would_publish"][scope];
+        assert_eq!(w["resources"], 3, "{scope}: {instance}");
+        assert_eq!(w["environments"], 3, "{scope}: {instance}");
+        let names: Vec<&str> = w["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["resource"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"secret-app"), "{instance}");
+        assert!(
+            !names.contains(&"queue") && !names.contains(&"calm"),
+            "{instance}"
+        );
+        assert!(
+            w["examples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["org"].is_string()),
+            "{instance}"
+        );
+    }
+
+    // An org admin of A: A's count, A's names only, no instance view.
+    let admin = common::user(&db, "admin-a@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org_a}/members"),
+        json!({"user_id": admin.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Admin.id().to_string()}),
+    )
+    .await;
+    let a = Api::new(&s, Some(&admin));
+    expect(&a.get("/api/v1/instance/routing").await, 403);
+    let mine = expect(&a.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    let w = &mine["would_publish"];
+    assert_eq!(w["resources"], 2, "{mine}");
+    assert_eq!(w["environments"], 2, "{mine}");
+    let text = w.to_string();
+    assert!(
+        text.contains("\"web\"") && text.contains("\"orders\""),
+        "{mine}"
+    );
+    assert!(
+        !text.contains("secret-app") && !text.contains("bravo"),
+        "{mine}"
+    );
+    assert!(w["examples"][0]["org"].is_null(), "{mine}");
+    // Not a member of B: nothing about B at all.
+    expect(&a.get(&format!("/api/v1/orgs/{org_b}/routing")).await, 404);
+    // A viewer of one environment: nothing (only those who set the base see it).
+    let viewer = common::user(&db, "viewer-a@example.com").await;
+    let project: String =
+        sqlx::query_scalar("SELECT project_id::text FROM environments WHERE id = $1::uuid")
+            .bind(&prod)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org_a}/members"),
+        json!({"user_id": viewer.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string(),
+               "project_id": project, "environment_id": staging}),
+    )
+    .await;
+    let v = Api::new(&s, Some(&viewer));
+    let seen = expect(&v.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    // It can't set the base, so it learns nothing about what waits in the
+    // projects it can't read: not even the counts.
+    assert!(seen["would_publish"].is_null(), "{seen}");
+
+    // Once B has its own base (and the pass named its app), the instance's
+    // settings would publish only A's; once A's names are out, nothing.
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org_b}/routing"),
+            json!({"preview_base_domain": "apps.bravo.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    assert_eq!(
+        instance["would_publish"]["base"]["resources"], 2,
+        "{instance}"
+    );
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": true}))
+            .await,
+        200,
+    );
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    for scope in ["sslip", "base"] {
+        assert_eq!(
+            instance["would_publish"][scope],
+            json!({"resources": 0, "environments": 0, "examples": []}),
+            "{instance}"
+        );
+    }
+    let mine = expect(&a.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    assert_eq!(mine["would_publish"]["resources"], 0, "{mine}");
+    s.shutdown().await;
+}

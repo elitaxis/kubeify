@@ -309,10 +309,8 @@ async fn dedication_covers_the_hosts() {
         .unwrap()
         .parse()
         .unwrap();
-    let builder = json!({kubeify_core::deploy::build::BUILDER_LABEL.0:
-                         kubeify_core::deploy::build::BUILDER_LABEL.1});
-    let node = node_server(&db, "node-1", builder.clone()).await;
-    let shared = node_server(&db, "shared-1", builder).await;
+    let node = node_server(&db, "node-1", json!({})).await;
+    let shared = node_server(&db, "shared-1", json!({})).await;
     let cluster = cluster_row(&db, "dedicated-a").await;
     join(&db, cluster, node, "node-1").await;
     let dedicate = |path: String, body: Value| {
@@ -372,20 +370,16 @@ async fn dedication_covers_the_hosts() {
         state,
         &res,
         &spec,
-        kubeify_core::ServerId::from_uuid(shared),
+        Some(kubeify_core::ServerId::from_uuid(shared)),
     )
     .await;
     assert!(chosen.is_err(), "{chosen:?}");
     spec.build.server_id = None;
-    // The only other builder is the app's own server, not allowed here.
-    let any = kubeify_server::deploy::build::choose_builder(
-        state,
-        &res,
-        &spec,
-        kubeify_core::ServerId::from_uuid(Uuid::now_v7()),
-    )
-    .await
-    .unwrap();
+    // Automatic, without an app server of its own (Kubernetes mode): the
+    // least busy ready server org B may use, never the node.
+    let any = kubeify_server::deploy::build::choose_builder(state, &res, &spec, None)
+        .await
+        .unwrap();
     assert_eq!(any.as_uuid(), shared);
 
     // Joining: a server dedicated to B, and a shared one running B's

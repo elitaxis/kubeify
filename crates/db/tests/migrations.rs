@@ -158,3 +158,191 @@ async fn mesh_store_port_legacy_default_never_collides() {
         .unwrap();
     assert_eq!(raw().await, LEGACY_MESH_STORE_PORT);
 }
+
+/// Applies every embedded migration before `version`, runs `seed`, then
+/// applies the rest: a database upgraded from the release before
+/// `version`, with data that release could have written.
+async fn upgraded_from_before(version: i64, seed: &str) -> TestDatabase {
+    use std::borrow::Cow;
+
+    init_tracing();
+    let db = TestDatabase::start().await.unwrap();
+    let t = Duration::from_secs(60);
+    let mut before = migrator();
+    let older: Vec<_> = before
+        .iter()
+        .filter(|m| m.version < version)
+        .cloned()
+        .collect();
+    before.migrations = Cow::Owned(older);
+    kubeify_db::migrate::run_with(&db.pool, t, before)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seed.to_owned()))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    kubeify_db::migrate::run_with(&db.pool, t, migrator())
+        .await
+        .unwrap();
+    db
+}
+
+/// Tenancy rows shared by the build placement seeds: orgs `a` and `b`,
+/// one project and one environment each, both with
+/// `builds_on_app_servers = FALSE` (the previous default).
+const BUILD_PLACEMENT_TENANCY: &str = "
+INSERT INTO orgs (id, slug, name) VALUES
+  ('00000000-0000-0000-0000-00000000000a', 'a', 'A'),
+  ('00000000-0000-0000-0000-00000000000b', 'b', 'B');
+INSERT INTO projects (id, org_id, slug, name) VALUES
+  ('00000000-0000-0000-0001-00000000000a', '00000000-0000-0000-0000-00000000000a', 'p', 'P'),
+  ('00000000-0000-0000-0001-00000000000b', '00000000-0000-0000-0000-00000000000b', 'p', 'P');
+INSERT INTO environments (id, org_id, project_id, slug, name, builds_on_app_servers) VALUES
+  ('00000000-0000-0000-0002-00000000000a', '00000000-0000-0000-0000-00000000000a',
+   '00000000-0000-0000-0001-00000000000a', 'production', 'production', FALSE),
+  ('00000000-0000-0000-0002-00000000000b', '00000000-0000-0000-0000-00000000000b',
+   '00000000-0000-0000-0001-00000000000b', 'production', 'production', FALSE);
+";
+
+async fn purpose_and_role(db: &TestDatabase, name: &str) -> (String, Option<String>) {
+    sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT purpose, labels ->> 'role' FROM servers WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn builds_on_app_servers(db: &TestDatabase, org_slug: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT e.builds_on_app_servers FROM environments e JOIN orgs o ON o.id = e.org_id
+          WHERE o.slug = $1",
+    )
+    .bind(org_slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// Decision n54's migration: `role=builder` servers that host nothing
+/// become dedicated build servers, except the control plane, servers with
+/// resources, and when no other server would be left to run apps; orgs
+/// that end up with a build server keep requiring one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_placement_converts_only_idle_builders() {
+    const VERSION: i64 = 20_280_101_120_000;
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, is_control_plane, labels, dedicated_org_id) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'cp', 'online', TRUE, '{{\"role\": \"builder\"}}', NULL),
+  ('00000000-0000-0000-0003-000000000002', 'idle-builder', 'online', FALSE,
+   '{{\"role\": \"builder\", \"zone\": \"ams\"}}', '00000000-0000-0000-0000-00000000000a'),
+  ('00000000-0000-0000-0003-000000000003', 'busy-builder', 'online', FALSE, '{{\"role\": \"builder\"}}', NULL),
+  ('00000000-0000-0000-0003-000000000004', 'web', 'online', FALSE, '{{}}', NULL);
+INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, server_id, spec) VALUES
+  ('00000000-0000-0000-0004-000000000001', '00000000-0000-0000-0000-00000000000b',
+   '00000000-0000-0000-0001-00000000000b', '00000000-0000-0000-0002-00000000000b',
+   'app', 'site', 'site', '00000000-0000-0000-0003-000000000003', '{{}}');
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+
+    // An empty labelled server becomes a build server and loses the label
+    // (other labels stay).
+    assert_eq!(
+        purpose_and_role(&db, "idle-builder").await,
+        ("builds".to_owned(), None)
+    );
+    let zone: Option<String> =
+        sqlx::query_scalar("SELECT labels ->> 'zone' FROM servers WHERE name = 'idle-builder'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(zone.as_deref(), Some("ams"));
+    // A labelled server with a live resource, and the labelled control
+    // plane, stay app servers with the label.
+    assert_eq!(
+        purpose_and_role(&db, "busy-builder").await,
+        ("apps".to_owned(), Some("builder".to_owned()))
+    );
+    assert_eq!(
+        purpose_and_role(&db, "cp").await,
+        ("apps".to_owned(), Some("builder".to_owned()))
+    );
+    assert_eq!(
+        purpose_and_role(&db, "web").await,
+        ("apps".to_owned(), None)
+    );
+    // Org a has a build server (dedicated to it): its environment keeps
+    // requiring one. Org b's only builder stayed an app server: requiring a
+    // build server would fail every build, so it is flipped.
+    assert!(!builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+}
+
+/// The only server of an install stays an app server even when it is an
+/// idle `role=builder` server, and its environments stop requiring a
+/// build server they cannot have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_placement_keeps_the_only_server_for_apps() {
+    const VERSION: i64 = 20_280_101_120_000;
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, labels, removed_at) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'solo', 'online', '{{\"role\": \"builder\"}}', NULL),
+  ('00000000-0000-0000-0003-000000000002', 'gone', 'removed', '{{}}', now());
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+    assert_eq!(
+        purpose_and_role(&db, "solo").await,
+        ("apps".to_owned(), Some("builder".to_owned()))
+    );
+    assert!(builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+}
+
+/// A server dedicated to one org runs apps only for that org: a shared
+/// idle builder whose only other server is dedicated to org `a` stays an
+/// app server (org `b` would have none), while a builder dedicated to `a`
+/// beside another server dedicated to `a` becomes a build server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_placement_counts_dedicated_servers_only_for_their_org() {
+    const VERSION: i64 = 20_280_101_120_000;
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, is_control_plane, labels, dedicated_org_id) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'cp', 'online', TRUE, '{{}}',
+   '00000000-0000-0000-0000-00000000000a'),
+  ('00000000-0000-0000-0003-000000000002', 'shared-builder', 'online', FALSE,
+   '{{\"role\": \"builder\"}}', NULL);
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+    assert_eq!(
+        purpose_and_role(&db, "shared-builder").await,
+        ("apps".to_owned(), Some("builder".to_owned()))
+    );
+    assert!(builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, is_control_plane, labels, dedicated_org_id) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'cp', 'online', TRUE, '{{}}',
+   '00000000-0000-0000-0000-00000000000a'),
+  ('00000000-0000-0000-0003-000000000002', 'a-builder', 'online', FALSE,
+   '{{\"role\": \"builder\"}}', '00000000-0000-0000-0000-00000000000a');
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+    assert_eq!(
+        purpose_and_role(&db, "a-builder").await,
+        ("builds".to_owned(), None)
+    );
+    // Org a now has a build server and keeps requiring one; b does not.
+    assert!(!builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+}

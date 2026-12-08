@@ -12,6 +12,9 @@ export interface CanvasNode {
   meta: string
   // "42 min ago": when the running release finished deploying.
   ago?: string
+  // Where an app or service answers: its public host name, or private (the default, decision n56). Absent for
+  // other kinds, and until its domains are known.
+  address?: { kind: "public"; host: string } | { kind: "exposed"; label: string } | { kind: "private" }
   tone: Tone
   status: string
   // A compose stack's services, listed on its one tile.

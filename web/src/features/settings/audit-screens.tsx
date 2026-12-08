@@ -23,7 +23,7 @@ export function OrgAuditScreen() {
   }, [members.data])
   return (
     <>
-      <PageHeader title="Audit log" trail={trail} />
+      <PageHeader title="Security" trail={trail} />
       <SettingsBody>{org ? <AuditLog basePath={`/orgs/${org.id}/audit`} actors={actors} /> : <SkeletonLines lines={5} />}</SettingsBody>
     </>
   )

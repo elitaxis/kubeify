@@ -59,7 +59,7 @@ export function UpdatesScreen() {
         <RequireInstancePermission
           permission="instance:update"
           title="You can’t manage Kubeify updates."
-          reason="It needs the instance:update permission, which instance admins have."
+          reason="Instance admins install updates."
         >
           <Updates />
         </RequireInstancePermission>

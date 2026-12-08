@@ -23,6 +23,11 @@
   text-indent: calc((6px + var(--space-3)) * -1);
 }
 
+.text[data-plain] {
+  padding-left: 0;
+  text-indent: 0;
+}
+
 .title {
   color: var(--color-text);
 }
@@ -50,5 +55,9 @@
 
   .action {
     margin-left: calc(6px + var(--space-3));
+  }
+
+  .text[data-plain] + .action {
+    margin-left: 0;
   }
 }

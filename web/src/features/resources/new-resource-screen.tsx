@@ -164,7 +164,7 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
     return (
       <>
         <PageHeader title="New resource" trail={resourceTrail(project, environment)} />
-        <Notice title={`You can’t add resources to ${environment.name}.`}>Ask an admin for a role that includes resource:create.</Notice>
+        <Notice title={`You can’t add resources to ${environment.name}.`}>Ask an admin for a role that can add resources.</Notice>
       </>
     )
   }

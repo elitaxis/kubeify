@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { CheckboxField, FormField, Segmented, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -16,11 +16,11 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
-import { LoadError } from "@/features/shared/load-error"
+import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { useServerAccess } from "@/features/servers/access"
 import { DedicationSection } from "@/features/servers/dedication"
 import { UpdatedAgo } from "@/features/servers/parts"
-import { api, ApiError } from "@/lib/api"
+import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type {
   ClusterDetail,
@@ -112,17 +112,10 @@ export function ClusterScreen({ clusterId }: { clusterId: string }) {
   }
 
   if (detail.error && !detail.data) {
-    const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title="Cluster" trail={[{ label: "Servers", href: "/servers" as Route }]} />
-        {missing ? (
-          <Notice tone="idle" title="This cluster doesn’t exist">
-            It may have been deleted.
-          </Notice>
-        ) : (
-          <LoadError error={detail.error} onRetry={() => detail.reload()} what="the cluster" />
-        )}
+        <PageHeader title={isNotFound(detail.error) ? "Cluster not found" : "Cluster"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
+        <LoadError error={detail.error} onRetry={() => detail.reload()} what="the cluster" notFound={{ what: "Cluster", href: "/servers" as Route, label: "Go to Servers" }} />
       </>
     )
   }

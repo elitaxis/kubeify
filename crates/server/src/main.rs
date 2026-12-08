@@ -819,6 +819,7 @@ async fn issue_join_token_cmd(
             ttl,
             join_address,
             control_plane,
+            purpose: kubeify_core::deploy::build::ServerPurpose::Apps,
         };
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         let (row, token) = issue_join_token(&mut tx, &ca, &defaults, None, &opts)

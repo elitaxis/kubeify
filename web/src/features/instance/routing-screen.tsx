@@ -15,10 +15,11 @@ import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
+import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { PanelCheck, RoutingSettings } from "@/lib/api/types"
-import { setCached, useApi } from "@/lib/data"
+import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "@/features/shared/screens.module.css"
 
 const trail = [{ label: "Settings", href: "/settings" as Route }]
@@ -233,36 +234,57 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
   )
 }
 
+// Setting a base or turning on sslip.io names also names, within seconds, every app already waiting for one
+// (environments that publish every app, pull request previews), in every org. The API counts them (`would_publish`):
+// the copy says how many, and saving asks first when it isn't none.
 function GeneratedNames({ data }: { data: RoutingSettings }) {
   const [base, setBase] = useState(data.preview_base_domain ?? "")
   const [sslip, setSslip] = useState(data.sslip_enabled)
   const [error, setError] = useState<string | undefined>()
-  const changed = base.trim().toLowerCase() !== (data.preview_base_domain ?? "") || sslip !== data.sslip_enabled
+  const [confirming, setConfirming] = useState(false)
+  const nextBase = base.trim().toLowerCase()
+  const changed = nextBase !== (data.preview_base_domain ?? "") || sslip !== data.sslip_enabled
+  // What this save publishes: a new base names everything waiting without an org base (a superset of what sslip.io
+  // names would), else turning sslip.io names on names what waits on servers with a public address.
+  const waiting = nextBase && nextBase !== (data.preview_base_domain ?? "") ? data.would_publish?.base : sslip && !data.sslip_enabled ? data.would_publish?.sslip : undefined
+  const submit = async () => {
+    setError(undefined)
+    try {
+      const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
+      notify.success("Saved generated names", {
+        description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name. Names already given out keep their host.` : "Names already given out keep their host.",
+      })
+      for (const warning of next.warnings ?? []) notify.warning("Names already under this base", { description: warning })
+      await invalidate(KEY)
+    } catch (caught) {
+      const byField = fieldErrors(caught)
+      const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
+      setError(byField.preview_base_domain ?? conflict)
+      if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
+    }
+  }
+  const sslipNow = data.sslip_enabled ? null : publishesNow(data.would_publish?.sslip)
+  const baseNow = data.preview_base_domain ? null : publishesNow(data.would_publish?.base)
   return (
-    <Section id="generated-names" title="Generated names" layout="aside" description="Names Kubeify gives apps of environments with generated domains turned on, and pull request previews.">
+    <Section id="generated-names" title="Generated names" layout="aside" description="Names for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
       <form
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
-          setError(undefined)
-          try {
-            const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
-            notify.success("Saved generated names", { description: "Names already given out keep their host." })
-            for (const warning of next.warnings ?? []) notify.warning("Names already under this base", { description: warning })
-          } catch (caught) {
-            const byField = fieldErrors(caught)
-            const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
-            setError(byField.preview_base_domain ?? conflict)
-            if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
-          }
+          if (waiting?.resources) setConfirming(true)
+          else await submit()
         }}
       >
-        <FormField label="Wildcard base" error={error} description="Needs a *.base DNS record pointing at your servers, e.g. apps.example.com gives web-production-shop.apps.example.com.">
+        <FormField
+          label="Wildcard base"
+          error={error}
+          description={`Needs a *.base DNS record pointing at your servers, e.g. apps.example.com gives web-production-shop.apps.example.com.${baseNow ? ` Setting one ${baseNow}.` : ""}`}
+        >
           <TextInput mono value={base} onValueChange={(next: string) => setBase(next)} spellCheck={false} autoCapitalize="off" placeholder="apps.example.com" name="preview-base" />
         </FormField>
         <SwitchField
           label="sslip.io-style names without a base"
-          description="Names like web.203-0-113-7.sslip.io resolve to the server with no DNS setup. A third-party DNS service sees every lookup and the names are guessable from the server’s address; served over plain HTTP too."
+          description={`Lets apps be published under public names like web-production-shop.203-0-113-7.sslip.io, with no DNS setup. Turning it on ${sslipNow ?? "names only apps already waiting for one"}; any other app gets a name when someone generates one. A third-party DNS service sees every lookup, the names are guessable from the server’s address, and they’re served over plain HTTP too.`}
           checked={sslip}
           onCheckedChange={(checked: boolean) => setSslip(checked)}
         />
@@ -273,6 +295,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
           </Button>
         </div>
       </form>
+      {waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </Section>
   )
 }

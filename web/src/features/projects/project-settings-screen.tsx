@@ -9,9 +9,9 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -26,8 +26,9 @@ import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Environment, ItemList, Membership, Project, ProjectDetail, Resource, Role } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
-import { formatDate, formatRelative, plural, slugify } from "@/lib/format"
+import { formatDate, formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
+import { NewEnvironmentDialog } from "./new-environment"
 import styles from "@/features/shared/screens.module.css"
 
 type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "create" } | null
@@ -396,7 +397,6 @@ function EnvironmentDialogs({
 }) {
   const [name, setName] = useState(action?.kind === "rename" ? action.env.name : "")
   const [slug, setSlug] = useState(action?.kind === "rename" ? action.env.slug : "")
-  const [isProtected, setProtected] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const handle = async (request: () => Promise<unknown>, success: string) => {
@@ -416,31 +416,7 @@ function EnvironmentDialogs({
 
   return (
     <>
-      <TaskDialog
-        open={action?.kind === "create"}
-        onOpenChange={(open) => (open ? undefined : onClose())}
-        title="New environment"
-        submitLabel="Create environment"
-        onSubmit={() =>
-          handle(
-            () => api.post(`/projects/${projectId}/environments`, { name: name.trim(), slug: slug.trim() || null, protected: isProtected }),
-            `Created ${name.trim()}`,
-          )
-        }
-      >
-        <FormField label="Name" error={errors.name}>
-          <TextInput name="environment-name" required value={name} onValueChange={(value: string) => setName(value)} autoFocus />
-        </FormField>
-        <FormField label="Slug" description="Leave empty to use the name." error={errors.slug}>
-          <TextInput name="environment-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(name) || "staging"} value={slug} onValueChange={(value: string) => setSlug(value)} />
-        </FormField>
-        <SwitchField
-          label="Protected"
-          description="Deploys and rollbacks wait for approval. Choose approvers in the environment’s deploy controls."
-          checked={isProtected}
-          onCheckedChange={(checked: boolean) => setProtected(checked)}
-        />
-      </TaskDialog>
+      <NewEnvironmentDialog projectId={projectId} open={action?.kind === "create"} onOpenChange={(open) => (open ? undefined : onClose())} onCreated={onChanged} />
       <TaskDialog
         open={action?.kind === "rename"}
         onOpenChange={(open) => (open ? undefined : onClose())}

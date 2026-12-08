@@ -22,7 +22,7 @@ export function TerminalTab() {
 
   const allowed = perms.can("terminal:open")
   const reason = !allowed
-    ? "Opening a terminal needs the terminal:open permission."
+    ? "Your role can’t open terminals here."
     : !resource.current_deployment_id
       ? "Deploy it first: there’s no container to open a shell in yet."
       : !connected

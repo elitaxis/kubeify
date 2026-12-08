@@ -30,40 +30,6 @@ export function writeAddQuery(params: URLSearchParams, query: AddQuery): void {
 // tab's session storage for the full form.
 export const PREFILL_KEY = "kubeify-new-resource-prefill"
 
-// ---- The ranked list ----
-
-export interface Rankable {
-  // Names matched for prefix and word starts: a repository's short name, then owner/name.
-  names: readonly string[]
-  // Matched last, never shown: "pos" finds PostgreSQL by its label, "sql" by a keyword.
-  keywords?: readonly string[]
-}
-
-function words(text: string): string[] {
-  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
-}
-
-// 4 a name starts with the query, 3 a word in a name does, 2 a name contains it, 1 a hidden keyword matches it.
-export function rankScore(item: Rankable, query: string): number {
-  const q = query.trim().toLowerCase()
-  if (!q) return 1
-  const names = item.names.map((name) => name.toLowerCase())
-  if (names.some((name) => name.startsWith(q))) return 4
-  if (names.some((name) => words(name).some((word) => word.startsWith(q)))) return 3
-  if (names.some((name) => name.includes(q))) return 2
-  if ((item.keywords ?? []).some((keyword) => keyword.toLowerCase().startsWith(q) || keyword.toLowerCase().includes(q))) return 1
-  return 0
-}
-
-// Stable: equal scores keep the list's own order (repositories latest push first, then databases, then the rest).
-export function rank<T extends Rankable>(items: readonly T[], query: string): T[] {
-  return items
-    .map((item, index) => ({ item, index, score: rankScore(item, query) }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .map((entry) => entry.item)
-}
-
 // Latest push first, unknown last (the server sorts the same way with ?sort=pushed; this keeps merged lists in order).
 export function byPushed(a: Pick<GithubRepositoryView, "pushed_at" | "full_name">, b: Pick<GithubRepositoryView, "pushed_at" | "full_name">): number {
   const pa = a.pushed_at ? Date.parse(a.pushed_at) : Number.NEGATIVE_INFINITY
@@ -228,11 +194,6 @@ export function lineForPath(text: string, field: string): number | null {
 // ---- Builders ----
 
 export const builderLabel: Record<Builder, string> = { auto: "auto", dockerfile: "Dockerfile", railpack: "Railpack" }
-
-// A short summary for a folded section: "root / · builder auto".
-export function buildSummary(root: string, builder: Builder): string {
-  return `root ${root.trim() || "/"} · builder ${builder}`
-}
 
 export function newHref(base: string, query: AddQuery): Route {
   const url = new URL(base, "http://x")

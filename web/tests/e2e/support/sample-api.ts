@@ -646,14 +646,16 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : (made.deployments.get(m[1]!) ?? [])
       return json(route, { items: history.slice(0, Number(url.searchParams.get("limit") ?? 25)), next_before: null })
     }
-    if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", diff: {} })
+    if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", current_deployment_id: (byId.get(m[1]!)?.release as { current?: { deployment_id?: string } | null } | undefined)?.current?.deployment_id ?? null, diff: {} })
     if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...(byId.get(m[1]!)?.status as object | undefined), containers: m[1] === RES.api ? data.containers : [] } })
     if ((m = /^\/resources\/([^/]+)\/log-settings$/.exec(path))) return json(route, { bytes: 18_400_000, lines: 96_412, dropped: 0, effective_max_bytes: 512 * 1024 ** 2, effective_retention_days: 14, settings: {} })
     if ((m = /^\/resources\/([^/]+)\/logs$/.exec(path))) {
       const lines = ["GET /healthz 200 0.4ms", "GET /v1/tenants/acme/invoices 200 12.8ms", "tenant cache hit ratio 0.94", "GET /v1/tenants/umbra/usage 200 9.1ms", "POST /v1/events 202 3.3ms", "slow query: tenants_by_domain 212ms"]
       return json(route, { scan_limited: false, scanned: 60, next_before: null, items: Array.from({ length: 36 }, (_, index) => ({ seq: index + 1, at: iso(-(36 - index) * 5000, now), container: "api-7f9c4-2xk8q", replica: (index % 3) + 1, role: "replica", level: index % 11 === 5 ? "warn" : "info", stream: "stdout", line: lines[index % lines.length], deployment_id: DEP.d1482 })) })
     }
-    if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs|domains)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
+    if ((m = /^\/resources\/([^/]+)\/domains$/.exec(path))) return json(route, { domains: [], ports: [8080], compose: false, routing: null, generated_available: false, generated_unavailable: "no_generated_base", auto_domains: false })
+    if (/^\/environments\/[^/]+\/routing$/.test(path)) return json(route, { auto_domains: false, base_available: false })
+    if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
     if ((m = /^\/deployments\/([^/]+)$/.exec(path))) {
       const deployment = [...allDeployments, ...[...made.deployments.values()].flat()].find((item) => item.id === m![1])
       return deployment ? json(route, { deployment, config: null }) : json(route, { title: "Not found" }, 404)

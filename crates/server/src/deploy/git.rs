@@ -312,7 +312,7 @@ pub async fn check_host_literal(
             field: field.to_owned(),
             code: "host_not_allowed".to_owned(),
             message: format!(
-                "{host} is {r}; Git servers and registries there are not allowed (an instance admin can allow private-network hosts with deploy.allowed_internal_hosts)"
+                "{host} is {r}, where Kubeify does not fetch from Git servers or registries. Use a public host, or ask an instance admin to allow private Git hosts"
             ),
         }])),
         None => Ok(()),

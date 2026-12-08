@@ -27,20 +27,23 @@ import { AddPanel } from "@/features/create/add-panel"
 import type { AwayResult, Bound, Outcome } from "@/features/create/flow"
 import { readAddQuery, writeAddQuery, type AddQuery } from "@/features/create/model"
 import type { GhostDraft } from "@/features/create/parts"
+import { NewEnvironmentDialog } from "@/features/projects/new-environment"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
 import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/links"
 import { inFlight, resourceHref } from "@/features/resources/model"
+import { useServerAccess } from "@/features/servers/access"
+import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
-import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource } from "@/lib/api/types"
-import { useApi, useNow, usePolling } from "@/lib/data"
+import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
 import { navigate, useReplaceWhen } from "@/lib/navigation"
 import { usePermissions } from "@/lib/workspace"
 import { ProjectCanvas } from "./canvas"
 import { CanvasTable } from "./canvas-table"
-import { toNode, useReferenceEdges } from "./data"
+import { toNode, useReferenceEdges, useTileAddresses } from "./data"
 import type { CanvasNode } from "./model"
 import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
 import { PanelShell } from "./panel-shell"
@@ -88,6 +91,15 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
   const project = detail.data?.project
   const environments = useMemo(() => detail.data?.environments ?? [], [detail.data])
   const wanted = search.get("environment")
+
+  // An environment named in the URL that doesn't exist: say so and show the first one, with the URL to match.
+  const unknown = project && wanted && environments.length > 0 && !environments.some((env) => env.slug === wanted || env.id === wanted) ? wanted : null
+  const fallback = environments[0]
+  useEffect(() => {
+    if (!unknown || !project || !fallback) return
+    notify.warning(`No environment named ${unknown}`, { description: `Showing ${fallback.name}.` })
+    router.replace(canvasHref(project.id, { environment: fallback.slug }), { scroll: false })
+  }, [unknown, project, fallback, router])
 
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
@@ -191,6 +203,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const pending = useMemo(() => requests.data?.items ?? [], [requests.data])
   // Phones show a list without edges: nothing to fetch there.
   const { edges } = useReferenceEdges(resources, !phone)
+  const addresses = useTileAddresses(resources, !phone)
+  const addressSignature = JSON.stringify(addresses)
 
   const nodes = useMemo<CanvasNode[]>(
     () =>
@@ -199,20 +213,27 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           resource,
           pending.find((request) => request.resource_id === resource.id && request.environment_id === selected.id),
           now,
+          addresses[resource.id],
         ),
       ),
-    [resources, pending, selected.id, now],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `addressSignature` stands for `addresses`
+    [resources, pending, selected.id, now, addressSignature],
   )
   const open = useMemo(() => (resourceSlug ? resources.find((item) => item.slug === resourceSlug) : undefined), [resourceSlug, resources])
   const openId = useMemo(() => open?.id ?? null, [open])
 
-  // While a resource is open, any navigation that stays in its panel (same project, environment and
-  // resource; only the tab or deploy changes) replaces the history entry instead of adding one.
+  // While a resource is open, picking another deploy on the same tab replaces the history entry; another tab
+  // adds one, like the full page's tabs, so Back returns to the tab you came from.
   useReplaceWhen(
     resourceSlug
       ? (target: string) => {
           const url = new URL(target, window.location.href)
-          return url.pathname === `/projects/${project.id}` && url.searchParams.get("environment") === selected.slug && url.searchParams.get("resource") === resourceSlug
+          return (
+            url.pathname === `/projects/${project.id}` &&
+            url.searchParams.get("environment") === selected.slug &&
+            url.searchParams.get("resource") === resourceSlug &&
+            (url.searchParams.get("tab") ?? "overview") === tab
+          )
         }
       : null,
   )
@@ -291,7 +312,27 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     },
     [addOpen, router, href],
   )
-  const setAddStep = useCallback((target: AddQuery) => router.replace(href({ add: target }), { scroll: false }), [router, href])
+  // From the list into a step adds a history entry, so Back returns to the list; moving between steps replaces.
+  // Going back to the list from a step that was pushed goes back in history instead of adding the list again.
+  const stepPushed = useRef(false)
+  useEffect(() => {
+    if (addQuery?.step === "list" || !addQuery) stepPushed.current = false
+  }, [addQuery])
+  const setAddStep = useCallback(
+    (target: AddQuery) => {
+      const from = addQuery?.step
+      if (from === "list" && target.step !== "list") {
+        stepPushed.current = true
+        router.push(href({ add: target }), { scroll: false })
+      } else if (target.step === "list" && from !== "list" && stepPushed.current) {
+        stepPushed.current = false
+        router.back()
+      } else {
+        router.replace(href({ add: target }), { scroll: false })
+      }
+    },
+    [addQuery, router, href],
+  )
   const closeAdd = useCallback(() => {
     restoreAddOpener()
     router.replace(href({ add: null }), { scroll: false })
@@ -516,11 +557,49 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   }, [modal])
 
   const heading = `${selected.name} resources`
+  const [creatingEnv, setCreatingEnv] = useState(false)
+  // Nothing can run before a server joins: an empty environment says so first (New resource stays available).
+  const servers = useApi<Server[]>("/servers")
+  const noServers = servers.data?.length === 0
+  const serverAccess = useServerAccess()
+  const newResourceButton = (
+    <button
+      type="button"
+      className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}
+      aria-keyshortcuts={keys ? "N" : undefined}
+      aria-expanded={addOpen}
+      aria-controls={addOpen ? "add-panel" : undefined}
+      onClick={() => openAdd({ step: "list" })}
+      data-new-resource=""
+    >
+      <Plus aria-hidden="true" />
+      New resource
+      {keys ? (
+        <kbd aria-hidden="true" data-shortcut-hint="">
+          N
+        </kbd>
+      ) : null}
+    </button>
+  )
   return (
     <ResourceLinksProvider links={links}>
       <ProjectCrumbs project={project}>
-        <EnvironmentSwitcher environments={choices} current={selected.slug} onSelect={switchEnvironment} />
+        <EnvironmentSwitcher
+          environments={choices}
+          current={selected.slug}
+          onSelect={switchEnvironment}
+          onNew={perms.can("environment:create") ? () => setCreatingEnv(true) : undefined}
+        />
       </ProjectCrumbs>
+      <NewEnvironmentDialog
+        projectId={project.id}
+        open={creatingEnv}
+        onOpenChange={setCreatingEnv}
+        onCreated={async (created) => {
+          await invalidate(`/projects/${project.id}`)
+          router.push(canvasHref(project.id, { environment: created.slug }), { scroll: false })
+        }}
+      />
       <div className={styles.root} data-bleed="" style={{ "--panel-w": `${inset}px` } as CSSProperties}>
         <div className={styles.stage} inert={modal || undefined} data-stage="">
           <h1 className="visually-hidden" tabIndex={-1} data-canvas-heading="">
@@ -532,17 +611,42 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
             </div>
           ) : list.data && resources.length === 0 ? (
             <>
-            {addOpen && !phone && ghost ? (
-              // The resource being added shows on the empty canvas, beside the notice.
-              <div className={styles.desktopOnly}>
-                <ProjectCanvas label={`${heading}, canvas`} nodes={[]} edges={[]} openId={null} onOpen={() => undefined} insetRight={inset} resetKey={selected.id} ghost={ghost} />
-              </div>
-            ) : null}
-            <div className={styles.stageNotice} data-empty-notice="">
-              <EmptyState id="resources-empty" title={`Nothing in ${selected.name} yet`} action={{ label: "New resource", onAction: () => openAdd({ step: "list" }) }}>
-                {canCreate || perms.loading ? "Deploy a repository, start a database or run an image." : "Apps, databases, services and volumes live here. Your role can’t add them here; the panel says who can."}
-              </EmptyState>
-            </div>
+              {addOpen && !phone && ghost ? (
+                // The resource being added shows on the empty canvas (the add panel is the call to action now).
+                <div className={styles.desktopOnly}>
+                  <ProjectCanvas label={`${heading}, canvas`} nodes={[]} edges={[]} openId={null} onOpen={() => undefined} insetRight={inset} resetKey={selected.id} ghost={ghost} />
+                </div>
+              ) : null}
+              {!phone ? (
+                <div className={styles.desktopOnly} data-empty-header="">
+                  <div className={styles.header}>
+                    <span className={styles.headerFacts}>
+                      <span className={styles.headerEnv} translate="no">
+                        {selected.name}
+                      </span>
+                      <span>{plural(0, "resource")}</span>
+                    </span>
+                  </div>
+                  {newResourceButton}
+                </div>
+              ) : null}
+              {addOpen && !phone ? null : (
+                <div className={styles.stageNotice} data-empty-notice="">
+                  {noServers ? (
+                    <EmptyState
+                      id="resources-empty"
+                      title="Add a server first"
+                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask an instance admin to add one." }}
+                    >
+                      Apps and databases run on your own servers. Join one, then deploy here.
+                    </EmptyState>
+                  ) : (
+                    <EmptyState id="resources-empty" title={`Nothing in ${selected.name} yet`} action={{ label: "New resource", onAction: () => openAdd({ step: "list" }) }}>
+                      {canCreate || perms.loading ? "Deploy a repository, start a database or run an image." : "Apps, databases, services and volumes live here. Your role can’t add them here; the panel says who can."}
+                    </EmptyState>
+                  )}
+                </div>
+              )}
             </>
           ) : !list.data ? (
             <div className={styles.stageNotice}>
@@ -587,23 +691,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                     </span>
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}
-                  aria-keyshortcuts={keys ? "N" : undefined}
-                  aria-expanded={addOpen}
-                  aria-controls={addOpen ? "add-panel" : undefined}
-                  onClick={() => openAdd({ step: "list" })}
-                  data-new-resource=""
-                >
-                  <Plus aria-hidden="true" />
-                  New resource
-                  {keys ? (
-                    <kbd aria-hidden="true" data-shortcut-hint="">
-                      N
-                    </kbd>
-                  ) : null}
-                </button>
+                {newResourceButton}
                 <div className={styles.hints} aria-hidden="true">
                   <span>
                     <kbd>
@@ -668,7 +756,6 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               resources={resources}
               perms={perms}
               phone={phone}
-              keys={keys}
               setStep={setAddStep}
               close={closeAdd}
               switchEnvironment={replaceEnvironment}
@@ -738,7 +825,7 @@ function useCanvasCommands({
   // Every way to add something, shown to everyone; without resource:create they say so instead of running.
   const addGroup = useMemo<PaletteGroup>(() => {
     const allowed = perms.can("resource:create")
-    const hint = allowed ? selected.name : "needs resource:create"
+    const hint = allowed ? selected.name : "your role can’t add here"
     const add = (id: string, label: string, icon: PaletteCommand["icon"], target: AddQuery, keywords: string[], extra: Partial<PaletteCommand> = {}): PaletteCommand => ({
       kind: "action",
       id,

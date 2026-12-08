@@ -168,7 +168,10 @@ test.describe("canvas", () => {
     await expect(menu.getByRole("menuitemradio")).toHaveCount(3)
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toHaveAttribute("aria-checked", "true")
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toContainText("protected")
+    // The menu ends with New environment… (owners may create one), after the environments.
     await page.keyboard.press("End")
+    await expect(menu.getByRole("menuitem", { name: "New environment…" })).toBeFocused()
+    await page.keyboard.press("ArrowUp")
     await expect(menu.getByRole("menuitemradio", { name: /preview-482/ })).toBeFocused()
     await page.keyboard.press("Home")
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toBeFocused()
@@ -346,13 +349,13 @@ test.describe("canvas", () => {
   test("single-key shortcuts can be turned off; Ctrl+K stays; they never fire while typing", async ({ page }) => {
     await openCanvas(page, "&resource=api&tab=logs")
     // While typing in a field, A, V and G then S stay text.
-    const filter = panel(page).getByPlaceholder("Filter lines")
+    const filter = panel(page).getByLabel("Show only lines matching")
     await filter.click()
     await page.keyboard.type("avgs")
     await expect(filter).toHaveValue("avgs")
     await expect(page).not.toHaveURL(/panel=activity|view=table|\/servers/)
 
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
     const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
     await expect(toggle).toBeChecked()
@@ -370,8 +373,10 @@ test.describe("canvas", () => {
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
     await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production$`))
+    // The rail's names are on screen; its tooltips only ever showed the chord, so there are none now.
     await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).hover()
-    await expect(page.getByRole("tooltip")).not.toContainText("Shortcut")
+    await page.waitForTimeout(500)
+    await expect(page.getByRole("tooltip")).toHaveCount(0)
     await page.keyboard.press("Control+k")
     await expect(palette(page)).toBeVisible()
     await page.keyboard.type("approvals and")
@@ -432,7 +437,7 @@ test.describe("canvas", () => {
     await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1482" })).toBeVisible()
   })
 
-  test("the panel is one history entry: tab changes and closing replace it", async ({ page }) => {
+  test("panel tabs push like the full page's tabs; closing replaces", async ({ page }) => {
     await installSampleApi(page)
     await page.goto("/projects")
     await hydrated(page)
@@ -443,15 +448,17 @@ test.describe("canvas", () => {
     await expect(page).toHaveURL(/tab=logs/)
     await panel(page).getByRole("tab", { name: "Deployments" }).click()
     await expect(page).toHaveURL(/tab=deployments/)
+    // Back returns to the tab you came from, as on the full page.
+    await page.goBack()
+    await expect(page).toHaveURL(/tab=logs/)
+    await expect(panel(page).getByRole("tab", { name: "Logs" })).toHaveAttribute("aria-selected", "true")
+    await page.goForward()
+    await expect(page).toHaveURL(/tab=deployments/)
     await page.keyboard.press("Escape")
     await expect(panel(page)).toHaveCount(0)
-    // History: Projects, the canvas, then the panel's one entry (now the closed canvas). Back lands on the
-    // canvas without reopening any tab, and once more on Projects.
+    // Closing replaced the last entry: History is Projects, the canvas, Overview, Logs, the closed canvas.
     await page.goBack()
-    await expect(page).not.toHaveURL(/resource=|tab=/)
-    await expect(panel(page)).toHaveCount(0)
-    await page.goBack()
-    await expect(page).toHaveURL(/\/projects$/)
+    await expect(page).toHaveURL(/tab=logs/)
   })
 
   test("the panel's log joining a stream the tile opened gets every line so far", async ({ page }) => {
@@ -473,14 +480,14 @@ test.describe("canvas", () => {
 
   test("turning single-key shortcuts off disarms a pending G", async ({ page }) => {
     await installSampleApi(page)
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     await page.keyboard.press("g")
     await page.getByRole("switch", { name: "Single-key shortcuts" }).click()
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
-    await expect(page).toHaveURL(/\/settings$/)
+    await expect(page).toHaveURL(/\/account\/preferences$/)
   })
 
   test("no hydration mismatch on reload with single-key shortcuts off", async ({ page }) => {
@@ -494,7 +501,7 @@ test.describe("canvas", () => {
     })
     await page.goto("/projects")
     await page.evaluate(() => localStorage.setItem("kubeify-single-key-shortcuts", "off"))
-    for (const path of ["/_gallery/screens/project", canvasPath(), "/settings"]) {
+    for (const path of ["/_gallery/screens/project", canvasPath(), "/account/preferences"]) {
       await page.goto(path)
       await hydrated(page)
       await page.waitForTimeout(500)
@@ -514,26 +521,24 @@ test.describe("canvas", () => {
     await expect(palette(page).getByRole("option", { name: "api settings" })).toHaveCount(1)
   })
 
-  test("anything that stays in the open panel replaces its entry: Overview's link, the palette", async ({ page }) => {
+  test("another tab from inside the panel adds an entry, like a tab click: Overview's link, the palette", async ({ page }) => {
     await installSampleApi(page)
     await page.goto("/projects")
     await hydrated(page)
-    const backToCanvasThenProjects = async () => {
-      await page.keyboard.press("Escape")
-      await expect(panel(page)).toHaveCount(0)
-      await page.goBack()
-      await expect(page).not.toHaveURL(/resource=|tab=/)
-      await expect(panel(page)).toHaveCount(0)
-      await page.goBack()
-      await expect(page).toHaveURL(/\/projects$/)
-    }
-    // Overview's "All deployments".
+    // Overview's "All deployments": Back returns to Overview, then the canvas, then Projects.
     await page.goto(canvasPath())
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     await tile(page, "api").click()
     await panel(page).getByRole("link", { name: "All deployments" }).click()
     await expect(page).toHaveURL(/resource=api&tab=deployments/)
-    await backToCanvasThenProjects()
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api/)
+    await expect(page).not.toHaveURL(/tab=/)
+    await page.goBack()
+    await expect(page).not.toHaveURL(/resource=|tab=/)
+    await expect(panel(page)).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/\/projects$/)
     // The palette's "api settings" and "api logs".
     await page.goto(canvasPath())
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
@@ -547,8 +552,15 @@ test.describe("canvas", () => {
     await page.keyboard.type("api logs")
     await page.keyboard.press("Enter")
     await expect(page).toHaveURL(/resource=api&tab=logs/)
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api&tab=settings/)
+    // Closing replaces: Back from the closed canvas goes to the tab before it, never forward again.
     await panel(page).getByRole("heading", { level: 2, name: "api" }).focus()
-    await backToCanvasThenProjects()
+    await page.keyboard.press("Escape")
+    await expect(panel(page)).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api/)
+    await expect(page).not.toHaveURL(/tab=/)
   })
 
   test("a key the edge batch owns loads in its slots, even when a panel reads or invalidates it", async ({ page }) => {
@@ -599,18 +611,18 @@ test.describe("canvas", () => {
 
   test("a G pressed before shortcuts go off and on again is forgotten", async ({ page }) => {
     await installSampleApi(page)
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
     await page.keyboard.press("g")
     await toggle.click()
     await toggle.click()
     await expect(toggle).toBeChecked()
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
-    await expect(page).toHaveURL(/\/settings$/)
+    await expect(page).toHaveURL(/\/account\/preferences$/)
   })
 
   test("Try again refetches a key the edge batch owns after its load failed", async ({ page }) => {

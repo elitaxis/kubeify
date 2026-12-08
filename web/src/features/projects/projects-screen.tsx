@@ -2,24 +2,61 @@
 
 import { Plus } from "lucide-react"
 import type { Route } from "next"
+import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
-import { Status } from "@/components/ui/status"
+import { Status, type Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { useServerAccess } from "@/features/servers/access"
+import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ItemList, Project } from "@/lib/api/types"
+import type { ItemList, Project, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
 import { NewProjectDialog } from "./new-project-dialog"
+
+type ProjectSummary = NonNullable<Project["summary"]>
+
+interface ProjectStatus {
+  tone: Tone
+  label: string
+  // Worst first, for sorting: failing, degraded, deploying, then the rest.
+  rank: number
+}
+
+// One sentence for a project, from the API's summary of the resources you can read: the worst state leads, and it
+// names where it is when that's one place ("1 degraded in production", "Deploying web to staging").
+function projectStatus(summary: ProjectSummary | null | undefined): ProjectStatus | null {
+  if (!summary) return null
+  const { attention } = summary
+  const workloads = summary.running + summary.degraded + summary.failed + summary.deploying + summary.stopped + summary.not_deployed + summary.unknown
+  if (summary.resources === 0) return { tone: "idle", label: "No resources yet", rank: 0 }
+  if (workloads === 0) return { tone: "idle", label: "No apps or databases", rank: 0 }
+  const where = (count: number, state: string) => (count === 1 && attention?.state === state ? ` in ${attention.environment_name}` : "")
+  if (summary.failed) return { tone: "danger", label: `${summary.failed} failing${where(summary.failed, "failed")}`, rank: 4 }
+  if (summary.degraded) return { tone: "warning", label: `${summary.degraded} degraded${where(summary.degraded, "degraded")}`, rank: 3 }
+  if (summary.deploying) {
+    const label =
+      summary.deploying === 1 && attention?.state === "deploying"
+        ? `Deploying ${attention.resource_name} to ${attention.environment_name}`
+        : `Deploying ${plural(summary.deploying, "resource")}`
+    return { tone: "progress", label, rank: 2 }
+  }
+  if (summary.running === workloads) return { tone: "success", label: "All running", rank: 1 }
+  if (summary.not_deployed === workloads) return { tone: "idle", label: "Not deployed yet", rank: 0 }
+  if (summary.stopped === workloads) return { tone: "idle", label: "Stopped", rank: 0 }
+  if (summary.running === 0 && summary.unknown > 0) return { tone: "pending", label: "Waiting for status", rank: 0 }
+  return { tone: "idle", label: `${summary.running} of ${workloads} running`, rank: 0 }
+}
 
 const columns: Column<Project>[] = [
   {
@@ -28,7 +65,23 @@ const columns: Column<Project>[] = [
     cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || row.slug} mono={!row.description} />,
     sortValue: (row) => row.name,
   },
-  { key: "status", header: "Status", cell: () => <Status tone="idle" label="No resources yet" /> },
+  {
+    key: "status",
+    header: "Status",
+    cell: (row) => {
+      const status = projectStatus(row.summary)
+      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+    },
+    sortValue: (row) => projectStatus(row.summary)?.rank ?? -1,
+  },
+  {
+    key: "deployed",
+    header: "Last deploy",
+    cell: (row) => formatRelative(row.summary?.last_deployed_at),
+    sortValue: (row) => row.summary?.last_deployed_at ?? "",
+    muted: true,
+    hideOnNarrow: true,
+  },
   { key: "created", header: "Created", cell: (row) => formatRelative(row.created_at), sortValue: (row) => row.created_at, align: "end", muted: true, hideOnNarrow: true },
 ]
 
@@ -40,7 +93,24 @@ export function ProjectsScreen() {
   const [creating, setCreating] = useState(false)
   const canCreate = permissions.can("project:create")
   const canRestore = permissions.can("project:delete")
-  const deleted = useApi<ItemList<Project>>(org && view === "deleted" ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
+  const loading = orgsLoading || projectsLoading
+  // With no active projects, the recently deleted ones decide whether there's anything to switch to.
+  const needDeleted = view === "deleted" || (canRestore && !loading && projects.length === 0)
+  const deleted = useApi<ItemList<Project>>(org && needDeleted ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
+  const deletedCount = (deleted.data?.items ?? []).filter((item) => item.deleted_at).length
+  const orgId = org?.id
+
+  // The list carries each project's status: fetch it fresh on arrival (the workspace may hold an older copy), then
+  // every 30 seconds while the tab is visible.
+  useEffect(() => {
+    if (!orgId) return
+    const refresh = () => void invalidate(`/orgs/${orgId}/projects`)
+    refresh()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh()
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [orgId])
 
   const rows = useMemo(() => {
     const source = view === "deleted" ? (deleted.data?.items ?? []).filter((item) => item.deleted_at) : projects
@@ -78,6 +148,26 @@ export function ProjectsScreen() {
     [],
   )
 
+  // Nothing deploys before a server joins, so with none in the pool the empty list says so first.
+  const servers = useApi<Server[]>(org ? "/servers" : null)
+  const serverAccess = useServerAccess()
+  const emptyBody =
+    servers.data?.length === 0 ? (
+      serverAccess.canManage ? (
+        <>
+          Apps run on your own servers, and none has joined yet.{" "}
+          <Link className="link" href={addServerHref()}>
+            Add a server
+          </Link>{" "}
+          first, or start a project now.
+        </>
+      ) : (
+        "Apps run on your own servers, and none has joined yet. Ask an instance admin to add one."
+      )
+    ) : (
+      "A project holds the environments, apps and databases for one product."
+    )
+
   const newProject = canCreate ? (
     <Button variant="primary" onClick={() => setCreating(true)}>
       <Plus aria-hidden="true" />
@@ -98,8 +188,9 @@ export function ProjectsScreen() {
     )
   }
 
-  const loading = orgsLoading || projectsLoading
   const showEmpty = !loading && !projectsError && projects.length === 0 && view === "active"
+  // Filter and Active / Recently deleted only once there's a project to filter or one to bring back.
+  const toolbar = projects.length > 0 || deletedCount > 0 || view === "deleted"
 
   return (
     <>
@@ -110,7 +201,7 @@ export function ProjectsScreen() {
       />
       {projectsError ? (
         <LoadError error={projectsError} onRetry={() => invalidate(`/orgs/${org?.id}/projects`)} what="projects" />
-      ) : showEmpty && !canRestore ? (
+      ) : showEmpty && !toolbar ? (
         <EmptyState
           id="projects-empty"
           title="No projects yet"
@@ -120,12 +211,14 @@ export function ProjectsScreen() {
               : { label: "New project", unavailableReason: "Only org admins can create projects." }
           }
         >
-          A project holds the environments, apps and databases for one product.
+          {emptyBody}
         </EmptyState>
       ) : (
         <div>
           <div className={styles.toolbar}>
-            <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+            {showEmpty ? null : (
+              <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+            )}
             {canRestore ? (
               <Segmented
                 aria-label="Show"
@@ -144,7 +237,7 @@ export function ProjectsScreen() {
               title="No projects yet"
               action={canCreate ? { label: "New project", onAction: () => setCreating(true) } : { label: "New project", unavailableReason: "Only org admins can create projects." }}
             >
-              A project holds the environments, apps and databases for one product.
+              {emptyBody}
             </EmptyState>
           ) : view === "deleted" ? (
             deleted.error ? (

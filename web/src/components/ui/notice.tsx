@@ -8,14 +8,16 @@ export interface NoticeProps {
   children?: ReactNode
   action?: ReactNode
   live?: boolean
+  // A caution that isn't a state (what a root shell can do) reads as a plain framed line, without a dot.
+  dot?: boolean
 }
 
 // An inline, persistent message about the page it sits on: one framed line, dot, sentence, action.
-export function Notice({ tone = "idle", title, children, action, live = false }: NoticeProps) {
+export function Notice({ tone = "idle", title, children, action, live = false, dot = true }: NoticeProps) {
   return (
     <div className={styles.notice} data-tone={tone} role={live ? (tone === "danger" ? "alert" : "status") : undefined}>
-      <div className={styles.text}>
-        <StatusDot tone={tone} className={styles.dot} />
+      <div className={styles.text} data-plain={dot ? undefined : ""}>
+        {dot ? <StatusDot tone={tone} className={styles.dot} /> : null}
         <span className={styles.title}>{title}</span>
         {children ? <span className={styles.body}>{children}</span> : null}
       </div>

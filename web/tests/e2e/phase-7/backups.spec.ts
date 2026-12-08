@@ -61,6 +61,14 @@ test("Backups starts with one action: add a destination", async ({ page }) => {
   await expect(empty.getByRole("button", { name: "Add destination" })).toBeEnabled()
   await expect(page.getByRole("tab", { name: "Kubeify itself" })).toBeVisible()
   await review(page, "backups-empty", shots)
+
+  // A resource's backups ask for the same first step, and offer nothing that would fail without it.
+  await open(page, `/backups/resources/${databaseId}`)
+  const first = page.getByRole("region", { name: "Add a destination first" })
+  await expect(first.getByRole("link", { name: "Add destination" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Back up now" })).toHaveCount(0)
+  await expect(page.getByRole("table", { name: "Schedules" })).toHaveCount(0)
+  await review(page, "resource-backups-empty", shots)
 })
 
 test("an S3 destination is validated, created with a write-only secret, edited and deleted by name", async ({ page }) => {

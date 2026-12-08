@@ -376,7 +376,7 @@ pub async fn start_manifest(
     caller.authorize(Permission::ProviderManage, &org_target(org.id))?;
     let Some(base) = state.config.server.public_base_url.clone() else {
         return Err(CoreError::Conflict(
-            "set server.public_base_url (the panel's public URL) first: GitHub must reach the webhook URL".into(),
+            "Kubeify has no public URL yet, and GitHub must reach its webhook URL. An instance admin sets it by re-running kubeify install with --host and the panel domain".into(),
         )
         .into());
     };

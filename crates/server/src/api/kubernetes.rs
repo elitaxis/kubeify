@@ -439,10 +439,12 @@ pub async fn list_pods(
     items.sort_by(|a, b| {
         (a.role != "app", &a.workload, &a.name).cmp(&(b.role != "app", &b.workload, &b.name))
     });
-    let desired = kubeify_db::k8s::get(&state.pool, r.id)
-        .await?
+    let workload = kubeify_db::k8s::get(&state.pool, r.id).await?;
+    let desired = workload
+        .as_ref()
         .map(|w| if w.stopped { 0 } else { i64::from(w.replicas) });
-    let (summary, level) = status::headline(&items, desired);
+    let release = workload.and_then(|w| w.release_id).map(|d| d.to_string());
+    let (summary, level) = status::headline(&items, desired, release.as_deref());
     Ok(Json(PodList {
         summary,
         level: level.into(),

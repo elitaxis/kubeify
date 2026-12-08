@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use http::StatusCode;
 use kubeify_core::authz::{InstancePermission, authorize_pool_read};
+use kubeify_core::deploy::build::ServerPurpose;
 use kubeify_core::join_token::JoinToken;
 use kubeify_core::{Error as CoreError, JoinTokenId, SecretBytes, ServerId};
 use kubeify_db::servers::{self as db, JoinTokenRow, Server, ServerStatus};
@@ -100,8 +101,12 @@ pub struct ServerView {
     pub status: ServerState,
     /// Whether the control plane runs on this server.
     pub is_control_plane: bool,
-    /// Labels (`role=builder`).
+    /// Labels (`zone=ams`), matched by placement labels.
     pub labels: BTreeMap<String, String>,
+    /// What the server is for: `apps` (runs workloads and builds them when
+    /// no build server takes the build) or `builds` (a dedicated build
+    /// server: takes builds first, runs nothing else).
+    pub purpose: ServerPurpose,
     /// Host name reported by the agent.
     pub hostname: String,
     /// Agent version.
@@ -206,6 +211,7 @@ impl ServerView {
             status: s.status.into(),
             is_control_plane: s.is_control_plane,
             dedicated_org_id: s.dedicated_org_id.map(|o| o.as_uuid()),
+            purpose: s.purpose,
             hostname: s.hostname,
             agent_version: s.agent_version,
             os_id: s.os_id,
@@ -306,7 +312,7 @@ pub async fn get_server(
     Ok(Json(view_of(&state.pool, s, m).await?))
 }
 
-/// Change a server's name or labels (omitted fields unchanged).
+/// Change a server's name, labels or purpose (omitted fields unchanged).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateServerRequest {
@@ -316,6 +322,14 @@ pub struct UpdateServerRequest {
     /// Replaces all labels.
     #[serde(default)]
     pub labels: Option<BTreeMap<String, String>>,
+    /// What the server is for. `builds` makes it a dedicated build server:
+    /// refused (409) while resources are placed there (`reason:
+    /// workloads_present`), while it is a cluster node (`reason:
+    /// server_in_cluster`) or when some org would be left with no other
+    /// server or cluster to run its apps (`reason: last_app_server`; ones
+    /// dedicated to an org count only for that org).
+    #[serde(default)]
+    pub purpose: Option<ServerPurpose>,
 }
 
 fn check_server_name(fields: &mut Fields, name: &str) -> String {
@@ -344,9 +358,96 @@ fn check_labels(fields: &mut Fields, labels: &BTreeMap<String, String>) {
 struct ServerSnapshot<'a> {
     name: &'a str,
     labels: BTreeMap<String, String>,
+    purpose: ServerPurpose,
 }
 
-/// Renames a server or replaces its labels (`instance:servers`).
+fn purpose_refusal(message: String, reason: &str) -> ApiError {
+    ApiError::new(kubeify_core::ErrorCode::Conflict, message)
+        .with_extension("reason", serde_json::Value::String(reason.into()))
+}
+
+/// Checks that `server` may become a dedicated build server (the caller
+/// holds its row lock): not a cluster node (its pods would run there), not
+/// the install's last place to run apps, and no live resource placed there
+/// or deployment in flight.
+async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Result<(), ApiError> {
+    if let Some((_, cluster, _)) =
+        kubeify_db::dedication::cluster_of_server(&mut *conn, server.id).await?
+    {
+        return Err(purpose_refusal(
+            format!(
+                "{} is a node of cluster {cluster}, so its pods run there; remove it from the \
+                 cluster before making it a dedicated build server",
+                server.name
+            ),
+            "server_in_cluster",
+        ));
+    }
+    match db::apps_remain_without(&mut *conn, server.id).await? {
+        db::AppsRemain::Yes => {}
+        db::AppsRemain::Nowhere => {
+            return Err(purpose_refusal(
+                format!(
+                    "{} is the last server that runs apps; add another server (or a cluster) \
+                     before making it a dedicated build server, or keep it as is: it already \
+                     builds its own apps",
+                    server.name
+                ),
+                "last_app_server",
+            ));
+        }
+        db::AppsRemain::NotFor(orgs) => {
+            let shown: Vec<&str> = orgs.iter().take(10).map(String::as_str).collect();
+            let more = orgs.len().saturating_sub(shown.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(purpose_refusal(
+                format!(
+                    "{} is the last server that runs apps for {}{more}: the other servers and \
+                     clusters are dedicated to other orgs. Add a shared server (or one dedicated \
+                     to them) before making it a dedicated build server, or keep it as is: it \
+                     already builds its own apps",
+                    server.name,
+                    shown.join(", ")
+                ),
+                "last_app_server",
+            ));
+        }
+    }
+    let slugs = db::workloads_placed_on(&mut *conn, server.id).await?;
+    if !slugs.is_empty() {
+        let shown: Vec<&str> = slugs.iter().take(10).map(String::as_str).collect();
+        let more = slugs.len().saturating_sub(shown.len());
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        return Err(purpose_refusal(
+            format!(
+                "a dedicated build server runs builds only, and these run on {}: {}{more}. Move \
+                 them to another server (their Settings, Server) or delete them first",
+                server.name,
+                shown.join(", ")
+            ),
+            "workloads_present",
+        ));
+    }
+    Ok(())
+}
+
+/// Renames a server, replaces its labels or changes its purpose
+/// (`instance:servers`). A dedicated build server (`purpose: builds`)
+/// takes builds first and runs nothing else: making a server one is
+/// refused (409 with a `reason`) while resources of any org are placed
+/// there or deploying there (`workloads_present`; deleted resources do not
+/// count, and a restored one cannot deploy there), while it is a cluster
+/// node (`server_in_cluster`) and when it is the last server or cluster
+/// that runs apps for some org (`last_app_server`: servers and clusters
+/// dedicated to one org count only for that org).
 #[utoipa::path(
     patch, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "updateServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -354,7 +455,7 @@ struct ServerSnapshot<'a> {
     responses(
         (status = 200, description = "Updated.", body = ServerView),
         (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Name taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -389,6 +490,10 @@ pub async fn update_server(
         }
         .into());
     }
+    let purpose = req.purpose.unwrap_or(current.purpose);
+    if purpose == ServerPurpose::Builds && current.purpose != ServerPurpose::Builds {
+        check_builds_only(m.conn(), &current).await?;
+    }
     let labels = req.labels.unwrap_or_else(|| labels_of(&current.labels));
     let labels_json = serde_json::to_value(&labels).map_err(ApiError::internal)?;
     // A concurrent rename to the same name loses the race at the unique
@@ -404,13 +509,18 @@ pub async fn update_server(
         }
         Err(e) => return Err(e.into()),
     }
+    if purpose != current.purpose {
+        db::set_purpose(m.conn(), current.id, purpose).await?;
+    }
     let before = ServerSnapshot {
         name: &current.name,
         labels: labels_of(&current.labels),
+        purpose: current.purpose,
     };
     let after = ServerSnapshot {
         name: &new_name,
         labels: labels.clone(),
+        purpose,
     };
     m.commit(
         AuditEntry::new(
@@ -864,6 +974,8 @@ pub struct JoinTokenView {
     pub server_name: Option<String>,
     /// Labels the server will get.
     pub labels: BTreeMap<String, String>,
+    /// What the server will be for.
+    pub purpose: ServerPurpose,
     /// Join endpoint embedded in the token.
     pub join_address: String,
     /// CA fingerprint the agent pins (`AB:CD:...`).
@@ -903,6 +1015,7 @@ impl From<&JoinTokenRow> for JoinTokenView {
             state,
             server_name: t.server_name.clone(),
             labels: labels_of(&t.labels),
+            purpose: t.purpose,
             join_address: t.join_address.clone(),
             ca_fingerprint: kubeify_core::join_token::format_fingerprint(&t.ca_fingerprint),
             created_by: t.created_by.map(|u| u.as_uuid()),
@@ -939,9 +1052,13 @@ pub struct CreateJoinTokenRequest {
     /// Name for the server (default: its host name).
     #[serde(default)]
     pub server_name: Option<String>,
-    /// Labels for the server, e.g. `{"role": "builder"}`.
+    /// Labels for the server, e.g. `{"zone": "ams"}`.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// What the server will be for (default `apps`; `builds`: a dedicated
+    /// build server).
+    #[serde(default)]
+    pub purpose: ServerPurpose,
     /// Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).
     #[serde(default)]
     pub ttl_seconds: Option<u32>,
@@ -1015,6 +1132,8 @@ pub struct IssueOptions {
     pub join_address: Option<String>,
     /// Marks a control-plane host.
     pub control_plane: bool,
+    /// What the server will be for.
+    pub purpose: ServerPurpose,
 }
 
 /// Defaults for new join tokens.
@@ -1052,8 +1171,8 @@ pub async fn issue_join_token(
         .or_else(|| defaults.join_address.clone())
         .ok_or_else(|| {
             CoreError::PreconditionFailed(
-                "no join address: set agent.join_address (or server.public_base_url) or pass \
-                 join_address"
+                "Kubeify does not know the address servers dial to join: pass join_address, or \
+                 re-run kubeify install with --host and the panel domain"
                     .into(),
             )
         })?;
@@ -1079,6 +1198,7 @@ pub async fn issue_join_token(
             is_control_plane: opts.control_plane,
             created_by,
             expires_at,
+            purpose: opts.purpose,
         },
     )
     .await?;
@@ -1146,6 +1266,7 @@ pub async fn create_join_token(
         ttl: req.ttl_seconds.map(|s| Duration::from_secs(u64::from(s))),
         join_address,
         control_plane: false,
+        purpose: req.purpose,
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let (row, secret) = issue_join_token(
@@ -1173,6 +1294,7 @@ pub async fn create_join_token(
         .metadata(serde_json::json!({
             "expires_at": row.expires_at.unix_timestamp(),
             "labels": view.labels,
+            "purpose": view.purpose,
             "join_address": row.join_address,
             "shared": shared,
         })),

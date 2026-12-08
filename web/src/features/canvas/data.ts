@@ -3,11 +3,12 @@
 import { useMemo } from "react"
 import { inFlight, kindLabel, resourceStatus, shortCommit } from "@/features/resources/model"
 import { useApiMany } from "@/lib/data"
-import type { DeploymentRequest, DeploymentState, Resource } from "@/lib/api/types"
+import type { DeploymentRequest, DeploymentState, DomainList, Resource } from "@/lib/api/types"
 import { formatRelative } from "@/lib/format"
 import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
 import { stageFromState } from "./tile"
 import { composeServiceNames } from "@/features/create/model"
+import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed } from "@/features/resources/address"
 
 // A stack's services, when they're known: from its pasted file. A repository's file is only read at deploy, so
 // its tile lists none. Parsed once per file.
@@ -46,6 +47,31 @@ export function useReferenceEdges(resources: readonly Resource[], enabled = true
   return { edges }
 }
 
+// Each app's and service's public address for its tile: the resource's resolved exposure (decision n56). Only a
+// resource without one (from a control plane older than this page) needs its `/resources/{id}/domains` (the cache
+// entry the panel's header and Domains tab read and invalidate), four requests at a time. `enabled` false (the
+// phone list) fetches nothing.
+export function useTileAddresses(resources: readonly Resource[], enabled = true): Readonly<Record<string, CanvasNode["address"]>> {
+  const keys = useMemo(
+    () => (enabled ? resources.filter((item) => routed(item) && item.server_id && needsDomainsForExposure(item)).map((item) => domainsKey(item.id)) : []),
+    [resources, enabled],
+  )
+  const snapshots = useApiMany<DomainList>(keys)
+  const out: Record<string, CanvasNode["address"]> = {}
+  if (!enabled) return out
+  for (const resource of resources) {
+    if (!routed(resource)) continue
+    const list = needsDomainsForExposure(resource) && resource.server_id ? snapshots.get(domainsKey(resource.id))?.data : { domains: [] }
+    if (!list) continue
+    const reach = exposure(resource, list)
+    out[resource.id] =
+      reach.kind === "public-domain"
+        ? { kind: "public", host: `${reach.domain.hostname}${reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}` }
+        : { kind: reach.kind === "private" ? "private" : "exposed", label: exposureLabel(reach) }
+  }
+  return out
+}
+
 // What's running, in one mono line: the image's tag, else the commit.
 export function tileMeta(resource: Resource): string {
   const image = resource.release?.current?.image ?? (resource.spec.source?.type === "image" ? resource.spec.source.image : null)
@@ -76,7 +102,7 @@ function startedAt(latest: { created_at?: string | null; started_at?: string | n
   return Date.parse(latest.started_at ?? latest.created_at ?? new Date(0).toISOString())
 }
 
-export function toNode(resource: Resource, request: DeploymentRequest | undefined, now: number): CanvasNode {
+export function toNode(resource: Resource, request: DeploymentRequest | undefined, now: number, address?: CanvasNode["address"]): CanvasNode {
   const status = resourceStatus(resource)
   const latest = resource.release?.latest
   const flying = latest && inFlight(latest.state as DeploymentState) ? latest : null
@@ -89,6 +115,7 @@ export function toNode(resource: Resource, request: DeploymentRequest | undefine
     kindLabel: kindLabel[resource.kind],
     meta: tileMeta(resource),
     ago: resource.release?.current?.deployed_at ? formatRelative(resource.release.current.deployed_at, now || undefined) : undefined,
+    address,
     tone: status.tone,
     status: status.label,
     services: stackServices(resource),

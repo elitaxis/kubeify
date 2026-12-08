@@ -55,6 +55,9 @@ test.describe("add a resource", () => {
     await page.keyboard.type("add postgres")
     await palette(page).getByRole("option", { name: /Add PostgreSQL/ }).click()
     await expect(page).toHaveURL(/new=database&engine=postgres/)
+    // Picked in the list already: one line with its version, the cards only behind Change.
+    await expect(panel(page).getByRole("radiogroup", { name: "PostgreSQL version" })).toBeVisible()
+    await panel(page).getByRole("button", { name: "Change engine" }).click()
     await expect(panel(page).getByRole("radio", { name: /PostgreSQL/ })).toHaveAttribute("aria-checked", "true")
 
     await page.goto(canvas("preview-482"))
@@ -129,7 +132,7 @@ test.describe("add a resource", () => {
     await panel(page).getByRole("alert").getByRole("textbox", { name: "Root directory" }).fill("apps/web")
     await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
     await expect(submit(page)).toBeEnabled()
-    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · builder auto")
+    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · Auto")
   })
 
   test("deploy shows each step, then the new resource's Deployments tab with its queued deploy", async ({ page }) => {
@@ -278,7 +281,7 @@ test.describe("add a resource", () => {
     await expect(palette(page).getByRole("option", { name: /New resource/ }).locator("kbd")).toHaveText("N")
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
     await page.getByRole("switch", { name: "Single-key shortcuts" }).click()
     await expect(page.getByRole("switch", { name: "Single-key shortcuts" })).not.toBeChecked()
@@ -301,7 +304,7 @@ test.describe("add a resource", () => {
     await page.keyboard.press("Control+k")
     await page.keyboard.type("add postgres")
     await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toHaveAttribute("aria-disabled", "true")
-    await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toContainText("needs resource:create")
+    await expect(palette(page).getByRole("option", { name: /Add PostgreSQL/ })).toContainText("your role can’t add here")
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
 
@@ -388,6 +391,19 @@ test.describe("add a resource", () => {
     await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
   })
 
+  test("GitHub not connected and no public address: the error says where an instance admin sets it, not a config key", async ({ page, context }) => {
+    await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
+    await open(page, canvas("staging", "&new=github"), { github: "none" })
+    await page.route("**/api/v1/orgs/*/github/apps/manifest", (route) =>
+      route.fulfill({ status: 409, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Conflict", status: 409, detail: "Kubeify has no public URL yet." }) }),
+    )
+    await panel(page).getByRole("button", { name: /Create GitHub App/ }).click()
+    const alert = panel(page).getByRole("alert")
+    await expect(alert).toContainText("GitHub has to reach Kubeify over HTTPS.")
+    await expect(alert.getByRole("link", { name: "Settings → Instance → Domains" })).toHaveAttribute("href", "/settings/instance/domains")
+    await expect(alert).not.toContainText("public_base_url")
+  })
+
   test("More options opens the full form with what was entered so far", async ({ page }) => {
     await open(page, canvas("staging", "&new=image"))
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/worker:2.1")
@@ -453,7 +469,10 @@ test.describe("phones", () => {
     }
     expect([...seen].some((item) => item.startsWith("summary|"))).toBe(true)
 
-    // Steps inside replace the entry opening pushed: one Back closes it.
+    // Going from the list into a step pushes: Back returns to the list, once more closes it.
+    await page.goBack()
+    await expect(page).toHaveURL(/new=(&|$)/)
+    await expect(panel(page)).toHaveCount(1)
     await page.goBack()
     await expect(panel(page)).toHaveCount(0)
     await expect(newButton(page)).toBeFocused()
@@ -539,7 +558,7 @@ test.describe("council fixes", () => {
     await expect(page.getByLabel("compose.yaml")).toHaveValue(COMPOSE_OK)
   })
 
-  test("detection: main → dev → main keeps Deploy off until the new answer; the picked server is sent", async ({ page }) => {
+  test("detection: main → dev → main keeps Deploy off until the new answer; the picked server is sent as a hint", async ({ page }) => {
     const sample = await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { detectMs: 1200 })
     await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
     const branch = panel(page).getByRole("textbox", { name: "Branch" })
@@ -553,7 +572,7 @@ test.describe("council fixes", () => {
     await panel(page).getByRole("combobox", { name: "Runs on" }).click()
     await page.getByRole("option", { name: "ams-2" }).click()
     await expect(submit(page)).toBeEnabled({ timeout: 10_000 })
-    expect(sample.made.detections.at(-1)).toMatchObject({ build_server_id: sampleIds.servers.ams2 })
+    expect(sample.made.detections.at(-1)).toMatchObject({ app_server_id: sampleIds.servers.ams2 })
   })
 
   test("a create that finishes after the panel was closed doesn't move the view; a toast links to it", async ({ page }) => {
@@ -586,9 +605,9 @@ test.describe("council fixes", () => {
     await expect(panel(page).getByText("The root directory can’t leave the repository.").first()).toBeVisible()
   })
 
-  test("an empty environment shows the ghost tile beside its notice", async ({ page }) => {
+  test("an empty environment shows the ghost tile; its notice steps aside while the panel is open", async ({ page }) => {
     await open(page, canvas("preview-482", "&new=image"), { emptyPreview: true })
-    await expect(page.getByRole("heading", { name: /Nothing in preview-482 yet/ })).toBeVisible()
+    await expect(page.getByRole("heading", { name: /Nothing in preview-482 yet/ })).toHaveCount(0)
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/thumbs:1.0")
     await expect(page.locator("[data-ghost-tile]")).toContainText("thumbs")
     await expect(page.locator("[data-ghost-tile]")).toBeInViewport()
@@ -754,7 +773,7 @@ test.describe("council fixes", () => {
   test("without provider:manage the picker doesn't sync or wait; it says who can", async ({ page }) => {
     const sample = await open(page, canvas("staging", "&new=github"), { noRepos: true, noProviderManage: true })
     await expect(panel(page).getByText("No repositories are visible to Kubeify’s GitHub App")).toBeVisible()
-    await expect(panel(page).getByText(/Owners and admins \(provider:manage\)/)).toBeVisible()
+    await expect(panel(page).getByText(/Owners and admins can give the app access/)).toBeVisible()
     await expect(panel(page).getByText("Asking GitHub which repositories the app can see")).toHaveCount(0)
     await expect(panel(page).getByRole("button", { name: "Ask GitHub again" })).toHaveCount(0)
     await expect(panel(page).getByRole("link", { name: /Choose repositories on GitHub/ })).toHaveCount(0)
@@ -783,7 +802,7 @@ test.describe("council fixes", () => {
 test.describe("council fixes on phones", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
 
-  test("changing the environment inside the form replaces history: Back closes the dialog", async ({ page }) => {
+  test("changing the environment inside the form replaces history: Back returns to the list, then closes", async ({ page }) => {
     await open(page, canvas())
     await expect(page.locator("[data-phone-list-heading]")).toBeVisible()
     await newButton(page).click()
@@ -791,6 +810,8 @@ test.describe("council fixes on phones", () => {
     await panel(page).getByRole("combobox", { name: "Environment" }).click()
     await page.getByRole("option", { name: "preview-482" }).click()
     await expect(page).toHaveURL(/environment=preview-482.*new=image/)
+    await page.goBack()
+    await expect(page).toHaveURL(/environment=staging.*new=(&|$)/)
     await page.goBack()
     await expect(panel(page)).toHaveCount(0)
     await expect(page).toHaveURL(/environment=staging$/)

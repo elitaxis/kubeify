@@ -125,7 +125,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
           ) : null}
         </div>
       ) : (
-        <p className={styles.note}>Changing quotas needs settings:manage here.</p>
+        <p className={styles.note}>Ask an admin to change quotas.</p>
       )}
     </form>
   )

@@ -6,7 +6,7 @@
 //! - SSH host keys: parsing `ssh-keyscan` lines ([`HostKey`]) and the
 //!   trust-on-first-use decision ([`verify_host_keys`]).
 //! - Build settings: where a build may run ([`BuildSettings`],
-//!   [`pick_builder`]).
+//!   [`ServerPurpose`], [`pick_builder`]).
 //! - Log scrubbing: secret values never leave the agent ([`Scrubber`]).
 //! - Registry garbage collection: which built images are no longer
 //!   referenced by the releases a resource keeps ([`gc_select`]).
@@ -41,8 +41,40 @@ pub const PLATFORMS: &[&str] = &[
     "linux/s390x",
     "linux/riscv64",
 ];
-/// The server label that marks build servers (`role=builder`).
-pub const BUILDER_LABEL: (&str, &str) = ("role", "builder");
+/// What a server is for (decision n54). Stored in `servers.purpose`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ServerPurpose {
+    /// Runs apps, databases, cron jobs and compose stacks, and builds them
+    /// when no build server takes the build.
+    #[default]
+    Apps,
+    /// A dedicated build server: takes builds first and runs nothing else
+    /// (apps cannot be placed on it; it cannot be a cluster node).
+    Builds,
+}
+
+impl ServerPurpose {
+    /// Stable name (stored).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Builds => "builds",
+        }
+    }
+
+    /// Parses a stored name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "apps" => Some(Self::Apps),
+            "builds" => Some(Self::Builds),
+            _ => None,
+        }
+    }
+}
 
 /// How a Git URL is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,13 +395,15 @@ pub fn valid_target(t: &str) -> bool {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BuildSettings {
-    /// Build server. Omit to use any online server labelled
-    /// `role=builder`.
+    /// Build server. Omit for automatic: the least busy dedicated build
+    /// server, else the resource's own server (unless its environment
+    /// requires a build server).
     #[serde(default)]
     pub server_id: Option<uuid::Uuid>,
-    /// Allow building on the resource's own server when no build server is
-    /// available (off by default: builds never run on a production server
-    /// unless allowed here or by the environment).
+    /// Deprecated and ignored (decision n54): builds run on the resource's
+    /// own server by default, and only the environment's "require a build
+    /// server" setting stops that. Still accepted and kept so older
+    /// clients and stored specs keep working.
     #[serde(default)]
     pub allow_app_server: bool,
     /// Build cache kept per resource and branch on the build server, in MiB
@@ -448,26 +482,40 @@ pub struct BuilderCandidate {
     pub id: uuid::Uuid,
     /// Online with Docker running.
     pub ready: bool,
-    /// Carries `role=builder`.
-    pub builder_label: bool,
+    /// A dedicated build server ([`ServerPurpose::Builds`]).
+    pub build_server: bool,
     /// Builds already running there (fewest wins).
     pub running_builds: u32,
 }
+
+/// Where to change what decides the build server, for messages.
+const REQUIRE_SETTING: &str = "turn off \"Require a build server\" in the environment's settings";
+/// How to make a build server, for messages.
+const MAKE_BUILD_SERVER: &str =
+    "make a server a dedicated build server (Servers, the server, Settings, Purpose)";
 
 /// Why no build server could be chosen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {
     /// The chosen server is not usable.
-    #[error("the chosen build server is offline or has no Docker")]
-    ChosenUnavailable,
-    /// The chosen server is the app's own server and that is not allowed.
     #[error(
-        "the chosen build server is the resource's own server; allow builds on it (build.allow_app_server) or choose another"
+        "the build server chosen for this resource is offline or has no Docker; bring it back, or set Build server to Automatic in the resource's settings"
     )]
-    ChosenIsAppServer,
-    /// Nothing available.
+    ChosenUnavailable,
+    /// The environment requires a build server and the chosen server is
+    /// not one.
     #[error(
-        "no build server is available: label an online server role=builder, choose one in build.server_id, or allow builds on the resource's own server (build.allow_app_server)"
+        "this environment requires a dedicated build server, and the server chosen for this resource's builds is not one; choose a build server or Automatic in the resource's settings, or {REQUIRE_SETTING}"
+    )]
+    ChosenNotBuildServer,
+    /// The environment requires a build server and none is ready.
+    #[error(
+        "this environment requires a dedicated build server, and none is online; {MAKE_BUILD_SERVER}, or {REQUIRE_SETTING}"
+    )]
+    BuildServerRequired,
+    /// No build server, and the app's own server cannot build.
+    #[error(
+        "nothing can build this resource: its server is offline or has no Docker, and there is no dedicated build server; bring the server back online or {MAKE_BUILD_SERVER}"
     )]
     NoneAvailable,
 }
@@ -478,43 +526,56 @@ impl BuilderError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::ChosenUnavailable => "build_server_unavailable",
-            Self::ChosenIsAppServer => "build_on_app_server_not_allowed",
-            Self::NoneAvailable => "no_build_server",
+            Self::ChosenNotBuildServer => "build_server_required",
+            Self::BuildServerRequired | Self::NoneAvailable => "no_build_server",
         }
     }
 }
 
-/// Picks the build server: the chosen one, else the least busy ready
-/// server labelled `role=builder` other than the app's server, else the
-/// app's own server when allowed. Builds never run on the app's server
-/// unless `allow_app_server`.
+/// Picks the build server (decision n54): the chosen one, else the least
+/// busy ready dedicated build server other than the app's server, else the
+/// app's own server — unless `require_build_server` (the environment
+/// requires a dedicated build server; a chosen server must then be one).
+/// In Kubernetes mode there is no app server (`app_server` is `None`):
+/// the last resort is the least busy ready server.
 pub fn pick_builder(
     candidates: &[BuilderCandidate],
     chosen: Option<uuid::Uuid>,
-    app_server: uuid::Uuid,
-    allow_app_server: bool,
+    app_server: Option<uuid::Uuid>,
+    require_build_server: bool,
 ) -> Result<uuid::Uuid, BuilderError> {
     if let Some(id) = chosen {
-        if id == app_server && !allow_app_server {
-            return Err(BuilderError::ChosenIsAppServer);
-        }
-        return candidates
+        let c = candidates
             .iter()
             .find(|c| c.id == id && c.ready)
+            .ok_or(BuilderError::ChosenUnavailable)?;
+        if require_build_server && !c.build_server {
+            return Err(BuilderError::ChosenNotBuildServer);
+        }
+        return Ok(c.id);
+    }
+    let least_busy = |build_servers_only: bool| {
+        candidates
+            .iter()
+            .filter(|c| c.ready && (c.build_server || !build_servers_only))
+            .filter(|c| Some(c.id) != app_server)
+            .min_by_key(|c| (c.running_builds, c.id))
             .map(|c| c.id)
-            .ok_or(BuilderError::ChosenUnavailable);
+    };
+    if let Some(b) = least_busy(true) {
+        return Ok(b);
     }
-    let best = candidates
-        .iter()
-        .filter(|c| c.ready && c.builder_label && c.id != app_server)
-        .min_by_key(|c| (c.running_builds, c.id));
-    if let Some(b) = best {
-        return Ok(b.id);
+    if require_build_server {
+        return Err(BuilderError::BuildServerRequired);
     }
-    if allow_app_server && candidates.iter().any(|c| c.id == app_server && c.ready) {
-        return Ok(app_server);
+    match app_server {
+        Some(app) => candidates
+            .iter()
+            .find(|c| c.id == app && c.ready)
+            .map(|c| c.id)
+            .ok_or(BuilderError::NoneAvailable),
+        None => least_busy(false).ok_or(BuilderError::NoneAvailable),
     }
-    Err(BuilderError::NoneAvailable)
 }
 
 /// Most source detections (`SourceDetect`) one server runs at once; each
@@ -528,8 +589,8 @@ pub struct DetectCandidate {
     pub id: uuid::Uuid,
     /// Online with Docker running (and not dedicated to another org).
     pub ready: bool,
-    /// Carries `role=builder`.
-    pub builder_label: bool,
+    /// A dedicated build server ([`ServerPurpose::Builds`]).
+    pub build_server: bool,
     /// Its agent announces Railpack support
     /// ([`super::railpack::CAPABILITY`]).
     pub capable: bool,
@@ -543,33 +604,44 @@ pub struct DetectCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DetectServerError {
     /// The chosen server is offline, unknown or has no Docker.
-    #[error("the chosen build server is offline or has no Docker")]
-    ChosenUnavailable,
-    /// The chosen server is not a build server and the environment does
-    /// not build on app servers.
     #[error(
-        "the chosen server is not a build server (label role=builder) and this environment does not allow builds on app servers"
+        "the chosen build server is offline or has no Docker; bring it back or choose Automatic"
+    )]
+    ChosenUnavailable,
+    /// The environment requires a build server and the chosen server is
+    /// not one.
+    #[error(
+        "this environment requires a dedicated build server, and the chosen server is not one; choose a build server or Automatic, or {REQUIRE_SETTING}"
     )]
     ChosenNotBuilder,
     /// The chosen server's agent predates Railpack.
     #[error(
-        "the chosen build server's agent is too old to detect sources; update its agent (Servers, Update agent)"
+        "the chosen server's agent is too old to check repositories; update its agent (Servers, Update agent)"
     )]
     ChosenOutdated,
     /// The chosen server runs as many detections as it may.
-    #[error("the chosen build server is already running {MAX_DETECTIONS_PER_SERVER} detections")]
+    #[error(
+        "the chosen server is already checking {MAX_DETECTIONS_PER_SERVER} repositories; try again in a minute"
+    )]
     ChosenBusy,
     /// Every eligible server's agent predates Railpack.
     #[error(
-        "every build server's agent is too old to detect sources; update the agents (Servers, Update agent)"
+        "every server that could check the repository runs an agent too old for it; update the agents (Servers, Update agent)"
     )]
     Outdated,
     /// Every eligible server runs as many detections as it may.
-    #[error("every build server is already running {MAX_DETECTIONS_PER_SERVER} detections")]
-    Busy,
-    /// No eligible server.
     #[error(
-        "no build server is available: label an online server role=builder, or allow builds on app servers in this environment"
+        "every server that could check the repository is already checking {MAX_DETECTIONS_PER_SERVER}; try again in a minute"
+    )]
+    Busy,
+    /// The environment requires a build server and none is ready.
+    #[error(
+        "this environment requires a dedicated build server, and none is online; {MAKE_BUILD_SERVER}, or {REQUIRE_SETTING}"
+    )]
+    BuildServerRequired,
+    /// No server is ready at all.
+    #[error(
+        "no server is online with Docker running to check the repository; bring a server online (Servers)"
     )]
     NoneAvailable,
 }
@@ -581,24 +653,29 @@ impl DetectServerError {
         match self {
             Self::ChosenOutdated | Self::Outdated => "agent_outdated",
             Self::ChosenBusy | Self::Busy => "build_server_busy",
-            Self::ChosenNotBuilder => "build_server_not_eligible",
+            Self::ChosenNotBuilder => "build_server_required",
+            Self::BuildServerRequired => "no_build_server",
             Self::ChosenUnavailable | Self::NoneAvailable => "build_server_unavailable",
         }
     }
 }
 
-/// Picks the server a source detection runs on. Eligible: ready, and
-/// labelled `role=builder` or `on_app_servers` (the environment builds on
-/// app servers); a chosen server must be eligible too. Of those, the
-/// agent must support Railpack and run fewer than
-/// [`MAX_DETECTIONS_PER_SERVER`] detections; the least busy (builds plus
-/// detections) wins, labelled servers first.
+/// Picks the server a source detection runs on, by the build rule
+/// ([`pick_builder`]): any ready server is eligible, or only dedicated build
+/// servers when `require_build_server`; a chosen server must be eligible
+/// too. Of those, the agent must support Railpack and run fewer than
+/// [`MAX_DETECTIONS_PER_SERVER`] detections; dedicated build servers come
+/// first, then `app_server` (where the resource will run, which builds it
+/// when no build server is free: a hint, not a choice, so it never makes a
+/// detection fail where the build would not), then the least busy (builds
+/// plus detections).
 pub fn pick_detect_server(
     candidates: &[DetectCandidate],
     chosen: Option<uuid::Uuid>,
-    on_app_servers: bool,
+    app_server: Option<uuid::Uuid>,
+    require_build_server: bool,
 ) -> Result<uuid::Uuid, DetectServerError> {
-    let eligible = |c: &&DetectCandidate| c.ready && (c.builder_label || on_app_servers);
+    let eligible = |c: &&DetectCandidate| c.ready && (c.build_server || !require_build_server);
     if let Some(id) = chosen {
         let c = candidates
             .iter()
@@ -617,7 +694,11 @@ pub fn pick_detect_server(
     }
     let pool: Vec<&DetectCandidate> = candidates.iter().filter(eligible).collect();
     if pool.is_empty() {
-        return Err(DetectServerError::NoneAvailable);
+        return Err(if require_build_server {
+            DetectServerError::BuildServerRequired
+        } else {
+            DetectServerError::NoneAvailable
+        });
     }
     let capable: Vec<&&DetectCandidate> = pool.iter().filter(|c| c.capable).collect();
     if capable.is_empty() {
@@ -626,7 +707,7 @@ pub fn pick_detect_server(
     capable
         .iter()
         .filter(|c| c.detections < MAX_DETECTIONS_PER_SERVER)
-        .min_by_key(|c| (!c.builder_label, c.busy, c.id))
+        .min_by_key(|c| (!c.build_server, Some(c.id) != app_server, c.busy, c.id))
         .map(|c| c.id)
         .ok_or(DetectServerError::Busy)
 }
@@ -1131,44 +1212,77 @@ mod tests {
         let app = uuid::Uuid::from_u128(1);
         let b1 = uuid::Uuid::from_u128(2);
         let b2 = uuid::Uuid::from_u128(3);
-        let c = |id, ready, label, n| BuilderCandidate {
+        let other = uuid::Uuid::from_u128(4);
+        let c = |id, ready, build_server, n| BuilderCandidate {
             id,
             ready,
-            builder_label: label,
+            build_server,
             running_builds: n,
         };
+        // Default (n54): a lone server builds its own apps.
+        let lone = vec![c(app, true, false, 5)];
+        assert_eq!(pick_builder(&lone, None, Some(app), false), Ok(app));
+        // Another app server is never picked automatically.
+        let two = vec![c(app, true, false, 3), c(other, true, false, 0)];
+        assert_eq!(pick_builder(&two, None, Some(app), false), Ok(app));
+        // A dedicated build server is preferred, the least busy first.
         let all = vec![
-            c(app, true, true, 0),
+            c(app, true, false, 0),
             c(b1, true, true, 2),
             c(b2, true, true, 1),
         ];
-        // The app's server is never picked automatically, even if labelled.
-        assert_eq!(pick_builder(&all, None, app, false), Ok(b2));
-        assert_eq!(pick_builder(&all, Some(b1), app, false), Ok(b1));
+        assert_eq!(pick_builder(&all, None, Some(app), false), Ok(b2));
+        assert_eq!(pick_builder(&all, None, Some(app), true), Ok(b2));
+        // An explicit server wins, the app's own included.
+        assert_eq!(pick_builder(&all, Some(b1), Some(app), false), Ok(b1));
+        assert_eq!(pick_builder(&all, Some(app), Some(app), false), Ok(app));
+        // Requiring a build server: only build servers, chosen or not.
         assert_eq!(
-            pick_builder(&all, Some(app), app, false),
-            Err(BuilderError::ChosenIsAppServer)
+            pick_builder(&all, Some(app), Some(app), true),
+            Err(BuilderError::ChosenNotBuildServer)
         );
-        assert_eq!(pick_builder(&all, Some(app), app, true), Ok(app));
-        let only_app = vec![c(app, true, false, 0), c(b1, false, true, 0)];
+        assert_eq!(pick_builder(&all, Some(b1), Some(app), true), Ok(b1));
+        let no_builder = vec![c(app, true, false, 0), c(b1, false, true, 0)];
         assert_eq!(
-            pick_builder(&only_app, None, app, false),
+            pick_builder(&no_builder, None, Some(app), true),
+            Err(BuilderError::BuildServerRequired)
+        );
+        assert_eq!(pick_builder(&no_builder, None, Some(app), false), Ok(app));
+        assert_eq!(
+            pick_builder(&no_builder, Some(b1), Some(app), false),
+            Err(BuilderError::ChosenUnavailable)
+        );
+        // The app's server offline and no build server: nothing builds.
+        let offline = vec![c(app, false, false, 0), c(other, true, false, 0)];
+        assert_eq!(
+            pick_builder(&offline, None, Some(app), false),
             Err(BuilderError::NoneAvailable)
         );
-        assert_eq!(pick_builder(&only_app, None, app, true), Ok(app));
+        // Kubernetes mode (no app server): build servers first, else the
+        // least busy ready server.
+        assert_eq!(pick_builder(&all, None, None, false), Ok(b2));
+        assert_eq!(pick_builder(&two, None, None, false), Ok(other));
         assert_eq!(
-            pick_builder(&only_app, Some(b1), app, false),
-            Err(BuilderError::ChosenUnavailable)
+            pick_builder(&two, None, None, true),
+            Err(BuilderError::BuildServerRequired)
+        );
+        assert_eq!(
+            BuilderError::BuildServerRequired.code(),
+            BuilderError::NoneAvailable.code()
+        );
+        assert_eq!(
+            BuilderError::ChosenNotBuildServer.code(),
+            "build_server_required"
         );
     }
 
     #[test]
     fn detect_server_choice() {
         let id = uuid::Uuid::from_u128;
-        let c = |n, ready, label, capable, busy, detections| DetectCandidate {
+        let c = |n, ready, build_server, capable, busy, detections| DetectCandidate {
             id: id(n),
             ready,
-            builder_label: label,
+            build_server,
             capable,
             busy,
             detections,
@@ -1179,52 +1293,101 @@ mod tests {
         let full = c(4, true, true, true, 2, MAX_DETECTIONS_PER_SERVER);
         let offline = c(5, false, true, true, 0, 0);
         let all = [app, builder, old, full, offline];
-        // Automatic: a capable builder with room; never the app server
-        // unless the environment builds on app servers.
-        assert_eq!(pick_detect_server(&all, None, false), Ok(id(2)));
+        // Automatic: a capable build server with room comes first.
+        assert_eq!(pick_detect_server(&all, None, None, false), Ok(id(2)));
+        assert_eq!(pick_detect_server(&all, None, None, true), Ok(id(2)));
+        // Default (n54): with no build server, any ready server checks.
         assert_eq!(
-            pick_detect_server(&all, None, true),
-            Ok(id(2)),
-            "labelled first"
+            pick_detect_server(&[app, old], None, None, false),
+            Ok(id(1))
         );
-        assert_eq!(pick_detect_server(&[app, old], None, true), Ok(id(1)));
+        assert_eq!(pick_detect_server(&[app], None, None, false), Ok(id(1)));
+        assert_eq!(
+            pick_detect_server(&[app], None, None, true),
+            Err(DetectServerError::BuildServerRequired)
+        );
         // An explicit server must be eligible like an automatic one.
         assert_eq!(
-            pick_detect_server(&all, Some(id(1)), false),
+            pick_detect_server(&all, Some(id(1)), None, true),
             Err(DetectServerError::ChosenNotBuilder)
         );
-        assert_eq!(pick_detect_server(&all, Some(id(1)), true), Ok(id(1)));
         assert_eq!(
-            pick_detect_server(&all, Some(id(3)), false),
+            pick_detect_server(&all, Some(id(1)), None, false),
+            Ok(id(1))
+        );
+        assert_eq!(
+            pick_detect_server(&all, Some(id(3)), None, false),
             Err(DetectServerError::ChosenOutdated)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(4)), false),
+            pick_detect_server(&all, Some(id(4)), None, false),
             Err(DetectServerError::ChosenBusy)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(5)), false),
+            pick_detect_server(&all, Some(id(5)), None, false),
             Err(DetectServerError::ChosenUnavailable)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(9)), true),
+            pick_detect_server(&all, Some(id(9)), None, true),
             Err(DetectServerError::ChosenUnavailable)
+        );
+        // The placement server is a hint (the build's own fallback): it
+        // wins over other app servers, never over a build server, and is
+        // ignored when the environment requires a build server.
+        let other = c(6, true, false, true, 0, 0);
+        let busy_app = c(7, true, false, true, 5, 0);
+        assert_eq!(
+            pick_detect_server(&[other, busy_app], None, Some(id(7)), false),
+            Ok(id(7))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app, builder], None, Some(id(7)), false),
+            Ok(id(2))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app, builder], None, Some(id(7)), true),
+            Ok(id(2))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app], None, Some(id(7)), true),
+            Err(DetectServerError::BuildServerRequired)
         );
         // Nothing usable.
         assert_eq!(
-            pick_detect_server(&[old], None, false),
+            pick_detect_server(&[old], None, None, false),
             Err(DetectServerError::Outdated)
         );
         assert_eq!(
-            pick_detect_server(&[full, old], None, false),
+            pick_detect_server(&[full, old], None, None, false),
             Err(DetectServerError::Busy)
         );
         assert_eq!(
-            pick_detect_server(&[app, offline], None, false),
+            pick_detect_server(&[offline], None, None, false),
             Err(DetectServerError::NoneAvailable)
+        );
+        assert_eq!(
+            pick_detect_server(&[app, offline], None, None, true),
+            Err(DetectServerError::BuildServerRequired)
         );
         assert_eq!(DetectServerError::Busy.code(), "build_server_busy");
         assert_eq!(DetectServerError::Outdated.code(), "agent_outdated");
+        assert_eq!(
+            DetectServerError::ChosenNotBuilder.code(),
+            "build_server_required"
+        );
+    }
+
+    #[test]
+    fn server_purpose_names() {
+        for p in [ServerPurpose::Apps, ServerPurpose::Builds] {
+            assert_eq!(ServerPurpose::parse(p.as_str()), Some(p));
+            assert_eq!(
+                serde_json::to_value(p).unwrap(),
+                serde_json::Value::String(p.as_str().into())
+            );
+        }
+        assert_eq!(ServerPurpose::parse("builder"), None);
+        assert_eq!(ServerPurpose::default(), ServerPurpose::Apps);
     }
 
     #[test]

@@ -717,11 +717,18 @@ commit the ref points to when the build fetches it (`deployments.commit_sha`,
 `config.commit`), and the deploy preview resolves it on a build server to
 show `commit` old → new.
 
-**Build placement** (`kubeify_core::deploy::build::pick_builder`): the
-resource's `build.server_id`, else the least busy online server with Docker
-labelled `role=builder` other than the app's own server, else — only when
-`build.allow_app_server` or the environment's `builds_on_app_servers` is
-set — the app's server. Otherwise the deploy fails with `no_build_server`.
+**Build placement** (`kubeify_core::deploy::build::pick_builder`,
+[n54](decisions.md#n54)): the resource's `build.server_id`, else the least
+busy online dedicated build server (`servers.purpose = 'builds'`) other than
+the app's own server, else the app's own server (Kubernetes mode, which has
+none: the least busy ready server). An environment that requires a build
+server (`builds_on_app_servers = false`) stops at the build servers, and a
+chosen server must be one (`build_server_required`); nothing usable fails
+the deploy with `no_build_server`. Source detection follows the same rule.
+A dedicated build server runs builds only: placement refuses it
+(`server_builds_only`, also for cluster nodes), deploys of a resource that
+ended up there are refused, and a server becomes one only while no live
+resource is placed there and it is not a cluster node.
 
 **Builder choice: an agent-managed `buildkitd` container**, not `docker
 buildx`. The agent only speaks the Docker Engine API (no Docker CLI or

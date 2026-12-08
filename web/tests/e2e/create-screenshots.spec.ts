@@ -82,7 +82,8 @@ for (const theme of ["dark", "light"] as const) {
       await shot(page, `06-deploying-${theme}`)
 
       await page.goto(canvas("staging", "&new=database&engine=redis"))
-      await expect(panel(page).getByRole("radio", { name: /Redis/ })).toBeVisible()
+      // Picked in the list, so the step names the engine (with its versions) instead of asking again.
+      await expect(panel(page).getByRole("radiogroup", { name: "Redis version" })).toBeVisible()
       await ready(page)
       await shot(page, `07-database-${theme}`)
       await panel(page).getByRole("button", { name: "Create redis" }).click()

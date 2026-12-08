@@ -340,6 +340,7 @@ impl pb::enrollment_server::Enrollment for EnrollService {
                 mesh: &mesh_state,
                 join_token_id: row.id,
                 created_by: row.created_by,
+                purpose: row.purpose,
             },
         )
         .await

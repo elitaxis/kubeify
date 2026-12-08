@@ -26,6 +26,8 @@
   border: 0;
   border-left: 1px solid var(--color-border-strong);
   background: var(--color-surface);
+  /* A pinned table column paints over what scrolls under it in this color. */
+  --table-bg: var(--color-surface);
   color: var(--color-text);
   box-shadow: var(--shadow-float);
   overscroll-behavior: contain;

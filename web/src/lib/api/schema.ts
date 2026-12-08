@@ -1527,8 +1527,8 @@ export interface paths {
         /** Build settings of an environment (`project:read`). */
         get: operations["getEnvironmentBuildSettings"];
         /**
-         * Changes an environment's build settings (`settings:manage`: allowing
-         *     builds on production servers is a deploy control).
+         * Changes an environment's build settings (`settings:manage`: keeping
+         *     builds off production servers is a deploy control).
          */
         put: operations["setEnvironmentBuildSettings"];
         post?: never;
@@ -1782,11 +1782,11 @@ export interface paths {
         /**
          * Detects how a Git or GitHub source would build, before the resource
          *     exists (`resource:create` on the environment): the Dockerfile at the
-         *     configured path, or what Railpack makes of the root directory. Runs on
-         *     a builder server; nothing is saved (SSH host keys seen for the first
+         *     configured path, or what Railpack makes of the root directory. Runs
+         *     where a build would; nothing is saved (SSH host keys seen for the first
          *     time are recorded, as on any fetch). Problems such as "nothing to
          *     build" or "no access" are reported in the body.
-         * @description Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.
+         * @description Runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server) on an agent that supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.
          */
         post: operations["detectSource"];
         delete?: never;
@@ -4728,6 +4728,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/domains/generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gives one app or service a generated name now (decision n55), whatever
+         *     its environment's setting: `<resource>-<environment>-<project>` under
+         *     the org's or instance's wildcard base, or an sslip.io-style name. It
+         *     also undoes an earlier removal (automatic names apply to it again).
+         */
+        post: operations["generateDomain"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/files/reveal": {
         parameters: {
             query?: never;
@@ -5642,7 +5664,17 @@ export interface paths {
         delete: operations["removeServer"];
         options?: never;
         head?: never;
-        /** Renames a server or replaces its labels (`instance:servers`). */
+        /**
+         * Renames a server, replaces its labels or changes its purpose
+         *     (`instance:servers`). A dedicated build server (`purpose: builds`)
+         *     takes builds first and runs nothing else: making a server one is
+         *     refused (409 with a `reason`) while resources of any org are placed
+         *     there or deploying there (`workloads_present`; deleted resources do not
+         *     count, and a restored one cannot deploy there), while it is a cluster
+         *     node (`server_in_cluster`) and when it is the last server or cluster
+         *     that runs apps for some org (`last_app_server`: servers and clusters
+         *     dedicated to one org count only for that org).
+         */
         patch: operations["updateServer"];
         trace?: never;
     };
@@ -7080,9 +7112,10 @@ export interface components {
         /** @description Where and how a resource builds (spec §5 "Builds"). */
         BuildSettings: {
             /**
-             * @description Allow building on the resource's own server when no build server is
-             *     available (off by default: builds never run on a production server
-             *     unless allowed here or by the environment).
+             * @description Deprecated and ignored (decision n54): builds run on the resource's
+             *     own server by default, and only the environment's "require a build
+             *     server" setting stops that. Still accepted and kept so older
+             *     clients and stored specs keep working.
              */
             allow_app_server?: boolean;
             /**
@@ -7099,8 +7132,9 @@ export interface components {
             platforms?: string[];
             /**
              * Format: uuid
-             * @description Build server. Omit to use any online server labelled
-             *     `role=builder`.
+             * @description Build server. Omit for automatic: the least busy dedicated build
+             *     server, else the resource's own server (unless its environment
+             *     requires a build server).
              */
             server_id?: string | null;
             /**
@@ -7979,10 +8013,15 @@ export interface components {
              *     `agent.join_address`).
              */
             join_address?: string | null;
-            /** @description Labels for the server, e.g. `{"role": "builder"}`. */
+            /** @description Labels for the server, e.g. `{"zone": "ams"}`. */
             labels?: {
                 [key: string]: string;
             };
+            /**
+             * @description What the server will be for (default `apps`; `builds`: a dedicated
+             *     build server).
+             */
+            purpose?: components["schemas"]["ServerPurpose"];
             /** @description Name for the server (default: its host name). */
             server_name?: string | null;
             /**
@@ -8560,6 +8599,13 @@ export interface components {
             /** @description Hash of the current release (if any). */
             current_config_hash?: string | null;
             /**
+             * Format: uuid
+             * @description The release the diff is against (`null`: none yet). A client
+             *     compares it with the resource's current release to tell whether the
+             *     answer is still about the release that serves.
+             */
+            current_deployment_id?: string | null;
+            /**
              * @description Field-level diff (variable values only with `env:read`; secret
              *     values never). Git sources include `commit` (`before` → `after`,
              *     the commit the ref points to now).
@@ -9098,7 +9144,7 @@ export interface components {
              *     `railpack_plan_too_large`, `workspace_full` (too large to check),
              *     `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
              *     `git_unreachable`, `git_repository_not_found`,
-             *     `build_server_unavailable`, `build_server_not_eligible`,
+             *     `build_server_unavailable`, `build_server_required`, `no_build_server`,
              *     `build_server_busy`, `agent_outdated`, ... (agent failure codes
              *     pass through). Warnings: `commands_ignored`,
              *     `build_variables_not_applied`.
@@ -9117,10 +9163,19 @@ export interface components {
         DetectSourceRequest: {
             /**
              * Format: uuid
-             * @description The builder server to run on. Default: the least busy online server
-             *     labelled `role=builder` (any ready server when the environment
-             *     allows builds on app servers). A chosen server must qualify the same
-             *     way, and its agent must support Railpack.
+             * @description The server the resource will run on (its placement), as a hint: a
+             *     build falls back to it when no dedicated build server is free, so
+             *     detection does too. Unlike `build_server_id` it never makes the
+             *     detection fail: when the environment requires a build server, it is
+             *     ignored.
+             */
+            app_server_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The server to run on. Default: the least busy online dedicated build
+             *     server, else `app_server_id`, else any ready server (only build
+             *     servers when the environment requires one). A chosen server must
+             *     qualify the same way, and its agent must support Railpack.
              */
             build_server_id?: string | null;
             /**
@@ -9448,10 +9503,30 @@ export interface components {
         };
         /** @description A resource's domains. */
         DomainList: {
+            /**
+             * @description Its environment gives apps a generated name automatically (an
+             *     explicit opt-in; off for every new environment).
+             */
+            auto_domains: boolean;
             /** @description The resource is a compose stack (domains name a service). */
             compose: boolean;
             /** @description Domains (host name, path order). */
             domains: components["schemas"]["DomainView"][];
+            /**
+             * @description A generated name can be made for this resource now
+             *     (`POST /resources/{id}/domains/generate`): it is an app or service
+             *     placed on a server, has a TCP port, is not a compose stack, and its
+             *     org has a base (a wildcard base, or sslip.io-style names and a
+             *     public address for its server).
+             */
+            generated_available: boolean;
+            /**
+             * @description Why a generated name cannot be made now, when it cannot: the
+             *     `reason` the generate endpoint would answer with (`no_generated_base`,
+             *     `no_public_address`, `no_port`, `not_placed`, `compose`,
+             *     `kind_not_routed`). `null` when `generated_available`.
+             */
+            generated_unavailable?: string | null;
             /**
              * @description Container ports a domain can target (empty for compose stacks:
              *     any port of the chosen service).
@@ -9629,8 +9704,10 @@ export interface components {
         /** @description Build settings of an environment. */
         EnvironmentBuildSettings: {
             /**
-             * @description Allow builds of this environment's resources on their own (app)
-             *     servers when no build server is available. Off by default.
+             * @description Builds of this environment's resources may run on their own (app)
+             *     servers when no dedicated build server is online. On by default;
+             *     `false` requires a build server (shown as "Require a build server";
+             *     decision n54).
              */
             builds_on_app_servers: boolean;
         };
@@ -9642,10 +9719,19 @@ export interface components {
         /** @description Generated domains of an environment. */
         EnvironmentRouting: {
             /**
-             * @description Every app and service with a port gets a generated name (under the
-             *     wildcard base, or an sslip.io-style name when enabled).
+             * @description Every app with a TCP port gets a generated name (under the wildcard
+             *     base, or an sslip.io-style name when enabled), except one whose
+             *     generated name was removed by hand. Services get one only on
+             *     request. Off for every new environment: apps are private until
+             *     someone generates or adds a domain, or turns this on (decision n56).
              */
             auto_domains: boolean;
+            /**
+             * @description Read-only (ignored on `PUT`): the org has a base for generated
+             *     names (its own or the instance's wildcard base, or sslip.io-style
+             *     names turned on). Without one, nothing is generated.
+             */
+            base_available?: boolean;
         };
         /** @description Where an environment's resources run. */
         EnvironmentRuntime: {
@@ -9683,6 +9769,27 @@ export interface components {
             /** @description Whether secret values are included. */
             secrets_included: boolean;
         };
+        /** @description A resource's public name. */
+        ExposedDomainView: {
+            /** @description Host name. */
+            hostname: string;
+            /**
+             * Format: uuid
+             * @description Domain ID.
+             */
+            id: string;
+            /** @description `custom`, `generated` or `preview`. */
+            kind: string;
+            /** @description Path prefix. */
+            path_prefix: string;
+            /** @description The URL it answers at. */
+            url: string;
+        };
+        /**
+         * @description How a resource is reachable.
+         * @enum {string}
+         */
+        ExposureKind: "public-domain" | "public-port" | "public-host-network" | "private";
         /** @description Change public exposure. */
         ExposureRequest: {
             /** @description To publish: the database's slug, typed to confirm. */
@@ -10808,6 +10915,13 @@ export interface components {
             /** @description Kubeify version it runs. */
             version: string;
         };
+        /** @description What each instance-wide setting would publish now. */
+        InstanceWouldPublish: {
+            /** @description Setting a wildcard base. */
+            base: components["schemas"]["WouldPublish"];
+            /** @description Turning on sslip.io-style names. */
+            sslip: components["schemas"]["WouldPublish"];
+        };
         /** @description An invite (the token is only returned once, at creation). */
         Invite: {
             /**
@@ -11008,6 +11122,8 @@ export interface components {
             labels: {
                 [key: string]: string;
             };
+            /** @description What the server will be for. */
+            purpose: components["schemas"]["ServerPurpose"];
             /**
              * Format: date-time
              * @description When it was revoked.
@@ -12450,6 +12566,12 @@ export interface components {
             /** @description Wildcard base for this org's generated names (null: the instance's). */
             preview_base_domain?: string | null;
         };
+        /** @description An org's preview-domain settings, and what setting a base would do. */
+        OrgRoutingView: {
+            /** @description Wildcard base for this org's generated names (null: the instance's). */
+            preview_base_domain?: string | null;
+            would_publish?: components["schemas"]["WouldPublish"] | null;
+        };
         /**
          * @description What triggered a deployment request.
          * @enum {string}
@@ -13044,11 +13166,31 @@ export interface components {
             purge_after?: string | null;
             /** @description Slug (unique in the org). */
             slug: string;
+            summary?: components["schemas"]["ProjectStatusSummary"] | null;
             /**
              * Format: date-time
              * @description Updated.
              */
             updated_at: string;
+        };
+        /** @description One resource a project summary points at. */
+        ProjectAttention: {
+            /**
+             * Format: uuid
+             * @description Its environment.
+             */
+            environment_id: string;
+            /** @description The environment's display name. */
+            environment_name: string;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+            /** @description Its display name. */
+            resource_name: string;
+            /** @description `failed`, `degraded` or `deploying`. */
+            state: string;
         };
         /** @description A project and its environments. */
         ProjectDetail: {
@@ -13086,6 +13228,63 @@ export interface components {
              *     Saving them again needs `settings:manage` at the org.
              */
             unapproved: string[];
+        };
+        /**
+         * @description What a project's resources are doing, across every environment, counting
+         *     only resources the caller may read (`resource:read`, as the resource
+         *     lists filter). Each app, service and database counts in exactly one of
+         *     `running`, `degraded`, `failed`, `deploying`, `stopped`, `not_deployed`
+         *     and `unknown`; volumes and cron jobs have no running state and count
+         *     only in `resources`.
+         */
+        ProjectStatusSummary: {
+            attention?: components["schemas"]["ProjectAttention"] | null;
+            /**
+             * Format: int32
+             * @description Running with some replicas unhealthy or missing.
+             */
+            degraded: number;
+            /**
+             * Format: int32
+             * @description A deployment is queued or in progress.
+             */
+            deploying: number;
+            /**
+             * Format: int32
+             * @description Wanted running but nothing runs, or the first deploy failed.
+             */
+            failed: number;
+            /**
+             * Format: date-time
+             * @description When the most recently deployed current release finished deploying.
+             */
+            last_deployed_at?: string | null;
+            /**
+             * Format: int32
+             * @description Created, never deployed.
+             */
+            not_deployed: number;
+            /**
+             * Format: int32
+             * @description Live resources the caller can read (every kind).
+             */
+            resources: number;
+            /**
+             * Format: int32
+             * @description Running with every replica healthy.
+             */
+            running: number;
+            /**
+             * Format: int32
+             * @description Stopped on purpose.
+             */
+            stopped: number;
+            /**
+             * Format: int32
+             * @description Deployed, but no status reported yet (or its server is not
+             *     reporting).
+             */
+            unknown: number;
         };
         /** @description Change protection settings (omitted fields unchanged). */
         ProtectionRequest: {
@@ -13762,6 +13961,13 @@ export interface components {
              * @description Environment.
              */
             environment_id: string;
+            /**
+             * @description Who can reach it from outside its environment (decision n56),
+             *     resolved from its domains, published ports, `host_network` and, for
+             *     a compose stack, its services' `network_mode: host` and published
+             *     ports.
+             */
+            exposure: components["schemas"]["ResourceExposure"];
             /** @description File mounts. */
             files: components["schemas"]["FileView"][];
             /**
@@ -13814,6 +14020,25 @@ export interface components {
              * @description Updated.
              */
             updated_at: string;
+        };
+        /** @description Who can reach a resource from outside its environment. */
+        ResourceExposure: {
+            domain?: components["schemas"]["ExposedDomainView"] | null;
+            /**
+             * @description `public-domain` (at `domain`), `public-port` (at the server's
+             *     address on `ports`), `public-host-network` (on the host's network:
+             *     every port it listens on) or `private` (only the resources of its
+             *     environment reach it).
+             */
+            kind: components["schemas"]["ExposureKind"];
+            /**
+             * @description Published host ports (`public-port`): the ones allocated on its
+             *     server, else the ones it asks for. Empty when a published port's
+             *     number is assigned at deploy.
+             */
+            ports: number[];
+            /** @description Compose services that make the stack public this way. */
+            services: string[];
         };
         /**
          * @description What a resource is (spec §4).
@@ -13965,7 +14190,13 @@ export interface components {
             desired: number;
             /**
              * Format: int32
-             * @description Replicas running and not unhealthy.
+             * @description Replicas of an older release still running while they drain.
+             */
+            draining?: number;
+            /**
+             * Format: int32
+             * @description Replicas running and not unhealthy. During a rolling update only
+             *     the serving release's replicas count (`running` too).
              */
             healthy: number;
             /**
@@ -13973,9 +14204,17 @@ export interface components {
              * @description Replicas running.
              */
             running: number;
+            /**
+             * Format: int32
+             * @description Replicas of a newer release still starting (not yet serving).
+             */
+            starting?: number;
             /** @description `running`, `degraded`, `failed`, `stopped`. */
             state: string;
-            /** @description Plain-language summary ("Running, 2 of 2 healthy"). */
+            /**
+             * @description Plain-language summary ("Running, 2 of 2 healthy", "Running, 1 of
+             *     1 healthy, 1 draining").
+             */
             summary: string;
         };
         /**
@@ -14389,6 +14628,7 @@ export interface components {
              *     keep their names, and generated names avoid them).
              */
             warnings?: string[];
+            would_publish?: components["schemas"]["InstanceWouldPublish"] | null;
         };
         /** @description The effective runtime policy for one workload. */
         RuntimePolicy: {
@@ -14741,7 +14981,7 @@ export interface components {
             id: string;
             /** @description Whether the control plane runs on this server. */
             is_control_plane: boolean;
-            /** @description Labels (`role=builder`). */
+            /** @description Labels (`zone=ams`), matched by placement labels. */
             labels: {
                 [key: string]: string;
             };
@@ -14757,6 +14997,12 @@ export interface components {
             os_id: string;
             /** @description OS version. */
             os_version: string;
+            /**
+             * @description What the server is for: `apps` (runs workloads and builds them when
+             *     no build server takes the build) or `builds` (a dedicated build
+             *     server: takes builds first, runs nothing else).
+             */
+            purpose: components["schemas"]["ServerPurpose"];
             /**
              * Format: date-time
              * @description Removal time.
@@ -15008,6 +15254,11 @@ export interface components {
             /** @description Ports Kubeify never assigns. */
             reserved: number[];
         };
+        /**
+         * @description What a server is for (decision n54). Stored in `servers.purpose`.
+         * @enum {string}
+         */
+        ServerPurpose: "apps" | "builds";
         /** @description Server routing settings. */
         ServerRoutingRequest: {
             /**
@@ -16029,7 +16280,7 @@ export interface components {
             /** @description IANA time zone (e.g. `UTC`, `Europe/Berlin`). */
             timezone?: string | null;
         };
-        /** @description Change a server's name or labels (omitted fields unchanged). */
+        /** @description Change a server's name, labels or purpose (omitted fields unchanged). */
         UpdateServerRequest: {
             /** @description Replaces all labels. */
             labels?: {
@@ -16037,6 +16288,7 @@ export interface components {
             } | null;
             /** @description New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool). */
             name?: string | null;
+            purpose?: components["schemas"]["ServerPurpose"] | null;
         };
         /** @description Update settings. */
         UpdateSettingsView: {
@@ -16479,6 +16731,31 @@ export interface components {
          */
         Weekday: "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
         /**
+         * @description What giving generated names a base would publish within seconds: the
+         *     resources waiting for a name (apps of environments that publish every
+         *     app, apps and services of active pull request previews, with a port
+         *     and no name yet) that have no base now (decision n56).
+         */
+        WouldPublish: {
+            /** @description In how many environments. */
+            environments: number;
+            /** @description The first ten the caller may read, by slug. */
+            examples: components["schemas"]["WouldPublishItem"][];
+            /** @description How many resources would get a public name. */
+            resources: number;
+        };
+        /** @description One resource that would be published. */
+        WouldPublishItem: {
+            /** @description Environment slug. */
+            environment: string;
+            /** @description Its org's slug (instance-wide settings only). */
+            org?: string | null;
+            /** @description Project slug. */
+            project: string;
+            /** @description Resource slug. */
+            resource: string;
+        };
+        /**
          * @description www ↔ apex redirect of a domain.
          * @enum {string}
          */
@@ -16662,6 +16939,8 @@ export type SchemaEnvironmentRuntime = components['schemas']['EnvironmentRuntime
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
+export type SchemaExposedDomainView = components['schemas']['ExposedDomainView'];
+export type SchemaExposureKind = components['schemas']['ExposureKind'];
 export type SchemaExposureRequest = components['schemas']['ExposureRequest'];
 export type SchemaExposureResult = components['schemas']['ExposureResult'];
 export type SchemaFieldError = components['schemas']['FieldError'];
@@ -16723,6 +17002,7 @@ export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
 export type SchemaInstanceView = components['schemas']['InstanceView'];
+export type SchemaInstanceWouldPublish = components['schemas']['InstanceWouldPublish'];
 export type SchemaInvite = components['schemas']['Invite'];
 export type SchemaInviteList = components['schemas']['InviteList'];
 export type SchemaInviteStatus = components['schemas']['InviteStatus'];
@@ -16820,6 +17100,7 @@ export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
 export type SchemaOrgRoutingSettings = components['schemas']['OrgRoutingSettings'];
+export type SchemaOrgRoutingView = components['schemas']['OrgRoutingView'];
 export type SchemaOriginKind = components['schemas']['OriginKind'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPanelCheck = components['schemas']['PanelCheck'];
@@ -16853,9 +17134,11 @@ export type SchemaPreviewView = components['schemas']['PreviewView'];
 export type SchemaProbe = components['schemas']['Probe'];
 export type SchemaProblem = components['schemas']['Problem'];
 export type SchemaProject = components['schemas']['Project'];
+export type SchemaProjectAttention = components['schemas']['ProjectAttention'];
 export type SchemaProjectDetail = components['schemas']['ProjectDetail'];
 export type SchemaProjectList = components['schemas']['ProjectList'];
 export type SchemaProjectPolicyView = components['schemas']['ProjectPolicyView'];
+export type SchemaProjectStatusSummary = components['schemas']['ProjectStatusSummary'];
 export type SchemaProtectionRequest = components['schemas']['ProtectionRequest'];
 export type SchemaProtectionView = components['schemas']['ProtectionView'];
 export type SchemaProviderField = components['schemas']['ProviderField'];
@@ -16905,6 +17188,7 @@ export type SchemaResolveProblem = components['schemas']['ResolveProblem'];
 export type SchemaResolvedVariableView = components['schemas']['ResolvedVariableView'];
 export type SchemaResolvedVariables = components['schemas']['ResolvedVariables'];
 export type SchemaResource = components['schemas']['Resource'];
+export type SchemaResourceExposure = components['schemas']['ResourceExposure'];
 export type SchemaResourceKind = components['schemas']['ResourceKind'];
 export type SchemaResourceList = components['schemas']['ResourceList'];
 export type SchemaResourceLogLine = components['schemas']['ResourceLogLine'];
@@ -16961,6 +17245,7 @@ export type SchemaServerFirewallView = components['schemas']['ServerFirewallView
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
 export type SchemaServerPortView = components['schemas']['ServerPortView'];
 export type SchemaServerPorts = components['schemas']['ServerPorts'];
+export type SchemaServerPurpose = components['schemas']['ServerPurpose'];
 export type SchemaServerRoutingRequest = components['schemas']['ServerRoutingRequest'];
 export type SchemaServerRoutingView = components['schemas']['ServerRoutingView'];
 export type SchemaServerState = components['schemas']['ServerState'];
@@ -17055,6 +17340,8 @@ export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
 export type SchemaWeekday = components['schemas']['Weekday'];
+export type SchemaWouldPublish = components['schemas']['WouldPublish'];
+export type SchemaWouldPublishItem = components['schemas']['WouldPublishItem'];
 export type SchemaWwwRedirect = components['schemas']['WwwRedirect'];
 export type $defs = Record<string, never>;
 export interface operations {
@@ -28299,7 +28586,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                    "application/json": components["schemas"]["OrgRoutingView"];
                 };
             };
             /** @description No such org (or not a member). */
@@ -28335,7 +28622,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                    "application/json": components["schemas"]["OrgRoutingView"];
                 };
             };
             /** @description Missing settings:manage on the org. */
@@ -29930,6 +30217,65 @@ export interface operations {
             };
             /** @description Not a valid host name. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    generateDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description It already has a generated (or preview) name: that one. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Generated; the edge is updated in the background. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32525,7 +32871,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Name taken. */
+            /** @description Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`). */
             409: {
                 headers: {
                     [name: string]: unknown;

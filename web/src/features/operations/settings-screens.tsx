@@ -32,7 +32,7 @@ function NeedsPermission({ permission, children }: { permission: string; childre
   const { org } = useWorkspace()
   const perms = usePermissions({ orgId: org?.id })
   if (perms.loading) return <SkeletonLines lines={4} label="Checking your access…" />
-  if (!perms.can(permission)) return <Notice title="Your role can’t see this.">It needs the {permission} permission.</Notice>
+  if (!perms.can(permission)) return <Notice title="You don’t have access to this.">Ask an owner or admin of the organization.</Notice>
   return children
 }
 
@@ -181,7 +181,7 @@ export function InstanceRegistryScreen() {
     <>
       <PageHeader title="Registry" trail={trail} />
       <SettingsBody>
-        <RequireInstancePermission permission="instance:servers" title="You can’t manage the registry." reason="It needs the instance:servers permission, which instance admins have.">
+        <RequireInstancePermission permission="instance:servers" title="You can’t manage the registry." reason="Instance admins manage it.">
           <ManagedRegistrySettings />
         </RequireInstancePermission>
       </SettingsBody>
@@ -320,7 +320,7 @@ export function OperationsScreen() {
     <>
       <PageHeader title="Terminals and logs" trail={trail} />
       <SettingsBody>
-        <RequireInstancePermission permission="instance:settings" title="You can’t change these settings." reason="They need the instance:settings permission.">
+        <RequireInstancePermission permission="instance:settings" title="You can’t change these settings." reason="Instance admins change them.">
           <OperationsSettingsForm />
         </RequireInstancePermission>
         {audit ? <SessionList path="/instance/terminal-sessions" title="Host shell sessions" /> : null}
@@ -392,7 +392,7 @@ export function TerminalSessionsScreen() {
   const { org } = useWorkspace()
   return (
     <>
-      <PageHeader title="Terminal sessions" trail={trail} />
+      <PageHeader title="Security" trail={trail} />
       <SettingsBody>
         <NeedsPermission permission="audit:read">{org ? <SessionList path={`/orgs/${org.id}/terminal-sessions`} title="Container terminals" /> : null}</NeedsPermission>
       </SettingsBody>

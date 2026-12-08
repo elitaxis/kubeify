@@ -8,7 +8,7 @@ import { useMemo, useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -40,14 +40,14 @@ export function RolesScreen() {
       cell: (row) => <StackedCell primary={row.name} secondary={row.description || undefined} />,
       sortValue: (row) => (row.builtin ? `0${row.name}` : `1${row.name}`),
     },
-    { key: "type", header: "Type", cell: (row) => (row.builtin ? "Built-in" : <Tag>Custom</Tag>), muted: true },
+    { key: "type", header: "Type", cell: (row) => (row.builtin ? <span className={styles.nowrap}>Built-in</span> : <Tag>Custom</Tag>), muted: true },
     { key: "permissions", header: "Permissions", cell: (row) => row.permissions.length, align: "end", sortValue: (row) => row.permissions.length, hideOnNarrow: true },
   ]
 
   return (
     <>
       <PageHeader
-        title="Roles"
+        title="Members"
         trail={trail}
         meta={roles.data ? <span>{plural(roles.data.items.filter((role) => !role.builtin).length, "custom role")}</span> : undefined}
         actions={

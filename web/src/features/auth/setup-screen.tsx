@@ -98,7 +98,7 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
 
   return (
     <form className={styles.form} onSubmit={submit}>
-      <AuthHeading step="Step 1 of 2" title="Create the owner account" lead="The owner can change every setting. You can add admins later." />
+      <AuthHeading step="Step 1 of 2" title="Create the owner account" lead="The owner can change every setting." />
       <div className={styles.fields}>
         <FormField label="Setup token" description="Printed once by the installer." error={errors.token}>
           <TextInput name="setup-token" mono inputSize="lg" spellCheck={false} autoCapitalize="off" autoComplete="off" required value={values.token} onValueChange={set("token")} />

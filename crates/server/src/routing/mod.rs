@@ -578,101 +578,210 @@ pub async fn generated_base(
     Ok(None)
 }
 
-/// Creates generated domains for resources of environments with generated
-/// domains (and of active pull request previews) that have none yet, and
-/// fills the previews' URLs. Returns the servers whose routing changed.
+/// A setting that gives generated names a base, for [`would_publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishScope {
+    /// Turning on sslip.io-style names (instance-wide).
+    Sslip,
+    /// Setting the instance's wildcard base.
+    InstanceBase,
+    /// Setting this org's own wildcard base.
+    Org(kubeify_core::OrgId),
+}
+
+/// What turning on `scope` would publish within seconds: the resources
+/// [`ensure_generated`] is waiting to name (apps of environments that
+/// publish every app, apps and services of active pull request previews,
+/// with a TCP port and no name yet) that have no base now and would have
+/// one after the change. At most 200 (the pass's own batch).
+pub async fn would_publish(
+    state: &AppState,
+    scope: PublishScope,
+) -> Result<Vec<db::GeneratedCandidate>, CoreError> {
+    let settings = db::settings(&state.pool).await?;
+    let mut out = Vec::new();
+    for c in db::generated_candidates(&state.pool).await? {
+        if matches!(scope, PublishScope::Org(o) if o != c.org_id) {
+            continue;
+        }
+        let Ok(spec) = serde_json::from_value::<ResourceSpec>(c.spec.clone()) else {
+            continue;
+        };
+        if generated_port(&spec).is_none()
+            || generated_base(state, c.org_id, c.server_id)
+                .await?
+                .is_some()
+        {
+            continue;
+        }
+        // No base now: neither an org base nor the instance's, and no
+        // usable sslip.io-style name.
+        let after = match scope {
+            PublishScope::Org(_) => true,
+            PublishScope::InstanceBase => db::org_base(&state.pool, c.org_id).await?.is_none(),
+            PublishScope::Sslip => {
+                db::org_base(&state.pool, c.org_id).await?.is_none()
+                    && settings.preview_base_domain.is_none()
+                    && public_address(state, c.server_id)
+                        .await
+                        .is_some_and(names::sslip_usable)
+            }
+        };
+        if after {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The container port a generated name routes to: the first TCP port.
+/// `None` without one (nothing to route to, so no name).
+#[must_use]
+pub fn generated_port(spec: &ResourceSpec) -> Option<u16> {
+    if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) {
+        return None;
+    }
+    spec.ports
+        .iter()
+        .find(|p| p.protocol == "tcp")
+        .map(|p| p.container_port)
+}
+
+/// A generated name just inserted ([`insert_generated`]).
+#[derive(Debug, Clone)]
+pub struct Generated {
+    /// Domain ID.
+    pub id: Uuid,
+    /// Its host name.
+    pub host: String,
+    /// `generated` or `preview`.
+    pub kind: &'static str,
+    /// An sslip.io-style name (served over plain HTTP too).
+    pub sslip: bool,
+}
+
+/// Inserts the generated (or preview) name of `c` under `base` in `tx`,
+/// routing to `port`: `<resource>-<environment>-<project>`, with the
+/// resource ID's tail when that is taken. `None` when both are taken or
+/// the resource already has a generated or preview name.
+/// The caller audits, sets the preview URL and commits.
+pub async fn insert_generated(
+    state: &AppState,
+    tx: &mut PgConnection,
+    c: &db::GeneratedCandidate,
+    base: &Base,
+    port: u16,
+) -> Result<Option<Generated>, CoreError> {
+    let sslip = matches!(base, Base::Sslip { .. });
+    let mut label = names::label(&[&c.resource_slug, &c.environment_slug, &c.project_slug]);
+    let mut host = names::hostname(&label, base);
+    db::lock_hostname(&mut *tx, &host).await?;
+    // Under the first name's lock (every generation of this resource takes
+    // it): the routing leader or a request may have just made one.
+    if db::list_for_resource(&mut *tx, c.resource_id)
+        .await?
+        .iter()
+        .any(|d| d.kind != "custom")
+    {
+        return Ok(None);
+    }
+    let instance = db::settings(&mut *tx).await?;
+    let public_host = public_base_host(state);
+    let reserved =
+        |h: &str| domains::instance_names(&instance, public_host.as_deref()).contains(&h);
+    if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+        let id = c.resource_id.to_string();
+        label = names::label(&[
+            &c.resource_slug,
+            &c.environment_slug,
+            &c.project_slug,
+            &id[id.len() - 8..],
+        ]);
+        host = names::hostname(&label, base);
+        db::lock_hostname(&mut *tx, &host).await?;
+        if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+            return Ok(None);
+        }
+    }
+    let id = Uuid::now_v7();
+    let kind = if c.preview { "preview" } else { "generated" };
+    db::insert(
+        &mut *tx,
+        id,
+        c.org_id,
+        c.project_id,
+        c.environment_id,
+        c.resource_id,
+        kind,
+        &db::DomainWrite {
+            component: String::new(),
+            hostname: host.clone(),
+            path_prefix: "/".into(),
+            strip_prefix: false,
+            target_port: i32::from(port),
+            // sslip.io-style names often cannot get a certificate (shared
+            // rate limits): serve them over plain HTTP too.
+            https_redirect: !sslip,
+            www_redirect: "none".into(),
+            request_headers: serde_json::json!({}),
+            response_headers: serde_json::json!({}),
+            ip_allowlist: Vec::new(),
+            rate_limit_average: None,
+            rate_limit_burst: None,
+            basic_auth_users: Vec::new(),
+            basic_auth_sealed: None,
+        },
+        None,
+    )
+    .await?;
+    if c.preview {
+        db::set_preview_url(&mut *tx, c.environment_id).await?;
+    }
+    Ok(Some(Generated {
+        id,
+        host,
+        kind,
+        sslip,
+    }))
+}
+
+/// Creates generated domains for the apps of environments with generated
+/// domains (and the resources of active pull request previews) that have
+/// none yet, and fills the previews' URLs. Returns the servers whose
+/// routing changed.
 pub async fn ensure_generated(state: &AppState) -> Result<Vec<ServerId>, CoreError> {
     let mut touched = Vec::new();
     for c in db::generated_candidates(&state.pool).await? {
         let Ok(spec) = serde_json::from_value::<ResourceSpec>(c.spec.clone()) else {
             continue;
         };
-        let Some(port) = spec
-            .ports
-            .iter()
-            .find(|p| p.protocol == "tcp")
-            .map(|p| p.container_port)
-        else {
+        let Some(port) = generated_port(&spec) else {
             continue;
         };
         let Some(base) = generated_base(state, c.org_id, c.server_id).await? else {
             continue;
         };
-        let sslip = matches!(base, Base::Sslip { .. });
         let mut tx = state
             .pool
             .begin()
             .await
             .map_err(kubeify_db::DbError::from)?;
-        let mut label = names::label(&[&c.resource_slug, &c.environment_slug, &c.project_slug]);
-        let mut host = names::hostname(&label, &base);
-        db::lock_hostname(&mut tx, &host).await?;
-        let instance = db::settings(&mut *tx).await?;
-        let public_host = public_base_host(state);
-        let reserved =
-            |h: &str| domains::instance_names(&instance, public_host.as_deref()).contains(&h);
-        if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
-            let id = c.resource_id.to_string();
-            label = names::label(&[
-                &c.resource_slug,
-                &c.environment_slug,
-                &c.project_slug,
-                &id[id.len() - 8..],
-            ]);
-            host = names::hostname(&label, &base);
-            db::lock_hostname(&mut tx, &host).await?;
-            if reserved(&host) || !db::by_hostname(&mut *tx, &host).await?.is_empty() {
-                continue;
-            }
-        }
-        let id = Uuid::now_v7();
-        let kind = if c.preview { "preview" } else { "generated" };
-        db::insert(
-            &mut tx,
-            id,
-            c.org_id,
-            c.project_id,
-            c.environment_id,
-            c.resource_id,
-            kind,
-            &db::DomainWrite {
-                component: String::new(),
-                hostname: host.clone(),
-                path_prefix: "/".into(),
-                strip_prefix: false,
-                target_port: i32::from(port),
-                // sslip.io-style names often cannot get a certificate (shared
-                // rate limits): serve them over plain HTTP too.
-                https_redirect: !sslip,
-                www_redirect: "none".into(),
-                request_headers: serde_json::json!({}),
-                response_headers: serde_json::json!({}),
-                ip_allowlist: Vec::new(),
-                rate_limit_average: None,
-                rate_limit_burst: None,
-                basic_auth_users: Vec::new(),
-                basic_auth_sealed: None,
-            },
-            None,
-        )
-        .await?;
+        let Some(g) = insert_generated(state, &mut tx, &c, &base, port).await? else {
+            continue;
+        };
         crate::audit::record_system(
             &mut tx,
             AuditEntry::new(
                 "domain.generate",
-                AuditTarget::org(c.org_id, "domain", id, &host)
+                AuditTarget::org(c.org_id, "domain", g.id, &g.host)
                     .in_project(c.project_id)
                     .in_environment(c.environment_id),
             )
             .metadata(serde_json::json!({
-                "resource_id": c.resource_id, "hostname": host, "kind": kind,
+                "resource_id": c.resource_id, "hostname": g.host, "kind": g.kind,
             })),
         )
         .await?;
-        if c.preview {
-            let scheme = if sslip { "http" } else { "https" };
-            db::set_preview_url(&mut tx, c.environment_id, &format!("{scheme}://{host}")).await?;
-        }
         tx.commit().await.map_err(kubeify_db::DbError::from)?;
         if !touched.contains(&c.server_id) {
             touched.push(c.server_id);

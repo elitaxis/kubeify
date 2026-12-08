@@ -12,12 +12,13 @@ import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
 import { SecretValue } from "@/components/ui/secret-value"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ContainerList, ContainerView, DatabaseView, Deployment, ExposureResult } from "@/lib/api/types"
+import type { ContainerList, ContainerView, DatabaseView, Deployment, DomainList, ExposureResult } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import {
@@ -37,7 +38,9 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
+import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
+import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -66,9 +69,10 @@ export function OverviewTab() {
   }
   return (
     <OverviewView
-      containers={containers.data?.status?.containers}
+      // The resource's last status report already lists its containers: show those until the live list answers.
+      containers={containers.data?.status?.containers ?? (resource.status?.containers?.length ? resource.status.containers : undefined)}
       containersError={resource.current_deployment_id && !connected ? new Error(AGENT_OFFLINE) : containers.error}
-      containersLoading={containers.loading && !containers.data}
+      containersLoading={containers.loading && !containers.data && !resource.status?.containers?.length}
       reportedAt={containers.data?.reported_at}
       approvals={resource.kind === "volume" ? null : <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
     />
@@ -118,7 +122,7 @@ export function OverviewView({
         {database ? <Connection database={database} /> : null}
       </div>
       <div className={styles.stack}>
-        {aside ?? <Usage containers={containers} />}
+        {aside ?? <Usage containers={containers} loading={containersLoading} />}
         {aside ? null : database ? <PublicAccess database={database} /> : <Networking />}
         {database ? (
           <ResourceBackupsCard resource={resource} canRead={perms.can("backup:read")} />
@@ -154,6 +158,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
 function CurrentRelease({ deployment, now }: { deployment: Deployment | undefined; now: number }) {
   const { resource } = useResource()
   const links = useResourceLinks()
+  const actor = useActorName(resource.org_id)
   if (!deployment) {
     return (
       <Section id="current-deploy" title="Current release">
@@ -171,7 +176,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
             #{deployment.number}
           </Link>
           <span className={styles.muted}>
-            {triggerPast[deployment.trigger] ?? deployment.trigger} by {deployment.requested_label} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
+            {triggerPast[deployment.trigger] ?? deployment.trigger} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
           </span>
         </span>
       ),
@@ -274,6 +279,8 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
         <Notice tone="warning" title="Couldn’t ask the server for its containers">
           {errorMessage(error)}
         </Notice>
+      ) : loading ? (
+        <SkeletonLines lines={Math.max(1, resource.status?.desired ?? 1)} label="Loading replicas…" />
       ) : (
         <DataTable
           label="Replicas"
@@ -281,7 +288,6 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
           columns={columns}
           rows={containers ?? []}
           rowKey={(row) => row.id || row.name}
-          loading={loading}
           empty={resource.current_deployment_id ? "No containers reported yet." : "No containers until the first deploy."}
         />
       )}
@@ -307,9 +313,16 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   )
 }
 
-function Usage({ containers }: { containers?: ContainerView[] }) {
+function Usage({ containers, loading }: { containers?: ContainerView[]; loading: boolean }) {
   const { resource } = useResource()
   const running = containers?.filter((item) => item.state === "running") ?? []
+  if (loading && !containers) {
+    return (
+      <Section id="usage" title="Usage">
+        <SkeletonLines lines={2} label="Loading usage…" />
+      </Section>
+    )
+  }
   if (running.length === 0) {
     return (
       <Section id="usage" title="Usage">
@@ -338,11 +351,45 @@ function Usage({ containers }: { containers?: ContainerView[] }) {
 }
 
 function Networking() {
-  const { resource, servers } = useResource()
+  const { resource, environment, servers } = useResource()
   const ports = resource.spec.ports ?? []
   const probe = resource.spec.health_check?.probe
   const server = serverName(servers, resource.server_id)
+  // Apps and services are private until they get a domain (decision n56), unless a published port or the host's
+  // network makes them reachable at the server's address: say which, instead of leaving it blank.
+  const placed = routed(resource) && Boolean(resource.server_id)
+  const fallback = needsDomainsForExposure(resource)
+  const domains = useApi<DomainList>(placed && fallback ? domainsKey(resource.id) : null)
+  const reach = exposure(resource, domains.data)
+  const where = environment?.name ?? "this environment"
   const items: DetailItem[] = [
+    ...(routed(resource) && (!placed || !fallback || domains.data)
+      ? [
+          {
+            term: "Public",
+            value:
+              reach.kind === "public-domain" && isWildcard(reach.domain) ? (
+                <span className="mono" translate="no">
+                  {reach.domain.hostname}
+                </span>
+              ) : reach.kind === "public-domain" ? (
+                <a className="link mono" href={reach.domain.url} target="_blank" rel="noreferrer" translate="no">
+                  {reach.domain.hostname}
+                  {reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}
+                  <span className="visually-hidden"> (opens in a new tab)</span>
+                </a>
+              ) : reach.kind === "private" ? (
+                <span>
+                  Private <span className={styles.muted}>· only resources in {where} reach it</span>
+                </span>
+              ) : (
+                <span>
+                  {exposureLabel(reach)} <span className={styles.muted}>· at {server ? `${server}’s` : "the server’s"} address, without a domain</span>
+                </span>
+              ),
+          },
+        ]
+      : []),
     ...ports.map((port) => ({
       term: `Internal ${port.container_port}`,
       value: <Copyable value={`${resource.slug}:${port.container_port}`} label={`internal address for port ${port.container_port}`} />,
@@ -378,7 +425,7 @@ function Networking() {
   return (
     <Section id="networking" title="Networking">
       <DetailList items={items} termWidth="8.5rem" />
-      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Public addresses are set on the Domains tab.</p>
+      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Publish it from the Domains tab.</p>
     </Section>
   )
 }

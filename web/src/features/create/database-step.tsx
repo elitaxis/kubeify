@@ -37,6 +37,8 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
   // The name follows the engine until it's typed in.
   const currentName = name.touched || name.engine === (engine?.engine ?? null) ? name.value : engine ? freeName(defaultNames[engine.engine] ?? engine.engine, taken) : ""
   const created = Boolean(flow.state.bound)
+  // Chosen in the list already (`&engine=`): one line with the version beside it; the cards only to change it.
+  const [picking, setPicking] = useState(!wanted)
 
   const { setGhost } = ctx
   useEffect(() => {
@@ -47,7 +49,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
   const blocked = !ctx.can.create ? `You can’t add resources to ${environment.name}.` : !engine ? "Loading the engines…" : !currentName.trim() ? "Give it a name." : null
   const label = `Create ${currentName.trim() || "database"}`
   const summary = !ctx.can.deploy
-    ? `Creates it in ${environment.name}. Starting it needs deploy:create; someone who has it deploys it.`
+    ? `Creates it in ${environment.name}. Your role can’t deploy here, so someone who can starts it.`
     : environment.protected
       ? `Creates it in ${environment.name}; its first deploy waits for approval.`
       : "Starts right away. Nothing to build: it pulls a pinned image."
@@ -108,6 +110,30 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
           <SkeletonLines lines={4} label="Loading engines…" />
         ) : (
           <>
+            {!picking && engine ? (
+              <div className={styles.block}>
+                <h3 className={styles.blockTitle} id="engine-label">
+                  Engine <span className={styles.quiet}>Images pinned by digest</span>
+                </h3>
+                <div className={styles.engineLine}>
+                  <span className={styles.engineChosen}>{engine.label}</span>
+                  {engine.versions.length > 1 ? (
+                    <Segmented
+                      aria-label={`${engine.label} version`}
+                      value={chosenVersion}
+                      onValueChange={(next: string | null) => next && setVersion({ engine: engine.engine, value: next })}
+                      options={engine.versions.map((item) => ({ value: item.version, label: item.version }))}
+                    />
+                  ) : (
+                    <span className="mono">{chosenVersion}</span>
+                  )}
+                  <button type="button" className={`link ${styles.engineChange}`} onClick={() => setPicking(true)}>
+                    Change<span className="visually-hidden"> engine</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {picking ? (
             <div className={styles.block}>
               <h3 className={styles.blockTitle} id="engine-label">
                 Engine <span className={styles.quiet}>Images pinned by digest</span>
@@ -129,7 +155,8 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                 ))}
               </RadioGroup>
             </div>
-            {engine && engine.versions.length > 1 ? (
+            ) : null}
+            {picking && engine && engine.versions.length > 1 ? (
               <div className={styles.block}>
                 <h3 className={styles.blockTitle} id="version-label">
                   Version

@@ -4788,7 +4788,7 @@
         "tags": [
           "builds"
         ],
-        "summary": "Changes an environment's build settings (`settings:manage`: allowing\nbuilds on production servers is a deploy control).",
+        "summary": "Changes an environment's build settings (`settings:manage`: keeping\nbuilds off production servers is a deploy control).",
         "operationId": "setEnvironmentBuildSettings",
         "parameters": [
           {
@@ -5839,8 +5839,8 @@
         "tags": [
           "builds"
         ],
-        "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs on\na builder server; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
-        "description": "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
+        "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs\nwhere a build would; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
+        "description": "Runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server) on an agent that supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
         "operationId": "detectSource",
         "parameters": [
           {
@@ -14831,7 +14831,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                  "$ref": "#/components/schemas/OrgRoutingView"
                 }
               }
             }
@@ -14881,7 +14881,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                  "$ref": "#/components/schemas/OrgRoutingView"
                 }
               }
             }
@@ -17123,6 +17123,79 @@
           },
           "422": {
             "description": "Not a valid host name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/domains/generate": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Gives one app or service a generated name now (decision n55), whatever\nits environment's setting: `<resource>-<environment>-<project>` under\nthe org's or instance's wildcard base, or an sslip.io-style name. It\nalso undoes an earlier removal (automatic names apply to it again).",
+        "operationId": "generateDomain",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "It already has a generated (or preview) name: that one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Generated; the edge is updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20772,7 +20845,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renames a server or replaces its labels (`instance:servers`).",
+        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server or cluster\nthat runs apps for some org (`last_app_server`: servers and clusters\ndedicated to one org count only for that org).",
         "operationId": "updateServer",
         "parameters": [
           {
@@ -20818,7 +20891,7 @@
             }
           },
           "409": {
-            "description": "Name taken.",
+            "description": "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -24727,7 +24800,7 @@
         "properties": {
           "allow_app_server": {
             "type": "boolean",
-            "description": "Allow building on the resource's own server when no build server is\navailable (off by default: builds never run on a production server\nunless allowed here or by the environment)."
+            "description": "Deprecated and ignored (decision n54): builds run on the resource's\nown server by default, and only the environment's \"require a build\nserver\" setting stops that. Still accepted and kept so older\nclients and stored specs keep working."
           },
           "cache_mb": {
             "type": "integer",
@@ -24748,7 +24821,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "Build server. Omit to use any online server labelled\n`role=builder`."
+            "description": "Build server. Omit for automatic: the least busy dedicated build\nserver, else the resource's own server (unless its environment\nrequires a build server)."
           },
           "timeout_seconds": {
             "type": "integer",
@@ -26750,13 +26823,17 @@
           },
           "labels": {
             "type": "object",
-            "description": "Labels for the server, e.g. `{\"role\": \"builder\"}`.",
+            "description": "Labels for the server, e.g. `{\"zone\": \"ams\"}`.",
             "additionalProperties": {
               "type": "string"
             },
             "propertyNames": {
               "type": "string"
             }
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server will be for (default `apps`; `builds`: a dedicated\nbuild server)."
           },
           "server_name": {
             "type": [
@@ -27950,6 +28027,14 @@
             ],
             "description": "Hash of the current release (if any)."
           },
+          "current_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release the diff is against (`null`: none yet). A client\ncompares it with the resource's current release to tell whether the\nanswer is still about the release that serves."
+          },
           "diff": {
             "description": "Field-level diff (variable values only with `env:read`; secret\nvalues never). Git sources include `commit` (`before` → `after`,\nthe commit the ref points to now)."
           }
@@ -29041,7 +29126,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
+            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_required`, `no_build_server`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
           },
           "hint": {
             "type": "string",
@@ -29060,13 +29145,21 @@
           "source"
         ],
         "properties": {
+          "app_server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The server the resource will run on (its placement), as a hint: a\nbuild falls back to it when no dedicated build server is free, so\ndetection does too. Unlike `build_server_id` it never makes the\ndetection fail: when the environment requires a build server, it is\nignored."
+          },
           "build_server_id": {
             "type": [
               "string",
               "null"
             ],
             "format": "uuid",
-            "description": "The builder server to run on. Default: the least busy online server\nlabelled `role=builder` (any ready server when the environment\nallows builds on app servers). A chosen server must qualify the same\nway, and its agent must support Railpack."
+            "description": "The server to run on. Default: the least busy online dedicated build\nserver, else `app_server_id`, else any ready server (only build\nservers when the environment requires one). A chosen server must\nqualify the same way, and its agent must support Railpack."
           },
           "resource_id": {
             "type": [
@@ -29751,9 +29844,15 @@
         "required": [
           "domains",
           "ports",
-          "compose"
+          "compose",
+          "generated_available",
+          "auto_domains"
         ],
         "properties": {
+          "auto_domains": {
+            "type": "boolean",
+            "description": "Its environment gives apps a generated name automatically (an\nexplicit opt-in; off for every new environment)."
+          },
           "compose": {
             "type": "boolean",
             "description": "The resource is a compose stack (domains name a service)."
@@ -29764,6 +29863,17 @@
               "$ref": "#/components/schemas/DomainView"
             },
             "description": "Domains (host name, path order)."
+          },
+          "generated_available": {
+            "type": "boolean",
+            "description": "A generated name can be made for this resource now\n(`POST /resources/{id}/domains/generate`): it is an app or service\nplaced on a server, has a TCP port, is not a compose stack, and its\norg has a base (a wildcard base, or sslip.io-style names and a\npublic address for its server)."
+          },
+          "generated_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_public_address`, `no_port`, `not_placed`, `compose`,\n`kind_not_routed`). `null` when `generated_available`."
           },
           "ports": {
             "type": "array",
@@ -30150,7 +30260,7 @@
         "properties": {
           "builds_on_app_servers": {
             "type": "boolean",
-            "description": "Allow builds of this environment's resources on their own (app)\nservers when no build server is available. Off by default."
+            "description": "Builds of this environment's resources may run on their own (app)\nservers when no dedicated build server is online. On by default;\n`false` requires a build server (shown as \"Require a build server\";\ndecision n54)."
           }
         },
         "additionalProperties": false
@@ -30180,7 +30290,11 @@
         "properties": {
           "auto_domains": {
             "type": "boolean",
-            "description": "Every app and service with a port gets a generated name (under the\nwildcard base, or an sslip.io-style name when enabled)."
+            "description": "Every app with a TCP port gets a generated name (under the wildcard\nbase, or an sslip.io-style name when enabled), except one whose\ngenerated name was removed by hand. Services get one only on\nrequest. Off for every new environment: apps are private until\nsomeone generates or adds a domain, or turns this on (decision n56)."
+          },
+          "base_available": {
+            "type": "boolean",
+            "description": "Read-only (ignored on `PUT`): the org has a base for generated\nnames (its own or the instance's wildcard base, or sslip.io-style\nnames turned on). Without one, nothing is generated."
           }
         }
       },
@@ -30269,6 +30383,50 @@
             "description": "Whether secret values are included."
           }
         }
+      },
+      "ExposedDomainView": {
+        "type": "object",
+        "description": "A resource's public name.",
+        "required": [
+          "id",
+          "hostname",
+          "path_prefix",
+          "kind",
+          "url"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Domain ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`custom`, `generated` or `preview`."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Path prefix."
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL it answers at."
+          }
+        }
+      },
+      "ExposureKind": {
+        "type": "string",
+        "description": "How a resource is reachable.",
+        "enum": [
+          "public-domain",
+          "public-port",
+          "public-host-network",
+          "private"
+        ]
       },
       "ExposureRequest": {
         "type": "object",
@@ -32568,6 +32726,24 @@
           }
         }
       },
+      "InstanceWouldPublish": {
+        "type": "object",
+        "description": "What each instance-wide setting would publish now.",
+        "required": [
+          "sslip",
+          "base"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/WouldPublish",
+            "description": "Setting a wildcard base."
+          },
+          "sslip": {
+            "$ref": "#/components/schemas/WouldPublish",
+            "description": "Turning on sslip.io-style names."
+          }
+        }
+      },
       "Invite": {
         "type": "object",
         "description": "An invite (the token is only returned once, at creation).",
@@ -32890,6 +33066,7 @@
           "id",
           "state",
           "labels",
+          "purpose",
           "join_address",
           "ca_fingerprint",
           "created_at",
@@ -32936,6 +33113,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server will be for."
           },
           "revoked_at": {
             "type": [
@@ -35971,6 +36152,30 @@
           }
         }
       },
+      "OrgRoutingView": {
+        "type": "object",
+        "description": "An org's preview-domain settings, and what setting a base would do.",
+        "properties": {
+          "preview_base_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wildcard base for this org's generated names (null: the instance's)."
+          },
+          "would_publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WouldPublish",
+                "description": "What setting a base would publish now in this org (examples only of\nresources the caller may read). Only on `GET`, and only for callers\nwho may change the org's settings; null otherwise."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "OriginKind": {
         "type": "string",
         "description": "What triggered a deployment request.",
@@ -37262,10 +37467,56 @@
             "type": "string",
             "description": "Slug (unique in the org)."
           },
+          "summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectStatusSummary",
+                "description": "What its resources are doing (live project lists only; absent\nelsewhere)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "updated_at": {
             "type": "string",
             "format": "date-time",
             "description": "Updated."
+          }
+        }
+      },
+      "ProjectAttention": {
+        "type": "object",
+        "description": "One resource a project summary points at.",
+        "required": [
+          "state",
+          "resource_id",
+          "resource_name",
+          "environment_id",
+          "environment_name"
+        ],
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Its environment."
+          },
+          "environment_name": {
+            "type": "string",
+            "description": "The environment's display name."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          },
+          "resource_name": {
+            "type": "string",
+            "description": "Its display name."
+          },
+          "state": {
+            "type": "string",
+            "description": "`failed`, `degraded` or `deploying`."
           }
         }
       },
@@ -37350,6 +37601,89 @@
               "type": "string"
             },
             "description": "Loosening overrides without an org-level approval: they do not\napply (the org's toggle wins), e.g. after the org turned the rule on.\nSaving them again needs `settings:manage` at the org."
+          }
+        }
+      },
+      "ProjectStatusSummary": {
+        "type": "object",
+        "description": "What a project's resources are doing, across every environment, counting\nonly resources the caller may read (`resource:read`, as the resource\nlists filter). Each app, service and database counts in exactly one of\n`running`, `degraded`, `failed`, `deploying`, `stopped`, `not_deployed`\nand `unknown`; volumes and cron jobs have no running state and count\nonly in `resources`.",
+        "required": [
+          "resources",
+          "running",
+          "degraded",
+          "failed",
+          "deploying",
+          "stopped",
+          "not_deployed",
+          "unknown"
+        ],
+        "properties": {
+          "attention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectAttention",
+                "description": "The resource that needs attention most: the first `failed`, else\n`degraded`, else `deploying` one (by environment age, then name).\n`null` when none does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "degraded": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Running with some replicas unhealthy or missing.",
+            "minimum": 0
+          },
+          "deploying": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A deployment is queued or in progress.",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wanted running but nothing runs, or the first deploy failed.",
+            "minimum": 0
+          },
+          "last_deployed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the most recently deployed current release finished deploying."
+          },
+          "not_deployed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Created, never deployed.",
+            "minimum": 0
+          },
+          "resources": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Live resources the caller can read (every kind).",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Running with every replica healthy.",
+            "minimum": 0
+          },
+          "stopped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stopped on purpose.",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Deployed, but no status reported yet (or its server is not\nreporting).",
+            "minimum": 0
           }
         }
       },
@@ -38846,6 +39180,7 @@
           "placement",
           "spec",
           "ports",
+          "exposure",
           "files",
           "desired_state",
           "created_at",
@@ -38885,6 +39220,10 @@
             "type": "string",
             "format": "uuid",
             "description": "Environment."
+          },
+          "exposure": {
+            "$ref": "#/components/schemas/ResourceExposure",
+            "description": "Who can reach it from outside its environment (decision n56),\nresolved from its domains, published ports, `host_network` and, for\na compose stack, its services' `network_mode: host` and published\nports."
           },
           "files": {
             "type": "array",
@@ -38996,6 +39335,48 @@
             "type": "string",
             "format": "date-time",
             "description": "Updated."
+          }
+        }
+      },
+      "ResourceExposure": {
+        "type": "object",
+        "description": "Who can reach a resource from outside its environment.",
+        "required": [
+          "kind",
+          "ports",
+          "services"
+        ],
+        "properties": {
+          "domain": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExposedDomainView",
+                "description": "The name shown as its public address (`public-domain`): its first\nown name, else its generated one, else (when it has only wildcard\nnames) its first wildcard, as `*.example.com`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExposureKind",
+            "description": "`public-domain` (at `domain`), `public-port` (at the server's\naddress on `ports`), `public-host-network` (on the host's network:\nevery port it listens on) or `private` (only the resources of its\nenvironment reach it)."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Published host ports (`public-port`): the ones allocated on its\nserver, else the ones it asks for. Empty when a published port's\nnumber is assigned at deploy."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Compose services that make the stack public this way."
           }
         }
       },
@@ -39329,10 +39710,16 @@
             "description": "Replicas wanted.",
             "minimum": 0
           },
+          "draining": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas of an older release still running while they drain.",
+            "minimum": 0
+          },
           "healthy": {
             "type": "integer",
             "format": "int32",
-            "description": "Replicas running and not unhealthy.",
+            "description": "Replicas running and not unhealthy. During a rolling update only\nthe serving release's replicas count (`running` too).",
             "minimum": 0
           },
           "running": {
@@ -39341,13 +39728,19 @@
             "description": "Replicas running.",
             "minimum": 0
           },
+          "starting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas of a newer release still starting (not yet serving).",
+            "minimum": 0
+          },
           "state": {
             "type": "string",
             "description": "`running`, `degraded`, `failed`, `stopped`."
           },
           "summary": {
             "type": "string",
-            "description": "Plain-language summary (\"Running, 2 of 2 healthy\")."
+            "description": "Plain-language summary (\"Running, 2 of 2 healthy\", \"Running, 1 of\n1 healthy, 1 draining\")."
           }
         }
       },
@@ -40172,6 +40565,17 @@
               "type": "string"
             },
             "description": "Things to know about the saved settings (for example custom domains\nof organizations already one label under a new wildcard base: they\nkeep their names, and generated names avoid them)."
+          },
+          "would_publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InstanceWouldPublish",
+                "description": "What turning on sslip.io-style names, or setting a wildcard base,\nwould publish now, across every org (only on `GET`; null in the\n`PUT` answer, which does not wait for the names to be given out)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -40692,6 +41096,7 @@
           "status",
           "is_control_plane",
           "labels",
+          "purpose",
           "hostname",
           "agent_version",
           "os_id",
@@ -40795,7 +41200,7 @@
           },
           "labels": {
             "type": "object",
-            "description": "Labels (`role=builder`).",
+            "description": "Labels (`zone=ams`), matched by placement labels.",
             "additionalProperties": {
               "type": "string"
             },
@@ -40833,6 +41238,10 @@
           "os_version": {
             "type": "string",
             "description": "OS version."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server is for: `apps` (runs workloads and builds them when\nno build server takes the build) or `builds` (a dedicated build\nserver: takes builds first, runs nothing else)."
           },
           "removed_at": {
             "type": [
@@ -41314,6 +41723,14 @@
             "description": "Ports Kubeify never assigns."
           }
         }
+      },
+      "ServerPurpose": {
+        "type": "string",
+        "description": "What a server is for (decision n54). Stored in `servers.purpose`.",
+        "enum": [
+          "apps",
+          "builds"
+        ]
       },
       "ServerRoutingRequest": {
         "type": "object",
@@ -43792,7 +44209,7 @@
       },
       "UpdateServerRequest": {
         "type": "object",
-        "description": "Change a server's name or labels (omitted fields unchanged).",
+        "description": "Change a server's name, labels or purpose (omitted fields unchanged).",
         "properties": {
           "labels": {
             "type": [
@@ -43813,6 +44230,17 @@
               "null"
             ],
             "description": "New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool)."
+          },
+          "purpose": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerPurpose",
+                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`), while it is a cluster node (`reason:\nserver_in_cluster`) or when some org would be left with no other\nserver or cluster to run its apps (`reason: last_app_server`; ones\ndedicated to an org count only for that org)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -44739,6 +45167,64 @@
           "sat",
           "sun"
         ]
+      },
+      "WouldPublish": {
+        "type": "object",
+        "description": "What giving generated names a base would publish within seconds: the\nresources waiting for a name (apps of environments that publish every\napp, apps and services of active pull request previews, with a port\nand no name yet) that have no base now (decision n56).",
+        "required": [
+          "resources",
+          "environments",
+          "examples"
+        ],
+        "properties": {
+          "environments": {
+            "type": "integer",
+            "description": "In how many environments.",
+            "minimum": 0
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WouldPublishItem"
+            },
+            "description": "The first ten the caller may read, by slug."
+          },
+          "resources": {
+            "type": "integer",
+            "description": "How many resources would get a public name.",
+            "minimum": 0
+          }
+        }
+      },
+      "WouldPublishItem": {
+        "type": "object",
+        "description": "One resource that would be published.",
+        "required": [
+          "project",
+          "environment",
+          "resource"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "description": "Environment slug."
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its org's slug (instance-wide settings only)."
+          },
+          "project": {
+            "type": "string",
+            "description": "Project slug."
+          },
+          "resource": {
+            "type": "string",
+            "description": "Resource slug."
+          }
+        }
       },
       "WwwRedirect": {
         "type": "string",

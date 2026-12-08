@@ -6,6 +6,7 @@ import Link from "next/link"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
+import { Hint } from "@/components/ui/tooltip"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import type { Catalogue, Environment, MyPermissions, Project, Resource } from "@/lib/api/types"
@@ -45,7 +46,6 @@ export interface AddPanelProps {
   resources: readonly Resource[]
   perms: Permissions
   phone: boolean
-  keys: boolean
   setStep: (query: AddQuery) => void
   close: () => void
   switchEnvironment: (slug: string) => void
@@ -62,7 +62,7 @@ function sourceTag(resource: Resource): string | null {
 }
 
 export function AddPanel(props: AddPanelProps) {
-  const { query, project, environment, environments, resources, perms, phone, keys, setStep, close } = props
+  const { query, project, environment, environments, resources, perms, phone, setStep, close } = props
   const [listQuery, setListQuery] = useState("")
   const [restore, setRestore] = useState<string | null>(null)
   const [showAll, setShowAll] = useState(false)
@@ -190,7 +190,7 @@ export function AddPanel(props: AddPanelProps) {
   const denied = !perms.loading && !can.create ? (
     <div className={styles.denied}>
       <Notice tone="idle" title={`You can’t add resources to ${environment.name}`}>
-        Adding a resource needs <span className="mono">resource:create</span>, which your role here doesn’t include.
+        Your role here doesn’t include adding resources.
         {can.deploy ? " You can still deploy and roll back what’s here." : ""}
         <span className={styles.deniedActions}>
           {elsewhere ? (
@@ -208,9 +208,9 @@ export function AddPanel(props: AddPanelProps) {
     <div ref={panel} className={styles.panel} onKeyDown={onKeyDown}>
       <div className={styles.panelHead}>
         {query.step !== "list" ? (
-          <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Back to the list" aria-keyshortcuts="Escape" onClick={back} data-add-back="">
+          <Hint hint="Back to the list (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Back to the list" aria-keyshortcuts="Escape" onClick={back} data-add-back="">
             <ArrowLeft aria-hidden="true" />
-          </button>
+          </Hint>
         ) : null}
         <h2 id="add-panel-title" tabIndex={-1} className={styles.panelTitle} data-panel-heading="">
           {heading}
@@ -219,12 +219,17 @@ export function AddPanel(props: AddPanelProps) {
           in <span translate="no">{shownEnv.name}</span>
           {shownEnv.protected ? <Lock aria-label="protected" className={styles.lock} /> : null}
         </span>
-        <span className={styles.panelHint} aria-hidden="true">
-          <kbd>esc</kbd> {query.step === "list" ? "close" : "back"}
-        </span>
-        <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close" onClick={close} data-add-close="">
+        <Hint
+          hint={query.step === "list" ? "Close (Esc)" : "Close"}
+          side="bottom"
+          className={`${buttonClass({ variant: "ghost", iconOnly: true })} ${styles.panelClose}`}
+          aria-label="Close"
+          aria-keyshortcuts={query.step === "list" ? "Escape" : undefined}
+          onClick={close}
+          data-add-close=""
+        >
           <X aria-hidden="true" />
-        </button>
+        </Hint>
       </div>
       {query.step === "list" ? (
         <AddList
@@ -244,10 +249,9 @@ export function AddPanel(props: AddPanelProps) {
               {github.error ? <GithubError error={github.error} retry={github.retry} /> : null}
             </>
           }
-          keys={keys}
         />
       ) : (
-        <StepBody key={stepKey} ctx={ctx} query={query} github={github} setStep={setStep} denied={denied} onBound={setBoundEnv} deployedIn={deployedIn} keys={keys} />
+        <StepBody key={stepKey} ctx={ctx} query={query} github={github} setStep={setStep} denied={denied} onBound={setBoundEnv} deployedIn={deployedIn} />
       )}
     </div>
   )
@@ -261,7 +265,6 @@ function StepBody({
   denied,
   onBound,
   deployedIn,
-  keys,
 }: {
   ctx: Omit<StepContext, "flow">
   query: AddQuery
@@ -270,7 +273,6 @@ function StepBody({
   denied: React.ReactNode
   onBound: (environmentId: string | null) => void
   deployedIn: Readonly<Record<string, string[]>>
-  keys: boolean
 }) {
   // Steps call `finish` once their flow ends; when this step is gone by then, `finishAway` says so in a toast.
   const flow = useCreateFlow(base.finishAway)
@@ -308,7 +310,7 @@ function StepBody({
     if (github.error && !known) body = <GithubError error={github.error} retry={github.retry} />
     else if (!github.loaded) body = <SkeletonLines lines={5} label="Loading repositories…" />
     else if (!github.connected) body = <ConnectGithub ctx={stepCtx} onConnected={goPicker} />
-    else if (!query.repo) body = <RepoPicker ctx={stepCtx} deployedIn={deployedIn} keys={keys} onChoose={(repo) => setStep({ step: "github", repo })} />
+    else if (!query.repo) body = <RepoPicker ctx={stepCtx} deployedIn={deployedIn} onChoose={(repo) => setStep({ step: "github", repo })} />
     else {
       const repo = github.repos.find((item) => item.full_name === query.repo) ?? null
       body = repo ? (

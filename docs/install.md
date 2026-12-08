@@ -419,9 +419,11 @@ the node's mesh address, the HTTP-01 relay for the cluster's Traefik
 BuildKit daemon of the org (`kubeify-buildkitd-<org>`, one per org that builds there; idle ones stop after 15 minutes) on a build server and the registry on
 the control-plane host the first time something is built, pulling the
 pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
-/ `deploy.registry_image`, e.g. for air-gapped mirrors). Label servers that
-should build with `role=builder`; with a single server, allow builds on it
-per resource (`build.allow_app_server`) or per environment. To build for
+/ `deploy.registry_image`, e.g. for air-gapped mirrors). Builds run on a
+dedicated build server when one is online (Add server or the server's
+Settings → Purpose → Dedicated build server; it then runs builds only),
+else on the app's own server, so a single server builds its own apps. An
+environment can require a build server (its Settings → Builds). To build for
 other CPU architectures, install QEMU emulation on the build server
 yourself (`docker run --privileged --rm tonistiigi/binfmt --install all`).
 
@@ -664,9 +666,12 @@ wildcard domain or uses as its own base is refused with the conflicting
 name; remove (or rename) it there first.
 
 **Generated names.** *Settings → Domains → Generated names*: a wildcard base
-(`apps.example.com`) gives apps of environments with *Generated domains* on
-(environment settings) and pull request previews names like
-`web-production-shop.apps.example.com`. Without a base you may turn on
+(`apps.example.com`) lets an app be published in one click (*Generate
+domain* on its Domains tab) under a name like
+`web-production-shop.apps.example.com`; pull request previews and
+environments set to publish every app (environment settings → Domains, off
+by default) get them automatically. Apps are private until then: only
+resources in their environment reach them. Without a base you may turn on
 sslip.io-style names (`web.203-0-113-7.sslip.io`): no DNS setup, but a
 third-party DNS service sees every lookup and the names are guessable, so
 keep them for trying things out.
@@ -1168,6 +1173,38 @@ don't create or edit resources with a `builder` or let them build with a
 default port: the previous release cannot read those settings until every
 instance runs the new one.
 
+**Build servers after the update that adds server purposes.** Builds now
+run on the app's own server unless a dedicated build server is online
+(decision n54). The update's migration changes existing data once, in this
+order, and nothing else:
+
+1. Servers labelled `role=builder` become **dedicated build servers**
+   (purpose *builds*, Servers → the server → Settings) and lose that label,
+   but only when they host nothing (no live resource placed there, not a
+   cluster node), are not the control-plane host, and every organization
+   that could use them keeps another server to run apps (a shared one, or
+   one dedicated to that organization). A labelled server that fails any of these
+   stays an app server and keeps the label, which no longer means anything:
+   move its apps elsewhere and change its purpose by hand if you want it to
+   only build. An install whose only server is labelled `role=builder`
+   keeps it as its app server. Unused join tokens asking for
+   `role=builder` enroll build servers.
+2. Environments set to build only on build servers (the old default of
+   `builds_on_app_servers`) are switched to **build on the app's server**,
+   because before the update such an environment could only fail a build
+   when no builder was free. The exception: in organizations that still
+   have a dedicated build server after step 1 (in the shared pool or
+   dedicated to that organization), environments keep **Require a build
+   server** (Environment → Settings → Builds), so their builds stay off
+   app servers. Every other environment setting is kept as it was.
+
+Afterwards a server becomes a build server only through its Settings, which
+refuses while apps run on it and when it is the last server that runs apps
+for some organization (`last_app_server`, naming them; a server or cluster
+dedicated to one organization counts only for it; an install with a shared
+Kubernetes cluster can make every Docker server a build server, its apps
+run on the cluster).
+
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the
 dashboard lets an administrator go ahead with a reason, which is audited;
@@ -1419,8 +1456,8 @@ Refused commands fail with `refused_by_agent`.
 
 - Builds: each org gets its own BuildKit daemon and build network, but the
   kernel, CPU/memory/disk and privileged daemons are shared. Give orgs you
-  do not trust their own build servers (`build.server_id`, `role=builder`
-  labels).
+  do not trust their own build servers (dedicated build servers, dedicated
+  to the org, and `build.server_id`).
 - Docker's default `insecure-registries` list includes `127.0.0.0/8`; add
   `"insecure-registries": []` to `/etc/docker/daemon.json` so a registry
   name that resolves to loopback cannot get a plain-HTTP request to the

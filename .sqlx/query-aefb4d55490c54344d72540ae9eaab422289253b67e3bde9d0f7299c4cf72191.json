@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS (\n               SELECT dedicated_org_id AS org FROM servers\n                WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps'\n               UNION ALL\n               SELECT dedicated_org_id FROM clusters\n                WHERE deleted_at IS NULL AND status <> 'deleting'\n           )\n           SELECT EXISTS (SELECT 1 FROM targets) AS \"any!\",\n                  EXISTS (SELECT 1 FROM targets WHERE org IS NULL) AS \"shared!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "any!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "shared!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "aefb4d55490c54344d72540ae9eaab422289253b67e3bde9d0f7299c4cf72191"
+}

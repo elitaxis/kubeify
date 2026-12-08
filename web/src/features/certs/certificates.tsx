@@ -8,7 +8,7 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
 import { FormField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -27,6 +27,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./certs.module.css"
+import { OrgGeneratedBase } from "./org-generated-base"
 import {
   certificatesPath,
   providersPath,
@@ -283,7 +284,7 @@ function CertificatesBlock({
         <EmptyState
           id={`certs-empty-${scope.kind}`}
           title="No certificates yet"
-          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: "Needs domain:manage." }}
+          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: "Ask an admin to order one." }}
         >
           Names routed to your servers get certificates automatically. Order one here for a wildcard
           {canManage ? (
@@ -436,7 +437,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
       ) : !list.data ? (
         <SkeletonLines lines={2} label="Loading DNS providers…" />
       ) : items.length === 0 ? (
-        <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Owners and admins (provider:manage) add DNS providers." }}>
+        <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Ask an owner or admin to add one." }}>
           Wildcard certificates need one. Cloudflare, Route 53 and RFC 2136 servers are supported.
         </EmptyState>
       ) : (
@@ -559,6 +560,7 @@ export function OrgCertificatesScreen() {
               <CertificatesBlock scope={scope} canManage={canManage} providers={providers.data?.items ?? []} dialog={dialog} setDialog={setDialog} />
             </Section>
             {canProviders ? <ProvidersSection scope={scope} canManage={canProviders} list={providers} /> : null}
+            {org ? <OrgGeneratedBase orgId={org.id} canEdit={perms.can("settings:manage")} /> : null}
           </div>
         ) : (
           <SkeletonLines lines={4} label="Loading…" />

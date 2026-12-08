@@ -1,7 +1,7 @@
 "use client"
 
 import type { ReactNode } from "react"
-import { Tag } from "@/components/ui/environment-band"
+import { Tag } from "@/components/ui/tag"
 import { useNow } from "@/lib/data"
 import { labelList, type Labels } from "./model"
 import styles from "./servers.module.css"

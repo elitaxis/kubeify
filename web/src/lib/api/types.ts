@@ -70,6 +70,7 @@ export interface ItemList<T> {
 
 // Phase 3: resources, deployments, builds and operations.
 export type Resource = S["Resource"]
+export type ResourceExposure = S["ResourceExposure"]
 export type ResourceKind = S["ResourceKind"]
 export type ResourceSpec = S["ResourceSpec"]
 export type ResourceStatus = S["ResourceStatusView"]
@@ -191,7 +192,8 @@ export type ServerRouting = S["ServerRoutingView"]
 export type RoutingSettings = S["RoutingSettingsView"]
 export type PanelCheck = S["PanelCheck"]
 export type EnvironmentRouting = S["EnvironmentRouting"]
-export type OrgRoutingSettings = S["OrgRoutingSettings"]
+export type OrgRoutingSettings = S["OrgRoutingView"]
+export type WouldPublish = S["WouldPublish"]
 
 // Phase 6 (clusters): provisioned k3s and imported clusters.
 export type Cluster = S["Cluster"]

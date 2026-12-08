@@ -17,6 +17,22 @@
   background: var(--color-bg-sunken);
 }
 
+/* A page's own controls in place of the search (the Logs tab's server-side filters); they wrap before the
+   Follow, copy and download group does. */
+.toolbar[data-custom] {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
+}
+
+.custom {
+  display: flex;
+  flex: 1 1 20rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
 .search {
   position: relative;
   display: flex;
@@ -199,8 +215,18 @@
   color: inherit;
 }
 
+/* The current search hit: the whole line is tinted (over a warning or error tint, not instead of it)
+   and its number turns full strength. */
 .line[data-current] {
-  box-shadow: inset 2px 0 0 var(--color-ink);
+  background-image: linear-gradient(color-mix(in srgb, var(--color-text) 6%, transparent), color-mix(in srgb, var(--color-text) 6%, transparent));
+}
+
+.line[data-current] .number {
+  color: var(--color-text);
+}
+
+.line[data-current] .time {
+  color: var(--color-text-2);
 }
 
 .line[data-current] mark {
@@ -259,6 +285,58 @@
 
   .follow {
     min-height: var(--control-height);
+  }
+}
+
+/* A page's own controls on a phone or in a narrow panel: the first one (its search) shares the top row with
+   Follow and download, everything after it takes the row below. Two rows, nothing left alone on one. */
+@media (max-width: 56.25rem) {
+  .toolbar[data-custom] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-2);
+  }
+
+  .toolbar[data-custom] > .custom {
+    display: contents;
+  }
+
+  .toolbar[data-custom] > .end {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .toolbar[data-custom] .follow {
+    margin-right: 0;
+  }
+
+  .custom > * + * {
+    grid-column: 1 / -1;
+  }
+}
+
+@container resource-panel (max-width: 35rem) {
+  .toolbar[data-custom] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-2);
+  }
+
+  .toolbar[data-custom] > .custom {
+    display: contents;
+  }
+
+  .toolbar[data-custom] > .end {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .toolbar[data-custom] .follow {
+    margin-right: 0;
+  }
+
+  .custom > * + * {
+    grid-column: 1 / -1;
   }
 }
 

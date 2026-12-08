@@ -12,6 +12,8 @@
 //!   `${{ RESOURCE.NAME }}`), layering, resolution with cycle detection and
 //!   secret propagation.
 //! - [`dotenv`]: `.env` import/export.
+//! - [`exposure`]: who can reach a resource (a domain, a published port,
+//!   the host's network, or only its environment).
 //! - [`state`]: the deployment state machine, triggers and stages.
 //! - [`policy`]: the runtime policy check run before any workload starts.
 //! - [`ports`]: host port allocation rules.
@@ -24,6 +26,7 @@
 pub mod build;
 pub mod compose;
 pub mod dotenv;
+pub mod exposure;
 pub mod kubernetes;
 pub mod naming;
 pub mod origin;
