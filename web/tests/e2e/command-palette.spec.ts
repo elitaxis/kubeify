@@ -121,12 +121,15 @@ test.describe("resources", () => {
     await page.goto("/projects")
     await hydrated(page)
     await page.keyboard.press("Control+k")
-    await page.keyboard.type("nightly")
+    // Typed before the resources have loaded: "wor" first matches only a keyword ("network"); once the
+    // resources arrive, the name match takes the highlight.
+    await page.keyboard.type("wor")
     const first = palette(page).getByRole("option").first()
-    await expect(first).toContainText("nightly-report")
+    await expect(first).toContainText("worker")
     await expect(first).toContainText("larchwood · production")
+    await expect(first).toHaveAttribute("data-highlighted", "")
     await page.keyboard.press("Enter")
-    await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production&resource=nightly-report$`))
+    await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production&resource=worker$`))
   })
 
   test("on its own canvas the page's command opens it in place, without a second row", async ({ page }) => {

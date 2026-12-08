@@ -175,6 +175,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const [recent, setRecent] = useState<string[]>([])
   // Whether the highlight was cleared because its command was unregistered (not just filtered out).
   const [lost, setLost] = useState(false)
+  // Whether the person moved the highlight (arrows, pointer) since the search last changed.
+  const [chosen, setChosen] = useState(false)
   // Where focus was before the palette opened (a field, say, when Cmd/Ctrl+K was pressed in it): closing
   // returns there instead of to the search button.
   const before = useRef<HTMLElement | null>(null)
@@ -227,11 +229,25 @@ export function CommandPalette({ children }: { children: ReactNode }) {
 
   const lookup = (value: string) => byId.get(value.startsWith(RECENT_PREFIX) ? value.slice(RECENT_PREFIX.length) : value)
 
-  // Results can arrive after the search was typed (resources load when the palette opens): with nothing
-  // highlighted, the best match takes the highlight so Enter runs it. Not when the highlighted command itself
-  // went away (a resize dropped "Table view"): then the highlight stays cleared rather than jumping.
-  const best = browsing ? undefined : shown[0]?.commands[0]?.id
-  const highlighted = highlight ?? (!lost && best ? best : null)
+  // While a search is typed, the best match is highlighted, also when better results arrive later (resources
+  // load when the palette opens), until the person moves the highlight themselves. When the highlighted command
+  // itself goes away (a resize dropped "Table view"), the highlight stays cleared rather than jumping.
+  const subPage = currentPage ? byId.get(currentPage) : undefined
+  const best = browsing
+    ? undefined
+    : subPage?.kind === "page"
+      ? rankGroups([{ id: subPage.id, label: subPage.label, order: 0, commands: subPage.commands }], query)[0]?.commands[0]?.id
+      : shown[0]?.commands[0]?.id
+  // The command the palette highlighted on its own, to notice when it is unregistered.
+  const [auto, setAuto] = useState<string | null>(null)
+  if (!browsing && !chosen) {
+    const gone = auto !== null && !lookup(auto)
+    if (gone && !lost) {
+      setLost(true)
+      setAuto(null)
+    } else if (!gone && !lost && (best ?? null) !== auto) setAuto(best ?? null)
+  }
+  const highlighted = browsing || chosen ? highlight : lost ? null : (best ?? null)
 
   // Through the page's navigation policy: in the canvas, "api settings" with api open replaces, not pushes.
   const context: PaletteContext = { navigate: (href) => navigate(router, href) }
@@ -257,6 +273,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           setQuery("")
           setRecent(readRecent())
           setLost(false)
+          setChosen(false)
+          setAuto(null)
         }
         // Opening highlights the first command (Go to's first), so Enter runs it right away.
         setHighlight(next ? (visibleGroups.find((group) => !group.catalog)?.commands[0]?.id ?? null) : null)
@@ -280,7 +298,12 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           pages={pages}
           onPagesChange={setPages}
           query={query}
-          onQueryChange={setQuery}
+          onQueryChange={(next) => {
+            setQuery(next)
+            setLost(false)
+            setChosen(false)
+            setAuto(null)
+          }}
           onAction={runCommand}
           // The ranking below decides what shows and in which order; the filter agrees with it, so the best
           // match is highlighted and marked.
@@ -292,11 +315,12 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           onValueChange={(next, details) => {
             if (details.reason === "item-removed") {
               details.cancel()
-              setLost(highlight !== null && !lookup(highlight))
+              setLost(highlighted !== null && !lookup(highlighted))
               setHighlight(null)
               return
             }
             if (next !== null) setLost(false)
+            if (details.reason === "list-navigation" || details.reason === "item-hover") setChosen(true)
             setHighlight(next)
           }}
         >
