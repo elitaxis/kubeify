@@ -124,12 +124,15 @@ test("instance settings: panel domain, bootstrap port guard and generated names"
   await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeHidden()
 })
 
-// Decision n55: production was created before the wildcard base existed, so it keeps generated names off; an app
-// there gets its name in one click from the empty Domains tab. The projects list says honestly what runs.
-test("Domains tab: an app without a domain gets a generated name in one click", async ({ page }) => {
+// Decision n56: every app is private until someone publishes it. Even an environment created after the wildcard
+// base exists starts with generated names off; the empty Domains tab says the app is private, shows the address
+// other resources use, and publishes it in one click. The projects list says honestly what runs.
+test("Domains tab: a private app gets a generated name in one click", async ({ page }) => {
   const owner = await Api.as(ownerStatePath, baseURL)
+  const staging = (await owner.send<{ id: string }>("POST", `/projects/${projectId}/environments`, { name: "staging" })).id
+  expect(await owner.get(`/environments/${staging}/routing`)).toEqual({ auto_domains: false, base_available: true })
   const appId = (
-    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+    await owner.send<{ id: string }>("POST", `/environments/${staging}/resources`, {
       kind: "app",
       name: "backoffice",
       placement: { server_id: serverId },
@@ -138,10 +141,16 @@ test("Domains tab: an app without a domain gets a generated name in one click", 
   ).id
   await owner.dispose()
   await open(page, `/resources/${appId}/domains`)
-  await expect(page.getByText("No domains yet. Generate one, or point a DNS record at the server and add your own.")).toBeVisible()
-  await page.getByRole("button", { name: "Generate a domain" }).click()
-  const row = page.getByRole("table", { name: "Domains of backoffice" }).getByRole("row", { name: /^backoffice-production-.*\.apps\.larchwood\.dev/ })
+  const domains = page.getByRole("region", { name: "Domains" })
+  await expect(domains.getByText(/^Private\. Only resources in staging can reach backoffice/)).toBeVisible()
+  await expect(domains.getByText("backoffice:8080", { exact: true })).toBeVisible()
+  await expect(domains.getByRole("button", { name: "Add custom domain" })).toBeVisible()
+  await review(page, "domains-private", shots)
+  await domains.getByRole("button", { name: "Generate domain" }).click()
+  const row = page.getByRole("table", { name: "Domains of backoffice" }).getByRole("row", { name: /^backoffice-staging-.*\.apps\.larchwood\.dev/ })
   await expect(row).toContainText("Generated name")
+  // The page header shows the new public address in place of "Private".
+  await expect(page.getByRole("link", { name: /^backoffice-staging-.*\.apps\.larchwood\.dev/ }).first()).toBeVisible()
 
   await open(page, "/projects")
   const projects = page.getByRole("table", { name: "Projects" })
@@ -151,7 +160,7 @@ test("Domains tab: an app without a domain gets a generated name in one click", 
 
 test("environment settings: generated domains; server settings: edge routing", async ({ page }) => {
   await open(page, `/projects/${projectId}/environments/${production}?tab=domains`)
-  const toggle = page.getByRole("switch", { name: "Generate a domain for each app" })
+  const toggle = page.getByRole("switch", { name: "Publish every app under a generated name" })
   await expect(toggle).not.toBeChecked()
   await toggle.click()
   await expect(toggle).toBeChecked()

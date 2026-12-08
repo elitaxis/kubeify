@@ -279,10 +279,14 @@ test("a database is created from the catalogue and shows a masked connection", a
 
 test("the remaining tabs: logs, terminal and domains", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/domains`)
-  // No domains yet: a generated one is one click away, your own the alternative.
+  // No domains: the app is private (the default, decision n56), at the address other resources use. Without a
+  // wildcard base it is published under your own name.
   const domains = page.getByRole("region", { name: "Domains" })
-  await expect(domains.getByText(/^No domains yet\./)).toBeVisible()
-  await expect(domains.getByRole("button", { name: "Add domain" })).toBeVisible()
+  await expect(domains.getByText(/^Private\. Only resources in production can reach web/)).toBeVisible()
+  await expect(domains.getByText("web:80", { exact: true })).toBeVisible()
+  await expect(domains.getByText(/^Generated names need a wildcard base/)).toBeVisible()
+  await expect(domains.getByRole("button", { name: "Generate domain" })).toHaveCount(0)
+  await expect(domains.getByRole("button", { name: "Add custom domain" })).toBeVisible()
   await review(page, "resource-domains", phaseThreeShots)
 
   await page.goto(`/resources/${appId}/logs`)

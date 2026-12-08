@@ -216,7 +216,8 @@ test.describe("signed in", () => {
     await expect(page.getByRole("table", { name: "Variables of hello", exact: true }).getByRole("row", { name: /WHOAMI_NAME/ })).toContainText("release-one")
 
     await open(page, `/resources/${appId}/domains`)
-    await page.getByRole("button", { name: "Add domain" }).first().click()
+    // A new app is private: its empty Domains tab offers a custom domain (no wildcard base in this suite).
+    await page.getByRole("button", { name: "Add custom domain" }).click()
     const domain = page.getByRole("dialog", { name: "Add domain" })
     await domain.getByLabel("Domain").fill(appHost)
     // No certificate can be issued in a test (no public DNS, no real CA): serve plain HTTP.
