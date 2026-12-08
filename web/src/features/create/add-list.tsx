@@ -133,7 +133,6 @@ export function AddList({
   githubAccount,
   autoFocus,
   notice,
-  keys,
 }: {
   items: readonly AddItem[]
   visible: readonly AddItem[]
@@ -147,7 +146,6 @@ export function AddList({
   githubAccount?: string
   autoFocus: boolean
   notice?: ReactNode
-  keys: boolean
 }) {
   const ranked = useMemo(() => (query.trim() ? rank(items, query) : null), [items, query])
   const byValue = useMemo(() => new Map([...items, ...visible].map((item) => [item.value, item])), [items, visible])
@@ -235,14 +233,6 @@ export function AddList({
           </kbd>{" "}
           choose
         </span>
-        <span>
-          <kbd>esc</kbd> close
-        </span>
-        {keys ? (
-          <span className={styles.listFootEnd}>
-            From the canvas: <kbd data-shortcut-hint="">N</kbd>
-          </span>
-        ) : null}
       </footer>
     </Command>
   )

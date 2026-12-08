@@ -229,11 +229,6 @@ export function lineForPath(text: string, field: string): number | null {
 
 export const builderLabel: Record<Builder, string> = { auto: "auto", dockerfile: "Dockerfile", railpack: "Railpack" }
 
-// A short summary for a folded section: "root / · builder auto".
-export function buildSummary(root: string, builder: Builder): string {
-  return `root ${root.trim() || "/"} · builder ${builder}`
-}
-
 export function newHref(base: string, query: AddQuery): Route {
   const url = new URL(base, "http://x")
   writeAddQuery(url.searchParams, query)

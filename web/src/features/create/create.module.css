@@ -49,13 +49,8 @@
   height: 0.75rem;
 }
 
-.panelHint {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
+.panelClose {
   margin-left: auto;
-  color: var(--color-text-3);
-  font-size: var(--text-xs);
 }
 
 .quiet {
@@ -130,8 +125,9 @@
   outline: none;
 }
 
+/* The caret is the focus cue (as in the palette); the row's rule only firms up. */
 .searchRow:focus-within {
-  box-shadow: inset 0 -2px 0 var(--color-focus);
+  border-bottom-color: var(--color-border-strong);
 }
 
 .listBody {
@@ -204,9 +200,13 @@
   cursor: pointer;
 }
 
+/* Highlighted: fill, full-strength icon and the ↵ cue, like the palette. No side bar. */
 .row[data-highlighted] {
   background: var(--color-fill-hover);
-  box-shadow: inset 2px 0 0 var(--color-ink);
+}
+
+.row[data-highlighted] .rowIcon {
+  color: var(--color-text);
 }
 
 .row[data-disabled] {
@@ -289,10 +289,6 @@
 .listFoot kbd svg {
   width: 0.625rem;
   height: 0.625rem;
-}
-
-.listFootEnd {
-  margin-left: auto;
 }
 
 /* ---- A step's form ---- */
@@ -428,9 +424,11 @@
   font-size: var(--text-xs);
 }
 
+/* Two fields side by side; their inputs line up even when only one has a hint under it. */
 .pair {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  align-items: start;
   gap: var(--space-4);
 }
 
@@ -525,7 +523,6 @@
   margin-left: auto;
   overflow: hidden;
   color: var(--color-text-3);
-  font-family: var(--font-mono);
   font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -919,10 +916,11 @@
   user-select: none;
 }
 
+/* A line a problem points at: the 8% bad tint logs and diffs use, the number in the error color. */
 .gutter span[data-error] {
   margin: 0 calc(var(--space-2) * -1);
   padding: 0 var(--space-2);
-  box-shadow: inset 2px 0 0 var(--color-danger);
+  background: color-mix(in srgb, var(--color-bad) 8%, transparent);
   color: var(--color-bad-text);
   font-weight: var(--weight-semibold);
 }
@@ -1178,10 +1176,6 @@
 }
 
 @media (max-width: 56.25rem) {
-  .panelHint {
-    display: none;
-  }
-
   .panelHead > button:last-child {
     margin-left: auto;
   }
@@ -1253,4 +1247,24 @@
   .foldChevron {
     transition: none;
   }
+}
+
+/* The engine picked in the list: its name, the version beside it, and Change for the cards. */
+.engineLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.engineChosen {
+  font-weight: var(--weight-medium);
+}
+
+.engineChange {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
 }

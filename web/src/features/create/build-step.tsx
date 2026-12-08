@@ -11,8 +11,8 @@ import { plainVariables, variablesKey } from "./flow"
 import { deploySummary } from "./context"
 import { DetectCard, detectionBlock, useDetection, type DetectInput } from "./detect"
 import type { RepoChoice } from "./github"
-import { buildSummary, freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
-import { EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
+import { freeName, gitUrlKind, nameFromUrl, repoName } from "./model"
+import { BuildSummary, EnvironmentSelect, FlowFooter, Fold, ServerFold, StepHead, VariablesFold, readOnlyScroll } from "./parts"
 import styles from "./create.module.css"
 
 interface BuildDraft {
@@ -247,11 +247,11 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
 
         <div className={styles.folds}>
         <fieldset className={styles.group} disabled={created}>
-        <Fold title="Build and run" summary={buildSummary(draft.root, draft.builder)}>
+        <Fold title="Build and run" summary={<BuildSummary root={draft.root} builder={draft.builder} />}>
           {rootField}
-          <FormField label="Builder" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
+          <FormField label="Build with" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
             <Segmented
-              aria-label="Builder"
+              aria-label="Build with"
               value={draft.builder}
               onValueChange={(next: string | null) => next && set({ builder: next as Builder })}
               options={[

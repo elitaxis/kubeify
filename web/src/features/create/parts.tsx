@@ -7,9 +7,9 @@ import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
-import type { Environment, Server } from "@/lib/api/types"
+import type { Builder, Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { dotenvNames, PREFILL_KEY } from "./model"
+import { builderLabel, dotenvNames, PREFILL_KEY } from "./model"
 import type { FlowState, StepView } from "./flow"
 import styles from "./create.module.css"
 
@@ -60,6 +60,15 @@ export function EnvironmentSelect({ environments, current, onSelect }: { environ
         options={environments.map((env) => ({ value: env.slug, label: env.protected ? `${env.name} (protected)` : env.name }))}
       />
     </span>
+  )
+}
+
+// "Build and run" folded: "root / · Auto" (the path is the one thing in it people copy).
+export function BuildSummary({ root, builder }: { root: string; builder: Builder }) {
+  return (
+    <>
+      root <span className="mono">{root.trim() || "/"}</span> · {builder === "auto" ? "Auto" : builderLabel[builder]}
+    </>
   )
 }
 

@@ -129,7 +129,7 @@ test.describe("add a resource", () => {
     await panel(page).getByRole("alert").getByRole("textbox", { name: "Root directory" }).fill("apps/web")
     await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
     await expect(submit(page)).toBeEnabled()
-    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · builder auto")
+    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · Auto")
   })
 
   test("deploy shows each step, then the new resource's Deployments tab with its queued deploy", async ({ page }) => {

@@ -9,8 +9,8 @@ import { AddList, buildItems, type AddItem } from "@/features/create/add-list"
 import { DetectCard, detectionBlock, type Detection } from "@/features/create/detect"
 import type { FlowState } from "@/features/create/flow"
 import type { RepoChoice } from "@/features/create/github"
-import { buildSummary, repoName } from "@/features/create/model"
-import { FlowFooter, Fold, StepHead, type GhostDraft } from "@/features/create/parts"
+import { repoName } from "@/features/create/model"
+import { BuildSummary, FlowFooter, Fold, StepHead, type GhostDraft } from "@/features/create/parts"
 import type { CatalogueEngine, DetectSourceResponse } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
 import { readOnlyScroll } from "@/features/create/parts"
@@ -114,7 +114,7 @@ export function CreateMock({ onClose, onGhost }: { onClose: () => void; onGhost:
       {repo ? (
         <SampleRepoForm key={repo.full_name} repo={repo} onGhost={onGhost} />
       ) : (
-        <AddList items={all} visible={visible} query={query} onQueryChange={setQuery} restore={restore} onChoose={choose} canCreate environment="production" githubAccount="larchwood" autoFocus={false} keys />
+        <AddList items={all} visible={visible} query={query} onQueryChange={setQuery} restore={restore} onChoose={choose} canCreate environment="production" githubAccount="larchwood" autoFocus={false} />
       )}
     </div>
   )
@@ -164,9 +164,9 @@ function SampleRepoForm({ repo, onGhost }: { repo: RepoChoice; onGhost: (draft: 
           }
         />
         <div className={styles.folds}>
-        <Fold title="Build and run" summary={buildSummary("", "auto")}>
-          <FormField label="Builder">
-            <Segmented aria-label="Builder" defaultValue="auto" options={[{ value: "auto", label: "Auto" }, { value: "dockerfile", label: "Dockerfile" }, { value: "railpack", label: "Railpack" }]} />
+        <Fold title="Build and run" summary={<BuildSummary root="" builder="auto" />}>
+          <FormField label="Build with">
+            <Segmented aria-label="Build with" defaultValue="auto" options={[{ value: "auto", label: "Auto" }, { value: "dockerfile", label: "Dockerfile" }, { value: "railpack", label: "Railpack" }]} />
           </FormField>
         </Fold>
         <Fold title="Variables" summary="None yet · paste a .env">
