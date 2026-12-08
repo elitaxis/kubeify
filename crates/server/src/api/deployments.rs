@@ -580,6 +580,10 @@ pub struct DeployPreview {
     pub config_hash: String,
     /// Hash of the current release (if any).
     pub current_config_hash: Option<String>,
+    /// The release the diff is against (`null`: none yet). A client
+    /// compares it with the resource's current release to tell whether the
+    /// answer is still about the release that serves.
+    pub current_deployment_id: Option<Uuid>,
     /// Whether deploying would change anything (besides re-resolving the
     /// image tag).
     pub changed: bool,
@@ -691,6 +695,7 @@ pub async fn preview_deploy(
     Ok(Json(DeployPreview {
         changed: before_hash.as_deref() != Some(after_hash.as_str()),
         config_hash: after_hash,
+        current_deployment_id: current.as_ref().map(|d| d.id.as_uuid()),
         current_config_hash: current.map(|d| d.config_hash),
         diff,
         commit_error,

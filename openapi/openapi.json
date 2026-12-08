@@ -28027,6 +28027,14 @@
             ],
             "description": "Hash of the current release (if any)."
           },
+          "current_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release the diff is against (`null`: none yet). A client\ncompares it with the resource's current release to tell whether the\nanswer is still about the release that serves."
+          },
           "diff": {
             "description": "Field-level diff (variable values only with `env:read`; secret\nvalues never). Git sources include `commit` (`before` → `after`,\nthe commit the ref points to now)."
           }

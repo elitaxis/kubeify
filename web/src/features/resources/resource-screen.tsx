@@ -90,8 +90,8 @@ export function useResourceData(resourceId: string) {
   // The dry run compares against the release that was current when it ran. Once another release becomes
   // current (the first deploy finishes, a rollback, a deploy from elsewhere), it answers a stale question:
   // hide it (`freshPreview`) and ask again.
-  const preview = freshPreview(previewData.data, deployments.data?.items)
-  const stale = previewData.data !== undefined && deployments.data !== undefined && preview === undefined
+  const preview = freshPreview(previewData.data, resource)
+  const stale = previewData.data !== undefined && resource !== undefined && preview === undefined
   useEffect(() => {
     if (stale && previewKey) void invalidate(previewKey)
   }, [stale, previewKey])
@@ -117,11 +117,11 @@ export function useResourceData(resourceId: string) {
 }
 
 // A dry run is only an answer about the release that is current now: one made before the first release
-// finished (against nothing, so every field "changed") or before a rollback is dropped.
-export function freshPreview(preview: DeployPreview | undefined, deployments: readonly Deployment[] | undefined): DeployPreview | undefined {
-  if (!preview || !deployments) return undefined
-  const current = deployments.find((item) => item.current)
-  return (preview.current_config_hash ?? null) === (current?.config_hash ?? null) ? preview : undefined
+// finished (against nothing, so every field "changed") or before a rollback is dropped. Compared with the
+// resource's own current release, so it holds however long the deployment history is.
+export function freshPreview(preview: DeployPreview | undefined, resource: Pick<Resource, "release"> | undefined): DeployPreview | undefined {
+  if (!preview || !resource) return undefined
+  return (preview.current_deployment_id ?? null) === (resource.release?.current?.deployment_id ?? null) ? preview : undefined
 }
 
 // What the current release runs, when it is a rollback: the release it went back to.

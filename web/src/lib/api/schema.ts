@@ -8598,6 +8598,13 @@ export interface components {
             /** @description Hash of the current release (if any). */
             current_config_hash?: string | null;
             /**
+             * Format: uuid
+             * @description The release the diff is against (`null`: none yet). A client
+             *     compares it with the resource's current release to tell whether the
+             *     answer is still about the release that serves.
+             */
+            current_deployment_id?: string | null;
+            /**
              * @description Field-level diff (variable values only with `env:read`; secret
              *     values never). Git sources include `commit` (`before` → `after`,
              *     the commit the ref points to now).

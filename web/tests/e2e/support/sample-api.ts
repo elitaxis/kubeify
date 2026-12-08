@@ -646,7 +646,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       const history = m[1] === RES.api ? data.deployments : m[1] === envResourceId(RES.api, ENV.staging) ? data.stagingDeployments : (made.deployments.get(m[1]!) ?? [])
       return json(route, { items: history.slice(0, Number(url.searchParams.get("limit") ?? 25)), next_before: null })
     }
-    if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", diff: {} })
+    if ((m = /^\/resources\/([^/]+)\/deploy\/preview$/.exec(path))) return json(route, { changed: false, config_hash: "c0ffee", current_config_hash: "c0ffee", current_deployment_id: (byId.get(m[1]!)?.release as { current?: { deployment_id?: string } | null } | undefined)?.current?.deployment_id ?? null, diff: {} })
     if ((m = /^\/resources\/([^/]+)\/containers$/.exec(path))) return json(route, { reported_at: iso(-8000, now), status: { ...(byId.get(m[1]!)?.status as object | undefined), containers: m[1] === RES.api ? data.containers : [] } })
     if ((m = /^\/resources\/([^/]+)\/log-settings$/.exec(path))) return json(route, { bytes: 18_400_000, lines: 96_412, dropped: 0, effective_max_bytes: 512 * 1024 ** 2, effective_retention_days: 14, settings: {} })
     if ((m = /^\/resources\/([^/]+)\/logs$/.exec(path))) {
