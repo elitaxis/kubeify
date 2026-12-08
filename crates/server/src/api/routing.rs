@@ -507,10 +507,15 @@ pub async fn delete_domain(
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::delete(m.conn(), d.id).await?;
-    // A generated name removed by hand stays removed (n55): automatic
-    // names skip the resource until one is generated on request.
+    // A generated or preview name removed by hand stays removed (n55):
+    // automatic names skip the resource until one is generated on request
+    // (for a preview too: the name came back within seconds otherwise, so
+    // a preview's app could not be taken offline). The preview's URL must
+    // not keep naming the removed host: it moves to the environment's next
+    // generated name, or is cleared.
     if d.kind != "custom" {
         db::set_generated_declined(m.conn(), r.id, true).await?;
+        db::repoint_preview_url(m.conn(), d.environment_id, &d.hostname).await?;
     }
     m.commit(
         AuditEntry::new("domain.delete", domain_audit(&d))

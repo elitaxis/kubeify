@@ -639,6 +639,35 @@ pub async fn set_preview_url(
     .rows_affected())
 }
 
+/// After `removed` (a preview or generated name of `env`) is deleted:
+/// active previews whose URL pointed at it point at the environment's next
+/// preview or generated name instead (the same choice as
+/// [`preview_hostname`]; `http` when it is served over plain HTTP), or at
+/// nothing when it has none. Returns how many changed.
+pub async fn repoint_preview_url(
+    conn: &mut PgConnection,
+    env: EnvironmentId,
+    removed: &str,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE github_previews
+              SET url = (SELECT CASE WHEN d.https_redirect THEN 'https://' ELSE 'http://' END
+                                || d.hostname
+                           FROM domains d JOIN resources r ON r.id = d.resource_id
+                          WHERE d.environment_id = $1 AND d.kind IN ('preview', 'generated')
+                            AND r.deleted_at IS NULL
+                          ORDER BY (r.kind = 'app') DESC, r.created_at, d.created_at LIMIT 1),
+                  updated_at = now()
+            WHERE environment_id = $1 AND state = 'active'
+              AND url IN ('https://' || $2, 'http://' || $2)"#,
+        env as EnvironmentId,
+        removed,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 // ------------------------------------------------------ server routing
 
 /// What was pushed to a server and what it reported.

@@ -1501,3 +1501,115 @@ async fn apps_stay_private_until_a_domain_is_generated() {
     );
     s.shutdown().await;
 }
+
+/// Removing a preview's name stays removed (the routing pass does not
+/// bring it back), and the pull request's preview URL moves to the
+/// environment's next generated name, or is cleared, instead of naming a
+/// host that no longer answers.
+#[tokio::test]
+async fn removing_a_preview_name_repoints_the_preview_url() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "pr-web", server).await;
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worker = resource(
+        &api,
+        &env,
+        "pr-worker",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (rid, host, https) in [
+        (&web, "web.pr-1.t3.net", true),
+        (&worker, "worker.pr-1.t3.net", false),
+    ] {
+        let (st, d) = add_domain(&api, rid, host).await;
+        assert_eq!(st, 201, "{d}");
+        let id = d["id"].as_str().unwrap().to_owned();
+        sqlx::query("UPDATE domains SET kind = 'preview', https_redirect = $2 WHERE id = $1::uuid")
+            .bind(&id)
+            .bind(https)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // An active preview of a pull request, its URL on the app's name.
+    sqlx::query(
+        "WITH a AS (INSERT INTO github_apps (id, org_id, state, name, web_url, api_url)
+                    VALUES (gen_random_uuid(), $1, 'pending', 'app', 'https://github.com',
+                            'https://api.github.com') RETURNING id),
+              i AS (INSERT INTO github_installations (id, app_ref, org_id, installation_id,
+                                                      account_login, account_type)
+                    SELECT gen_random_uuid(), a.id, $1, 1, 'acme', 'Organization' FROM a
+                    RETURNING id)
+         INSERT INTO github_previews (id, org_id, project_id, template_environment_id,
+                                      environment_id, installation_ref, repository_id,
+                                      repository, pull_request, head_sha, state, url)
+         SELECT gen_random_uuid(), $1, e.project_id, e.id, e.id, i.id, 1, 'acme/app', 1, 'abc',
+                'active', 'https://web.pr-1.t3.net'
+           FROM i, environments e WHERE e.id = $2::uuid",
+    )
+    .bind(org)
+    .bind(&env)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let url = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT url FROM github_previews")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    let declined = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT generated_domain_declined FROM resources WHERE id = $1::uuid",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    expect(
+        &api.delete(&format!("/api/v1/domains/{}", ids[0]), None)
+            .await,
+        204,
+    );
+    assert!(
+        declined(web.clone()).await,
+        "a removed preview name stays removed"
+    );
+    assert_eq!(url().await.as_deref(), Some("http://worker.pr-1.t3.net"));
+    // The routing pass leaves the app without a name.
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE resource_id = $1::uuid")
+        .bind(&web)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    expect(
+        &api.delete(&format!("/api/v1/domains/{}", ids[1]), None)
+            .await,
+        204,
+    );
+    assert_eq!(url().await, None);
+    s.shutdown().await;
+}
