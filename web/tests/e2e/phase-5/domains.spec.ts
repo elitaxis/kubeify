@@ -304,6 +304,7 @@ test("Domains tab: an instance admin turns on sslip.io names, after a plain conf
     await expect(confirm).toContainText(`${waitingProject.project.slug} / production / ${waitingApp.slug}`)
     // Cancel changes nothing.
     await confirm.getByRole("button", { name: "Cancel" }).click()
+    await expect(confirm).toBeHidden()
     expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(false)
     await domains.getByRole("button", { name: "Use sslip.io names" }).click()
     await page.getByRole("alertdialog").getByRole("button", { name: "Use sslip.io names" }).click()

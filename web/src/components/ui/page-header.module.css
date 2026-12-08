@@ -176,22 +176,30 @@
   }
 }
 
-/* Phones: the trail fits the bar instead of scrolling out of it (a clipped crumb read as a stray "/ |"). Every crumb
-   shortens with an ellipsis, the longest most; the page's own name keeps up to 45% of the row. */
+/* Phones: the trail fits the bar instead of scrolling out of it (a clipped crumb read as a stray "/ |"). Only the
+   way up one level and the page itself stay, each shortened with an ellipsis when long; the parent stays a 44 px
+   target. The earlier levels are one tap further up. */
 @media (max-width: 56.25rem) {
   .crumbs {
     overflow: hidden;
   }
 
+  .crumb:not(:nth-last-child(-n + 2)) {
+    display: none;
+  }
+
+  .crumb:nth-last-child(2)::before {
+    content: none;
+  }
+
+  .crumbList,
   .crumb,
-  .crumbLink,
   .crumbText {
     min-width: 0;
   }
 
-  .crumb:last-child {
-    flex-shrink: 0;
-    max-width: 45%;
+  .crumbLink {
+    min-width: 2.75rem;
   }
 
   .crumbLink > span:first-child,

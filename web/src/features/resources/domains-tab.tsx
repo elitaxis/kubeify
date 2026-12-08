@@ -398,7 +398,11 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
           )}
         </p>
       )}
-      {why ? <div className={styles.reason}>{why}</div> : null}
+      {why ? (
+        <div className={styles.reason}>
+          <p>{why}</p>
+        </div>
+      ) : null}
       {placed && !portless && (primary || onAdd) ? (
         <div className={styles.formActions}>
           {primary}
