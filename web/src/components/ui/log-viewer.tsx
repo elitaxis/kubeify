@@ -71,10 +71,14 @@ export interface LogViewerProps {
   live?: boolean
   // File name for Download, without extension.
   fileName?: string
+  // False hides the built-in search, for a page that filters on the server instead (the Logs tab);
+  // `highlight` then marks that filter's text in the lines.
+  search?: boolean
+  highlight?: string
 }
 
 // Monospace, virtualized, searchable, and follows new lines until you scroll up to read.
-export function LogViewer({ label, lines, height, status, live = false, fileName = "log" }: LogViewerProps) {
+export function LogViewer({ label, lines, height, status, live = false, fileName = "log", search = true, highlight: mark }: LogViewerProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [{ virtual, set }] = useState(logSource)
   const [stick] = useState(() => createStickToBottom({ threshold: 32 }))
@@ -104,10 +108,10 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
   }, [virtual, stick])
 
   const items = useSyncExternalStore(virtual.subscribe, () => virtual.items(), () => [])
-  const needle = query.trim().toLowerCase()
+  const needle = (search ? query : (mark ?? "")).trim().toLowerCase()
   const matches = useMemo(
-    () => (needle ? lines.flatMap((line, index) => (line.text.toLowerCase().includes(needle) ? [index] : [])) : []),
-    [lines, needle],
+    () => (search && needle ? lines.flatMap((line, index) => (line.text.toLowerCase().includes(needle) ? [index] : [])) : []),
+    [lines, needle, search],
   )
   const warnings = useMemo(() => lines.filter((line) => line.level === "warn").length, [lines])
   const errors = useMemo(() => lines.filter((line) => line.level === "error").length, [lines])
@@ -144,41 +148,45 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
   return (
     <div className={styles.viewer} style={style}>
       <div className={styles.toolbar}>
-        <label className={styles.search}>
-          <span className="visually-hidden">Search {label}</span>
-          <Search aria-hidden="true" />
-          <Input
-            className={styles.searchInput}
-            type="search"
-            value={query}
-            onValueChange={(value: string) => {
-              setQuery(value)
-              setCurrent(0)
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault()
-                jump(event.shiftKey ? -1 : 1)
-              }
-            }}
-            placeholder="Search log"
-            spellCheck={false}
-            autoComplete="off"
-            name="log-search"
-          />
-        </label>
-        <span className={styles.matches} aria-live="polite">
-          {needle ? (matches.length ? `${active + 1} of ${matches.length}` : "No matches") : ""}
-        </span>
-        {needle ? (
-          <span className={styles.stepper}>
-            <Button variant="ghost" size="sm" iconOnly aria-label="Previous match" disabled={!matches.length} onClick={() => jump(-1)}>
-              <ChevronUp aria-hidden="true" />
-            </Button>
-            <Button variant="ghost" size="sm" iconOnly aria-label="Next match" disabled={!matches.length} onClick={() => jump(1)}>
-              <ChevronDown aria-hidden="true" />
-            </Button>
-          </span>
+        {search ? (
+          <>
+            <label className={styles.search}>
+              <span className="visually-hidden">Search {label}</span>
+              <Search aria-hidden="true" />
+              <Input
+                className={styles.searchInput}
+                type="search"
+                value={query}
+                onValueChange={(value: string) => {
+                  setQuery(value)
+                  setCurrent(0)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault()
+                    jump(event.shiftKey ? -1 : 1)
+                  }
+                }}
+                placeholder="Search log"
+                spellCheck={false}
+                autoComplete="off"
+                name="log-search"
+              />
+            </label>
+            <span className={styles.matches} aria-live="polite">
+              {needle ? (matches.length ? `${active + 1} of ${matches.length}` : "No matches") : ""}
+            </span>
+            {needle ? (
+              <span className={styles.stepper}>
+                <Button variant="ghost" size="sm" iconOnly aria-label="Previous match" disabled={!matches.length} onClick={() => jump(-1)}>
+                  <ChevronUp aria-hidden="true" />
+                </Button>
+                <Button variant="ghost" size="sm" iconOnly aria-label="Next match" disabled={!matches.length} onClick={() => jump(1)}>
+                  <ChevronDown aria-hidden="true" />
+                </Button>
+              </span>
+            ) : null}
+          </>
         ) : null}
         <span className={styles.end}>
           <label className={styles.follow}>

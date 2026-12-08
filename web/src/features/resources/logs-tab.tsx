@@ -175,6 +175,8 @@ function LiveLogs({ filters, showReplica }: { filters: Filters; showReplica: boo
         live={state === "open"}
         status={state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…"}
         fileName={`${resource.slug}-logs`}
+        search={false}
+        highlight={filters.regex ? undefined : filters.q}
       />
     </>
   )
@@ -219,7 +221,7 @@ function HistoryLogs({ filters, showReplica }: { filters: Filters; showReplica: 
     <>
       {error ? <Notice tone="danger" title="Couldn’t search the logs">{errorMessage(error)}</Notice> : null}
       {limited ? <Notice tone="warning" title="The search stopped early">It looked at its limit of lines. Load older to keep searching, or narrow the range.</Notice> : null}
-      <LogViewer label={`Logs of ${resource.name}`} lines={lines} height="clamp(20rem, 62vh, 48rem)" status={loading ? "Searching…" : "History · times in UTC"} fileName={`${resource.slug}-logs`} />
+      <LogViewer label={`Logs of ${resource.name}`} lines={lines} height="clamp(20rem, 62vh, 48rem)" status={loading ? "Searching…" : "History · times in UTC"} fileName={`${resource.slug}-logs`} search={false} highlight={filters.regex ? undefined : filters.q} />
       {cursor ? (
         <div>
           <Button size="sm" disabled={loading} onClick={() => void load(cursor)}>
