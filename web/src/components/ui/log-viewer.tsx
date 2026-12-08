@@ -4,7 +4,7 @@ import { createStickToBottom, createVirtualizer } from "@ui-sdk/core"
 import { Input } from "@ui-sdk/react/input"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { Check, ChevronDown, ChevronUp, Copy, Download, Search } from "lucide-react"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Button } from "./button"
 import { useCopy } from "./copyable"
 import { StatusDot } from "./status"
@@ -71,14 +71,14 @@ export interface LogViewerProps {
   live?: boolean
   // File name for Download, without extension.
   fileName?: string
-  // False hides the built-in search, for a page that filters on the server instead (the Logs tab);
-  // `highlight` then marks that filter's text in the lines.
-  search?: boolean
+  // Takes the built-in search's place, for a page that filters on the server instead (the Logs tab), so there is
+  // one search box; `highlight` then marks that filter's text in the lines.
+  toolbar?: ReactNode
   highlight?: string
 }
 
 // Monospace, virtualized, searchable, and follows new lines until you scroll up to read.
-export function LogViewer({ label, lines, height, status, live = false, fileName = "log", search = true, highlight: mark }: LogViewerProps) {
+export function LogViewer({ label, lines, height, status, live = false, fileName = "log", toolbar, highlight: mark }: LogViewerProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [{ virtual, set }] = useState(logSource)
   const [stick] = useState(() => createStickToBottom({ threshold: 32 }))
@@ -108,6 +108,7 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
   }, [virtual, stick])
 
   const items = useSyncExternalStore(virtual.subscribe, () => virtual.items(), () => [])
+  const search = !toolbar
   const needle = (search ? query : (mark ?? "")).trim().toLowerCase()
   const matches = useMemo(
     () => (search && needle ? lines.flatMap((line, index) => (line.text.toLowerCase().includes(needle) ? [index] : [])) : []),
@@ -147,7 +148,8 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
   const style = height ? ({ "--log-height": height } as CSSProperties) : undefined
   return (
     <div className={styles.viewer} style={style}>
-      <div className={styles.toolbar}>
+      <div className={styles.toolbar} data-custom={toolbar ? "" : undefined}>
+        {toolbar ? <div className={styles.custom}>{toolbar}</div> : null}
         {search ? (
           <>
             <label className={styles.search}>

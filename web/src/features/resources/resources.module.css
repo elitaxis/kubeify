@@ -611,6 +611,7 @@
   position: relative;
   flex: 1 1 16rem;
 }
+  flex: 1 1 auto;
 
 .logQuery :global(input) {
   padding-right: 2.5rem;

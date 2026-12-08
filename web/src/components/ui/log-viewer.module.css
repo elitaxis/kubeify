@@ -17,6 +17,19 @@
   background: var(--color-bg-sunken);
 }
 
+/* A page's own controls in place of the search (the Logs tab's server-side filters); they wrap before the
+   Follow, copy and download group does. */
+.toolbar[data-custom] {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
+}
+
+.custom {
+  display: flex;
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+
 .search {
   position: relative;
   display: flex;
