@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n55`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n56`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Generated names are on by default only for environments created while the org has a base, and only for apps; services and existing environments get one on request. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -1959,3 +1959,40 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Routing options of generated names (basic auth, IP allow-list) work as
   for custom names.
 
+- <a id="n56"></a>**2026-12-08, spec §6 "Domains" (private by default;
+  supersedes part (2) of [n55](#n55)).** Decided by the owner: every app
+  is private by default. Only the other resources of its environment
+  reach it, at its private address (`<slug>:<port>`: the slug is its alias
+  on the environment's Docker network and its Kubernetes Service name in
+  the environment's namespace, the same address the Overview already
+  showed), until someone links a custom domain or generates one. Nothing
+  gets a public address because time passed or a setting was on by
+  default; Railway works the same way (a private address, and "Generate
+  domain" one click away). (1) *Default*: environments created through
+  the API (project create, `POST /projects/{id}/environments`) start with
+  `auto_domains` off whatever base the org has (its own, the instance's,
+  or sslip.io-style names). n55's default (on when a base existed) never
+  shipped in a release, so no install has environments it turned on and
+  nothing is migrated; settings people chose stay as they are. (2) *Kept
+  from n55*: the one-click `POST /resources/{id}/domains/generate`,
+  `generated_available`, `resources.generated_domain_declined` (a removed
+  name stays removed), and the environment switch as an explicit opt-in
+  that names every app with a TCP port (services only on request).
+  `GET /resources/{id}/domains` adds `generated_unavailable`, the reason
+  generate would give when it cannot (`no_generated_base`, `no_port`,
+  `not_placed`, `compose`, `kind_not_routed`), so the Domains tab can say
+  in one line why and where to fix it. (3) *Other exposure paths checked*:
+  compose short ports (`"80"`, `expose`) stay internal and only a host
+  side (`"8080:80"`, `published`) publishes; image and Git creates never
+  set `publish`; one-click databases are created with `public` off;
+  Kubernetes renders ClusterIP Services, with a NodePort/LoadBalancer
+  Service only for explicitly published ports and IngressRoutes only for
+  domains; there are no server-side templates. Pull request previews keep
+  their generated names (posting a URL on the pull request is what they
+  are for). (4) *UI*: no domain reads as a calm "Private" state, not an
+  error: the Domains tab names who can reach the app and its private
+  address, with "Generate domain" as the primary action when a name can
+  be generated and "Add custom domain" beside it; the resource header,
+  the Overview and the canvas tile show the public host name or
+  "Private". UI audit F07 ("generated domain on first deploy by default")
+  is superseded.

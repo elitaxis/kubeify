@@ -666,9 +666,12 @@ wildcard domain or uses as its own base is refused with the conflicting
 name; remove (or rename) it there first.
 
 **Generated names.** *Settings → Domains → Generated names*: a wildcard base
-(`apps.example.com`) gives apps of environments with *Generated domains* on
-(environment settings) and pull request previews names like
-`web-production-shop.apps.example.com`. Without a base you may turn on
+(`apps.example.com`) lets an app be published in one click (*Generate
+domain* on its Domains tab) under a name like
+`web-production-shop.apps.example.com`; pull request previews and
+environments set to publish every app (environment settings → Domains, off
+by default) get them automatically. Apps are private until then: only
+resources in their environment reach them. Without a base you may turn on
 sslip.io-style names (`web.203-0-113-7.sslip.io`): no DNS setup, but a
 third-party DNS service sees every lookup and the names are guessable, so
 keep them for trying things out.
