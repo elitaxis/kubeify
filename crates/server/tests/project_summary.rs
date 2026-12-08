@@ -13,13 +13,20 @@ use kubeify_core::authz::BuiltinRole;
 use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 
+/// An online server. Its (pretend) stream is held by the running instance
+/// and seen in the future, so the stale-session sweep leaves it online.
 async fn add_server(db: &TestDatabase) -> ServerId {
     let id = ServerId::generate();
-    sqlx::query("INSERT INTO servers (id, name, status) VALUES ($1, 'core-1', 'offline')")
-        .bind(id.as_uuid())
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, last_seen_at, session_instance, session_id)
+         VALUES ($1, 'core-1', 'online', now() + interval '1 hour',
+                 (SELECT id FROM control_plane_instances ORDER BY heartbeat_at DESC LIMIT 1),
+                 gen_random_uuid())",
+    )
+    .bind(id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
     id
 }
 
@@ -197,6 +204,27 @@ async fn project_list_summarizes_readable_live_resources() {
     assert_eq!(sum["failed"], 1, "{sum}");
     assert_eq!(sum["not_deployed"], 0, "{sum}");
     assert_eq!(sum["attention"]["resource_name"], "fresh", "{sum}");
+
+    // The server goes offline: what it last reported is no longer known
+    // to run (deploying, failed and never-deployed ones keep their state).
+    sqlx::query("UPDATE servers SET status = 'offline', session_instance = NULL WHERE id = $1")
+        .bind(server.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let list = expect(&o.get(&format!("/api/v1/orgs/{org}/projects")).await, 200);
+    let sum = summary_of(&list, &shop_id);
+    assert_eq!(sum["running"], 0, "{sum}");
+    assert_eq!(sum["degraded"], 0, "{sum}");
+    assert_eq!(sum["unknown"], 2, "{sum}");
+    assert_eq!(sum["deploying"], 1, "{sum}");
+    assert_eq!(sum["failed"], 1, "{sum}");
+    assert_eq!(sum["attention"]["resource_name"], "fresh", "{sum}");
+    sqlx::query("UPDATE servers SET status = 'online' WHERE id = $1")
+        .bind(server.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     // A deleted environment's resources drop out.
     expect(

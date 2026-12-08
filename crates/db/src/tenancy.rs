@@ -1591,6 +1591,11 @@ pub struct ProjectResourceState {
     pub deployed_at: Option<OffsetDateTime>,
     /// State of the latest deployment of any kind.
     pub latest_state: Option<String>,
+    /// What runs it can report: its server is online (Docker mode) and
+    /// its environment's cluster is not unreachable (Kubernetes mode).
+    /// When false, `status_state` is the last report from before it went
+    /// away, not what runs now.
+    pub reachable: bool,
 }
 
 /// Every live resource of `org` in live projects and environments, with
@@ -1610,10 +1615,15 @@ pub async fn project_resource_states<'e>(
                   r.desired_state, r.status ->> 'state' AS status_state,
                   (r.current_deployment_id IS NOT NULL) AS "deployed!",
                   cur.finished_at AS "deployed_at?",
-                  lat.state AS "latest_state?"
+                  lat.state AS "latest_state?",
+                  ((r.server_id IS NULL OR srv.status = 'online')
+                   AND (en.cluster_id IS NULL OR cl.status IS DISTINCT FROM 'unreachable'))
+                      AS "reachable!"
            FROM resources r
            JOIN environments en ON en.id = r.environment_id AND en.deleted_at IS NULL
            JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+           LEFT JOIN servers srv ON srv.id = r.server_id
+           LEFT JOIN clusters cl ON cl.id = en.cluster_id
            LEFT JOIN deployments cur ON cur.id = r.current_deployment_id
            LEFT JOIN LATERAL (
                SELECT d.state FROM deployments d WHERE d.resource_id = r.id

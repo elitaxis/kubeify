@@ -120,6 +120,11 @@ fn summary_state(r: &tenancy::ProjectResourceState) -> Option<&'static str> {
     if r.desired_state == "stopped" {
         return Some("stopped");
     }
+    // Its server is offline (or its cluster unreachable): the last report
+    // is from before, and nothing says it still runs.
+    if !r.reachable {
+        return Some("unknown");
+    }
     Some(match r.status_state.as_deref() {
         Some("running") => "running",
         Some("degraded") => "degraded",
