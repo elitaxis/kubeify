@@ -575,11 +575,10 @@ async fn purpose_change_and_create_race() {
             .await
             .unwrap();
     }
-    eprintln!("create took {took:?}; created first {created_first}, changed first {changed_first}");
     assert!(
         created_first > 0 && changed_first > 0,
-        "only one order was exercised: created first {created_first}, changed first \
-         {changed_first}"
+        "only one order was exercised (a create takes {took:?}): created first \
+         {created_first}, changed first {changed_first}"
     );
 }
 
