@@ -166,10 +166,10 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
             />
           ) : null}
           {frozen && !canOverride ? <p className={styles.note}>Only people allowed to override a freeze (deploy:override_freeze) can deploy before it ends.</p> : null}
-          {canEmergency ? (
+          {canEmergency && (protectedEnv || frozen) ? (
             <CheckboxField
               label="Emergency rollback"
-              description="Skips approval and freeze windows (not allowed sources, policy or quotas). Recorded in the audit log with your reason."
+              description="Skip approval and freeze windows. Recorded in the audit log with your reason."
               checked={state.emergency}
               onCheckedChange={(checked: boolean) => set({ emergency: checked, override: false })}
             />
@@ -196,6 +196,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
 
 export function RollbackDialog({
   target,
+  forward = false,
   open,
   onOpenChange,
   resource,
@@ -203,6 +204,8 @@ export function RollbackDialog({
   perms,
 }: {
   target: Deployment
+  // The target is newer than the release running now (after a rollback): "Return to #2".
+  forward?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   resource: Resource
@@ -216,11 +219,11 @@ export function RollbackDialog({
       resource={resource}
       environment={environment}
       perms={perms}
-      title={`Roll back ${resource.name} to #${target.number}?`}
-      description={`Uses the image and configuration of #${target.number} again; nothing is rebuilt. Variables changed since then go back to their values from that release.`}
-      submitLabel={`Roll back to #${target.number}`}
+      title={`${forward ? "Return" : "Roll back"} ${resource.name} to #${target.number}?`}
+      description={`Runs the image and configuration of #${target.number} again; nothing is rebuilt. Your saved variables and settings don’t change.`}
+      submitLabel={`${forward ? "Return" : "Roll back"} to #${target.number}`}
       action={{ path: "rollback", body: { deployment_id: target.id } }}
-      started={(deployment) => `Rolling back to #${target.number} (recorded as #${deployment.number})`}
+      started={(deployment) => `${forward ? "Returning" : "Rolling back"} to #${target.number} (recorded as #${deployment.number})`}
     />
   )
 }

@@ -279,7 +279,10 @@ test("a database is created from the catalogue and shows a masked connection", a
 
 test("the remaining tabs: logs, terminal and domains", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/domains`)
-  await expect(page.getByRole("table", { name: "Domains of web" })).toBeVisible()
+  // No domains yet: a generated one is one click away, your own the alternative.
+  const domains = page.getByRole("region", { name: "Domains" })
+  await expect(domains.getByText(/^No domains yet\./)).toBeVisible()
+  await expect(domains.getByRole("button", { name: "Add domain" })).toBeVisible()
   await review(page, "resource-domains", phaseThreeShots)
 
   await page.goto(`/resources/${appId}/logs`)

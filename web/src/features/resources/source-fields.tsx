@@ -235,9 +235,9 @@ export function SourceEditor({
       ) : null}
       {value.type === "dockerfile" || (value.type === "github" && value.githubBuild === "dockerfile") ? (
         <>
-          <FormField label="Builder" description="Auto: the Dockerfile when the repository has one, else Railpack, which needs no configuration." error={errorAt(errors, "source/builder")}>
+          <FormField label="Build with" description="Auto: the Dockerfile when the repository has one, else Railpack, which needs no configuration." error={errorAt(errors, "source/builder")}>
             <Segmented
-              aria-label="Builder"
+              aria-label="Build with"
               value={value.builder ?? "dockerfile"}
               onValueChange={(next) => next && set({ builder: next as Builder })}
               options={[

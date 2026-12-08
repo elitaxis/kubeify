@@ -132,7 +132,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
             <FormField label="Registry" description="Empty: the image’s registry.">
               <TextInput mono value={registry.server} onValueChange={(value: string) => setRegistry({ ...registry, server: value })} placeholder="ghcr.io" spellCheck={false} />
             </FormField>
-            <FormField label="User">
+            <FormField label="User" description="Empty for a public image.">
               <TextInput value={registry.username} onValueChange={(value: string) => setRegistry({ ...registry, username: value })} autoComplete="off" />
             </FormField>
           </div>

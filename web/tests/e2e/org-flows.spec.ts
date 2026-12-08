@@ -24,9 +24,11 @@ test("create a project, then an environment in it", async ({ page }) => {
   await dialog(page).getByRole("button", { name: "Create project" }).click()
 
   await expect(page).toHaveURL(/\/projects\/[0-9a-f-]{36}$/)
-  // The project page is its canvas, on the first environment; an empty one offers New resource.
+  // The project page is its canvas, on the first environment; with no server in the pool yet, an empty one asks for
+  // a server first (New resource stays in the canvas header).
   await expect(page.getByRole("heading", { level: 1, name: `${project}, production` })).toBeAttached()
-  await expect(page.getByRole("region", { name: "Nothing in production yet" })).toBeVisible()
+  await expect(page.getByRole("region", { name: "Add a server first" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "New resource" })).toBeVisible()
   // Each environment's status lives in the environment switcher.
   await page.getByRole("button", { name: /^Environment: production/ }).click()
   await expect(page.getByRole("menuitemradio", { name: /staging/ })).toContainText("No resources")

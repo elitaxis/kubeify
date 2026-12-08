@@ -233,6 +233,9 @@ test.describe("signed in", () => {
 
     await open(page, `/resources/${appId}`)
     await expect(page.getByRole("heading", { level: 1, name: "hello" })).toBeVisible()
+    // The first release is what runs: nothing counts as "not deployed" (the dry run made before it finished is dropped).
+    await expect(page.getByRole("button", { name: "Redeploy" })).toBeVisible()
+    await expect(page.getByText(/not deployed/)).toHaveCount(0)
     await expectAccessibleInBothThemes(page)
   })
 
@@ -263,6 +266,18 @@ test.describe("signed in", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Deploy #3" })).toBeVisible()
     await expectSucceeded(page)
     await expect.poll(answer, { timeout: 90_000, intervals: [500, 1000, 2000] }).toBe("release-one")
+
+    // The rollback runs #1's snapshot; the saved variable stays release-two. The primary keeps the rollback
+    // (Redeploy), the drift is a quiet, explicit choice, and #2 is a step forward.
+    await open(page, `/resources/${appId}`)
+    await expect(page.getByText("Rolled back to #1,")).toBeVisible()
+    await expect(page.getByRole("button", { name: "1 saved change not deployed" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Redeploy" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Return to #2" })).toBeVisible()
+    await page.getByRole("button", { name: "1 saved change not deployed" }).click()
+    const apply = page.getByRole("dialog", { name: "Deploy changes to hello" })
+    await expect(apply).toContainText("WHOAMI_NAME")
+    await apply.getByRole("button", { name: "Cancel" }).click()
   })
 
   test("backup and restore: a Postgres database to MinIO and back", async ({ page }) => {
@@ -303,6 +318,8 @@ test.describe("signed in", () => {
     databaseId = page.url().split("/").pop()!
     databaseSlug = "ledger"
     await expect(page.locator("main")).toContainText(/Running|Healthy/, { timeout: 240_000 })
+    // A database that just started has nothing "not deployed" (the audit saw "43 changes not deployed" here).
+    await expect(page.getByText(/not deployed/)).toHaveCount(0)
     await expect.poll(() => tryPsql(databaseId, "SELECT 1"), { timeout: 60_000 }).toBe("1")
     psql(databaseId, "CREATE TABLE notes (id int primary key, body text); INSERT INTO notes VALUES (1, 'kept by the backup')")
 

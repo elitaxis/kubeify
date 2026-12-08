@@ -55,6 +55,9 @@ test.describe("add a resource", () => {
     await page.keyboard.type("add postgres")
     await palette(page).getByRole("option", { name: /Add PostgreSQL/ }).click()
     await expect(page).toHaveURL(/new=database&engine=postgres/)
+    // Picked in the list already: one line with its version, the cards only behind Change.
+    await expect(panel(page).getByRole("radiogroup", { name: "PostgreSQL version" })).toBeVisible()
+    await panel(page).getByRole("button", { name: "Change engine" }).click()
     await expect(panel(page).getByRole("radio", { name: /PostgreSQL/ })).toHaveAttribute("aria-checked", "true")
 
     await page.goto(canvas("preview-482"))
@@ -129,7 +132,7 @@ test.describe("add a resource", () => {
     await panel(page).getByRole("alert").getByRole("textbox", { name: "Root directory" }).fill("apps/web")
     await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
     await expect(submit(page)).toBeEnabled()
-    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · builder auto")
+    await expect(panel(page).locator("summary").filter({ hasText: "Build and run" })).toContainText("root apps/web · Auto")
   })
 
   test("deploy shows each step, then the new resource's Deployments tab with its queued deploy", async ({ page }) => {
@@ -453,7 +456,10 @@ test.describe("phones", () => {
     }
     expect([...seen].some((item) => item.startsWith("summary|"))).toBe(true)
 
-    // Steps inside replace the entry opening pushed: one Back closes it.
+    // Going from the list into a step pushes: Back returns to the list, once more closes it.
+    await page.goBack()
+    await expect(page).toHaveURL(/new=(&|$)/)
+    await expect(panel(page)).toHaveCount(1)
     await page.goBack()
     await expect(panel(page)).toHaveCount(0)
     await expect(newButton(page)).toBeFocused()
@@ -586,9 +592,9 @@ test.describe("council fixes", () => {
     await expect(panel(page).getByText("The root directory can’t leave the repository.").first()).toBeVisible()
   })
 
-  test("an empty environment shows the ghost tile beside its notice", async ({ page }) => {
+  test("an empty environment shows the ghost tile; its notice steps aside while the panel is open", async ({ page }) => {
     await open(page, canvas("preview-482", "&new=image"), { emptyPreview: true })
-    await expect(page.getByRole("heading", { name: /Nothing in preview-482 yet/ })).toBeVisible()
+    await expect(page.getByRole("heading", { name: /Nothing in preview-482 yet/ })).toHaveCount(0)
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/thumbs:1.0")
     await expect(page.locator("[data-ghost-tile]")).toContainText("thumbs")
     await expect(page.locator("[data-ghost-tile]")).toBeInViewport()
@@ -783,7 +789,7 @@ test.describe("council fixes", () => {
 test.describe("council fixes on phones", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
 
-  test("changing the environment inside the form replaces history: Back closes the dialog", async ({ page }) => {
+  test("changing the environment inside the form replaces history: Back returns to the list, then closes", async ({ page }) => {
     await open(page, canvas())
     await expect(page.locator("[data-phone-list-heading]")).toBeVisible()
     await newButton(page).click()
@@ -791,6 +797,8 @@ test.describe("council fixes on phones", () => {
     await panel(page).getByRole("combobox", { name: "Environment" }).click()
     await page.getByRole("option", { name: "preview-482" }).click()
     await expect(page).toHaveURL(/environment=preview-482.*new=image/)
+    await page.goBack()
+    await expect(page).toHaveURL(/environment=staging.*new=(&|$)/)
     await page.goBack()
     await expect(panel(page)).toHaveCount(0)
     await expect(page).toHaveURL(/environment=staging$/)

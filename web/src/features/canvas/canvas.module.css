@@ -19,7 +19,18 @@
 .stageNotice[data-empty-notice] {
   position: relative;
   z-index: 1;
+  /* Under the canvas header (environment · 0 resources, New resource), on its left edge. */
+  padding: 3.75rem var(--space-4) var(--space-6);
   pointer-events: none;
+}
+
+/* An empty environment keeps the canvas header; only its controls take clicks. */
+.desktopOnly[data-empty-header] {
+  pointer-events: none;
+}
+
+.desktopOnly[data-empty-header] .newResource {
+  pointer-events: auto;
 }
 
 .stageNotice[data-empty-notice] > * {
@@ -75,6 +86,7 @@
 }
 
 .envButton {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -190,6 +202,22 @@
 
 .menuItem[data-highlighted] {
   background: var(--color-fill-hover);
+}
+
+/* An action after the environments: its icon in their check column, its label where their names start. */
+.menuAction {
+  justify-content: flex-start;
+  gap: var(--space-2);
+  color: var(--color-text-2);
+}
+
+.menuAction[data-highlighted] {
+  color: var(--color-text);
+}
+
+.menuIcon {
+  width: 0.875rem !important;
+  height: 0.875rem !important;
 }
 
 .menuCheck {
@@ -453,6 +481,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  /* As tall as New resource beside it, with or without the Canvas/Table switch. */
+  min-height: 2rem;
   max-width: calc(100% - var(--panel-w, 0px) - 12rem);
   color: var(--color-text-2);
   pointer-events: none;
@@ -559,12 +589,13 @@
   background: var(--color-border);
 }
 
+/* Keyboard hints only while a tile or row has keyboard focus: the people using the keys see them, nobody else. */
 .hints {
   position: absolute;
   right: calc(var(--panel-w, 0px) + var(--space-4));
   bottom: 1.125rem;
   z-index: 2;
-  display: flex;
+  display: none;
   gap: 0.875rem;
   color: var(--color-text-3);
   font-size: var(--text-xs);
@@ -580,6 +611,12 @@
 .hints kbd svg {
   width: 0.625rem;
   height: 0.625rem;
+}
+
+@media (min-width: 75.0625rem) {
+  .desktopOnly:has([data-node-id]:focus-visible, [data-row-key]:focus-visible) .hints {
+    display: flex;
+  }
 }
 
 /* ---- Table view: ends at the panel's edge and scrolls sideways when narrow ---- */
@@ -674,6 +711,16 @@
   line-height: var(--leading-sm);
 }
 
+/* Focus lands here when the panel opens (programmatically): no ring for that, a loose one for the keyboard. */
+.activityTitle:focus {
+  outline: none;
+}
+
+.activityTitle:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 4px;
+}
+
 .activityHead > button {
   margin-left: auto;
 }
@@ -714,13 +761,30 @@
     display: none;
   }
 
+  /* No canvas header on phones: the notice starts under the top bar, without a rule of its own there. */
+  .stageNotice[data-empty-notice] {
+    padding: var(--space-4) var(--space-4) var(--space-6);
+  }
+
+  .stageNotice[data-empty-notice] > section:first-child {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  /* Same size as on a desktop inside the 48px bar; the 44px touch target grows invisibly around it. */
   .envButton {
-    height: var(--control-height);
     margin-left: 2px;
   }
 
+  .envButton::after,
+  .crumbButton::after {
+    content: "";
+    position: absolute;
+    inset: -8px 0;
+  }
+
   .crumbButton {
-    min-height: var(--control-height);
+    position: relative;
   }
 
   .phoneList {

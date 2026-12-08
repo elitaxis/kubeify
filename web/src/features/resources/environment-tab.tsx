@@ -68,6 +68,10 @@ function EnvironmentPanel() {
   const [warnings, setWarnings] = useState<string[]>([])
   const canWrite = perms.can("env:write")
   const canReveal = perms.can("env:read_secret")
+  // Shared groups and the environment's variables get their own tables only when something is there.
+  const groups = useGroups()
+  const inherited = useApi<ItemList<Variable>>(`/environments/${resource.environment_id}/variables`)
+  const inheritsNothing = groups.attached.data?.items.length === 0 && inherited.data?.items.length === 0
 
   const refresh = (result?: VariableWriteResult) => {
     setWarnings(result?.warnings ?? [])
@@ -157,14 +161,25 @@ function EnvironmentPanel() {
             empty="No variables of its own. Inherited ones are below."
           />
         )}
-        <p className={`${styles.note} ${styles.after}`}>
-          Values can reference others: <span className="mono">{"${{ NAME }}"}</span>, <span className="mono">{"${{ environment.NAME }}"}</span>,{" "}
-          <span className="mono">{"${{ shared.GROUP.NAME }}"}</span> or <span className="mono">{"${{ other-resource.NAME }}"}</span>. Type $ in a value to pick one. Saving doesn’t
-          redeploy; the next deploy shows every change first.
+        <p className={styles.tableNote}>
+          Reference other values with <span className="mono">{"${{ api.NAME }}"}</span>; type $ in a value to pick one. Saving doesn’t redeploy.
         </p>
+        {inheritsNothing ? (
+          <p className={styles.tableNote}>
+            Nothing inherited: no shared groups or environment variables apply here.
+            {groups.canAttach ? (
+              <>
+                {" "}
+                <button type="button" className={`link ${styles.linkButton}`} onClick={() => groups.setPicking(true)}>
+                  Attach a shared group
+                </button>
+              </>
+            ) : null}
+          </p>
+        ) : null}
       </Section>
-      <AttachedGroups />
-      <Inherited />
+      <AttachedGroups groups={groups} visible={(groups.attached.data?.items.length ?? 0) > 0} />
+      {(inherited.data?.items.length ?? 0) > 0 || inherited.error ? <Inherited vars={inherited} /> : null}
       <Effective resolved={resolved.data?.items} loading={resolved.loading && !resolved.data} error={resolved.error} onRetry={() => resolved.reload()} />
       {editing ? (
         <VariableDialog
@@ -298,7 +313,16 @@ function VariableDialog({
           <TextInput mono type="password" value={value} onValueChange={(next: string) => setValue(next)} autoComplete="new-password" name="variable-value" />
         </FormField>
       ) : (
-        <FormField label="Value" error={errors.value} description="Type $ to reference another variable.">
+        <FormField
+          label="Value"
+          error={errors.value}
+          description={
+            <>
+              Type $ to reference another value: <span className="mono">{"${{ NAME }}"}</span>, <span className="mono">{"${{ environment.NAME }}"}</span>,{" "}
+              <span className="mono">{"${{ shared.GROUP.NAME }}"}</span> or <span className="mono">{"${{ other-resource.NAME }}"}</span>.
+            </>
+          }
+        >
           <ReferenceInput references={references} defaultValue={referenceCodec.parse(value)} onValueChange={(next) => setValue(tokensToText(next))} placeholder="Value" />
         </FormField>
       )}
@@ -421,17 +445,22 @@ function HistoryPanel({ open, onOpenChange }: { open: boolean; onOpenChange: (op
   )
 }
 
-function AttachedGroups() {
+function useGroups() {
   const { resource, perms } = useResource()
   const key = `/resources/${resource.id}/variable-groups`
   const attached = useApi<ItemList<VariableGroup>>(key)
   const all = useApi<ItemList<VariableGroup>>(`/orgs/${resource.org_id}/variable-groups`)
   const [picking, setPicking] = useState(false)
-  const [choice, setChoice] = useState<string | null>(null)
   const canWrite = perms.can("env:write")
   const groups = attached.data?.items ?? []
   const available = (all.data?.items ?? []).filter((group) => (!group.project_id || group.project_id === resource.project_id) && !groups.some((item) => item.id === group.id))
+  return { key, attached, all, picking, setPicking, canWrite, groups, available, canAttach: canWrite && available.length > 0 }
+}
 
+function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof useGroups>; visible: boolean }) {
+  const { resource } = useResource()
+  const { key, attached, all, picking, setPicking, canWrite, groups, available } = state
+  const [choice, setChoice] = useState<string | null>(null)
   const save = async (ids: string[], message: string) => {
     try {
       await api.put(key, { group_ids: ids })
@@ -449,6 +478,22 @@ function AttachedGroups() {
     void save(ids, "Order saved")
   }
 
+  const picker = (
+    <TaskDialog
+      open={picking}
+      onOpenChange={setPicking}
+      title="Attach a shared group"
+      description="Its variables apply to this resource, after the environment’s and before its own."
+      submitLabel="Attach"
+      submitDisabled={!choice}
+      onSubmit={() => (choice ? save([...groups.map((group) => group.id), choice], "Group attached") : undefined)}
+    >
+      <FormField label="Group">
+        <SelectInput options={available.map((group) => ({ value: group.id, label: `${group.name} (${group.project_id ? "project" : "organization"})` }))} value={choice} onValueChange={setChoice} />
+      </FormField>
+    </TaskDialog>
+  )
+  if (!visible) return picker
   return (
     <Section
       id="shared-groups"
@@ -503,26 +548,13 @@ function AttachedGroups() {
             : []),
         ]}
       />
-      <TaskDialog
-        open={picking}
-        onOpenChange={setPicking}
-        title="Attach a shared group"
-        description="Its variables apply to this resource, after the environment’s and before its own."
-        submitLabel="Attach"
-        submitDisabled={!choice}
-        onSubmit={() => (choice ? save([...groups.map((group) => group.id), choice], "Group attached") : undefined)}
-      >
-        <FormField label="Group">
-          <SelectInput options={available.map((group) => ({ value: group.id, label: `${group.name} (${group.project_id ? "project" : "organization"})` }))} value={choice} onValueChange={setChoice} />
-        </FormField>
-      </TaskDialog>
+      {picker}
     </Section>
   )
 }
 
-function Inherited() {
-  const { resource, perms } = useResource()
-  const vars = useApi<ItemList<Variable>>(`/environments/${resource.environment_id}/variables`)
+function Inherited({ vars }: { vars: ReturnType<typeof useApi<ItemList<Variable>>> }) {
+  const { perms } = useResource()
   const canReveal = perms.can("env:read_secret")
   return (
     <Section id="inherited" title="From the environment" description={vars.data ? `${vars.data.items.length} · read-only here` : undefined}>
