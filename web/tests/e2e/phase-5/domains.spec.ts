@@ -221,3 +221,34 @@ test("Domains tab: undo a generated name", async ({ page }) => {
   expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
   await owner.dispose()
 })
+
+// No base for generated names: an instance admin turns on sslip.io names right from the Domains tab, which
+// publishes nothing and makes "Generate domain" available (the server's public address was set above).
+test("Domains tab: an instance admin turns on sslip.io names in one click", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const before = await owner.get<{ preview_base_domain: string | null; sslip_enabled: boolean }>("/instance/routing")
+  await owner.send("PUT", "/instance/routing", { preview_base_domain: "", sslip_enabled: false })
+  try {
+    const appId = (
+      await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+        kind: "app",
+        name: "notes",
+        placement: { server_id: serverId },
+        spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 3000 }] },
+      })
+    ).id
+    await open(page, `/resources/${appId}/domains`)
+    const domains = page.getByRole("region", { name: "Domains" })
+    await expect(domains.getByText(/turning them on publishes nothing by itself/)).toBeVisible()
+    await expect(domains.getByRole("button", { name: "Generate domain" })).toHaveCount(0)
+    await review(page, "domains-no-base-admin", shots)
+    await domains.getByRole("button", { name: "Use sslip.io names" }).click()
+    await expect(domains.getByRole("button", { name: "Generate domain" })).toBeVisible()
+    // Nothing was published.
+    expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
+    expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(true)
+  } finally {
+    await owner.send("PUT", "/instance/routing", { preview_base_domain: before.preview_base_domain ?? "", sslip_enabled: before.sslip_enabled })
+    await owner.dispose()
+  }
+})
