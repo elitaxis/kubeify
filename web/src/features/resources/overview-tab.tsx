@@ -18,7 +18,7 @@ import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ContainerList, ContainerView, DatabaseView, Deployment, ExposureResult } from "@/lib/api/types"
+import type { ContainerList, ContainerView, DatabaseView, Deployment, DomainList, ExposureResult } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import {
@@ -38,6 +38,7 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
+import { domainsKey, publicDomain, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -350,11 +351,34 @@ function Usage({ containers, loading }: { containers?: ContainerView[]; loading:
 }
 
 function Networking() {
-  const { resource, servers } = useResource()
+  const { resource, environment, servers } = useResource()
   const ports = resource.spec.ports ?? []
   const probe = resource.spec.health_check?.probe
   const server = serverName(servers, resource.server_id)
+  // Apps and services are private until they get a domain (decision n56): say so instead of leaving it blank.
+  const placed = routed(resource) && Boolean(resource.server_id)
+  const domains = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
+  const domain = publicDomain(domains.data)
+  const where = environment?.name ?? "this environment"
   const items: DetailItem[] = [
+    ...(routed(resource) && (!placed || domains.data)
+      ? [
+          {
+            term: "Public",
+            value: domain ? (
+              <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">
+                {domain.hostname}
+                {domain.path_prefix === "/" ? "" : domain.path_prefix}
+                <span className="visually-hidden"> (opens in a new tab)</span>
+              </a>
+            ) : (
+              <span>
+                Private <span className={styles.muted}>· only resources in {where} reach it</span>
+              </span>
+            ),
+          },
+        ]
+      : []),
     ...ports.map((port) => ({
       term: `Internal ${port.container_port}`,
       value: <Copyable value={`${resource.slug}:${port.container_port}`} label={`internal address for port ${port.container_port}`} />,
@@ -390,7 +414,7 @@ function Networking() {
   return (
     <Section id="networking" title="Networking">
       <DetailList items={items} termWidth="8.5rem" />
-      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Public addresses are set on the Domains tab.</p>
+      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Publish it from the Domains tab.</p>
     </Section>
   )
 }

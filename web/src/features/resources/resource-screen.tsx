@@ -25,6 +25,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
+import { domainsKey, publicDomain, routed, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -222,7 +223,7 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
   const canOperate = perms.can("resource:operate") && resource.kind !== "volume"
   const server = serverName(servers, resource.server_id)
   const compose = resource.spec.source?.type === "compose"
-  const address = usePublicAddress(resource)
+  const address = usePublicAddress(resource, perms.can("domain:manage"))
 
   const operate = async (action: "restart" | "start" | "stop") => {
     try {
@@ -524,13 +525,29 @@ function DeployCommands() {
   )
 }
 
-// Where the app answers: its first own domain, else its generated name (opens in a new tab).
-function usePublicAddress(resource: Resource): ReactNode {
-  const routed = (resource.kind === "app" || resource.kind === "service") && Boolean(resource.server_id)
-  const list = useApi<DomainList>(routed ? `/resources/${resource.id}/domains` : null)
-  const domains = (list.data?.domains ?? []).filter((domain) => !domain.hostname.startsWith("*."))
-  const domain = domains.find((item) => item.kind === "custom") ?? domains[0]
-  if (!domain) return null
+// Where the app answers: its first own domain, else its generated name (opens in a new tab). Without one it is
+// private (decision n56), and publishing it is one click away for people who manage domains.
+function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
+  const placed = routed(resource) && Boolean(resource.server_id)
+  const list = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
+  const { generate, generating } = useGenerateDomain(resource)
+  if (!routed(resource) || (placed && !list.data)) return null
+  const domain = publicDomain(list.data)
+  if (!domain) {
+    return (
+      <span className={styles.address}>
+        Private
+        {canManage && list.data?.generated_available ? (
+          <>
+            {" · "}
+            <button type="button" className={`link ${styles.linkButton}`} onClick={() => void generate()} disabled={generating}>
+              {generating ? "Generating…" : "Generate domain"}
+            </button>
+          </>
+        ) : null}
+      </span>
+    )
+  }
   return (
     <span className={styles.address}>
       <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">

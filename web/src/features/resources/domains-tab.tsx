@@ -1,10 +1,13 @@
 "use client"
 
 import { Plus, X } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
 import { useEffect, useState, type CSSProperties } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { Copyable } from "@/components/ui/copyable"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -18,6 +21,9 @@ import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
+import { useWorkspace } from "@/lib/workspace"
+import { privateAddress, routed, useGenerateDomain } from "./address"
+import { useResourceLinks } from "./links"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -223,7 +229,7 @@ function DomainsPanel() {
                 <Status tone="success" label="Edge up to date" />
               ) : null
             ) : null}
-            {canManage && !(list.data && (list.data.domains ?? []).length === 0 && resource.server_id) ? (
+            {canManage && !(list.data && (list.data.domains ?? []).length === 0) ? (
               <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
                 <Plus aria-hidden="true" />
                 Add domain
@@ -234,14 +240,8 @@ function DomainsPanel() {
       >
         {list.error ? (
           <LoadError error={list.error} onRetry={() => list.reload()} what="domains" />
-        ) : list.data && (list.data.domains ?? []).length === 0 && resource.server_id ? (
-          <NoDomains
-            ports={list.data.ports ?? []}
-            compose={list.data.compose ?? false}
-            generatedAvailable={list.data.generated_available}
-            onAdd={canManage ? () => setEditing("new") : undefined}
-            onGenerated={refresh}
-          />
+        ) : list.data && (list.data.domains ?? []).length === 0 ? (
+          <NoDomains list={list.data} onAdd={canManage ? () => setEditing("new") : undefined} />
         ) : (
           <DataTable
             label={`Domains of ${resource.name}`}
@@ -249,7 +249,7 @@ function DomainsPanel() {
             rows={list.data?.domains ?? []}
             rowKey={(row) => row.id}
             loading={list.loading && !list.data}
-            empty={resource.server_id ? "No domains yet. Point a DNS record at the server, then add the name here." : "Domains need the resource to be placed on a server first."}
+            empty="No domains."
           />
         )}
         {list.data?.domains?.length ? (
@@ -286,66 +286,76 @@ function DomainsPanel() {
   )
 }
 
-// No domains yet: a generated name is one click away (Railway-style) when the org has a base for them, with your own
-// name as the alternative. Without a base, your own name is the way, and the note says who can add a base.
-function NoDomains({
-  ports,
-  compose,
-  generatedAvailable,
-  onAdd,
-  onGenerated,
-}: {
-  ports: readonly number[]
-  compose: boolean
-  generatedAvailable: boolean
-  onAdd?: () => void
-  onGenerated: () => Promise<void>
-}) {
-  const { resource, perms } = useResource()
-  const [generating, setGenerating] = useState(false)
-  const canGenerate = perms.can("domain:manage") && generatedAvailable
-  const portless = !compose && ports.length === 0
+// No domains: the app is private, which is the default (decision n56), not a problem. Say who can reach it and
+// at what address, with publishing one click away: a generated name when the org has a base for one, or your own
+// name. When a name can't be generated, one line says why and where that's fixed.
+function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
+  const { resource, environment, perms } = useResource()
+  const { instanceAdmin } = useWorkspace()
+  const links = useResourceLinks()
+  const { generate, generating } = useGenerateDomain(resource)
+  const reason = list.generated_available ? null : (list.generated_unavailable ?? null)
+  const canGenerate = perms.can("domain:manage") && list.generated_available
+  const placed = Boolean(resource.server_id)
+  const portless = reason === "no_port"
+  const address = privateAddress(resource)
+  const where = environment?.name ?? "this environment"
 
-  const generate = async () => {
-    setGenerating(true)
-    try {
-      const domain = await api.post<Domain>(`/resources/${resource.id}/domains/generate`)
-      notify.success(`Added ${domain.hostname}`, { description: "The edge router picks it up within seconds." })
-      await onGenerated()
-    } catch (caught) {
-      notify.error("Couldn’t generate a domain", { description: errorMessage(caught) })
-    } finally {
-      setGenerating(false)
-    }
+  const why =
+    reason === "no_generated_base" ? (
+      instanceAdmin ? (
+        <>
+          Generated names need a wildcard base or sslip.io names:{" "}
+          <Link className="link" href={"/settings/instance/domains" as Route}>
+            Settings → Instance → Domains
+          </Link>
+          .
+        </>
+      ) : (
+        "Generated names need a wildcard base, which an instance admin sets up."
+      )
+    ) : portless ? (
+      <>
+        {resource.name} has no port to publish. Add one in <Link className="link" href={links.tab(resource.id, "settings")}>Settings</Link>.
+      </>
+    ) : reason === "not_placed" ? (
+      "Deploy it first: domains route to the server it runs on."
+    ) : reason === "compose" ? (
+      "A compose stack is published per service: add a domain that names the service."
+    ) : null
+
+  if (!routed(resource)) {
+    return <p className={styles.muted}>{onAdd ? "No domains yet. Point a DNS record at the server, then add the name here." : "No domains."}</p>
   }
-
-  if (portless) return <p className={styles.muted}>No domains. {resource.name} has no port to route to; add one in Settings first.</p>
   return (
     <div className={styles.emptyBlock}>
-      {canGenerate ? (
-        <p className={styles.muted}>No domains yet. Generate one, or point a DNS record at the server and add your own.</p>
-      ) : onAdd ? (
-        <p className={styles.muted}>
-          No domains yet. Point a DNS record at the server, then add the name here.
-          {generatedAvailable || compose ? "" : " Generated names need a wildcard base, which an instance admin sets in Settings → Instance → Domains."}
-        </p>
-      ) : (
-        <p className={styles.muted}>No domains yet. Ask an admin to add one.</p>
-      )}
-      {canGenerate || onAdd ? (
+      <p>
+        <strong>Private.</strong> Only resources in {where} can reach {resource.name}
+        {address ? (
+          <>
+            , at <Copyable value={address} label="private address" />
+          </>
+        ) : (
+          "."
+        )}
+      </p>
+      {why ? <p className={styles.muted}>{why}</p> : null}
+      {placed && !portless && (canGenerate || onAdd) ? (
         <div className={styles.formActions}>
           {canGenerate ? (
             <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
-              {generating ? "Generating…" : "Generate a domain"}
+              {generating ? "Generating…" : "Generate domain"}
             </Button>
           ) : null}
           {onAdd ? (
             <Button variant={canGenerate ? "secondary" : "primary"} size="sm" onClick={onAdd}>
               <Plus aria-hidden="true" />
-              Add domain
+              Add custom domain
             </Button>
           ) : null}
         </div>
+      ) : !onAdd && !canGenerate ? (
+        <p className={styles.muted}>Someone who can manage domains can publish it.</p>
       ) : null}
     </div>
   )
