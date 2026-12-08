@@ -391,6 +391,19 @@ test.describe("add a resource", () => {
     await expect(panel(page).getByRole("option").first()).toContainText("larchwood/docs")
   })
 
+  test("GitHub not connected and no public address: the error says where an instance admin sets it, not a config key", async ({ page, context }) => {
+    await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
+    await open(page, canvas("staging", "&new=github"), { github: "none" })
+    await page.route("**/api/v1/orgs/*/github/apps/manifest", (route) =>
+      route.fulfill({ status: 409, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Conflict", status: 409, detail: "Kubeify has no public URL yet." }) }),
+    )
+    await panel(page).getByRole("button", { name: /Create GitHub App/ }).click()
+    const alert = panel(page).getByRole("alert")
+    await expect(alert).toContainText("GitHub has to reach Kubeify over HTTPS.")
+    await expect(alert.getByRole("link", { name: "Settings → Instance → Domains" })).toHaveAttribute("href", "/settings/instance/domains")
+    await expect(alert).not.toContainText("public_base_url")
+  })
+
   test("More options opens the full form with what was entered so far", async ({ page }) => {
     await open(page, canvas("staging", "&new=image"))
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/worker:2.1")

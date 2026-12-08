@@ -1,7 +1,7 @@
 "use client"
 
 import { Box, Check, Database, ExternalLink, GitBranch, Layers, LoaderCircle, RefreshCw } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -11,6 +11,7 @@ import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ManifestFlow } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
+import { PublicAddressFix } from "@/features/github/github-settings"
 import type { StepContext } from "./context"
 import { reposKey, useGithubRepos } from "./github"
 import styles from "./create.module.css"
@@ -40,7 +41,7 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
   const [waiting, setWaiting] = useState(false)
   const github = useGithubRepos(ctx.project.org_id, waiting ? 3000 : 0)
   const [organization, setOrganization] = useState("")
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<ReactNode>(null)
   const [starting, setStarting] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const app = github.apps.find((item) => item.state === "active") ?? null
@@ -78,7 +79,15 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
       setWaiting(true)
     } catch (caught) {
       tab.close()
-      setError(caught instanceof ApiError && caught.status === 409 ? "GitHub has to reach Kubeify over HTTPS: set server.public_base_url first, then try again." : errorMessage(caught))
+      setError(
+        caught instanceof ApiError && caught.status === 409 ? (
+          <>
+            GitHub has to reach Kubeify over HTTPS. <PublicAddressFix />
+          </>
+        ) : (
+          errorMessage(caught)
+        ),
+      )
     } finally {
       setStarting(false)
     }

@@ -52,6 +52,20 @@ export function PublicUrlHint() {
   )
 }
 
+// What to do when the server has no public URL yet (the manifest flow answers 409): instance admins get the
+// place to set the panel domain, everyone else whom to ask.
+export function PublicAddressFix() {
+  const { instanceAdmin } = useWorkspace()
+  return instanceAdmin ? (
+    <>
+      Set the panel domain in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Instance → Domains</Link>, re-run <span className="mono">kubeify install --host</span> with that domain,
+      then try again.
+    </>
+  ) : (
+    <>Ask an instance admin to set the panel’s public address, then try again.</>
+  )
+}
+
 function appStatus(app: GithubApp): { tone: Tone; label: string } {
   return app.state === "active" ? { tone: "success", label: "Connected" } : { tone: "pending", label: "Waiting for GitHub" }
 }
@@ -200,7 +214,7 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
             </a>
           }
         >
-          GitHub has to reach Kubeify over HTTPS. Set server.public_base_url, then try again.
+          GitHub has to reach Kubeify over HTTPS. <PublicAddressFix />
         </Notice>
       ) : null}
       <FormField label="GitHub organization" description="Leave empty to create the app under your own GitHub account." error={errors.organization}>
