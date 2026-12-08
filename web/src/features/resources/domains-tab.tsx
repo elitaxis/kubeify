@@ -21,10 +21,10 @@ import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
-import { useWorkspace } from "@/lib/workspace"
-import { privateAddress, routed, useGenerateDomain } from "./address"
+import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { domainsKey, exposure, exposureLabel, privateAddress, routed, useGenerateDomain } from "./address"
 import { useResourceLinks } from "./links"
-import { useResource } from "./resource-screen"
+import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
 type WwwRedirect = "none" | "www_to_apex" | "apex_to_www"
@@ -288,10 +288,13 @@ function DomainsPanel() {
 
 // No domains: the app is private, which is the default (decision n56), not a problem. Say who can reach it and
 // at what address, with publishing one click away: a generated name when the org has a base for one, or your own
-// name. When a name can't be generated, one line says why and where that's fixed.
+// name. When a name can't be generated, one line says why and who fixes it where; an instance admin can turn on
+// sslip.io names right here, which publishes nothing by itself. A published port or the host's network already
+// makes it public at the server's address, so then it says that instead of "private".
 function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
-  const { resource, environment, perms } = useResource()
+  const { resource, environment, perms, servers } = useResource()
   const { instanceAdmin } = useWorkspace()
+  const orgPerms = usePermissions({ orgId: resource.org_id })
   const links = useResourceLinks()
   const { generate, generating } = useGenerateDomain(resource)
   const reason = list.generated_available ? null : (list.generated_unavailable ?? null)
@@ -300,19 +303,35 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   const portless = reason === "no_port"
   const address = privateAddress(resource)
   const where = environment?.name ?? "this environment"
+  const reach = exposure(resource, list)
+  const server = serverName(servers, resource.server_id)
 
   const why =
     reason === "no_generated_base" ? (
       instanceAdmin ? (
+        <UseSslipNames resourceId={resource.id} />
+      ) : orgPerms.can("settings:manage") ? (
         <>
-          Generated names need a wildcard base or sslip.io names:{" "}
-          <Link className="link" href={"/settings/instance/domains" as Route}>
-            Settings → Instance → Domains
+          Generated names need a wildcard base. Set your organization’s own in{" "}
+          <Link className="link" href={"/settings/certificates#generated-domains" as Route}>
+            Settings → Domains and certificates
+          </Link>
+          , or ask an instance admin for one.
+        </>
+      ) : (
+        "Generated names need a wildcard base, which an org or instance admin sets up. Ask one of them."
+      )
+    ) : reason === "no_public_address" ? (
+      instanceAdmin && resource.server_id ? (
+        <>
+          sslip.io names are made from the server’s public IP address, and {server ?? "its server"} has none Kubeify can use. Set it in{" "}
+          <Link className="link" href={`/servers/${resource.server_id}/settings#server-routing` as Route}>
+            {server ?? "the server"} → Settings
           </Link>
           .
         </>
       ) : (
-        "Generated names need a wildcard base, which an instance admin sets up."
+        "sslip.io names need the server’s public IP address, which an instance admin sets in the server’s settings."
       )
     ) : portless ? (
       <>
@@ -327,19 +346,36 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   if (!routed(resource)) {
     return <p className={styles.muted}>{onAdd ? "No domains yet. Point a DNS record at the server, then add the name here." : "No domains."}</p>
   }
+  const at = server ? `${server}’s address` : "the server’s address"
   return (
     <div className={styles.emptyBlock}>
-      <p>
-        <strong>Private.</strong> Only resources in {where} can reach {resource.name}
-        {address ? (
-          <>
-            , at <Copyable value={address} label="private address" />
-          </>
-        ) : (
-          "."
-        )}
-      </p>
-      {why ? <p className={styles.muted}>{why}</p> : null}
+      {reach.kind === "public-port" ? (
+        <p>
+          <strong>{exposureLabel(reach)}.</strong> Anyone who can reach {at} can open {resource.name} there, without a domain
+          {address ? (
+            <>
+              ; resources in {where} use <Copyable value={address} label="private address" />
+            </>
+          ) : null}
+          .
+        </p>
+      ) : reach.kind === "public-host-network" ? (
+        <p>
+          <strong>{exposureLabel(reach)}.</strong> {resource.name} shares the server’s network, so every port it listens on is open at {at}.
+        </p>
+      ) : (
+        <p>
+          <strong>Private.</strong> Only resources in {where} can reach {resource.name}
+          {address ? (
+            <>
+              , at <Copyable value={address} label="private address" />
+            </>
+          ) : (
+            "."
+          )}
+        </p>
+      )}
+      {why ? <div className={styles.reason}>{why}</div> : null}
       {placed && !portless && (canGenerate || onAdd) ? (
         <div className={styles.formActions}>
           {canGenerate ? (
@@ -358,6 +394,45 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
         <p className={styles.muted}>Someone who can manage domains can publish it.</p>
       ) : null}
     </div>
+  )
+}
+
+// For instance admins when no generated name can be made: one click turns on sslip.io names for the instance
+// (`PUT /instance/routing`), which only makes "Generate domain" available. Nothing is published until someone
+// generates a name or turns on an environment's switch. A wildcard base stays one link away.
+function UseSslipNames({ resourceId }: { resourceId: string }) {
+  const [saving, setSaving] = useState(false)
+  return (
+    <>
+      <p>
+        Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">web.203-0-113-7.sslip.io</span> work
+        without DNS setup; turning them on publishes nothing by itself.
+      </p>
+      <div className={styles.formActions}>
+        <Button
+          size="sm"
+          disabled={saving}
+          aria-busy={saving || undefined}
+          onClick={async () => {
+            setSaving(true)
+            try {
+              await api.put("/instance/routing", { sslip_enabled: true })
+              notify.success("sslip.io names are on", { description: "Nothing is published until someone generates a domain." })
+              await invalidate(domainsKey(resourceId), "/instance/routing")
+            } catch (caught) {
+              notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          Use sslip.io names
+        </Button>
+        <Link className="link" href={"/settings/instance/domains" as Route}>
+          Set a wildcard base instead
+        </Link>
+      </div>
+    </>
   )
 }
 

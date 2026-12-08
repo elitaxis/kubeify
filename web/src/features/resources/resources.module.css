@@ -743,6 +743,18 @@
   margin: 0;
 }
 
+/* Why nothing can be generated: one line, or a line and its fix. */
+.reason {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+  color: var(--color-text-2);
+}
+
+.reason > p {
+  margin: 0;
+}
+
 .address {
   min-width: 0;
   overflow-wrap: anywhere;
