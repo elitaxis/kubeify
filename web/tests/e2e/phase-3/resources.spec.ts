@@ -307,7 +307,7 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
 
   for (const [path, heading, shot] of [
     ["/settings/registry", "Registry and Git", "settings-registry-git"],
-    ["/settings/terminal-sessions", "Terminal sessions", "settings-terminal-sessions"],
+    ["/settings/terminal-sessions", "Security", "settings-terminal-sessions"],
     ["/settings/instance/registry", "Registry", "settings-instance-registry"],
     ["/settings/instance/operations", "Terminals and logs", "settings-instance-operations"],
   ] as const) {

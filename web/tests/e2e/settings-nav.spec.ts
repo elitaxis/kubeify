@@ -24,15 +24,17 @@ test("the overview lists the organization's pages with what's in them; each row 
 })
 
 test("old addresses keep working and mark their new place", async ({ page }) => {
-  for (const [path, heading, entry] of [
-    ["/settings/roles", "Roles", "Members"],
-    ["/settings/terminal-sessions", "Terminal sessions", "Security"],
-    ["/settings/certificates", "Certificates", "Domains and certificates"],
-    ["/settings/org", "Organization", "Overview"],
+  // Pages that are tabs of one entry take its name as their title; the selected tab says which one.
+  for (const [path, heading, entry, tab] of [
+    ["/settings/roles", "Members", "Members", "Roles"],
+    ["/settings/terminal-sessions", "Security", "Security", "Terminal sessions"],
+    ["/settings/certificates", "Certificates", "Domains and certificates", null],
+    ["/settings/org", "Organization", "Overview", null],
   ] as const) {
     await page.goto(path)
     await hydrated(page)
     await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible()
+    if (tab) await expect(page.getByRole("tablist", { name: heading }).getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true")
     await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: entry, exact: true })).toHaveAttribute("aria-current", "page")
   }
 })
