@@ -22,7 +22,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
-import { domainsKey, exposure, exposureLabel, privateAddress, routed, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -206,7 +206,7 @@ function DomainsPanel() {
       : []),
   ]
 
-  const refresh = () => invalidate(key, `/orgs/${resource.org_id}/certificates/status`)
+  const refresh = () => refreshDomains(resource)
 
   return (
     <div className={styles.panel}>
@@ -351,7 +351,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
     <div className={styles.emptyBlock}>
       {reach.kind === "public-port" ? (
         <p>
-          <strong>{exposureLabel(reach)}.</strong> Anyone who can reach {at} can open {resource.name} there, without a domain
+          <strong>{exposureLabel(reach)}.</strong> Anyone who can reach {at} can open {servicesPhrase(reach.services) ?? resource.name} there, without a domain
           {address ? (
             <>
               ; resources in {where} use <Copyable value={address} label="private address" />
@@ -361,7 +361,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
         </p>
       ) : reach.kind === "public-host-network" ? (
         <p>
-          <strong>{exposureLabel(reach)}.</strong> {resource.name} shares the server’s network, so every port it listens on is open at {at}.
+          <strong>{exposureLabel(reach)}.</strong> {sharing(resource.name, reach.services)} the server’s network, so every port it listens on is open at {at}.
         </p>
       ) : (
         <p>
@@ -395,6 +395,13 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
       ) : null}
     </div>
   )
+}
+
+// "web shares" for a single workload, "The agent service shares" for a stack's services on the host's network.
+function sharing(name: string, services: readonly string[]): string {
+  const phrase = servicesPhrase(services)
+  if (!phrase) return `${name} shares`
+  return `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)} ${services.length === 1 ? "shares" : "share"}`
 }
 
 // For instance admins when no generated name can be made: one click turns on sslip.io names for the instance

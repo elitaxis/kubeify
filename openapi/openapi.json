@@ -30384,6 +30384,50 @@
           }
         }
       },
+      "ExposedDomainView": {
+        "type": "object",
+        "description": "A resource's public name.",
+        "required": [
+          "id",
+          "hostname",
+          "path_prefix",
+          "kind",
+          "url"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Domain ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`custom`, `generated` or `preview`."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Path prefix."
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL it answers at."
+          }
+        }
+      },
+      "ExposureKind": {
+        "type": "string",
+        "description": "How a resource is reachable.",
+        "enum": [
+          "public-domain",
+          "public-port",
+          "public-host-network",
+          "private"
+        ]
+      },
       "ExposureRequest": {
         "type": "object",
         "description": "Change public exposure.",
@@ -39094,6 +39138,7 @@
           "placement",
           "spec",
           "ports",
+          "exposure",
           "files",
           "desired_state",
           "created_at",
@@ -39133,6 +39178,10 @@
             "type": "string",
             "format": "uuid",
             "description": "Environment."
+          },
+          "exposure": {
+            "$ref": "#/components/schemas/ResourceExposure",
+            "description": "Who can reach it from outside its environment (decision n56),\nresolved from its domains, published ports, `host_network` and, for\na compose stack, its services' `network_mode: host` and published\nports."
           },
           "files": {
             "type": "array",
@@ -39244,6 +39293,48 @@
             "type": "string",
             "format": "date-time",
             "description": "Updated."
+          }
+        }
+      },
+      "ResourceExposure": {
+        "type": "object",
+        "description": "Who can reach a resource from outside its environment.",
+        "required": [
+          "kind",
+          "ports",
+          "services"
+        ],
+        "properties": {
+          "domain": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExposedDomainView",
+                "description": "The name shown as its public address (`public-domain`): its first\nown name, else its generated one; never a wildcard."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExposureKind",
+            "description": "`public-domain` (at `domain`), `public-port` (at the server's\naddress on `ports`), `public-host-network` (on the host's network:\nevery port it listens on) or `private` (only the resources of its\nenvironment reach it)."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Published host ports (`public-port`): the ones allocated on its\nserver, else the ones it asks for. Empty when a published port's\nnumber is assigned at deploy."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Compose services that make the stack public this way."
           }
         }
       },

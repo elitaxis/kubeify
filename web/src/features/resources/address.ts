@@ -7,7 +7,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { Domain, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 
-export { exposure, exposureLabel, publicDomain, type Exposure } from "./exposure"
+export { exposure, exposureLabel, needsDomainsForExposure, servicesPhrase, type Exposure } from "./exposure"
 
 // Where a resource answers. Every app is private by default (decision n56): only the other resources of its
 // environment reach it, by its slug and port, until someone generates a domain or adds their own.
@@ -19,6 +19,18 @@ export function routed(resource: Pick<Resource, "kind">): boolean {
 
 export function domainsKey(resourceId: string): string {
   return `/resources/${resourceId}/domains`
+}
+
+// After a domain of the resource is added, changed or removed: its list, the certificates' state, and the resource
+// itself in its own key and its environment's list, which carry its resolved exposure (header, Overview, canvas).
+export function refreshDomains(resource: Pick<Resource, "id" | "org_id" | "environment_id">): Promise<void> {
+  const own = `/resources/${resource.id}`
+  return invalidate(
+    domainsKey(resource.id),
+    `/orgs/${resource.org_id}/certificates/status`,
+    (key) => key === own,
+    `/environments/${resource.environment_id}/resources`,
+  )
 }
 
 // The address other resources of the environment use: the slug (its name on the environment's network, and its
@@ -35,9 +47,9 @@ export function privateAddress(resource: Pick<Resource, "kind" | "slug" | "spec"
 // that removes the name like Remove on the Domains tab, so the app is private again and, if its environment
 // publishes every app, stays out of that until someone generates a name for it again (a removed name stays removed,
 // decision n55). An app the button could publish had no generated name, so that's the state it goes back to.
-export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id">): { generate: () => Promise<void>; generating: boolean } {
+export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id" | "environment_id">): { generate: () => Promise<void>; generating: boolean } {
   const [generating, setGenerating] = useState(false)
-  const refresh = () => invalidate(domainsKey(resource.id), `/orgs/${resource.org_id}/certificates/status`)
+  const refresh = () => refreshDomains(resource)
   const undo = async (domain: Domain) => {
     try {
       await api.delete(`/domains/${domain.id}`)

@@ -70,6 +70,7 @@ export interface ItemList<T> {
 
 // Phase 3: resources, deployments, builds and operations.
 export type Resource = S["Resource"]
+export type ResourceExposure = S["ResourceExposure"]
 export type ResourceKind = S["ResourceKind"]
 export type ResourceSpec = S["ResourceSpec"]
 export type ResourceStatus = S["ResourceStatusView"]

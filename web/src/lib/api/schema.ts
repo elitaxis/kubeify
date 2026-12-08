@@ -9769,6 +9769,27 @@ export interface components {
             /** @description Whether secret values are included. */
             secrets_included: boolean;
         };
+        /** @description A resource's public name. */
+        ExposedDomainView: {
+            /** @description Host name. */
+            hostname: string;
+            /**
+             * Format: uuid
+             * @description Domain ID.
+             */
+            id: string;
+            /** @description `custom`, `generated` or `preview`. */
+            kind: string;
+            /** @description Path prefix. */
+            path_prefix: string;
+            /** @description The URL it answers at. */
+            url: string;
+        };
+        /**
+         * @description How a resource is reachable.
+         * @enum {string}
+         */
+        ExposureKind: "public-domain" | "public-port" | "public-host-network" | "private";
         /** @description Change public exposure. */
         ExposureRequest: {
             /** @description To publish: the database's slug, typed to confirm. */
@@ -13927,6 +13948,13 @@ export interface components {
              * @description Environment.
              */
             environment_id: string;
+            /**
+             * @description Who can reach it from outside its environment (decision n56),
+             *     resolved from its domains, published ports, `host_network` and, for
+             *     a compose stack, its services' `network_mode: host` and published
+             *     ports.
+             */
+            exposure: components["schemas"]["ResourceExposure"];
             /** @description File mounts. */
             files: components["schemas"]["FileView"][];
             /**
@@ -13979,6 +14007,25 @@ export interface components {
              * @description Updated.
              */
             updated_at: string;
+        };
+        /** @description Who can reach a resource from outside its environment. */
+        ResourceExposure: {
+            domain?: components["schemas"]["ExposedDomainView"] | null;
+            /**
+             * @description `public-domain` (at `domain`), `public-port` (at the server's
+             *     address on `ports`), `public-host-network` (on the host's network:
+             *     every port it listens on) or `private` (only the resources of its
+             *     environment reach it).
+             */
+            kind: components["schemas"]["ExposureKind"];
+            /**
+             * @description Published host ports (`public-port`): the ones allocated on its
+             *     server, else the ones it asks for. Empty when a published port's
+             *     number is assigned at deploy.
+             */
+            ports: number[];
+            /** @description Compose services that make the stack public this way. */
+            services: string[];
         };
         /**
          * @description What a resource is (spec §4).
@@ -16853,6 +16900,8 @@ export type SchemaEnvironmentRuntime = components['schemas']['EnvironmentRuntime
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
+export type SchemaExposedDomainView = components['schemas']['ExposedDomainView'];
+export type SchemaExposureKind = components['schemas']['ExposureKind'];
 export type SchemaExposureRequest = components['schemas']['ExposureRequest'];
 export type SchemaExposureResult = components['schemas']['ExposureResult'];
 export type SchemaFieldError = components['schemas']['FieldError'];
@@ -17098,6 +17147,7 @@ export type SchemaResolveProblem = components['schemas']['ResolveProblem'];
 export type SchemaResolvedVariableView = components['schemas']['ResolvedVariableView'];
 export type SchemaResolvedVariables = components['schemas']['ResolvedVariables'];
 export type SchemaResource = components['schemas']['Resource'];
+export type SchemaResourceExposure = components['schemas']['ResourceExposure'];
 export type SchemaResourceKind = components['schemas']['ResourceKind'];
 export type SchemaResourceList = components['schemas']['ResourceList'];
 export type SchemaResourceLogLine = components['schemas']['ResourceLogLine'];

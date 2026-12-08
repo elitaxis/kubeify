@@ -200,6 +200,31 @@ test("Domains tab: a published port is public, not private", async ({ page }) =>
   await expect(page.getByText(new RegExp(`^Public on port ${hostPort} · at ${serverName}’s address`))).toBeVisible()
 })
 
+// A compose stack whose service runs on the host's network is public at the server's address, though the stack's
+// own spec says nothing about it: the server resolves it from the services (the runtime policy may allow it; the
+// file is set directly here, as an org with host networking allowed would have it).
+test("Domains tab: a compose service on the host's network is public", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const appId = (
+    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: unique("monitor"),
+      placement: { server_id: serverId },
+      spec: { source: { type: "compose", inline: "services:\n  web:\n    image: nginx\n    ports: ['80']\n" } },
+    })
+  ).id
+  sql(
+    `UPDATE resources SET spec = jsonb_set(spec, '{source,inline}', to_jsonb('services:\n  web:\n    image: nginx\n  agent:\n    image: agent\n    network_mode: host\n'::text)) WHERE id = '${appId}'`,
+  )
+  expect((await owner.get<{ exposure: unknown }>(`/resources/${appId}`)).exposure).toEqual({ kind: "public-host-network", domain: null, ports: [], services: ["agent"] })
+  await owner.dispose()
+  await open(page, `/resources/${appId}/domains`)
+  const domains = page.getByRole("region", { name: "Domains" })
+  await expect(domains.getByText(new RegExp(`^Public \\(host network\\)\\. The agent service shares the server’s network, so every port it listens on is open at ${serverName}’s address`))).toBeVisible()
+  await expect(domains.getByText(/Only resources in/)).toHaveCount(0)
+  await expect(page.getByText("Public (host network)", { exact: true }).first()).toBeVisible()
+})
+
 // Generating a name can be undone from its toast: the name is removed and the app is private again.
 test("Domains tab: undo a generated name", async ({ page }) => {
   const owner = await Api.as(ownerStatePath, baseURL)

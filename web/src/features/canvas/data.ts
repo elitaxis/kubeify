@@ -8,7 +8,7 @@ import { formatRelative } from "@/lib/format"
 import { edgesFromReferences, shortImage, STAGES, type CanvasNode, type Edge } from "./model"
 import { stageFromState } from "./tile"
 import { composeServiceNames } from "@/features/create/model"
-import { domainsKey, exposure, exposureLabel, routed } from "@/features/resources/address"
+import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed } from "@/features/resources/address"
 
 // A stack's services, when they're known: from its pasted file. A repository's file is only read at deploy, so
 // its tile lists none. Parsed once per file.
@@ -47,12 +47,13 @@ export function useReferenceEdges(resources: readonly Resource[], enabled = true
   return { edges }
 }
 
-// Each placed app's and service's domains (`/resources/{id}/domains`, the cache entries the panel's header and
-// Domains tab read and invalidate), four requests at a time, for the address on its tile. Unplaced ones have none,
-// so they need no request; a published port or the host's network still makes them public (see `exposure`). `enabled` false (the phone list) fetches nothing.
+// Each app's and service's public address for its tile: the resource's resolved exposure (decision n56). Only a
+// resource without one (from a control plane older than this page) needs its `/resources/{id}/domains` (the cache
+// entry the panel's header and Domains tab read and invalidate), four requests at a time. `enabled` false (the
+// phone list) fetches nothing.
 export function useTileAddresses(resources: readonly Resource[], enabled = true): Readonly<Record<string, CanvasNode["address"]>> {
   const keys = useMemo(
-    () => (enabled ? resources.filter((item) => routed(item) && item.server_id).map((item) => domainsKey(item.id)) : []),
+    () => (enabled ? resources.filter((item) => routed(item) && item.server_id && needsDomainsForExposure(item)).map((item) => domainsKey(item.id)) : []),
     [resources, enabled],
   )
   const snapshots = useApiMany<DomainList>(keys)
@@ -60,7 +61,7 @@ export function useTileAddresses(resources: readonly Resource[], enabled = true)
   if (!enabled) return out
   for (const resource of resources) {
     if (!routed(resource)) continue
-    const list = resource.server_id ? snapshots.get(domainsKey(resource.id))?.data : { domains: [] }
+    const list = needsDomainsForExposure(resource) && resource.server_id ? snapshots.get(domainsKey(resource.id))?.data : { domains: [] }
     if (!list) continue
     const reach = exposure(resource, list)
     out[resource.id] =

@@ -1714,17 +1714,141 @@ async fn a_preview_url_names_the_first_app() {
         Some(web_host)
     );
     // Removing it moves the URL to the next app, as before.
-    let id: uuid::Uuid =
-        sqlx::query_scalar("SELECT id FROM domains WHERE resource_id = $1::uuid")
-            .bind(&web)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    expect(&api.delete(&format!("/api/v1/domains/{id}"), None).await, 204);
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM domains WHERE resource_id = $1::uuid")
+        .bind(&web)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    expect(
+        &api.delete(&format!("/api/v1/domains/{id}"), None).await,
+        204,
+    );
     let url: Option<String> = sqlx::query_scalar("SELECT url FROM github_previews")
         .fetch_one(&db.pool)
         .await
         .unwrap();
     assert_eq!(url, Some(format!("https://{}", host_of(api_app).await)));
+    s.shutdown().await;
+}
+
+/// The resource view's resolved exposure (decision n56): private by
+/// default; a published port, the host's network or a domain make it
+/// public, and so do a compose stack's services (`network_mode: host`, a
+/// host side to a port), which the stack's own spec does not show.
+#[tokio::test]
+async fn the_resource_view_resolves_its_exposure() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let web = app(&api, &org.to_string(), "web", server).await;
+    let view = |rid: String| {
+        let api = api.clone();
+        async move {
+            expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200)["exposure"].clone()
+        }
+    };
+    assert_eq!(
+        view(web.clone()).await,
+        json!({"kind": "private", "domain": null, "ports": [], "services": []})
+    );
+    let env = expect(&api.get(&format!("/api/v1/resources/{web}")).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A domain: its own name before a generated one, never a wildcard.
+    let (st, d) = add_domain(&api, &web, "*.shop.t3.net").await;
+    assert_eq!(st, 201, "{d}");
+    assert_eq!(view(web.clone()).await["kind"], "private");
+    let (st, d) = add_domain(&api, &web, "shop.t3.net").await;
+    assert_eq!(st, 201, "{d}");
+    let v = view(web.clone()).await;
+    assert_eq!(v["kind"], "public-domain", "{v}");
+    assert_eq!(v["domain"]["hostname"], "shop.t3.net", "{v}");
+    assert_eq!(v["domain"]["url"], "https://shop.t3.net", "{v}");
+    // The environment's list carries it too.
+    let list = expect(
+        &api.get(&format!("/api/v1/environments/{env}/resources"))
+            .await,
+        200,
+    );
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == web.as_str())
+        .unwrap();
+    assert_eq!(item["exposure"]["kind"], "public-domain", "{item}");
+
+    // A published port: public at the server's address.
+    let published = resource(
+        &api,
+        &env,
+        "panel",
+        "app",
+        json!([{"container_port": 80, "publish": {"host_port": 18080}}]),
+        server,
+    )
+    .await;
+    let v = view(published).await;
+    assert_eq!(v["kind"], "public-port", "{v}");
+    assert_eq!(v["ports"], json!([18080]), "{v}");
+
+    // A compose stack: short ports stay internal...
+    let stack = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "stack", "slug": "stack", "kind": "app",
+                   "placement": {"server_id": server.to_string()},
+                   "spec": {"source": {"type": "compose", "inline":
+                       "services:\n  web:\n    image: nginx\n    ports: ['80']\n"}}}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(view(stack.clone()).await["kind"], "private");
+    // ...a service on the host's network makes it public (the runtime
+    // policy may allow it), though the stack's own spec says nothing.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{source,inline}', to_jsonb($2::text))
+          WHERE id = $1::uuid",
+    )
+    .bind(&stack)
+    .bind(
+        "services:\n  web:\n    image: nginx\n    ports: ['80']\n  agent:\n    image: agent\n    \
+         network_mode: host\n",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = view(stack.clone()).await;
+    assert_eq!(
+        v,
+        json!({"kind": "public-host-network", "domain": null, "ports": [],
+               "services": ["agent"]})
+    );
+    let spec = expect(&api.get(&format!("/api/v1/resources/{stack}")).await, 200)["spec"].clone();
+    assert_ne!(spec["host_network"], true, "{spec}");
+    // ...and so does a published port of a service.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{source,inline}', to_jsonb($2::text))
+          WHERE id = $1::uuid",
+    )
+    .bind(&stack)
+    .bind("services:\n  web:\n    image: nginx\n    ports: ['8081:80']\n")
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = view(stack).await;
+    assert_eq!(
+        v,
+        json!({"kind": "public-port", "domain": null, "ports": [8081], "services": ["web"]})
+    );
     s.shutdown().await;
 }

@@ -25,7 +25,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
-import { domainsKey, exposure, exposureLabel, routed, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -530,9 +530,12 @@ function DeployCommands() {
 // the host's network makes it public at the server's address, which the header says instead.
 function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
   const placed = routed(resource) && Boolean(resource.server_id)
-  const list = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
+  // The domain list is only needed for "Generate domain" (whether a name can be made) and, from an older control
+  // plane, to resolve the exposure here.
+  const fallback = needsDomainsForExposure(resource)
+  const list = useApi<DomainList>(placed && (fallback || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
   const { generate, generating } = useGenerateDomain(resource)
-  if (!routed(resource) || (placed && !list.data)) return null
+  if (!routed(resource) || (placed && fallback && !list.data)) return null
   const reach = exposure(resource, list.data)
   if (reach.kind !== "public-domain") {
     return (

@@ -38,7 +38,7 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
-import { domainsKey, exposure, exposureLabel, routed } from "./address"
+import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -358,11 +358,12 @@ function Networking() {
   // Apps and services are private until they get a domain (decision n56), unless a published port or the host's
   // network makes them reachable at the server's address: say which, instead of leaving it blank.
   const placed = routed(resource) && Boolean(resource.server_id)
-  const domains = useApi<DomainList>(placed ? domainsKey(resource.id) : null)
+  const fallback = needsDomainsForExposure(resource)
+  const domains = useApi<DomainList>(placed && fallback ? domainsKey(resource.id) : null)
   const reach = exposure(resource, domains.data)
   const where = environment?.name ?? "this environment"
   const items: DetailItem[] = [
-    ...(routed(resource) && (!placed || domains.data)
+    ...(routed(resource) && (!placed || !fallback || domains.data)
       ? [
           {
             term: "Public",

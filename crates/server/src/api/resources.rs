@@ -8,8 +8,9 @@ use axum::Json;
 use axum::extract::State;
 use http::StatusCode;
 use kubeify_core::authz::{self, InstancePermission, Permission, Target, authorize_pool_read};
+use kubeify_core::deploy::exposure::{ComposeReach, ExposureKind};
 use kubeify_core::deploy::spec::{
-    MAX_FILE_BYTES, Placement, RESERVED_RESOURCE_SLUGS, ResourceKind, ResourceSpec,
+    MAX_FILE_BYTES, Placement, RESERVED_RESOURCE_SLUGS, ResourceKind, ResourceSpec, Source,
 };
 use kubeify_core::deploy::{DeploymentState, ports as core_ports};
 use kubeify_core::validate::ImageRef;
@@ -212,6 +213,11 @@ pub struct ResourceView {
     pub spec: ResourceSpec,
     /// Published host ports.
     pub ports: Vec<PortView>,
+    /// Who can reach it from outside its environment (decision n56),
+    /// resolved from its domains, published ports, `host_network` and, for
+    /// a compose stack, its services' `network_mode: host` and published
+    /// ports.
+    pub exposure: ExposureView,
     /// Private registry credentials (password never returned).
     pub registry: Option<RegistryView>,
     /// File mounts.
@@ -241,6 +247,95 @@ pub struct ResourceView {
     /// Purged after.
     #[serde(with = "time::serde::rfc3339::option")]
     pub purge_after: Option<OffsetDateTime>,
+}
+
+/// Who can reach a resource from outside its environment.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ResourceExposure)]
+pub struct ExposureView {
+    /// `public-domain` (at `domain`), `public-port` (at the server's
+    /// address on `ports`), `public-host-network` (on the host's network:
+    /// every port it listens on) or `private` (only the resources of its
+    /// environment reach it).
+    pub kind: ExposureKind,
+    /// The name shown as its public address (`public-domain`): its first
+    /// own name, else its generated one; never a wildcard.
+    pub domain: Option<ExposedDomainView>,
+    /// Published host ports (`public-port`): the ones allocated on its
+    /// server, else the ones it asks for. Empty when a published port's
+    /// number is assigned at deploy.
+    pub ports: Vec<u16>,
+    /// Compose services that make the stack public this way.
+    pub services: Vec<String>,
+}
+
+/// A resource's public name.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ExposedDomainView {
+    /// Domain ID.
+    pub id: Uuid,
+    /// Host name.
+    pub hostname: String,
+    /// Path prefix.
+    pub path_prefix: String,
+    /// `custom`, `generated` or `preview`.
+    pub kind: String,
+    /// The URL it answers at.
+    pub url: String,
+}
+
+/// Resolves who can reach `r` (see [`ExposureView`]).
+async fn exposure(
+    state: &AppState,
+    r: &Resource,
+    spec: &ResourceSpec,
+    allocated: &[u16],
+) -> Result<ExposureView, ApiError> {
+    let domains = kubeify_db::routing::list_for_resource(&state.pool, r.id).await?;
+    let named: Vec<_> = domains
+        .iter()
+        .filter(|d| !d.hostname.starts_with("*."))
+        .collect();
+    let domain = named
+        .iter()
+        .find(|d| d.kind == "custom")
+        .or_else(|| named.first())
+        .map(|d| {
+            let v = crate::routing::domains::DomainView::from(*d);
+            ExposedDomainView {
+                id: v.id,
+                hostname: v.hostname,
+                path_prefix: v.path_prefix,
+                kind: v.kind,
+                url: v.url,
+            }
+        });
+    // A compose stack: what its running release's services publish, else
+    // (before its first deploy) what its inline file asks for.
+    let compose = match &spec.source {
+        Some(Source::Compose(c)) => {
+            let release = match r.current_deployment_id {
+                Some(id) => db::get_deployment(&state.pool, id)
+                    .await?
+                    .and_then(|d| ComposeReach::from_release_config(&d.config)),
+                None => None,
+            };
+            release.or_else(|| c.inline.as_deref().map(ComposeReach::from_compose_text))
+        }
+        _ => None,
+    };
+    let reach = kubeify_core::deploy::exposure::resolve(
+        domain.is_some(),
+        spec,
+        allocated,
+        compose.as_ref(),
+    );
+    Ok(ExposureView {
+        kind: reach.kind,
+        domain,
+        ports: reach.ports,
+        services: reach.services,
+    })
 }
 
 /// The current release of a resource.
@@ -347,7 +442,7 @@ fn audit_view(r: &Resource) -> AuditView<'_> {
 
 /// Builds the API view of a resource.
 pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiError> {
-    let ports = db::resource_ports(&state.pool, r.id)
+    let ports: Vec<PortView> = db::resource_ports(&state.pool, r.id)
         .await?
         .into_iter()
         .map(|p| PortView {
@@ -368,6 +463,11 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
         .collect();
     let kind = r.kind()?;
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).map_err(internal)?;
+    let allocated: Vec<u16> = ports
+        .iter()
+        .filter_map(|p| u16::try_from(p.host_port).ok())
+        .collect();
+    let exposure = exposure(state, &r, &spec, &allocated).await?;
     let release = kubeify_db::activity::release_summaries(&state.pool, &[r.id])
         .await?
         .remove(&r.id)
@@ -385,6 +485,7 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
         placement: serde_json::from_value(r.placement).unwrap_or_default(),
         spec,
         ports,
+        exposure,
         registry: r.registry_username.map(|u| RegistryView {
             server: r.registry_server.unwrap_or_default(),
             username: u,

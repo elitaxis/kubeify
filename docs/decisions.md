@@ -2016,4 +2016,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   be generated and "Add custom domain" beside it; the resource header,
   the Overview and the canvas tile show the public host name or
   "Private". UI audit F07 ("generated domain on first deploy by default")
-  is superseded.
+  is superseded. *Amended 2026-12-08 (council R2):* the server resolves
+  the exposure (`Resource.exposure`: `public-domain` with the name,
+  `public-port` with the ports, `public-host-network`, `private`; plus the
+  compose services responsible) from the domains, allocated and requested
+  published ports, `host_network`, and a compose stack's services
+  (`network_mode: host`, a host side to a port; from the running release,
+  else the inline file), so a stack whose service shares the host's
+  network no longer reads "Private". The UI reads that field everywhere
+  and falls back to its own reading only for a control plane that does
+  not send it.
