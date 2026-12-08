@@ -476,6 +476,113 @@ async fn dedicated_servers_count_only_for_their_org() {
     assert_eq!(v["reason"], "last_app_server", "{v}");
 }
 
+/// A purpose change and a create on the same server, sent at nearly the
+/// same time through the API: whichever commits first wins, and a resource
+/// never ends up on a dedicated build server (the share lock in
+/// `placement::pick` against the purpose change's row lock). The two
+/// start at offsets swept across the time a create takes, so both orders,
+/// and the overlap between them, are exercised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn purpose_change_and_create_race() {
+    let c = setup().await;
+    let server = insert_server(&c.db, "app-1", "apps").await;
+    insert_server(&c.db, "app-2", "apps").await;
+    let path = format!("/api/v1/servers/{server}");
+    // How long a create takes here (warmed up once).
+    let mut took = std::time::Duration::ZERO;
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let v = expect(&create_app(&c, Some(server)).await, 201);
+        took = t.elapsed();
+        expect(
+            &c.api
+                .delete(
+                    &format!("/api/v1/resources/{}", v["id"].as_str().unwrap()),
+                    Some(json!({"confirm": v["slug"]})),
+                )
+                .await,
+            200,
+        );
+    }
+    let (mut created_first, mut changed_first) = (0, 0);
+    const ROUNDS: u32 = 24;
+    for round in 0..ROUNDS {
+        let explicit = round % 2 == 0;
+        // From one create's duration before the create is sent to one
+        // after it.
+        let step = took * 2 * round / ROUNDS;
+        let (create_delay, change_delay) = if step < took {
+            (took - step, std::time::Duration::ZERO)
+        } else {
+            (std::time::Duration::ZERO, step - took)
+        };
+        let create = {
+            let (api, env) = (c.api.clone(), c.env.clone());
+            let body = git_app(explicit.then_some(server));
+            tokio::spawn(async move {
+                tokio::time::sleep(create_delay).await;
+                api.post(&format!("/api/v1/environments/{env}/resources"), body)
+                    .await
+            })
+        };
+        let change = {
+            let (api, path) = (c.api.clone(), path.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(change_delay).await;
+                api.patch(&path, json!({"purpose": "builds"})).await
+            })
+        };
+        let (cs, cv) = create.await.unwrap();
+        let (ps, pv) = change.await.unwrap();
+        let on_builder: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM resources r JOIN servers s ON s.id = r.server_id
+              WHERE s.purpose = 'builds' AND r.deleted_at IS NULL",
+        )
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(on_builder, 0, "round {round}: {cs} {cv} / {ps} {pv}");
+        if ps == 200 {
+            changed_first += 1;
+            // The create either failed or went to the other server.
+            if cs == 201 {
+                assert!(!explicit, "round {round}: {cv}");
+                assert_ne!(cv["server_id"], server.to_string(), "{cv}");
+            } else if explicit {
+                assert_eq!(cs, 422, "round {round}: {cv}");
+            }
+        } else {
+            assert_eq!(ps, 409, "round {round}: {pv}");
+            assert_eq!(pv["reason"], "workloads_present", "round {round}: {pv}");
+            assert_eq!(cs, 201, "round {round}: {cv}");
+            created_first += 1;
+        }
+        // Reset: no resource on the server, purpose back to apps.
+        if cs == 201 {
+            expect(
+                &c.api
+                    .delete(
+                        &format!("/api/v1/resources/{}", cv["id"].as_str().unwrap()),
+                        Some(json!({"confirm": cv["slug"]})),
+                    )
+                    .await,
+                200,
+            );
+        }
+        sqlx::query("UPDATE servers SET purpose = 'apps' WHERE id = $1")
+            .bind(server)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+    }
+    eprintln!("create took {took:?}; created first {created_first}, changed first {changed_first}");
+    assert!(
+        created_first > 0 && changed_first > 0,
+        "only one order was exercised: created first {created_first}, changed first \
+         {changed_first}"
+    );
+}
+
 /// A create racing a purpose change cannot land on a server that has just
 /// become a build server: placement share-locks the chosen row, so it waits
 /// for the change and then sees it (automatic and explicit placement).
