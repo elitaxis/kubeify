@@ -12,9 +12,9 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use super::common::{
-    ConfirmRequest, EnvironmentView, Fields, ProjectView, check_confirm, check_description,
-    conflict_on_unique, environment_target, load_environment, load_org, load_project,
-    name_and_slug, project_target,
+    ConfirmRequest, EnvironmentView, Fields, ProjectAttention, ProjectStatusSummary, ProjectView,
+    check_confirm, check_description, conflict_on_unique, environment_target, load_environment,
+    load_org, load_project, name_and_slug, project_target,
 };
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
@@ -71,7 +71,7 @@ pub async fn list_projects(
     ApiQuery(q): ApiQuery<DeletedQuery>,
 ) -> Result<Json<ProjectList>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
-    let items = tenancy::list_projects(&state.pool, org.id, q.deleted)
+    let mut items: Vec<ProjectView> = tenancy::list_projects(&state.pool, org.id, q.deleted)
         .await?
         .into_iter()
         .filter(|p| {
@@ -84,7 +84,106 @@ pub async fn list_projects(
         })
         .map(Into::into)
         .collect();
+    if !q.deleted {
+        let mut summaries = project_summaries(
+            &caller,
+            org.id,
+            tenancy::project_resource_states(&state.pool, org.id).await?,
+        );
+        for p in &mut items {
+            p.summary = Some(summaries.remove(&p.id).unwrap_or_default());
+        }
+    }
     Ok(Json(ProjectList { items }))
+}
+
+/// One resource's state in a project summary.
+fn summary_state(r: &tenancy::ProjectResourceState) -> Option<&'static str> {
+    if matches!(r.kind.as_str(), "volume" | "cron") {
+        return None;
+    }
+    if matches!(
+        r.latest_state.as_deref(),
+        Some("queued" | "building" | "pushing" | "deploying")
+    ) {
+        return Some("deploying");
+    }
+    if !r.deployed {
+        // Never deployed: the status collector reports "failed" (nothing
+        // runs), which is only true when a deploy was tried and failed.
+        return Some(if r.latest_state.as_deref() == Some("failed") {
+            "failed"
+        } else {
+            "not_deployed"
+        });
+    }
+    if r.desired_state == "stopped" {
+        return Some("stopped");
+    }
+    Some(match r.status_state.as_deref() {
+        Some("running") => "running",
+        Some("degraded") => "degraded",
+        Some("failed") => "failed",
+        Some("stopped") => "stopped",
+        _ => "unknown",
+    })
+}
+
+/// Per project, the summary of the resources `caller` may read (the same
+/// check as the resource lists: `resource:read` on each resource).
+fn project_summaries(
+    caller: &Caller,
+    org: OrgId,
+    rows: Vec<tenancy::ProjectResourceState>,
+) -> std::collections::HashMap<Uuid, ProjectStatusSummary> {
+    let rank = |s: &str| match s {
+        "failed" => 3,
+        "degraded" => 2,
+        "deploying" => 1,
+        _ => 0,
+    };
+    let mut out: std::collections::HashMap<Uuid, ProjectStatusSummary> =
+        std::collections::HashMap::new();
+    for r in rows {
+        let target = Target::Resource {
+            org_id: org,
+            project_id: r.project_id,
+            environment_id: r.environment_id,
+            resource_id: r.resource_id,
+        };
+        if authz::authorize(&caller.actor, Permission::ResourceRead, &target).is_err() {
+            continue;
+        }
+        let s = out.entry(r.project_id.as_uuid()).or_default();
+        s.resources += 1;
+        if let Some(at) = r.deployed_at
+            && s.last_deployed_at.is_none_or(|t| at > t)
+        {
+            s.last_deployed_at = Some(at);
+        }
+        let Some(state) = summary_state(&r) else {
+            continue;
+        };
+        match state {
+            "running" => s.running += 1,
+            "degraded" => s.degraded += 1,
+            "failed" => s.failed += 1,
+            "deploying" => s.deploying += 1,
+            "stopped" => s.stopped += 1,
+            "not_deployed" => s.not_deployed += 1,
+            _ => s.unknown += 1,
+        }
+        if rank(state) > s.attention.as_ref().map_or(0, |a| rank(&a.state)) {
+            s.attention = Some(ProjectAttention {
+                state: state.to_owned(),
+                resource_id: r.resource_id.as_uuid(),
+                resource_name: r.resource_name,
+                environment_id: r.environment_id.as_uuid(),
+                environment_name: r.environment_name,
+            });
+        }
+    }
+    out
 }
 
 /// Create a project.

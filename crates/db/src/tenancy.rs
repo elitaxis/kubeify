@@ -1561,3 +1561,68 @@ pub async fn mark_invite_accepted<'e>(
     .rows_affected();
     Ok(n == 1)
 }
+
+// ------------------------------------------------- project status summary
+
+/// One live resource of an org as the project list summarizes it
+/// ([`project_resource_states`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectResourceState {
+    /// Resource.
+    pub resource_id: kubeify_core::ResourceId,
+    /// Its project.
+    pub project_id: ProjectId,
+    /// Its environment.
+    pub environment_id: EnvironmentId,
+    /// The environment's display name.
+    pub environment_name: String,
+    /// The resource's display name.
+    pub resource_name: String,
+    /// Kind (`app`, `service`, `database`, `cron`, `volume`).
+    pub kind: String,
+    /// `running` or `stopped`.
+    pub desired_state: String,
+    /// The last reported `status.state` (`running`, `degraded`, `failed`,
+    /// `stopped`), if any.
+    pub status_state: Option<String>,
+    /// It has a current release.
+    pub deployed: bool,
+    /// When the current release finished deploying.
+    pub deployed_at: Option<OffsetDateTime>,
+    /// State of the latest deployment of any kind.
+    pub latest_state: Option<String>,
+}
+
+/// Every live resource of `org` in live projects and environments, with
+/// what a project list needs to summarize it, in one query. Ordered by
+/// environment age, then resource name, so the first resource of a state
+/// is stable. Authorization is the caller's (per resource).
+pub async fn project_resource_states<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<ProjectResourceState>, DbError> {
+    Ok(sqlx::query_as!(
+        ProjectResourceState,
+        r#"SELECT r.id AS "resource_id: kubeify_core::ResourceId",
+                  r.project_id AS "project_id: ProjectId",
+                  r.environment_id AS "environment_id: EnvironmentId",
+                  en.name AS environment_name, r.name AS resource_name, r.kind,
+                  r.desired_state, r.status ->> 'state' AS status_state,
+                  (r.current_deployment_id IS NOT NULL) AS "deployed!",
+                  cur.finished_at AS "deployed_at?",
+                  lat.state AS "latest_state?"
+           FROM resources r
+           JOIN environments en ON en.id = r.environment_id AND en.deleted_at IS NULL
+           JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id
+           LEFT JOIN LATERAL (
+               SELECT d.state FROM deployments d WHERE d.resource_id = r.id
+               ORDER BY d.number DESC LIMIT 1
+           ) lat ON TRUE
+           WHERE r.org_id = $1 AND r.deleted_at IS NULL
+           ORDER BY en.created_at, en.id, r.name, r.id"#,
+        org as OrgId,
+    )
+    .fetch_all(e)
+    .await?)
+}
