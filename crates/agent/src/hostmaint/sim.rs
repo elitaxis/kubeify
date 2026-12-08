@@ -49,6 +49,55 @@ pub struct SimHost {
     file: Option<PathBuf>,
 }
 
+const POISONED: &str = "simulated host poisoned";
+
+/// Holds the state file's lock (a `.lock` file next to it) until dropped.
+/// Every reader and writer of the file takes it, the agent's simulated host
+/// and the test alike; writes replace the file atomically.
+fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|e| format!("simulated host: {e}"))?;
+    lock.lock().map_err(|e| format!("simulated host: {e}"))?;
+    Ok(lock)
+}
+
+fn read_file_unlocked(path: &Path) -> Result<SimState, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("simulated host: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("simulated host: {e}"))
+}
+
+fn write_file_unlocked(path: &Path, s: &SimState) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(s).map_err(|e| format!("simulated host: {e}"))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("simulated host: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("simulated host: {e}"))
+}
+
+/// Reads a state file (for tests sharing it with an agent).
+pub fn read_file(path: &Path) -> Result<SimState, String> {
+    let _lock = lock_file(path)?;
+    read_file_unlocked(path)
+}
+
+/// Writes a state file (for tests sharing it with an agent).
+pub fn write_file(path: &Path, s: &SimState) -> Result<(), String> {
+    let _lock = lock_file(path)?;
+    write_file_unlocked(path, s)
+}
+
+/// Changes a state file as one step, never interleaved with the agent's
+/// commands (which would otherwise save over the change).
+pub fn edit_file(path: &Path, f: impl FnOnce(&mut SimState)) -> Result<(), String> {
+    let _lock = lock_file(path)?;
+    let mut s = read_file_unlocked(path)?;
+    f(&mut s);
+    write_file_unlocked(path, &s)
+}
+
 fn out(code: i32, stdout: String, stderr: &str) -> Output {
     Output {
         code: Some(code),
@@ -102,10 +151,12 @@ impl SimHost {
 
     /// The host described by a state file (kept in sync with it).
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let s: SimState = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let _lock = lock_file(path)?;
+        let s = read_file_unlocked(path)?;
         let host = Self::new(s, Some(path.to_path_buf()));
-        host.save();
+        let s = host.state.lock().map_err(|_| POISONED)?;
+        write_file_unlocked(path, &s)?;
+        drop(s);
         Ok(host)
     }
 
@@ -128,17 +179,13 @@ impl SimHost {
 
     /// Changes the state.
     pub fn edit(&self, f: impl FnOnce(&mut SimState)) {
-        if let Ok(mut s) = self.state.lock() {
-            f(&mut s);
-        }
-        self.save();
+        let _ = self.sync(true, f);
     }
 
     /// A copy of the state.
     #[must_use]
     pub fn snapshot(&self) -> SimState {
-        self.load();
-        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+        self.sync(false, |s| s.clone()).unwrap_or_default()
     }
 
     /// Commands run so far.
@@ -157,30 +204,24 @@ impl SimHost {
             .unwrap_or_default()
     }
 
-    fn load(&self) {
+    /// Runs `f` on the current state as one step: with a state file, under
+    /// its lock, on what the file holds now, and (`write`) saved before the
+    /// lock is released. The test edits the same file (`edit_file`); a
+    /// load, change and save that another writer could interleave with
+    /// would undo its change (a fault it injected or cleared).
+    fn sync<R>(&self, write: bool, f: impl FnOnce(&mut SimState) -> R) -> Result<R, String> {
         let Some(path) = &self.file else {
-            return;
+            let mut s = self.state.lock().map_err(|_| POISONED)?;
+            return Ok(f(&mut s));
         };
-        if let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(s) = serde_json::from_str::<SimState>(&text)
-            && let Ok(mut cur) = self.state.lock()
-        {
-            *cur = s;
+        let _lock = lock_file(path)?;
+        let mut s = self.state.lock().map_err(|_| POISONED)?;
+        *s = read_file_unlocked(path)?;
+        let r = f(&mut s);
+        if write {
+            write_file_unlocked(path, &s)?;
         }
-    }
-
-    fn save(&self) {
-        let Some(path) = &self.file else {
-            return;
-        };
-        if let Ok(s) = self.state.lock()
-            && let Ok(json) = serde_json::to_vec_pretty(&*s)
-        {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        Ok(r)
     }
 
     fn run_sync(f: &mut SimState, cmd: &Cmd) -> Output {
@@ -392,49 +433,37 @@ impl SimHost {
 #[async_trait::async_trait]
 impl Host for SimHost {
     async fn run(&self, cmd: &Cmd) -> Result<Output, String> {
-        self.load();
-        let r = match self.state.lock() {
-            Ok(mut f) => Self::run_sync(&mut f, cmd),
-            Err(_) => return Err("simulated host poisoned".into()),
-        };
-        self.save();
-        Ok(r)
+        self.sync(true, |f| Self::run_sync(f, cmd))
     }
 
     fn read(&self, path: &Path) -> Option<String> {
-        self.load();
-        let s = self.state.lock().ok()?;
-        if path == Path::new("/proc/sys/kernel/random/boot_id") {
-            return Some(format!("{}\n", s.boot_id));
-        }
-        s.files.get(path).cloned()
+        self.sync(false, |s| {
+            if path == Path::new("/proc/sys/kernel/random/boot_id") {
+                return Some(format!("{}\n", s.boot_id));
+            }
+            s.files.get(path).cloned()
+        })
+        .ok()?
     }
 
     fn injected_health_fault(&self) -> Option<String> {
-        self.load();
-        self.state.lock().ok()?.fail_health.clone()
+        self.sync(false, |s| s.fail_health.clone()).ok()?
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.load();
-        self.state
-            .lock()
-            .map(|s| s.files.contains_key(path))
+        self.sync(false, |s| s.files.contains_key(path))
             .unwrap_or(false)
     }
 
     fn list(&self, dir: &Path) -> Vec<String> {
-        self.load();
-        self.state
-            .lock()
-            .map(|s| {
-                s.files
-                    .keys()
-                    .filter(|p| p.parent() == Some(dir))
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.sync(false, |s| {
+            s.files
+                .keys()
+                .filter(|p| p.parent() == Some(dir))
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     async fn reboot(&self) -> Result<(), String> {
@@ -444,5 +473,48 @@ impl Host for SimHost {
             s.calls.push("systemctl reboot".into());
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// A test's edit of the state file is never undone by commands the
+    /// agent runs at the same moment (a host-maintenance run's follow-up
+    /// detection saved over a cleared health fault in CI).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edits_are_not_lost_to_concurrent_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("simulate.json");
+        let s = SimState {
+            manager: "apt".into(),
+            ..SimState::default()
+        };
+        write_file(&path, &s).unwrap();
+        let host = SimHost::from_file(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, st) = (host.clone(), stop.clone());
+        let busy = tokio::spawn(async move {
+            while !st.load(Ordering::Relaxed) {
+                h.run(&Cmd::new(&["apt", "list", "--upgradable"]))
+                    .await
+                    .unwrap();
+            }
+        });
+        for i in 0..300 {
+            edit_file(&path, |s| s.fail_health = Some(i.to_string())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert_eq!(host.injected_health_fault(), Some(i.to_string()));
+        }
+        stop.store(true, Ordering::Relaxed);
+        busy.await.unwrap();
+        let s = read_file(&path).unwrap();
+        assert_eq!(s.fail_health.as_deref(), Some("299"));
+        assert!(!s.calls.is_empty());
     }
 }

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use kubeify_agent::config::Paths;
 use kubeify_agent::control::{self, Exit, Timing};
-use kubeify_agent::hostmaint::sim::SimState;
+use kubeify_agent::hostmaint::sim::{self, SimState};
 use kubeify_agent::mesh::NoMesh;
 use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
@@ -73,13 +73,14 @@ fn sim_file(dir: &Path) -> std::path::PathBuf {
 }
 
 fn sim(dir: &Path) -> SimState {
-    serde_json::from_str(&std::fs::read_to_string(sim_file(dir)).unwrap()).unwrap()
+    sim::read_file(&sim_file(dir)).unwrap()
 }
 
+/// Under the file's lock: the agent's simulated host saves after every
+/// command, and a run's follow-up detection runs commands just as the test
+/// edits the file; a plain read-modify-write here could be saved over.
 fn sim_edit(dir: &Path, f: impl FnOnce(&mut SimState)) {
-    let mut s = sim(dir);
-    f(&mut s);
-    std::fs::write(sim_file(dir), serde_json::to_vec_pretty(&s).unwrap()).unwrap();
+    sim::edit_file(&sim_file(dir), f).unwrap();
 }
 
 fn pkg(s: &mut SimState, name: &str, installed: &str, candidate: Option<(&str, &str)>) {
@@ -261,11 +262,7 @@ async fn host_maintenance_end_to_end() {
         "6.12.38-1",
         Some(("6.12.48-1", "trixie-security")),
     );
-    std::fs::write(
-        sim_file(dir.path()),
-        serde_json::to_vec_pretty(&st).unwrap(),
-    )
-    .unwrap();
+    sim::write_file(&sim_file(dir.path()), &st).unwrap();
 
     let stop = CancellationToken::new();
     let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
@@ -376,7 +373,7 @@ async fn host_maintenance_end_to_end() {
     );
     assert_eq!(run["state"], "queued");
     let run = wait_run(&api, &server, run["id"].as_str().unwrap()).await;
-    assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["state"], "succeeded", "{run}");
     let sim1 = sim(dir.path());
     assert_eq!(sim1.installed["curl"], "8.14.1-2+deb13u1");
     assert_eq!(sim1.installed["base-files"], "13.8", "not selected");
@@ -413,7 +410,7 @@ async fn host_maintenance_end_to_end() {
         201,
     );
     let run = wait_run(&api, &server, run["id"].as_str().unwrap()).await;
-    assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["state"], "succeeded", "{run}");
     assert_eq!(
         sim(dir.path()).installed["docker-ce"],
         "5:29.1.0-1~debian.13~trixie"
@@ -498,7 +495,7 @@ async fn host_maintenance_end_to_end() {
         201,
     );
     let run = wait_run(&api, &server, run["id"].as_str().unwrap()).await;
-    assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["state"], "succeeded", "{run}");
     assert_eq!(run["plan"]["reboot_after"], true);
     assert_eq!(sim(dir.path()).installed["linux-image-amd64"], "6.12.48-1");
     assert_eq!(

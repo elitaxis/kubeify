@@ -752,7 +752,9 @@ async fn agent_updates_are_never_owned_twice() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contract_waits_for_every_control_plane_host() {
     use kubeify_server::selfupdate::run::{contract_blockers, ignored_hosts};
-    let c = setup().await;
+    // The host is set `online` below without an agent session: the agents
+    // leader's sweep would mark it offline again before the 412 check.
+    let c = setup_holding(kubeify_server::agents::ROLE, &[]).await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let sid: Uuid = c.server_id.parse().unwrap();
     // The enrolled host is a control-plane host still on an old release

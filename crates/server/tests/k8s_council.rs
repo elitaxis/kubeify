@@ -33,6 +33,10 @@ use uuid::Uuid;
 
 use common::{Api as Http, expect};
 
+/// An `online` server row without an agent session. The `agents` leader's
+/// sweep marks such a row offline (no live stream holder), after which
+/// placement, builder choice and node joins refuse it: a test using these
+/// rows holds `agents::ROLE` (`common::hold_role`) before its server starts.
 async fn insert_server(db: &TestDatabase, name: &str) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
@@ -70,6 +74,7 @@ async fn project(api: &Http, org: &str, name: &str) -> (String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_escape_needs_a_dedicated_target() {
     let db = TestDatabase::migrated().await.unwrap();
+    let _agents = common::hold_role(&db, kubeify_server::agents::ROLE).await;
     let s = common::start(&db, &[]).await;
     let (owner, org_a) = common::first_owner(&db).await;
     let o = Http::new(&s, Some(&owner));
@@ -294,6 +299,7 @@ async fn running(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedication_covers_the_hosts() {
     let db = TestDatabase::migrated().await.unwrap();
+    let _agents = common::hold_role(&db, kubeify_server::agents::ROLE).await;
     let s = common::start(&db, &[]).await;
     let state = s.state();
     let (owner, org_a) = common::first_owner(&db).await;
@@ -558,6 +564,7 @@ async fn dedication_covers_the_hosts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedication_lifecycle() {
     let db = TestDatabase::migrated().await.unwrap();
+    let _agents = common::hold_role(&db, kubeify_server::agents::ROLE).await;
     let s = common::start(&db, &[]).await;
     let (owner, org_a) = common::first_owner(&db).await;
     let o = Http::new(&s, Some(&owner));
@@ -853,6 +860,7 @@ async fn workload_row(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kubernetes_saves_ports_and_purges() {
     let db = TestDatabase::migrated().await.unwrap();
+    let _agents = common::hold_role(&db, kubeify_server::agents::ROLE).await;
     let s = common::start(&db, &[]).await;
     let state = s.state();
     let (owner, org_a) = common::first_owner(&db).await;
