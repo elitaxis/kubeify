@@ -1146,8 +1146,8 @@ pub struct OrgRoutingView {
     /// Wildcard base for this org's generated names (null: the instance's).
     pub preview_base_domain: Option<String>,
     /// What setting a base would publish now in this org (examples only of
-    /// resources the caller may read). Only on `GET`; null in the `PUT`
-    /// answer.
+    /// resources the caller may read). Only on `GET`, and only for callers
+    /// who may change the org's settings; null otherwise.
     pub would_publish: Option<WouldPublish>,
 }
 
@@ -1165,11 +1165,21 @@ pub async fn get_org_routing(
     ApiPath(org_id): ApiPath<Uuid>,
 ) -> Result<Json<OrgRoutingView>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    // Only for those who can set the base: the counts cover the whole org,
+    // including projects a member may not read.
+    let manages = caller
+        .authorize(
+            Permission::SettingsManage,
+            &kubeify_core::authz::Target::Org { org_id: org.id },
+        )
+        .is_ok();
     Ok(Json(OrgRoutingView {
         preview_base_domain: db::org_base(&state.pool, org.id).await?,
-        would_publish: Some(
-            would_publish(&state, &caller, crate::routing::PublishScope::Org(org.id)).await?,
-        ),
+        would_publish: if manages {
+            Some(would_publish(&state, &caller, crate::routing::PublishScope::Org(org.id)).await?)
+        } else {
+            None
+        },
     }))
 }
 
