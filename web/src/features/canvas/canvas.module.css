@@ -481,6 +481,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  /* As tall as New resource beside it, with or without the Canvas/Table switch. */
+  min-height: 2rem;
   max-width: calc(100% - var(--panel-w, 0px) - 12rem);
   color: var(--color-text-2);
   pointer-events: none;
@@ -757,6 +759,16 @@
 
   .desktopOnly {
     display: none;
+  }
+
+  /* No canvas header on phones: the notice starts under the top bar, without a rule of its own there. */
+  .stageNotice[data-empty-notice] {
+    padding: var(--space-4) var(--space-4) var(--space-6);
+  }
+
+  .stageNotice[data-empty-notice] > section:first-child {
+    border-top: 0;
+    padding-top: 0;
   }
 
   /* Same size as on a desktop inside the 48px bar; the 44px touch target grows invisibly around it. */

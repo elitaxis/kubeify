@@ -608,20 +608,22 @@
 }
 
 .logQuery {
-  display: flex;
+  position: relative;
   flex: 1 1 16rem;
-  align-items: center;
-  gap: var(--space-1);
 }
 
-.logQuery > :first-child {
-  flex: 1;
-  min-width: 0;
+.logQuery :global(input) {
+  padding-right: 2.5rem;
 }
 
-/* The regex switch as a ".*" toggle beside the filter it changes. */
+/* The regex switch as a ".*" toggle inside the end of the filter it changes. */
 .regexToggle {
+  position: absolute;
+  top: 50%;
+  right: 3px;
   min-width: 2rem;
+  height: 1.625rem;
+  translate: 0 -50%;
   font-family: var(--font-mono);
   font-size: var(--text-mono);
 }

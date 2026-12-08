@@ -330,8 +330,10 @@ function NoDomains({ ports, compose, onAdd, reload }: { ports: readonly number[]
           No domains yet. Generated names are on in {envName}, but none was made: they need a wildcard base or sslip.io-style names, which an instance admin sets in
           Settings → Instance → Domains.
         </p>
-      ) : (
+      ) : canGenerate || onAdd ? (
         <p className={styles.muted}>No domains yet. Generate one, or point a DNS record at the server and add your own.</p>
+      ) : (
+        <p className={styles.muted}>No domains yet. Adding one needs domain:manage.</p>
       )}
       {!portless && !waiting && (canGenerate || onAdd) ? (
         <div className={styles.formActions}>
