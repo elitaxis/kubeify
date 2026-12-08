@@ -27,6 +27,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./certs.module.css"
+import { OrgGeneratedBase } from "./org-generated-base"
 import {
   certificatesPath,
   providersPath,
@@ -559,6 +560,7 @@ export function OrgCertificatesScreen() {
               <CertificatesBlock scope={scope} canManage={canManage} providers={providers.data?.items ?? []} dialog={dialog} setDialog={setDialog} />
             </Section>
             {canProviders ? <ProvidersSection scope={scope} canManage={canProviders} list={providers} /> : null}
+            {org ? <OrgGeneratedBase orgId={org.id} canEdit={perms.can("settings:manage")} /> : null}
           </div>
         ) : (
           <SkeletonLines lines={4} label="Loading…" />

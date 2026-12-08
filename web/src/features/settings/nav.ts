@@ -51,7 +51,7 @@ export const orgSettings: SubnavGroup = {
     {
       href: r("/settings/certificates"),
       label: "Domains and certificates",
-      keywords: ["tls", "https", "ssl", "acme", "lets encrypt", "dns providers", "dns-01", "cloudflare", "route53", "wildcard", "upload certificate"],
+      keywords: ["tls", "https", "ssl", "acme", "lets encrypt", "dns providers", "dns-01", "cloudflare", "route53", "wildcard", "upload certificate", "generated domains", "wildcard base"],
     },
     { href: r("/settings/registry"), label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
   ],
