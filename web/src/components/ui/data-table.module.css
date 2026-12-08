@@ -298,6 +298,11 @@
     padding-block: 0;
   }
 
+  /* Plain headers beside 44 px sort buttons center on the same line as them. */
+  .table:has(.sort) .th {
+    padding-bottom: 0;
+  }
+
   .table[data-dense] .td {
     padding-block: var(--space-3);
   }

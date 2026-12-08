@@ -40,7 +40,7 @@ export function RolesScreen() {
       cell: (row) => <StackedCell primary={row.name} secondary={row.description || undefined} />,
       sortValue: (row) => (row.builtin ? `0${row.name}` : `1${row.name}`),
     },
-    { key: "type", header: "Type", cell: (row) => (row.builtin ? "Built-in" : <Tag>Custom</Tag>), muted: true },
+    { key: "type", header: "Type", cell: (row) => (row.builtin ? <span className={styles.nowrap}>Built-in</span> : <Tag>Custom</Tag>), muted: true },
     { key: "permissions", header: "Permissions", cell: (row) => row.permissions.length, align: "end", sortValue: (row) => row.permissions.length, hideOnNarrow: true },
   ]
 
