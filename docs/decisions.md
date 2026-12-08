@@ -2025,4 +2025,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   else the inline file), so a stack whose service shares the host's
   network no longer reads "Private". The UI reads that field everywhere
   and falls back to its own reading only for a control plane that does
-  not send it.
+  not send it. *Also amended (council R2):* turning on sslip.io-style
+  names or saving a wildcard base (the instance's or an org's) names,
+  within seconds, every app already waiting for one: apps of environments
+  whose "publish every app" switch is on (it can be on with no base) and
+  pull request previews, in any org for the instance settings. The copy
+  said "publishes nothing"; now `GET /instance/routing` (`would_publish`:
+  `sslip`, `base`, across orgs, for instance admins) and
+  `GET /orgs/{id}/routing` (`would_publish`, that org; example names only
+  of resources the caller may read) count them, the actions say "publishes
+  nothing now" or ask "This publishes N apps in M environments now: …"
+  first.

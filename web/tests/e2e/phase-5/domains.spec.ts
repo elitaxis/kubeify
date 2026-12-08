@@ -111,7 +111,13 @@ test("instance settings: panel domain, bootstrap port guard and generated names"
   // Disabling the bootstrap port needs a passing check first.
   await expect(page.getByRole("button", { name: "Disable bootstrap port" })).toHaveAttribute("aria-disabled", "true")
   await page.getByLabel("Wildcard base").fill("apps.larchwood.dev")
+  // Apps other suites left waiting for a name (an environment that publishes every app) would be published by the
+  // base: then saving asks first, naming how many.
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const waiting = (await owner.get<{ preview_base_domain: string | null; would_publish: { base: { resources: number } } }>("/instance/routing")).would_publish.base.resources
+  await owner.dispose()
   await page.getByRole("button", { name: "Save generated names" }).click()
+  if (waiting > 0) await page.getByRole("alertdialog").getByRole("button", { name: "Save and publish" }).click()
   await expect(page.getByRole("button", { name: "Save generated names" })).toBeDisabled()
   await review(page, "settings-domains", shots)
   // An app's domain cannot become the panel domain.
@@ -247,13 +253,25 @@ test("Domains tab: undo a generated name", async ({ page }) => {
   await owner.dispose()
 })
 
-// No base for generated names: an instance admin turns on sslip.io names right from the Domains tab, which
-// publishes nothing and makes "Generate domain" available (the server's public address was set above).
-test("Domains tab: an instance admin turns on sslip.io names in one click", async ({ page }) => {
+// No base for generated names: an instance admin turns on sslip.io names right from the Domains tab, which makes
+// "Generate domain" available (the server's public address was set above). It also names every app already waiting
+// for one, here in an environment that publishes every app: the tab says so and asks first.
+test("Domains tab: an instance admin turns on sslip.io names, after a plain confirm", async ({ page }) => {
   const owner = await Api.as(ownerStatePath, baseURL)
   const before = await owner.get<{ preview_base_domain: string | null; sslip_enabled: boolean }>("/instance/routing")
   await owner.send("PUT", "/instance/routing", { preview_base_domain: "", sslip_enabled: false })
   try {
+    // Another project whose environment publishes every app, switched on while there's no base: its app waits.
+    const org = await defaultOrg(owner)
+    const waitingProject = await owner.send<{ project: { id: string; slug: string } }>("POST", `/orgs/${org.id}/projects`, { name: unique("ledger"), environments: ["production"] })
+    const waitingEnv = (await owner.get<{ environments: { id: string }[] }>(`/projects/${waitingProject.project.id}`)).environments[0]!.id
+    await owner.send("PUT", `/environments/${waitingEnv}/routing`, { auto_domains: true })
+    const waitingApp = await owner.send<{ id: string; slug: string }>("POST", `/environments/${waitingEnv}/resources`, {
+      kind: "app",
+      name: "ledger-api",
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 8080 }] },
+    })
     const appId = (
       await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
         kind: "app",
@@ -264,14 +282,24 @@ test("Domains tab: an instance admin turns on sslip.io names in one click", asyn
     ).id
     await open(page, `/resources/${appId}/domains`)
     const domains = page.getByRole("region", { name: "Domains" })
-    await expect(domains.getByText(/turning them on publishes nothing by itself/)).toBeVisible()
+    await expect(domains.getByText(/turning them on publishes \d+ apps? in \d+ environments? now\./)).toBeVisible()
     await expect(domains.getByRole("button", { name: "Generate domain" })).toHaveCount(0)
-    await review(page, "domains-no-base-admin", shots)
     await domains.getByRole("button", { name: "Use sslip.io names" }).click()
+    const confirm = page.getByRole("alertdialog")
+    await expect(confirm.getByRole("heading", { name: /^Publish \d+ apps? now\?$/ })).toBeVisible()
+    await expect(confirm).toContainText(`${waitingProject.project.slug} / production / ${waitingApp.slug}`)
+    // Cancel changes nothing.
+    await confirm.getByRole("button", { name: "Cancel" }).click()
+    expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(false)
+    await domains.getByRole("button", { name: "Use sslip.io names" }).click()
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use sslip.io names" }).click()
     await expect(domains.getByRole("button", { name: "Generate domain" })).toBeVisible()
-    // Nothing was published.
-    expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
     expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(true)
+    // This app stays private; the waiting one gets its name within seconds.
+    expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
+    await expect
+      .poll(async () => (await owner.get<{ domains: { hostname: string }[] }>(`/resources/${waitingApp.id}/domains`)).domains.map((d) => d.hostname), { timeout: 30_000 })
+      .toEqual([expect.stringMatching(/^ledger-api-production-.*\.sslip\.io$/)])
   } finally {
     await owner.send("PUT", "/instance/routing", { preview_base_domain: before.preview_base_domain ?? "", sslip_enabled: before.sslip_enabled })
     await owner.dispose()

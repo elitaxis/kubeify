@@ -14831,7 +14831,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                  "$ref": "#/components/schemas/OrgRoutingView"
                 }
               }
             }
@@ -14881,7 +14881,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                  "$ref": "#/components/schemas/OrgRoutingView"
                 }
               }
             }
@@ -32726,6 +32726,24 @@
           }
         }
       },
+      "InstanceWouldPublish": {
+        "type": "object",
+        "description": "What each instance-wide setting would publish now.",
+        "required": [
+          "sslip",
+          "base"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/WouldPublish",
+            "description": "Setting a wildcard base."
+          },
+          "sslip": {
+            "$ref": "#/components/schemas/WouldPublish",
+            "description": "Turning on sslip.io-style names."
+          }
+        }
+      },
       "Invite": {
         "type": "object",
         "description": "An invite (the token is only returned once, at creation).",
@@ -36131,6 +36149,30 @@
               "null"
             ],
             "description": "Wildcard base for this org's generated names (null: the instance's)."
+          }
+        }
+      },
+      "OrgRoutingView": {
+        "type": "object",
+        "description": "An org's preview-domain settings, and what setting a base would do.",
+        "properties": {
+          "preview_base_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wildcard base for this org's generated names (null: the instance's)."
+          },
+          "would_publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WouldPublish",
+                "description": "What setting a base would publish now in this org (examples only of\nresources the caller may read). Only on `GET`; null in the `PUT`\nanswer."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -40523,6 +40565,17 @@
               "type": "string"
             },
             "description": "Things to know about the saved settings (for example custom domains\nof organizations already one label under a new wildcard base: they\nkeep their names, and generated names avoid them)."
+          },
+          "would_publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InstanceWouldPublish",
+                "description": "What turning on sslip.io-style names, or setting a wildcard base,\nwould publish now, across every org (only on `GET`; null in the\n`PUT` answer, which does not wait for the names to be given out)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -45114,6 +45167,64 @@
           "sat",
           "sun"
         ]
+      },
+      "WouldPublish": {
+        "type": "object",
+        "description": "What giving generated names a base would publish within seconds: the\nresources waiting for a name (apps of environments that publish every\napp, apps and services of active pull request previews, with a port\nand no name yet) that have no base now (decision n56).",
+        "required": [
+          "resources",
+          "environments",
+          "examples"
+        ],
+        "properties": {
+          "environments": {
+            "type": "integer",
+            "description": "In how many environments.",
+            "minimum": 0
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WouldPublishItem"
+            },
+            "description": "The first ten the caller may read, by slug."
+          },
+          "resources": {
+            "type": "integer",
+            "description": "How many resources would get a public name.",
+            "minimum": 0
+          }
+        }
+      },
+      "WouldPublishItem": {
+        "type": "object",
+        "description": "One resource that would be published.",
+        "required": [
+          "project",
+          "environment",
+          "resource"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "description": "Environment slug."
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its org's slug (instance-wide settings only)."
+          },
+          "project": {
+            "type": "string",
+            "description": "Project slug."
+          },
+          "resource": {
+            "type": "string",
+            "description": "Resource slug."
+          }
+        }
       },
       "WwwRedirect": {
         "type": "string",

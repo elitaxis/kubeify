@@ -17,9 +17,10 @@ import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
 import { LoadError } from "@/features/shared/load-error"
+import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
+import type { DnsCheck, Domain, DomainList, RoutingSettings } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
@@ -289,7 +290,7 @@ function DomainsPanel() {
 // No domains: the app is private, which is the default (decision n56), not a problem. Say who can reach it and
 // at what address, with publishing one click away: a generated name when the org has a base for one, or your own
 // name. When a name can't be generated, one line says why and who fixes it where; an instance admin can turn on
-// sslip.io names right here, which publishes nothing by itself. A published port or the host's network already
+// sslip.io names right here (saying first what that publishes in other environments). A published port or the host's network already
 // makes it public at the server's address, so then it says that instead of "private".
 function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   const { resource, environment, perms, servers } = useResource()
@@ -405,27 +406,40 @@ function sharing(name: string, services: readonly string[]): string {
 }
 
 // For instance admins when no generated name can be made: one click turns on sslip.io names for the instance
-// (`PUT /instance/routing`), which only makes "Generate domain" available. Nothing is published until someone
-// generates a name or turns on an environment's switch. A wildcard base stays one link away.
+// (`PUT /instance/routing`), which makes "Generate domain" available. It also names, within seconds, every app already
+// waiting for one in any org (environments that publish every app, pull request previews): the API counts them, and
+// the action says so and asks first. A wildcard base stays one link away.
 function UseSslipNames({ resourceId, slug }: { resourceId: string; slug: string }) {
+  const settings = useApi<RoutingSettings>("/instance/routing")
+  const waiting = settings.data?.would_publish?.sslip
   const [saving, setSaving] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const turnOn = async () => {
+    await api.put("/instance/routing", { sslip_enabled: true })
+    notify.success("sslip.io names are on", {
+      description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name.` : "Nothing else was published.",
+    })
+    await invalidate(domainsKey(resourceId), "/instance/routing")
+  }
   return (
     <>
       <p>
         Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{slug}.203-0-113-7.sslip.io</span> work
-        without DNS setup; turning them on publishes nothing by itself.
+        without DNS setup; turning them on {publishesNow(waiting) ?? "also names apps already waiting for one"}.
       </p>
       <div className={styles.formActions}>
         <Button
           size="sm"
-          disabled={saving}
+          disabled={saving || !settings.data}
           aria-busy={saving || undefined}
           onClick={async () => {
+            if (waiting?.resources) {
+              setConfirming(true)
+              return
+            }
             setSaving(true)
             try {
-              await api.put("/instance/routing", { sslip_enabled: true })
-              notify.success("sslip.io names are on", { description: "Nothing is published until someone generates a domain." })
-              await invalidate(domainsKey(resourceId), "/instance/routing")
+              await turnOn()
             } catch (caught) {
               notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
             } finally {
@@ -439,6 +453,9 @@ function UseSslipNames({ resourceId, slug }: { resourceId: string; slug: string 
           Set a wildcard base instead
         </Link>
       </div>
+      {waiting?.resources ? (
+        <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use sslip.io names" onConfirm={turnOn} />
+      ) : null}
     </>
   )
 }

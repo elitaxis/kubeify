@@ -10915,6 +10915,13 @@ export interface components {
             /** @description Kubeify version it runs. */
             version: string;
         };
+        /** @description What each instance-wide setting would publish now. */
+        InstanceWouldPublish: {
+            /** @description Setting a wildcard base. */
+            base: components["schemas"]["WouldPublish"];
+            /** @description Turning on sslip.io-style names. */
+            sslip: components["schemas"]["WouldPublish"];
+        };
         /** @description An invite (the token is only returned once, at creation). */
         Invite: {
             /**
@@ -12558,6 +12565,12 @@ export interface components {
         OrgRoutingSettings: {
             /** @description Wildcard base for this org's generated names (null: the instance's). */
             preview_base_domain?: string | null;
+        };
+        /** @description An org's preview-domain settings, and what setting a base would do. */
+        OrgRoutingView: {
+            /** @description Wildcard base for this org's generated names (null: the instance's). */
+            preview_base_domain?: string | null;
+            would_publish?: components["schemas"]["WouldPublish"] | null;
         };
         /**
          * @description What triggered a deployment request.
@@ -14615,6 +14628,7 @@ export interface components {
              *     keep their names, and generated names avoid them).
              */
             warnings?: string[];
+            would_publish?: components["schemas"]["InstanceWouldPublish"] | null;
         };
         /** @description The effective runtime policy for one workload. */
         RuntimePolicy: {
@@ -16717,6 +16731,31 @@ export interface components {
          */
         Weekday: "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
         /**
+         * @description What giving generated names a base would publish within seconds: the
+         *     resources waiting for a name (apps of environments that publish every
+         *     app, apps and services of active pull request previews, with a port
+         *     and no name yet) that have no base now (decision n56).
+         */
+        WouldPublish: {
+            /** @description In how many environments. */
+            environments: number;
+            /** @description The first ten the caller may read, by slug. */
+            examples: components["schemas"]["WouldPublishItem"][];
+            /** @description How many resources would get a public name. */
+            resources: number;
+        };
+        /** @description One resource that would be published. */
+        WouldPublishItem: {
+            /** @description Environment slug. */
+            environment: string;
+            /** @description Its org's slug (instance-wide settings only). */
+            org?: string | null;
+            /** @description Project slug. */
+            project: string;
+            /** @description Resource slug. */
+            resource: string;
+        };
+        /**
          * @description www ↔ apex redirect of a domain.
          * @enum {string}
          */
@@ -16963,6 +17002,7 @@ export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
 export type SchemaInstanceView = components['schemas']['InstanceView'];
+export type SchemaInstanceWouldPublish = components['schemas']['InstanceWouldPublish'];
 export type SchemaInvite = components['schemas']['Invite'];
 export type SchemaInviteList = components['schemas']['InviteList'];
 export type SchemaInviteStatus = components['schemas']['InviteStatus'];
@@ -17060,6 +17100,7 @@ export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
 export type SchemaOrgRoutingSettings = components['schemas']['OrgRoutingSettings'];
+export type SchemaOrgRoutingView = components['schemas']['OrgRoutingView'];
 export type SchemaOriginKind = components['schemas']['OriginKind'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPanelCheck = components['schemas']['PanelCheck'];
@@ -17299,6 +17340,8 @@ export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
 export type SchemaWeekday = components['schemas']['Weekday'];
+export type SchemaWouldPublish = components['schemas']['WouldPublish'];
+export type SchemaWouldPublishItem = components['schemas']['WouldPublishItem'];
 export type SchemaWwwRedirect = components['schemas']['WwwRedirect'];
 export type $defs = Record<string, never>;
 export interface operations {
@@ -28543,7 +28586,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                    "application/json": components["schemas"]["OrgRoutingView"];
                 };
             };
             /** @description No such org (or not a member). */
@@ -28579,7 +28622,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                    "application/json": components["schemas"]["OrgRoutingView"];
                 };
             };
             /** @description Missing settings:manage on the org. */

@@ -578,6 +578,62 @@ pub async fn generated_base(
     Ok(None)
 }
 
+/// A setting that gives generated names a base, for [`would_publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishScope {
+    /// Turning on sslip.io-style names (instance-wide).
+    Sslip,
+    /// Setting the instance's wildcard base.
+    InstanceBase,
+    /// Setting this org's own wildcard base.
+    Org(kubeify_core::OrgId),
+}
+
+/// What turning on `scope` would publish within seconds: the resources
+/// [`ensure_generated`] is waiting to name (apps of environments that
+/// publish every app, apps and services of active pull request previews,
+/// with a TCP port and no name yet) that have no base now and would have
+/// one after the change. At most 200 (the pass's own batch).
+pub async fn would_publish(
+    state: &AppState,
+    scope: PublishScope,
+) -> Result<Vec<db::GeneratedCandidate>, CoreError> {
+    let settings = db::settings(&state.pool).await?;
+    let mut out = Vec::new();
+    for c in db::generated_candidates(&state.pool).await? {
+        if matches!(scope, PublishScope::Org(o) if o != c.org_id) {
+            continue;
+        }
+        let Ok(spec) = serde_json::from_value::<ResourceSpec>(c.spec.clone()) else {
+            continue;
+        };
+        if generated_port(&spec).is_none()
+            || generated_base(state, c.org_id, c.server_id)
+                .await?
+                .is_some()
+        {
+            continue;
+        }
+        // No base now: neither an org base nor the instance's, and no
+        // usable sslip.io-style name.
+        let after = match scope {
+            PublishScope::Org(_) => true,
+            PublishScope::InstanceBase => db::org_base(&state.pool, c.org_id).await?.is_none(),
+            PublishScope::Sslip => {
+                db::org_base(&state.pool, c.org_id).await?.is_none()
+                    && settings.preview_base_domain.is_none()
+                    && public_address(state, c.server_id)
+                        .await
+                        .is_some_and(names::sslip_usable)
+            }
+        };
+        if after {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// The container port a generated name routes to: the first TCP port.
 /// `None` without one (nothing to route to, so no name).
 #[must_use]

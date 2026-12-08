@@ -192,7 +192,8 @@ export type ServerRouting = S["ServerRoutingView"]
 export type RoutingSettings = S["RoutingSettingsView"]
 export type PanelCheck = S["PanelCheck"]
 export type EnvironmentRouting = S["EnvironmentRouting"]
-export type OrgRoutingSettings = S["OrgRoutingSettings"]
+export type OrgRoutingSettings = S["OrgRoutingView"]
+export type WouldPublish = S["WouldPublish"]
 
 // Phase 6 (clusters): provisioned k3s and imported clusters.
 export type Cluster = S["Cluster"]

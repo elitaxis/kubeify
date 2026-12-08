@@ -6,56 +6,68 @@ import { FormField, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
+import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { OrgRoutingSettings } from "@/lib/api/types"
-import { setCached, useApi } from "@/lib/data"
+import type { OrgRoutingSettings, WouldPublish } from "@/lib/api/types"
+import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "./certs.module.css"
 
 // The organization's own wildcard base for generated names (`/orgs/{id}/routing`). Without one, the instance's
-// base or sslip.io names apply. Setting it publishes nothing: apps stay private until someone generates a domain
-// or turns on an environment's switch (decision n56). Org admins (`settings:manage`) change it; others read it.
+// base or sslip.io names apply. Setting it also names, within seconds, this organization's apps already waiting for
+// one (environments that publish every app, pull request previews; decision n56): the API counts them, the copy says
+// how many and saving asks first when it isn't none. Org admins (`settings:manage`) change it; others read it.
 export function OrgGeneratedBase({ orgId, canEdit }: { orgId: string; canEdit: boolean }) {
   const key = `/orgs/${orgId}/routing`
   const routing = useApi<OrgRoutingSettings>(key)
+  const now = routing.data?.preview_base_domain ? null : publishesNow(routing.data?.would_publish)
   return (
     <Section
       id="generated-domains"
       title="Generated domains"
-      description="Where Generate domain names this organization’s apps. Setting it publishes nothing."
+      description={`Where Generate domain names this organization’s apps.${now ? ` Setting it ${now}.` : ""}`}
     >
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="generated domain settings" />
       ) : routing.data ? (
-        <BaseForm key={routing.data.preview_base_domain ?? ""} path={key} current={routing.data.preview_base_domain ?? ""} canEdit={canEdit} />
+        <BaseForm key={routing.data.preview_base_domain ?? ""} path={key} current={routing.data.preview_base_domain ?? ""} waiting={routing.data.would_publish ?? undefined} canEdit={canEdit} />
       ) : null}
     </Section>
   )
 }
 
-function BaseForm({ path, current, canEdit }: { path: string; current: string; canEdit: boolean }) {
+function BaseForm({ path, current, waiting, canEdit }: { path: string; current: string; waiting?: WouldPublish; canEdit: boolean }) {
   const [base, setBase] = useState(current)
   const [error, setError] = useState<string | undefined>()
-  const changed = base.trim().toLowerCase() !== current
+  const [confirming, setConfirming] = useState(false)
+  const next = base.trim().toLowerCase()
+  const changed = next !== current
+  // Only a first base publishes what waits: with one already set, those apps have their names.
+  const publishing = next && !current && waiting?.resources ? waiting : undefined
+  const submit = async () => {
+    setError(undefined)
+    try {
+      const saved = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
+      setCached(path, saved)
+      notify.success(saved.preview_base_domain ? `Generated domains go under ${saved.preview_base_domain}` : "Generated domains use the instance’s base", {
+        description: publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for a name.` : "Names already given out keep their host.",
+      })
+      await invalidate(path)
+    } catch (caught) {
+      const byField = fieldErrors(caught)
+      const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
+      setError(byField.preview_base_domain ?? conflict)
+      if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
+    }
+  }
   return (
     <form
       className={styles.form}
       onSubmit={async (event) => {
         event.preventDefault()
         if (!canEdit) return
-        setError(undefined)
-        try {
-          const next = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
-          setCached(path, next)
-          notify.success(next.preview_base_domain ? `Generated domains go under ${next.preview_base_domain}` : "Generated domains use the instance’s base", {
-            description: "Names already given out keep their host.",
-          })
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
-          setError(byField.preview_base_domain ?? conflict)
-          if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
-        }
+        if (publishing) setConfirming(true)
+        else await submit()
       }}
     >
       <FormField
@@ -85,6 +97,7 @@ function BaseForm({ path, current, canEdit }: { path: string; current: string; c
           </Button>
         </div>
       ) : null}
+      {publishing ? <PublishConfirm value={publishing} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </form>
   )
 }

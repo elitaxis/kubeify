@@ -1852,3 +1852,219 @@ async fn the_resource_view_resolves_its_exposure() {
     );
     s.shutdown().await;
 }
+
+/// What turning on sslip.io-style names or setting a base would publish
+/// now (decision n56): the apps of environments that publish every app
+/// (on with no base) and have no name yet, counted per scope. Instance
+/// admins see every org's; an org's own count names only resources the
+/// caller may read, and never another org's.
+#[tokio::test]
+async fn settings_say_what_a_base_would_publish() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    // The test runs the generation pass itself.
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{server}/routing"),
+            json!({"public_address": "198.51.99.40"}),
+        )
+        .await,
+        200,
+    );
+    let org_b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let publish_every_app = |env: String| {
+        let api = api.clone();
+        async move {
+            expect(
+                &api.put(
+                    &format!("/api/v1/environments/{env}/routing"),
+                    json!({"auto_domains": true}),
+                )
+                .await,
+                200,
+            );
+        }
+    };
+    // Org A: two environments that publish every app (one app each, and a
+    // service that waits for a request), one that does not.
+    let (prod, staging) = new_environments(&api, &org_a.to_string(), "shop").await;
+    publish_every_app(prod.clone()).await;
+    publish_every_app(staging.clone()).await;
+    resource(
+        &api,
+        &prod,
+        "web",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    resource(
+        &api,
+        &prod,
+        "queue",
+        "service",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    resource(
+        &api,
+        &staging,
+        "orders",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let (quiet, _) = new_environments(&api, &org_a.to_string(), "quiet").await;
+    resource(
+        &api,
+        &quiet,
+        "calm",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    // Org B: one.
+    let (b_env, _) = new_environments(&api, &org_b, "bravo").await;
+    publish_every_app(b_env.clone()).await;
+    resource(
+        &api,
+        &b_env,
+        "secret-app",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    for scope in ["sslip", "base"] {
+        let w = &instance["would_publish"][scope];
+        assert_eq!(w["resources"], 3, "{scope}: {instance}");
+        assert_eq!(w["environments"], 3, "{scope}: {instance}");
+        let names: Vec<&str> = w["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["resource"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"secret-app"), "{instance}");
+        assert!(
+            !names.contains(&"queue") && !names.contains(&"calm"),
+            "{instance}"
+        );
+        assert!(
+            w["examples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["org"].is_string()),
+            "{instance}"
+        );
+    }
+
+    // An org admin of A: A's count, A's names only, no instance view.
+    let admin = common::user(&db, "admin-a@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org_a}/members"),
+        json!({"user_id": admin.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Admin.id().to_string()}),
+    )
+    .await;
+    let a = Api::new(&s, Some(&admin));
+    expect(&a.get("/api/v1/instance/routing").await, 403);
+    let mine = expect(&a.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    let w = &mine["would_publish"];
+    assert_eq!(w["resources"], 2, "{mine}");
+    assert_eq!(w["environments"], 2, "{mine}");
+    let text = w.to_string();
+    assert!(
+        text.contains("\"web\"") && text.contains("\"orders\""),
+        "{mine}"
+    );
+    assert!(
+        !text.contains("secret-app") && !text.contains("bravo"),
+        "{mine}"
+    );
+    assert!(w["examples"][0]["org"].is_null(), "{mine}");
+    // Not a member of B: nothing about B at all.
+    expect(&a.get(&format!("/api/v1/orgs/{org_b}/routing")).await, 404);
+    // A viewer of one environment: the count, but only names it may read.
+    let viewer = common::user(&db, "viewer-a@example.com").await;
+    let project: String =
+        sqlx::query_scalar("SELECT project_id::text FROM environments WHERE id = $1::uuid")
+            .bind(&prod)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org_a}/members"),
+        json!({"user_id": viewer.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string(),
+               "project_id": project, "environment_id": staging}),
+    )
+    .await;
+    let v = Api::new(&s, Some(&viewer));
+    let seen = expect(&v.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    assert_eq!(seen["would_publish"]["resources"], 2, "{seen}");
+    let names: Vec<&str> = seen["would_publish"]["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["resource"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["orders"], "{seen}");
+
+    // Once B has its own base (and the pass named its app), the instance's
+    // settings would publish only A's; once A's names are out, nothing.
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org_b}/routing"),
+            json!({"preview_base_domain": "apps.bravo.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    assert_eq!(
+        instance["would_publish"]["base"]["resources"], 2,
+        "{instance}"
+    );
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": true}))
+            .await,
+        200,
+    );
+    kubeify_server::routing::ensure_generated(s.state())
+        .await
+        .unwrap();
+    let instance = expect(&api.get("/api/v1/instance/routing").await, 200);
+    for scope in ["sslip", "base"] {
+        assert_eq!(
+            instance["would_publish"][scope],
+            json!({"resources": 0, "environments": 0, "examples": []}),
+            "{instance}"
+        );
+    }
+    let mine = expect(&a.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
+    assert_eq!(mine["would_publish"]["resources"], 0, "{mine}");
+    s.shutdown().await;
+}

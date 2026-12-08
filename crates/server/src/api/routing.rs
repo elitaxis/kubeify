@@ -597,6 +597,90 @@ pub async fn check_hostname_dns(
     Ok(Json(dns::check(host.as_str(), &expected).await))
 }
 
+// ------------------------------------------------- what a base publishes
+
+/// What giving generated names a base would publish within seconds: the
+/// resources waiting for a name (apps of environments that publish every
+/// app, apps and services of active pull request previews, with a port
+/// and no name yet) that have no base now (decision n56).
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct WouldPublish {
+    /// How many resources would get a public name.
+    pub resources: usize,
+    /// In how many environments.
+    pub environments: usize,
+    /// The first ten the caller may read, by slug.
+    pub examples: Vec<WouldPublishItem>,
+}
+
+/// One resource that would be published.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WouldPublishItem {
+    /// Its org's slug (instance-wide settings only).
+    pub org: Option<String>,
+    /// Project slug.
+    pub project: String,
+    /// Environment slug.
+    pub environment: String,
+    /// Resource slug.
+    pub resource: String,
+}
+
+/// What each instance-wide setting would publish now.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct InstanceWouldPublish {
+    /// Turning on sslip.io-style names.
+    pub sslip: WouldPublish,
+    /// Setting a wildcard base.
+    pub base: WouldPublish,
+}
+
+async fn would_publish(
+    state: &AppState,
+    caller: &Caller,
+    scope: crate::routing::PublishScope,
+) -> Result<WouldPublish, ApiError> {
+    let found = crate::routing::would_publish(state, scope).await?;
+    let instance = !matches!(scope, crate::routing::PublishScope::Org(_));
+    let environments: std::collections::BTreeSet<_> =
+        found.iter().map(|c| c.environment_id).collect();
+    let mut examples = Vec::new();
+    for c in &found {
+        if examples.len() == 10 {
+            break;
+        }
+        // Names only of resources the caller may read (instance admins
+        // read every org's).
+        let target = kubeify_core::authz::Target::Resource {
+            org_id: c.org_id,
+            project_id: c.project_id,
+            environment_id: c.environment_id,
+            resource_id: c.resource_id,
+        };
+        if !instance && caller.authorize(Permission::ResourceRead, &target).is_err() {
+            continue;
+        }
+        let org = if instance {
+            kubeify_db::tenancy::get_org(&state.pool, c.org_id)
+                .await?
+                .map(|o| o.slug)
+        } else {
+            None
+        };
+        examples.push(WouldPublishItem {
+            org,
+            project: c.project_slug.clone(),
+            environment: c.environment_slug.clone(),
+            resource: c.resource_slug.clone(),
+        });
+    }
+    Ok(WouldPublish {
+        resources: found.len(),
+        environments: environments.len(),
+        examples,
+    })
+}
+
 // ------------------------------------------------------ instance settings
 
 /// Instance routing settings.
@@ -628,6 +712,10 @@ pub struct RoutingSettingsView {
     /// keep their names, and generated names avoid them).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// What turning on sslip.io-style names, or setting a wildcard base,
+    /// would publish now, across every org (only on `GET`; null in the
+    /// `PUT` answer, which does not wait for the names to be given out).
+    pub would_publish: Option<InstanceWouldPublish>,
 }
 
 impl From<db::RoutingSettings> for RoutingSettingsView {
@@ -640,6 +728,7 @@ impl From<db::RoutingSettings> for RoutingSettingsView {
             sslip_enabled: s.sslip_enabled,
             sslip_suffix: s.sslip_suffix,
             warnings: Vec::new(),
+            would_publish: None,
         }
     }
 }
@@ -656,7 +745,12 @@ pub async fn get_routing_settings(
     caller: Caller,
 ) -> Result<Json<RoutingSettingsView>, ApiError> {
     caller.authorize_instance(InstancePermission::Settings)?;
-    Ok(Json(db::settings(&state.pool).await?.into()))
+    let mut view = RoutingSettingsView::from(db::settings(&state.pool).await?);
+    view.would_publish = Some(InstanceWouldPublish {
+        sslip: would_publish(&state, &caller, crate::routing::PublishScope::Sslip).await?,
+        base: would_publish(&state, &caller, crate::routing::PublishScope::InstanceBase).await?,
+    });
+    Ok(Json(view))
 }
 
 /// Changes instance routing settings (omitted fields unchanged; an empty
@@ -1046,11 +1140,22 @@ pub struct OrgRoutingSettings {
     pub preview_base_domain: Option<String>,
 }
 
+/// An org's preview-domain settings, and what setting a base would do.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OrgRoutingView {
+    /// Wildcard base for this org's generated names (null: the instance's).
+    pub preview_base_domain: Option<String>,
+    /// What setting a base would publish now in this org (examples only of
+    /// resources the caller may read). Only on `GET`; null in the `PUT`
+    /// answer.
+    pub would_publish: Option<WouldPublish>,
+}
+
 #[utoipa::path(
     get, path = "/api/v1/orgs/{org_id}/routing", tag = "routing", operation_id = "getOrgRouting",
     params(("org_id" = Uuid, Path, description = "Org ID")),
     responses(
-        (status = 200, description = "The org's routing settings.", body = OrgRoutingSettings),
+        (status = 200, description = "The org's routing settings.", body = OrgRoutingView),
         (status = 404, description = "No such org (or not a member).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1058,10 +1163,13 @@ pub async fn get_org_routing(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(org_id): ApiPath<Uuid>,
-) -> Result<Json<OrgRoutingSettings>, ApiError> {
+) -> Result<Json<OrgRoutingView>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
-    Ok(Json(OrgRoutingSettings {
+    Ok(Json(OrgRoutingView {
         preview_base_domain: db::org_base(&state.pool, org.id).await?,
+        would_publish: Some(
+            would_publish(&state, &caller, crate::routing::PublishScope::Org(org.id)).await?,
+        ),
     }))
 }
 
@@ -1070,7 +1178,7 @@ pub async fn get_org_routing(
     params(("org_id" = Uuid, Path, description = "Org ID")),
     request_body = OrgRoutingSettings,
     responses(
-        (status = 200, description = "Saved (existing generated names keep their host).", body = OrgRoutingSettings),
+        (status = 200, description = "Saved (existing generated names keep their host).", body = OrgRoutingView),
         (status = 403, description = "Missing settings:manage on the org.", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Names under this base are used by another organization or the instance.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
@@ -1081,7 +1189,7 @@ pub async fn update_org_routing(
     caller: Caller,
     ApiPath(org_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<OrgRoutingSettings>,
-) -> Result<Json<OrgRoutingSettings>, ApiError> {
+) -> Result<Json<OrgRoutingView>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
     caller.authorize(
         Permission::SettingsManage,
@@ -1153,7 +1261,10 @@ pub async fn update_org_routing(
         .diff(Some(&before), Some(&after)),
     )
     .await?;
-    Ok(Json(after))
+    Ok(Json(OrgRoutingView {
+        preview_base_domain: after.preview_base_domain,
+        would_publish: None,
+    }))
 }
 
 // --------------------------------------------------- environment settings
