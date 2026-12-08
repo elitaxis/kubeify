@@ -17,6 +17,7 @@ interface JoinToken {
   state: string
   server_name: string | null
   labels: Record<string, string>
+  purpose: "apps" | "builds"
 }
 
 test.beforeAll(async ({}, testInfo) => {
@@ -66,7 +67,8 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   await dialog.getByLabel("Name").fill(name)
   const labels = dialog.getByRole("textbox", { name: "Labels" })
   await labels.click()
-  await page.keyboard.type("role=builder zone=ams")
+  await page.keyboard.type("zone=ams tier=edge")
+  await dialog.getByRole("radio", { name: "Dedicated build server" }).click()
   await dialog.getByRole("radio", { name: "1 hour" }).click()
   await review(page, "add-server-form", phaseTwoShots)
   await dialog.getByRole("button", { name: "Create join command" }).click()
@@ -88,7 +90,8 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   const tokens = await owner.get<JoinToken[]>("/join-tokens")
   const stored = tokens.find((token) => token.server_name === name)!
   expect(stored.state).toBe("active")
-  expect(stored.labels).toEqual({ role: "builder", zone: "ams" })
+  expect(stored.labels).toEqual({ tier: "edge", zone: "ams" })
+  expect(stored.purpose).toBe("builds")
   const secret = /'(kbj1_[^']+)'/.exec(shown)?.[1] ?? ""
   expect(secret).not.toBe("")
   expect(JSON.stringify(tokens)).not.toContain(secret)
@@ -104,7 +107,7 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   const unused = page.getByRole("table", { name: "Unused join commands" })
   const row = unused.getByRole("row").filter({ hasText: name })
   await expect(row).toBeVisible()
-  await expect(row).toContainText("role=builder")
+  await expect(row).toContainText("zone=ams")
   await review(page, "servers-join-commands", phaseTwoShots)
 
   // Revoking asks first; cancelling keeps the command.

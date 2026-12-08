@@ -316,7 +316,7 @@ export function KitGallery() {
               />
             </FormField>
             <FormField label="Labels" description="key=value. Space or Enter adds one; Backspace removes the last.">
-              <LabelsInput defaultValue={["role=builder", "zone=ams"]} onValueChange={() => {}} placeholder="role=builder" />
+              <LabelsInput defaultValue={["zone=ams", "tier=edge"]} onValueChange={() => {}} placeholder="zone=ams" />
             </FormField>
           </div>
           <div className={styles.stack}>

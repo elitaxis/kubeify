@@ -210,7 +210,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
 | BuildKit with layer caching, build secrets, multi-arch | Deviation | one BuildKit daemon per org per build server | [n5](decisions.md#n5) |
-| Build server or `builder` label, never a production node unless allowed | Done | `build.server_id`, labels, `allow_app_server` | — |
+| Build server or `builder` label, never a production node unless allowed | Deviation | builds run on a dedicated build server (`servers.purpose`) when one is online, else on the app's own server; an environment can require a build server; `build.server_id` | [n54](decisions.md#n54) |
 | Managed private registry on the mesh, or an external one | Deviation | managed registry token realm is plain HTTP on the (encrypted) mesh; imported clusters need an external registry | [n29](decisions.md#n29), [n34](decisions.md#n34) |
 | Live build logs over WebSocket | Done | build output is part of the deployment's log: live at `GET /deployments/{id}/events` (WebSocket, `api/deployments.rs`), stored at `GET /deployments/{id}/logs` | — |
 

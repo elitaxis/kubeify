@@ -6,14 +6,14 @@ import { useState } from "react"
 import { buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, LabelsInput, Segmented, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, LabelsInput, RadioField, Segmented, TextInput } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { CreatedJoinToken, ItemList, JoinToken, Org, Server } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { countdown, JOIN_TOKENS_KEY } from "./join-tokens"
-import { parseLabel } from "./model"
+import { parseLabel, PURPOSE_OPTIONS, type ServerPurpose } from "./model"
 import styles from "./servers.module.css"
 
 const SERVERS_KEY = "/servers"
@@ -91,6 +91,7 @@ function JoinCommand({ token }: { token: CreatedJoinToken }) {
 export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [name, setName] = useState("")
   const [labels, setLabels] = useState<string[]>([])
+  const [purpose, setPurpose] = useState<ServerPurpose>("apps")
   const [ttl, setTtl] = useState("900")
   // Untouched: shared when the instance has more than one org.
   const [sharedChoice, setSharedChoice] = useState<boolean | null>(null)
@@ -103,6 +104,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
   const reset = () => {
     setName("")
     setLabels([])
+    setPurpose("apps")
     setTtl("900")
     setSharedChoice(null)
     setErrors({})
@@ -133,6 +135,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
           const token = await api.post<CreatedJoinToken>("/join-tokens", {
             server_name: name.trim() || null,
             labels: parsed.labels,
+            purpose,
             ttl_seconds: Number(ttl),
             shared,
           })
@@ -142,7 +145,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
-          setErrors({ name: byField.server_name ?? byField.name ?? "", labels: byField.labels ?? "", ttl: byField.ttl_seconds ?? "" })
+          setErrors({ name: byField.server_name ?? byField.name ?? "", labels: byField.labels ?? "", purpose: byField.purpose ?? "", ttl: byField.ttl_seconds ?? "" })
           return false
         }
       }}
@@ -154,8 +157,10 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
           <FormField label="Name" description="Leave empty to use the server’s host name." error={errors.name || undefined}>
             <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" placeholder="ams-2" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
           </FormField>
-          <FormField label="Labels" description="key=value, like role=builder. Space or Enter adds one." error={errors.labels || undefined}>
-            <LabelsInput key={generation} onValueChange={setLabels} placeholder="role=builder" />
+          <RadioField label="Purpose" name="server-purpose" options={PURPOSE_OPTIONS} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} />
+          {errors.purpose ? <span className={styles.error}>{errors.purpose}</span> : null}
+          <FormField label="Labels" description="key=value, like zone=ams. Placement can ask for them. Space or Enter adds one." error={errors.labels || undefined}>
+            <LabelsInput key={generation} onValueChange={setLabels} placeholder="zone=ams" />
           </FormField>
           <CheckboxField
             label="Other orgs’ apps or builds may run here"

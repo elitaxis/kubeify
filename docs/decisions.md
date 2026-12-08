@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n53`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n54`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -24,7 +24,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | HA (§1) | The bundled Postgres is single-node; several control-plane instances need an external HA Postgres, and a second instance is added by hand. | D10, [n32](#n32) |
 | Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
 | Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
-| Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
+| Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). Builds run on a dedicated build server (a server purpose, builds only) when one is online, else on the app's own server; an environment can require a build server instead (the spec's "never on a production node unless allowed" is that opt-in). | [n5](#n5), [n54](#n54) |
 | Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
@@ -1847,3 +1847,56 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   them in `alpine:latest` (`build_graph.go`); no plan names it, so it
   cannot be pinned without vendoring the frontend (not done); the build
   log notes when a plan takes that path.
+- <a id="n54"></a>**2026-12-07, spec §5 "Builds" (build placement; owner's
+  rule: "A server can build on it without being a build server. A server
+  can also be a dedicated build server").** Before this, a Git build ran
+  only on a server labelled `role=builder` unless the resource set
+  `build.allow_app_server` or the environment `builds_on_app_servers` (no
+  UI, default off), so a one-server install that connected GitHub failed
+  its first deploy with `no_build_server`. (1) *The rule*
+  (`pick_builder`): `build.server_id`, else the least busy ready dedicated
+  build server other than the app's server, else the app's own server
+  (Kubernetes mode, which has no app server: the least busy ready server).
+  Source detection (`pick_detect_server`) follows it: build servers first,
+  else any ready server. (2) *Opting out*: an environment can **require a
+  build server** (Settings → Builds). Stored as the existing
+  `environments.builds_on_app_servers` (the API keeps the field; `false`
+  means "require"), its default flipped to `TRUE` and every existing row
+  set `TRUE` by migration: before, a `FALSE` row could only fail a build
+  when no builder was free (with one free, builders came first and still
+  do), so flipping turns those failures into builds and changes nothing
+  else. When required, automatic choice stops at build servers
+  (`no_build_server`) and a chosen server must be one
+  (`build_server_required`, replacing `build_on_app_server_not_allowed`).
+  `build.allow_app_server` is still accepted and stored (specs are
+  `deny_unknown_fields`, older clients send it) but no longer read: the
+  default already allows it, and an exception the UI cannot show would
+  undermine the environment's requirement. (3) *Dedicated build server*: a
+  server property, `servers.purpose` `apps`/`builds` (also on join tokens,
+  so Add server sets it), not the `role=builder` label. *Why a column*: a
+  dedicated build server now refuses workloads, and that refusal needs one
+  checked, audited transition (refused while resources run there); a free
+  text label is replaced wholesale by `PATCH labels` and by any typo, and
+  would make "builds only" depend on label hygiene. Labels stay for
+  placement (`zone=ams`). (4) *Builds only*: explicit placement on a build
+  server is `422 placement/server_id server_builds_only`; automatic
+  placement skips build servers (and says so when only build servers are
+  online); a build server cannot be a cluster node (`server_builds_only`
+  per node; making a node one is `409 server_in_cluster`); deploys, starts
+  and scales of a resource that ended up on one (restored, or placed by a
+  control plane of the previous release during a rolling update) are
+  refused with `409 server_builds_only`. Kubeify's own containers
+  (edge, registry, BuildKit, detection) still run there. (5) *Becoming one*:
+  `PATCH /servers/{id} {purpose: builds}` is refused (`409 reason:
+  workloads_present`, naming them) while a live resource of any org is
+  placed there (stopped ones count: starting them would run apps there) or
+  a deployment is in flight there; deleted resources do not count (a
+  restore onto it cannot deploy, see (4)). Back to `apps` is always
+  allowed. (6) *Migration*: servers labelled `role=builder` with no live
+  resource and no cluster membership become `builds` and lose the label;
+  labelled servers that host workloads stay `apps` with the label (now
+  meaningless): their apps' builds move to the apps' own servers until an
+  admin moves the workloads and changes the purpose. Unused join tokens
+  with `role=builder` enroll build servers. *Rolling update*: a previous
+  release ignores `purpose` and could place an app on a build server;
+  instances of this release refuse its deploys there, as in (4).

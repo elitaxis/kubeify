@@ -2246,8 +2246,8 @@ pub async fn current_objects(
 
 /// The server a Kubernetes-mode deployment uses for builds and image
 /// pinning (`deployments.server_id`): the resource's build server, else
-/// any online server with Docker (builder label first). Refuses compose
-/// stacks (Docker mode only) and environments without a cluster.
+/// any online server with Docker (dedicated build servers first). Refuses
+/// compose stacks (Docker mode only) and environments without a cluster.
 pub async fn anchor_server(
     state: &AppState,
     resource: &Resource,
@@ -2266,10 +2266,9 @@ pub async fn anchor_server(
         .into());
     }
     // Image sources only pin the image's digest: any server with Docker
-    // (a builder first).
+    // (a dedicated build server first).
     if !crate::deploy::snapshot::needs_build(spec) {
         let servers = kubeify_db::servers::list_servers(&state.pool, false).await?;
-        let (k, v) = kubeify_core::deploy::build::BUILDER_LABEL;
         let mut ready: Vec<_> = servers
             .iter()
             .filter(|s| {
@@ -2279,25 +2278,20 @@ pub async fn anchor_server(
                         .is_some_and(|f| f["docker"]["state"] == "running")
             })
             .collect();
-        ready.sort_by_key(|s| !s.labels.get(k).is_some_and(|x| *x == v));
+        ready.sort_by_key(|s| s.purpose != kubeify_core::deploy::build::ServerPurpose::Builds);
         return ready.first().map(|s| s.id).ok_or_else(|| {
             crate::error::ApiError::from(CoreError::Conflict(
                 "no online server with Docker can resolve the image for the cluster".into(),
             ))
         });
     }
-    crate::deploy::build::choose_builder(
-        state,
-        resource,
-        spec,
-        kubeify_core::ServerId::from_uuid(Uuid::nil()),
-    )
-    .await
-    .map_err(|(code, msg)| {
-        crate::error::ApiError::from(CoreError::Conflict(format!(
-            "no server can build or pull for the cluster ({code}): {msg}"
-        )))
-    })
+    crate::deploy::build::choose_builder(state, resource, spec, None)
+        .await
+        .map_err(|(code, msg)| {
+            crate::error::ApiError::from(CoreError::Conflict(format!(
+                "no server can build or pull for the cluster ({code}): {msg}"
+            )))
+        })
 }
 
 /// Adds the Kubernetes parts of a new snapshot: the resource's override

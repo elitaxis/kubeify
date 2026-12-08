@@ -79,6 +79,7 @@ function server(now: number, base: Partial<Server> & Pick<Server, "id" | "name">
     status: "online",
     is_control_plane: false,
     labels: {},
+    purpose: "apps",
     hostname: base.name,
     agent_version: "0.2.0",
     os_id: "debian",
@@ -108,7 +109,7 @@ export function samplePool(now: number): Server[] {
     ),
     server(
       now,
-      { id: "0193b3f2-0002-7000-8000-000000000002", name: "ams-2", labels: { role: "builder", zone: "ams" }, enrolled_from: "203.0.113.12" },
+      { id: "0193b3f2-0002-7000-8000-000000000002", name: "ams-2", labels: { zone: "ams" }, purpose: "builds", enrolled_from: "203.0.113.12" },
       facts({ hostname: "ams-2", cores: 8, memory: 16 * GB, disk: 320 * GB }),
       sample(now, 42_000, 58, [9.9 * GB, 16 * GB], [140 * GB, 320 * GB], 96 * GB),
     ),

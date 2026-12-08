@@ -22,24 +22,20 @@ use common::{Api, expect};
 
 const URL: &str = "https://git.example.com/acme/app.git";
 
-/// An online server with Docker running; `builder` labels it
-/// `role=builder`, `capable` makes its agent announce Railpack support.
+/// An online server with Docker running; `builder` makes it a dedicated
+/// build server, `capable` makes its agent announce Railpack support.
 /// Its (pretend) stream is held by the running instance and seen in the
 /// future, so the stale-session sweep leaves it online.
 async fn insert_server(db: &TestDatabase, name: &str, builder: bool, capable: bool) -> Uuid {
     let id = Uuid::now_v7();
-    let labels = if builder {
-        json!({"role": "builder"})
-    } else {
-        json!({})
-    };
+    let purpose = if builder { "builds" } else { "apps" };
     let caps: Vec<String> = if capable {
         vec!["host_facts".into(), "railpack".into()]
     } else {
         vec!["host_facts".into()]
     };
     sqlx::query(
-        "INSERT INTO servers (id, name, status, hostname, labels, agent_version, agent_capabilities,
+        "INSERT INTO servers (id, name, status, hostname, purpose, agent_version, agent_capabilities,
                               facts, last_seen_at, session_instance, session_id)
          VALUES ($1, $2, 'online', $2, $3, '1.0.0', $4,
                  '{\"docker\": {\"state\": \"running\"}, \"memory_total_bytes\": 8589934592}'::jsonb,
@@ -49,7 +45,7 @@ async fn insert_server(db: &TestDatabase, name: &str, builder: bool, capable: bo
     )
     .bind(id)
     .bind(name)
-    .bind(labels)
+    .bind(purpose)
     .bind(&caps)
     .execute(&db.pool)
     .await
@@ -194,15 +190,14 @@ async fn detection_authorization_and_credential_audit() {
         403,
     );
     assert_eq!(denied["code"], "permission_denied", "{denied}");
-    // (Without resource_id it runs; no build server qualifies here.)
+    // (Without resource_id it runs: with no build server, on the app
+    // server (n54), whose agent is not connected here.)
     let plain = expect(
         &detect(&creator, &c.env, json!({"source": git_source("main")})).await,
         200,
     );
-    assert_eq!(
-        plain["problems"][0]["code"], "build_server_unavailable",
-        "{plain}"
-    );
+    assert_eq!(plain["problems"][0]["code"], "agent_unavailable", "{plain}");
+    assert_eq!(plain["server_id"], json!(app_server), "{plain}");
     // A viewer may not detect at all.
     let viewer = common::user(&c.db, "viewer@example.com").await;
     let viewer_role = expect(
@@ -252,7 +247,7 @@ async fn detection_authorization_and_credential_audit() {
         .await,
         200,
     );
-    assert_eq!(v["problems"][0]["code"], "build_server_unavailable", "{v}");
+    assert_eq!(v["problems"][0]["code"], "agent_unavailable", "{v}");
     assert_eq!(audited("source.detect_with_credentials").await, 1);
     let (target, meta): (String, Value) = sqlx::query_as(
         "SELECT target_id, metadata FROM audit_log WHERE action = 'source.detect_with_credentials'",
@@ -283,10 +278,19 @@ async fn detection_server_eligibility_capability_and_cap() {
             .to_owned()
     };
 
-    // An explicit app server is not a build server here (the environment
-    // does not build on app servers): refused before anything runs.
+    // This environment requires a build server: an explicit app server is
+    // refused before anything runs.
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/environments/{}/build-settings", c.env),
+                json!({"builds_on_app_servers": false}),
+            )
+            .await,
+        200,
+    );
     let v = expect(&detect(&c.api, &c.env, body(Some(app_server))).await, 200);
-    assert_eq!(code(&v), "build_server_not_eligible", "{v}");
+    assert_eq!(code(&v), "build_server_required", "{v}");
     assert_eq!(v["server_id"], Value::Null, "{v}");
     // The only builder's agent predates Railpack, chosen or not.
     let v = expect(&detect(&c.api, &c.env, body(None)).await, 200);

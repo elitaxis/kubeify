@@ -491,7 +491,7 @@ pub async fn check_resource_git(
         host_keys_recorded: false,
         server_id: None,
     };
-    match dbuild::choose_builder(&state, &r, &spec, app).await {
+    match dbuild::choose_builder(&state, &r, &spec, Some(app)).await {
         Err((c, m)) => {
             view.code = Some(c);
             view.message = Some(m);
@@ -858,8 +858,10 @@ pub async fn validate_compose(
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentBuildSettings {
-    /// Allow builds of this environment's resources on their own (app)
-    /// servers when no build server is available. Off by default.
+    /// Builds of this environment's resources may run on their own (app)
+    /// servers when no dedicated build server is online. On by default;
+    /// `false` requires a build server (shown as "Require a build server";
+    /// decision n54).
     pub builds_on_app_servers: bool,
 }
 
@@ -886,8 +888,8 @@ pub async fn get_environment_build_settings(
     }))
 }
 
-/// Changes an environment's build settings (`settings:manage`: allowing
-/// builds on production servers is a deploy control).
+/// Changes an environment's build settings (`settings:manage`: keeping
+/// builds off production servers is a deploy control).
 #[utoipa::path(
     put, path = "/api/v1/environments/{environment_id}/build-settings", tag = "builds", operation_id = "setEnvironmentBuildSettings",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),

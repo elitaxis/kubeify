@@ -13,7 +13,7 @@ export interface DetectInput {
   environmentId: string
   source: ResourceSource
   resourceId?: string | null
-  // The server the Server fold picked; empty lets Kubeify choose a builder.
+  // The server the Server fold picked; empty lets Kubeify choose (a build server, else any ready server).
   buildServerId?: string | null
 }
 

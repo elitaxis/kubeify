@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT slug AS \"slug!\" FROM resources WHERE server_id = $1 AND deleted_at IS NULL\n           UNION\n           SELECT r.slug FROM deployments d JOIN resources r ON r.id = d.resource_id\n           WHERE d.server_id = $1 AND d.state IN ('queued', 'building', 'pushing', 'deploying')\n           ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "slug!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8b04445c3e51ebd5946cc84e8f13d0c97181b6880572981a074f269444749c08"
+}

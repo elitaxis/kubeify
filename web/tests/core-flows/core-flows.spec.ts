@@ -170,9 +170,9 @@ test.describe("signed in", () => {
     await expect(page).toHaveURL(/\/resources\/[0-9a-f-]+$/)
     const shopId = page.url().split("/").pop()!
 
-    // GitHub delivers a push: Kubeify starts a deploy of the pushed commit. Building it needs a build server
-    // with the managed registry (covered with a real clone and BuildKit by crates/server/tests/github_e2e.rs),
-    // so here the deploy ends honestly saying so.
+    // GitHub delivers a push: Kubeify starts a deploy of the pushed commit. With one server and no build server,
+    // it builds on the app's own server (n54). The mock serves no Git, so the build stops at the clone; a real
+    // clone, BuildKit and the managed registry are covered by crates/server/tests/github_e2e.rs.
     const sha = "5e1f0c2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d"
     const delivered = await control<{ status: number }>("POST", "/github/push", { ref: "refs/heads/main", after: sha, message: "ship the storefront" })
     expect(delivered.status).toBe(202)
@@ -183,7 +183,8 @@ test.describe("signed in", () => {
     await deployments.getByRole("link", { name: "#1" }).click()
     await expect(page.getByRole("heading", { level: 1, name: "Deploy #1" })).toBeVisible()
     await expect(page.locator("main")).toContainText("octocat")
-    await expect(page.locator("main")).toContainText(/no build server is available/, { timeout: 60_000 })
+    await expect(page.locator("main")).toContainText(`building on server ${serverName}`, { timeout: 60_000 })
+    await expect(page.locator("main")).not.toContainText(/no build server|dedicated build server/)
     await settledPage(page)
     await expectAccessibleInBothThemes(page)
 

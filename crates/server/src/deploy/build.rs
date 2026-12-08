@@ -2,9 +2,9 @@
 //!
 //! ```text
 //!  deploy (source ≠ image, no pinned image yet)
-//!   ├─ choose the build server   build.server_id, else least busy online `role=builder`
-//!   │                            server; the app's own server only when allowed
-//!   │                            (resource build.allow_app_server or the environment)
+//!   ├─ choose the build server   build.server_id, else the least busy online dedicated
+//!   │                            build server, else the app's own server (unless the
+//!   │                            environment requires a build server; n54)
 //!   ├─ compose from a repo       git_resolve on the build server: commit + compose file
 //!   │                            (host keys recorded on first use), parsed and checked
 //!   ├─ build_image               sealed: deploy key / token, BuildKit secrets, push token
@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, pick_builder};
+use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, ServerPurpose, pick_builder};
 use kubeify_core::deploy::compose::{self, ComposeStack, InterpolationVar, ParseContext};
 use kubeify_core::deploy::spec::{Builder, COMPOSE_FILE_NAMES, ResourceSpec, Source};
 use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger, naming};
@@ -106,16 +106,19 @@ pub fn needs_railpack(spec: &ResourceSpec) -> bool {
     spec.builder().is_some_and(Builder::may_use_railpack)
 }
 
-/// Picks the build server for a resource: the least busy (builds plus
-/// source detections). For a build that may use Railpack, servers whose
-/// agent supports it are preferred; when none qualifies the choice falls
-/// back to the others, and the build then fails with "update the agent"
+/// Picks the build server for a resource ([`pick_builder`]): the chosen
+/// one, else the least busy (builds plus source detections) dedicated build
+/// server, else the app's own server (`app_server`; `None` in Kubernetes
+/// mode: the least busy ready server) unless the environment requires a
+/// build server. For a build that may use Railpack, servers whose agent
+/// supports it are preferred; when none qualifies the choice falls back to
+/// the others, and the build then fails with "update the agent"
 /// ([`agent_outdated`]) rather than building something else.
 pub async fn choose_builder(
     state: &AppState,
     resource: &Resource,
     spec: &ResourceSpec,
-    app_server: ServerId,
+    app_server: Option<ServerId>,
 ) -> Result<ServerId, (String, String)> {
     let fail = |e: kubeify_core::deploy::build::BuilderError| (e.code().to_owned(), e.to_string());
     let db_err = |e: kubeify_db::DbError| ("deploy_failed".to_owned(), e.to_string());
@@ -139,29 +142,26 @@ pub async fn choose_builder(
     } else {
         servers.iter().map(|s| s.id).collect()
     };
-    let env_allows = bdb::builds_on_app_servers(&state.pool, resource.environment_id)
+    let require = !bdb::builds_on_app_servers(&state.pool, resource.environment_id)
         .await
         .map_err(db_err)?;
-    let (k, v) = kubeify_core::deploy::build::BUILDER_LABEL;
     let candidates: Vec<BuilderCandidate> = servers
         .iter()
         .map(|s| {
             let facts = s.facts.clone().unwrap_or_default();
-            let labels: BTreeMap<String, String> =
-                serde_json::from_value(s.labels.clone()).unwrap_or_default();
             BuilderCandidate {
                 id: s.id.as_uuid(),
                 // A server dedicated to another org builds only for it.
                 ready: s.status == ServerStatus::Online
                     && facts["docker"]["state"] == "running"
                     && s.dedicated_org_id.is_none_or(|o| o == resource.org_id),
-                builder_label: labels.get(k).is_some_and(|x| x == v),
+                build_server: s.purpose == ServerPurpose::Builds,
                 running_builds: u32::try_from(busy.get(&s.id).copied().unwrap_or(0))
                     .unwrap_or(u32::MAX),
             }
         })
         .collect();
-    let allow = spec.build.allow_app_server || env_allows;
+    let app = app_server.map(|s| s.as_uuid());
     let preferred: Vec<BuilderCandidate> = candidates
         .iter()
         .map(|c| BuilderCandidate {
@@ -169,22 +169,10 @@ pub async fn choose_builder(
             ..*c
         })
         .collect();
-    pick_builder(
-        &preferred,
-        spec.build.server_id,
-        app_server.as_uuid(),
-        allow,
-    )
-    .or_else(|_| {
-        pick_builder(
-            &candidates,
-            spec.build.server_id,
-            app_server.as_uuid(),
-            allow,
-        )
-    })
-    .map(ServerId::from_uuid)
-    .map_err(fail)
+    pick_builder(&preferred, spec.build.server_id, app, require)
+        .or_else(|_| pick_builder(&candidates, spec.build.server_id, app, require))
+        .map(ServerId::from_uuid)
+        .map_err(fail)
 }
 
 /// The failure of a build that may use Railpack on a server whose agent
@@ -416,7 +404,11 @@ pub async fn run(
     let fail = |code: String, msg: String| Ok(Err(End::failed(&code, msg, true)));
 
     // Where.
-    let builder = match choose_builder(state, resource, &spec, d.server_id).await {
+    // Docker mode builds next to the app (the deployment's server); a
+    // Kubernetes-mode resource has no server of its own (the deployment's
+    // is the anchor this same rule chose).
+    let app_server = resource.server_id.map(|_| d.server_id);
+    let builder = match choose_builder(state, resource, &spec, app_server).await {
         Ok(b) => b,
         Err((c, m)) => return fail(c, m),
     };

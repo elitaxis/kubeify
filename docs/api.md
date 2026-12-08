@@ -491,13 +491,14 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 ### Servers screen (Phase 2)
 
 - List: `GET /servers` → `status` (`pending` = enrolled, never connected;
-  `online`; `offline`), `is_control_plane`, `labels`, `facts` (OS, kernel,
+  `online`; `offline`), `is_control_plane`, `labels`, `purpose` (`apps`, or
+  `builds`: a dedicated build server that runs builds only), `facts` (OS, kernel,
   CPU, memory, disk, Docker state/version, containerd, time sync, uptime),
   `metrics` (latest sample: CPU %, load, memory, disk, Docker disk usage
   when measured), `cert_not_after`, `last_seen_at`, `connected_since`,
   `connected_to` (control-plane instance). Poll it (e.g. every 10 s);
   heartbeats are not pushed over WebSocket yet.
-- Add server: `POST /join-tokens {server_name?, labels?, ttl_seconds?,
+- Add server: `POST /join-tokens {server_name?, labels?, purpose?, ttl_seconds?,
   join_address?, shared?}` → show `command` once with a copy button, the expiry
   (`expires_at`) and the CA fingerprint (`ca_fingerprint`) the agent will
   pin. Then poll the list until a server with that name appears. The
@@ -521,9 +522,11 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   agent was told to stop); label each in plain language, security ones
   with a warning tone; a node flapping between a few mesh errors records
   each `mesh_error` once a day), "Test connection" `POST /servers/{id}/ping`
-  (`round_trip_ms`, `relayed_by`), rename/labels `PATCH /servers/{id}
-  {name?, labels?}` (`409` when the name is taken, also when two renames
-  race), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
+  (`round_trip_ms`, `relayed_by`), rename/labels/purpose `PATCH /servers/{id}
+  {name?, labels?, purpose?}` (`409` when the name is taken, also when two renames
+  race; `purpose: builds` is refused with `409` and `reason`
+  `workloads_present` while live resources are placed there or deploying
+  there, `server_in_cluster` for a cluster node), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
   agent stops, workloads are not touched, run `kubeify uninstall` on the
   server to remove the agent files; joining it again needs a new token). A
   control-plane host cannot be removed: `409` with `reason:
@@ -589,9 +592,9 @@ audited.
 | `DELETE /resources/{id}/git/credentials` | `resource:update` | |
 | `POST /resources/{id}/git/check` | `resource:update` | resolves the ref on a build server now: `{ok, code?, message?, commit?, host_key_fingerprints[], host_keys_recorded, server_id?}`; records host keys on first use; audited |
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
-| `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}`: allow builds on the resources' own servers |
+| `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
-| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs on a builder server, nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
+| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
 | `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
@@ -746,10 +749,11 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
   (`git_auth_failed`: add the key; `git_host_key_changed`: link to Git host
   keys in org settings).
 - **Build settings** (same tab, Build section): build server (select from
-  `GET /servers` filtered to online; default "Any build server
-  (role=builder)"), "Allow building on this app's server" switch, cache
-  size, timeout, platforms (token input), "Clear build cache". Explain in
-  one line that builds never run on the app's server unless allowed.
+  `GET /servers` filtered to online, dedicated build servers first; default
+  "Automatic (a build server if you have one, else this app's server)"),
+  cache size, timeout, platforms (token input), "Clear build cache".
+  `build.allow_app_server` is accepted and kept but no longer read
+  ([n54](decisions.md#n54)).
 - **Deployments tab**: builds add `build` and `push` steps before
   `roll_out` (live via the events WebSocket; logs stream as the build
   runs). Show `commit` (short SHA) and `source_type` per row; the deploy

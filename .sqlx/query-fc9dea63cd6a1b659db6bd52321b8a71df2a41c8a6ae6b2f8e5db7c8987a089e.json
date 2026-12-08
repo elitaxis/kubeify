@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id AS \"id: ServerId\", name, status, is_control_plane, labels, hostname, machine_id,\n           agent_version, os_id, os_version, arch, facts, facts_at, enrolled_from, mesh,\n           cert_serial, cert_not_after, session_instance AS \"session_instance: InstanceId\",\n           session_id, session_started_at, last_seen_at,\n           join_token_id AS \"join_token_id: JoinTokenId\", created_by AS \"created_by: UserId\",\n           enrolled_at, created_at, updated_at, removed_at, removed_by AS \"removed_by: UserId\",\n           dedicated_org_id AS \"dedicated_org_id: OrgId\" FROM servers WHERE id = $1 FOR UPDATE",
+  "query": "SELECT id AS \"id: ServerId\", name, status, is_control_plane, labels, hostname, machine_id,\n           agent_version, os_id, os_version, arch, facts, facts_at, enrolled_from, mesh,\n           cert_serial, cert_not_after, session_instance AS \"session_instance: InstanceId\",\n           session_id, session_started_at, last_seen_at,\n           join_token_id AS \"join_token_id: JoinTokenId\", created_by AS \"created_by: UserId\",\n           enrolled_at, created_at, updated_at, removed_at, removed_by AS \"removed_by: UserId\",\n           dedicated_org_id AS \"dedicated_org_id: OrgId\", purpose FROM servers WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -321,6 +321,17 @@
             "name": "dedicated_org_id"
           }
         }
+      },
+      {
+        "ordinal": 29,
+        "name": "purpose",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "purpose"
+          }
+        }
       }
     ],
     "parameters": {
@@ -357,8 +368,9 @@
       false,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "0ae7903f481ee5c05120ebba80745c002887da1039b3d2adc49b088e23a8d696"
+  "hash": "fc9dea63cd6a1b659db6bd52321b8a71df2a41c8a6ae6b2f8e5db7c8987a089e"
 }

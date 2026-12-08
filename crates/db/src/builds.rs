@@ -235,7 +235,8 @@ pub async fn delete_host_keys(
 
 // ------------------------------------------------------------ build state
 
-/// Whether an environment allows builds on its resources' servers.
+/// Whether an environment allows builds on its resources' own servers
+/// (`false`: it requires a dedicated build server). Default `true` (n54).
 pub async fn builds_on_app_servers<'e>(
     e: impl PgExecutor<'e>,
     env: EnvironmentId,
@@ -246,7 +247,7 @@ pub async fn builds_on_app_servers<'e>(
     )
     .fetch_optional(e)
     .await?
-    .unwrap_or(false))
+    .unwrap_or(true))
 }
 
 /// Sets the environment flag.
