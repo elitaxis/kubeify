@@ -211,5 +211,6 @@
 
 /* A frame narrower than the table, to show its pinned first column. */
 .narrowTable {
+  min-width: 0;
   max-width: 24rem;
 }
