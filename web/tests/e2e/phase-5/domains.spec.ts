@@ -176,3 +176,26 @@ test("environment settings: generated domains; server settings: edge routing", a
   await expect(section.getByRole("button", { name: "Save address" })).toBeDisabled()
   await review(page, "server-routing", shots)
 })
+
+// A published host port makes an app public at the server's address with no domain: the Domains tab, the page
+// header and the Overview say so instead of "Private".
+test("Domains tab: a published port is public, not private", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const hostPort = 20_000 + Math.floor(Math.random() * 9_000)
+  const appId = (
+    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: unique("relay"),
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 80, publish: { host_port: hostPort } }] },
+    })
+  ).id
+  await owner.dispose()
+  await open(page, `/resources/${appId}/domains`)
+  const domains = page.getByRole("region", { name: "Domains" })
+  await expect(domains.getByText(new RegExp(`^Public on port ${hostPort}\\. Anyone who can reach ${serverName}’s address`))).toBeVisible()
+  await expect(domains.getByText(/Only resources in/)).toHaveCount(0)
+  await expect(page.getByText(`Public on port ${hostPort}`, { exact: true }).first()).toBeVisible()
+  await open(page, `/resources/${appId}`)
+  await expect(page.getByText(new RegExp(`^Public on port ${hostPort} · at ${serverName}’s address`))).toBeVisible()
+})
