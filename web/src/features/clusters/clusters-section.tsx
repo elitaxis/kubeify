@@ -49,8 +49,7 @@ export function useClusters() {
 
 // The Clusters part of the Servers area: Kubernetes clusters Kubeify provisioned on these servers, or imported.
 // A Docker-only install has none, so it shows nothing; the Servers page's More actions menu offers both then.
-export function ClustersSection({ canManage, onDialog }: { canManage: boolean; onDialog: (dialog: ClusterDialog) => void }) {
-  const list = useClusters()
+export function ClustersSection({ list, canManage, onDialog }: { list: ReturnType<typeof useClusters>; canManage: boolean; onDialog: (dialog: ClusterDialog) => void }) {
   const clusters = list.data ?? []
   if (!list.error && clusters.length === 0) return null
   return (

@@ -197,6 +197,13 @@
   background: var(--color-fill-hover);
 }
 
+/* The resource panel beside the canvas is a surface, not the page. */
+@container resource-panel (min-width: 0) {
+  .wrap {
+    --table-bg: var(--color-surface);
+  }
+}
+
 /* Once scrolled, a hairline marks where the pinned column ends. */
 .wrap[data-scrolled] :is(.th, .td):first-child::before {
   content: "";

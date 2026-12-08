@@ -156,7 +156,7 @@ export function ServersScreen() {
               )}
             </div>
           )}
-          {view === "current" ? <ClustersSection canManage={canManage} onDialog={setClusterDialog} /> : null}
+          {view === "current" ? <ClustersSection list={clusters} canManage={canManage} onDialog={setClusterDialog} /> : null}
           {canManage ? <JoinTokensSection /> : null}
         </div>
       )}
