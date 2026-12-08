@@ -324,8 +324,9 @@ pub struct UpdateServerRequest {
     pub labels: Option<BTreeMap<String, String>>,
     /// What the server is for. `builds` makes it a dedicated build server:
     /// refused (409) while resources are placed there (`reason:
-    /// workloads_present`) or while it is a cluster node (`reason:
-    /// server_in_cluster`).
+    /// workloads_present`), while it is a cluster node (`reason:
+    /// server_in_cluster`) or when no other server would run apps and there
+    /// is no cluster (`reason: last_app_server`).
     #[serde(default)]
     pub purpose: Option<ServerPurpose>,
 }
@@ -365,8 +366,9 @@ fn purpose_refusal(message: String, reason: &str) -> ApiError {
 }
 
 /// Checks that `server` may become a dedicated build server (the caller
-/// holds its row lock): not a cluster node (its pods would run there) and
-/// no live resource placed there or deployment in flight.
+/// holds its row lock): not a cluster node (its pods would run there), not
+/// the install's last place to run apps, and no live resource placed there
+/// or deployment in flight.
 async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Result<(), ApiError> {
     if let Some((_, cluster, _)) =
         kubeify_db::dedication::cluster_of_server(&mut *conn, server.id).await?
@@ -378,6 +380,17 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
                 server.name
             ),
             "server_in_cluster",
+        ));
+    }
+    if !db::apps_remain_without(&mut *conn, server.id).await? {
+        return Err(purpose_refusal(
+            format!(
+                "{} is the last server that runs apps; add another server (or a cluster) before \
+                 making it a dedicated build server, or keep it as is: it already builds its own \
+                 apps",
+                server.name
+            ),
+            "last_app_server",
         ));
     }
     let slugs = db::workloads_placed_on(&mut *conn, server.id).await?;
@@ -407,8 +420,9 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
 /// takes builds first and runs nothing else: making a server one is
 /// refused (409 with a `reason`) while resources of any org are placed
 /// there or deploying there (`workloads_present`; deleted resources do not
-/// count, and a restored one cannot deploy there) and while it is a
-/// cluster node (`server_in_cluster`).
+/// count, and a restored one cannot deploy there), while it is a cluster
+/// node (`server_in_cluster`) and when it is the last server that runs
+/// apps and the install has no cluster (`last_app_server`).
 #[utoipa::path(
     patch, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "updateServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -416,7 +430,7 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
     responses(
         (status = 200, description = "Updated.", body = ServerView),
         (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]

@@ -604,6 +604,29 @@ pub async fn workloads_placed_on<'e>(
     .await?)
 }
 
+/// Whether the install would still have somewhere to run apps without
+/// `except`: another non-removed server whose purpose is `apps`, or a
+/// cluster (Kubernetes mode runs apps on clusters, not on app servers).
+/// Takes the purpose lock first, so two servers becoming build servers at
+/// the same time cannot both see the other as the remaining app server.
+pub async fn apps_remain_without(
+    conn: &mut PgConnection,
+    except: ServerId,
+) -> Result<bool, DbError> {
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended('kubeify.server_purpose', 0))")
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM servers
+                           WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps')
+               OR EXISTS (SELECT 1 FROM clusters
+                           WHERE deleted_at IS NULL AND status <> 'deleting') AS "ok!""#,
+        except as ServerId,
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Marks a server removed and revokes its certificates. Returns false if it
 /// was already removed.
 pub async fn mark_removed(

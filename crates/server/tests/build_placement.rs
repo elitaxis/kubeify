@@ -273,6 +273,8 @@ async fn nothing_but_builds_runs_on_a_build_server() {
 async fn a_server_becomes_a_build_server_only_while_nothing_runs_there() {
     let c = setup().await;
     let server = insert_server(&c.db, "app-1", "apps").await;
+    // Another server keeps running apps (see the last_app_server test).
+    insert_server(&c.db, "app-2", "apps").await;
     let v = expect(&c.api.get(&format!("/api/v1/servers/{server}")).await, 200);
     assert_eq!(v["purpose"], "apps", "{v}");
     let app = expect(&create_app(&c, Some(server)).await, 201);
@@ -313,4 +315,68 @@ async fn a_server_becomes_a_build_server_only_while_nothing_runs_there() {
     // Unknown purposes are rejected.
     let (status, _) = c.api.patch(&path, json!({"purpose": "builder"})).await;
     assert_eq!(status, 422);
+}
+
+/// The last server that runs apps cannot become a dedicated build server
+/// (removed servers and build servers do not count), unless the install
+/// has a cluster, which runs apps in Kubernetes mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_app_server_stays_one() {
+    let c = setup().await;
+    let server = insert_server(&c.db, "solo", "apps").await;
+    insert_server(&c.db, "builder-1", "builds").await;
+    let gone = insert_server(&c.db, "gone", "apps").await;
+    sqlx::query("UPDATE servers SET status = 'removed', removed_at = now() WHERE id = $1")
+        .bind(gone)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/servers/{server}");
+    let (status, v) = c.api.patch(&path, json!({"purpose": "builds"})).await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["reason"], "last_app_server", "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("last server that runs apps"),
+        "{v}"
+    );
+    let v = expect(&c.api.get(&path).await, 200);
+    assert_eq!(v["purpose"], "apps", "{v}");
+
+    // An offline app server still counts: it runs apps once it is back.
+    let other = insert_server(&c.db, "web-2", "apps").await;
+    set_offline(&c.db, other).await;
+    let v = expect(&c.api.patch(&path, json!({"purpose": "builds"})).await, 200);
+    assert_eq!(v["purpose"], "builds", "{v}");
+    // ... and is now the last one.
+    let (status, v) = c
+        .api
+        .patch(
+            &format!("/api/v1/servers/{other}"),
+            json!({"purpose": "builds"}),
+        )
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["reason"], "last_app_server", "{v}");
+
+    // With a cluster, apps run there.
+    sqlx::query(
+        "INSERT INTO clusters (id, name, kind, status) VALUES ($1, 'k1', 'imported', 'ready')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let v = expect(
+        &c.api
+            .patch(
+                &format!("/api/v1/servers/{other}"),
+                json!({"purpose": "builds"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(v["purpose"], "builds", "{v}");
 }
