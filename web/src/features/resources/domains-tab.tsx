@@ -3,7 +3,7 @@
 import { Plus, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useEffect, useState, type CSSProperties } from "react"
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -20,7 +20,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList, RoutingSettings } from "@/lib/api/types"
+import type { DnsCheck, Domain, DomainList, RoutingSettings, WouldPublish } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
@@ -107,7 +107,9 @@ function DomainsPanel() {
   const names = [...new Set((list.data?.domains ?? []).map((d) => d.hostname))].slice(0, 100)
   const certs = useApi<{ items: HostCertStatus[] }>(names.length ? `/orgs/${resource.org_id}/certificates/status?hostnames=${encodeURIComponent(names.join(","))}` : null)
   const certFor = (hostname: string) => certs.data?.items.find((item) => item.hostname === hostname)
-  const applying = Boolean(routing && !routing.in_sync && !routing.last_error)
+  const count = list.data?.domains?.length ?? 0
+  // The edge's state concerns this resource's names: with none, there's nothing for it to apply here.
+  const applying = Boolean(count > 0 && routing && !routing.in_sync && !routing.last_error)
 
   // While the edge catches up, look again every few seconds.
   useEffect(() => {
@@ -223,7 +225,7 @@ function DomainsPanel() {
         description={list.data ? String(list.data.domains.length) : undefined}
         actions={
           <span className={styles.inline}>
-            {routing ? (
+            {routing && count > 0 ? (
               applying ? (
                 <Status tone="progress" label="Applying" live />
               ) : routing.in_sync && routing.revision > 0 ? (
@@ -293,7 +295,7 @@ function DomainsPanel() {
 // sslip.io names right here (saying first what that publishes in other environments). A published port or the host's network already
 // makes it public at the server's address, so then it says that instead of "private".
 function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
-  const { resource, environment, perms, servers } = useResource()
+  const { resource, project, environment, perms, servers } = useResource()
   const { instanceAdmin } = useWorkspace()
   const orgPerms = usePermissions({ orgId: resource.org_id })
   const links = useResourceLinks()
@@ -306,11 +308,22 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   const where = environment?.name ?? "this environment"
   const reach = exposure(resource, list)
   const server = serverName(servers, resource.server_id)
+  // The name sslip.io would give this app: the same `<resource>-<environment>-<project>` label as every generated
+  // name, under an example address.
+  const sslipExample = `${generatedLabel([resource.slug, environment?.slug, project?.slug])}.203-0-113-7.sslip.io`
+  const sslip = useSslipNames(resource.id, reason === "no_generated_base" && instanceAdmin)
 
   const why =
     reason === "no_generated_base" ? (
       instanceAdmin ? (
-        <UseSslipNames resourceId={resource.id} slug={resource.slug} />
+        <>
+          Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{sslipExample}</span> work without DNS setup;
+          turning them on {publishesNow(sslip.waiting) ?? "also names apps already waiting for one"}. Or{" "}
+          <Link className="link" href={"/settings/instance/domains" as Route}>
+            set a wildcard base
+          </Link>
+          .
+        </>
       ) : orgPerms.can("settings:manage") ? (
         <>
           Generated names need a wildcard base. Set your organization’s own in{" "}
@@ -348,6 +361,15 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
     return <p className={styles.muted}>{onAdd ? "No domains yet. Point a DNS record at the server, then add the name here." : "No domains."}</p>
   }
   const at = server ? `${server}’s address` : "the server’s address"
+  // One row of actions with one primary: a generated name when one can be made, else (for instance admins, with no
+  // base) sslip.io names; your own name beside it.
+  const primary = canGenerate ? (
+    <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
+      {generating ? "Generating…" : "Generate domain"}
+    </Button>
+  ) : sslip.enabled ? (
+    sslip.button
+  ) : null
   return (
     <div className={styles.emptyBlock}>
       {reach.kind === "public-port" ? (
@@ -377,25 +399,37 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
         </p>
       )}
       {why ? <div className={styles.reason}>{why}</div> : null}
-      {placed && !portless && (canGenerate || onAdd) ? (
+      {placed && !portless && (primary || onAdd) ? (
         <div className={styles.formActions}>
-          {canGenerate ? (
-            <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
-              {generating ? "Generating…" : "Generate domain"}
-            </Button>
-          ) : null}
+          {primary}
           {onAdd ? (
-            <Button variant={canGenerate ? "secondary" : "primary"} size="sm" onClick={onAdd}>
+            <Button variant={primary ? "secondary" : "primary"} size="sm" onClick={onAdd}>
               <Plus aria-hidden="true" />
               Add custom domain
             </Button>
           ) : null}
         </div>
-      ) : !onAdd && !canGenerate ? (
+      ) : !onAdd && !primary ? (
         <p className={styles.muted}>Someone who can manage domains can publish it.</p>
       ) : null}
+      {sslip.dialog}
     </div>
   )
+}
+
+// The label every generated name starts with (`names::label` on the server): the parts lowercased, anything but
+// letters and digits made a dash, joined with dashes, at most 63 characters.
+function generatedLabel(parts: readonly (string | undefined)[]): string {
+  const label = parts
+    .map((part) =>
+      (part ?? "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, ""),
+    )
+    .filter(Boolean)
+    .join("-")
+  return (label || "app").slice(0, 63).replace(/-+$/, "")
 }
 
 // "web shares" for a single workload, "The agent service shares" for a stack's services on the host's network.
@@ -408,9 +442,9 @@ function sharing(name: string, services: readonly string[]): string {
 // For instance admins when no generated name can be made: one click turns on sslip.io names for the instance
 // (`PUT /instance/routing`), which makes "Generate domain" available. It also names, within seconds, every app already
 // waiting for one in any org (environments that publish every app, pull request previews): the API counts them, and
-// the action says so and asks first. A wildcard base stays one link away.
-function UseSslipNames({ resourceId, slug }: { resourceId: string; slug: string }) {
-  const settings = useApi<RoutingSettings>("/instance/routing")
+// the action says so and asks first.
+function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean; waiting?: WouldPublish; button: ReactNode; dialog: ReactNode } {
+  const settings = useApi<RoutingSettings>(enabled ? "/instance/routing" : null)
   const waiting = settings.data?.would_publish?.sslip
   const [saving, setSaving] = useState(false)
   const [confirming, setConfirming] = useState(false)
@@ -421,43 +455,32 @@ function UseSslipNames({ resourceId, slug }: { resourceId: string; slug: string 
     })
     await invalidate(domainsKey(resourceId), "/instance/routing")
   }
-  return (
-    <>
-      <p>
-        Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{slug}.203-0-113-7.sslip.io</span> work
-        without DNS setup; turning them on {publishesNow(waiting) ?? "also names apps already waiting for one"}.
-      </p>
-      <div className={styles.formActions}>
-        <Button
-          size="sm"
-          disabled={saving || !settings.data}
-          aria-busy={saving || undefined}
-          onClick={async () => {
-            if (waiting?.resources) {
-              setConfirming(true)
-              return
-            }
-            setSaving(true)
-            try {
-              await turnOn()
-            } catch (caught) {
-              notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
-            } finally {
-              setSaving(false)
-            }
-          }}
-        >
-          Use sslip.io names
-        </Button>
-        <Link className="link" href={"/settings/instance/domains" as Route}>
-          Set a wildcard base instead
-        </Link>
-      </div>
-      {waiting?.resources ? (
-        <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use sslip.io names" onConfirm={turnOn} />
-      ) : null}
-    </>
+  const button = (
+    <Button
+      variant="primary"
+      size="sm"
+      disabled={saving || !settings.data}
+      aria-busy={saving || undefined}
+      onClick={async () => {
+        if (waiting?.resources) {
+          setConfirming(true)
+          return
+        }
+        setSaving(true)
+        try {
+          await turnOn()
+        } catch (caught) {
+          notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
+        } finally {
+          setSaving(false)
+        }
+      }}
+    >
+      Use sslip.io names
+    </Button>
   )
+  const dialog = waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use sslip.io names" onConfirm={turnOn} /> : null
+  return { enabled, waiting, button, dialog }
 }
 
 function DomainDialog({

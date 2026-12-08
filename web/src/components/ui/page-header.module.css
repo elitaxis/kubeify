@@ -175,3 +175,31 @@
     min-height: var(--control-height);
   }
 }
+
+/* Phones: the trail fits the bar instead of scrolling out of it (a clipped crumb read as a stray "/ |"). Every crumb
+   shortens with an ellipsis, the longest most; the page's own name keeps up to 45% of the row. */
+@media (max-width: 56.25rem) {
+  .crumbs {
+    overflow: hidden;
+  }
+
+  .crumb,
+  .crumbLink,
+  .crumbText {
+    min-width: 0;
+  }
+
+  .crumb:last-child {
+    flex-shrink: 0;
+    max-width: 45%;
+  }
+
+  .crumbLink > span:first-child,
+  .crumbText > span:first-child,
+  .current {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
