@@ -30,7 +30,8 @@ export function formatRelative(value: string | null | undefined, now = Date.now(
   if (!date) return "—"
   const seconds = Math.round((date.getTime() - now) / 1000)
   const abs = Math.abs(seconds)
-  if (abs < 45) return seconds <= 0 ? "Just now" : "In a moment"
+  // A few minutes in the future is the server's clock running ahead, not something scheduled.
+  if (abs < 45 || (seconds > 0 && seconds < 300)) return "Just now"
   if (abs < 3600) return capitalize(relative.format(Math.round(seconds / 60), "minute"))
   if (abs < 86_400) return capitalize(relative.format(Math.round(seconds / 3600), "hour"))
   if (abs < 86_400 * 30) return capitalize(relative.format(Math.round(seconds / 86_400), "day"))

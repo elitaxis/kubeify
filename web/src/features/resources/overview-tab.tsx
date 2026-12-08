@@ -12,6 +12,7 @@ import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
 import { SecretValue } from "@/components/ui/secret-value"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
@@ -38,6 +39,7 @@ import {
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
+import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -66,9 +68,10 @@ export function OverviewTab() {
   }
   return (
     <OverviewView
-      containers={containers.data?.status?.containers}
+      // The resource's last status report already lists its containers: show those until the live list answers.
+      containers={containers.data?.status?.containers ?? (resource.status?.containers.length ? resource.status.containers : undefined)}
       containersError={resource.current_deployment_id && !connected ? new Error(AGENT_OFFLINE) : containers.error}
-      containersLoading={containers.loading && !containers.data}
+      containersLoading={containers.loading && !containers.data && !resource.status?.containers.length}
       reportedAt={containers.data?.reported_at}
       approvals={resource.kind === "volume" ? null : <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
     />
@@ -118,7 +121,7 @@ export function OverviewView({
         {database ? <Connection database={database} /> : null}
       </div>
       <div className={styles.stack}>
-        {aside ?? <Usage containers={containers} />}
+        {aside ?? <Usage containers={containers} loading={containersLoading} />}
         {aside ? null : database ? <PublicAccess database={database} /> : <Networking />}
         {database ? (
           <ResourceBackupsCard resource={resource} canRead={perms.can("backup:read")} />
@@ -154,6 +157,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
 function CurrentRelease({ deployment, now }: { deployment: Deployment | undefined; now: number }) {
   const { resource } = useResource()
   const links = useResourceLinks()
+  const actor = useActorName(resource.org_id)
   if (!deployment) {
     return (
       <Section id="current-deploy" title="Current release">
@@ -171,7 +175,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
             #{deployment.number}
           </Link>
           <span className={styles.muted}>
-            {triggerPast[deployment.trigger] ?? deployment.trigger} by {deployment.requested_label} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
+            {triggerPast[deployment.trigger] ?? deployment.trigger} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
           </span>
         </span>
       ),
@@ -274,6 +278,8 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
         <Notice tone="warning" title="Couldn’t ask the server for its containers">
           {errorMessage(error)}
         </Notice>
+      ) : loading ? (
+        <SkeletonLines lines={Math.max(1, resource.status?.desired ?? 1)} label="Loading replicas…" />
       ) : (
         <DataTable
           label="Replicas"
@@ -281,7 +287,6 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
           columns={columns}
           rows={containers ?? []}
           rowKey={(row) => row.id || row.name}
-          loading={loading}
           empty={resource.current_deployment_id ? "No containers reported yet." : "No containers until the first deploy."}
         />
       )}
@@ -307,9 +312,16 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   )
 }
 
-function Usage({ containers }: { containers?: ContainerView[] }) {
+function Usage({ containers, loading }: { containers?: ContainerView[]; loading: boolean }) {
   const { resource } = useResource()
   const running = containers?.filter((item) => item.state === "running") ?? []
+  if (loading && !containers) {
+    return (
+      <Section id="usage" title="Usage">
+        <SkeletonLines lines={2} label="Loading usage…" />
+      </Section>
+    )
+  }
   if (running.length === 0) {
     return (
       <Section id="usage" title="Usage">
