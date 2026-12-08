@@ -1,5 +1,6 @@
 "use client"
 
+import type { Route } from "next"
 import { useEffect } from "react"
 import type { ServerPurpose } from "./model"
 
@@ -8,8 +9,19 @@ export interface AddServerOptions {
   purpose?: ServerPurpose
 }
 
-// The palette's "Add server" (and a failed deploy's "Add a build server") opens the dialog on the servers page,
-// whether it's already open or not.
+// A link that opens Add server on the servers page: `?add=1`, or `?add=builds` with "Dedicated build server"
+// chosen. The page opens the dialog and drops the parameter (replace), so Back returns to where the link was
+// and a reload doesn't reopen it.
+export function addServerHref(purpose?: ServerPurpose): Route {
+  return `/servers?add=${purpose === "builds" ? "builds" : "1"}` as Route
+}
+
+export function addServerPurpose(param: string | null): ServerPurpose | null {
+  if (!param) return null
+  return param === "builds" ? "builds" : "apps"
+}
+
+// The palette's "Add server" opens the dialog on the servers page, whether it's already open or not.
 let pending: AddServerOptions | null = null
 const listeners = new Set<() => void>()
 

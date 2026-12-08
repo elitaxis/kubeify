@@ -31,6 +31,8 @@ import { NewEnvironmentDialog } from "@/features/projects/new-environment"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
 import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/links"
 import { inFlight, resourceHref } from "@/features/resources/model"
+import { useServerAccess } from "@/features/servers/access"
+import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
@@ -555,6 +557,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   // Nothing can run before a server joins: an empty environment says so first (New resource stays available).
   const servers = useApi<Server[]>("/servers")
   const noServers = servers.data?.length === 0
+  const serverAccess = useServerAccess()
   const newResourceButton = (
     <button
       type="button"
@@ -629,7 +632,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                     <EmptyState
                       id="resources-empty"
                       title="Add a server first"
-                      action={{ label: "Add server", onAction: () => router.push("/servers" as Route) }}
+                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask an instance admin to add one." }}
                     >
                       Apps and databases run on your own servers. Join one, then deploy here.
                     </EmptyState>
