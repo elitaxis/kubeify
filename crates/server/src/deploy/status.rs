@@ -44,21 +44,96 @@ pub fn container_json(c: &pb::ContainerStatus) -> Value {
     })
 }
 
+fn is_healthy(c: &pb::ContainerStatus) -> bool {
+    c.state == "running" && c.health != "unhealthy" && c.health != "starting"
+}
+
+/// The release whose replicas count during a rolling update: the newest
+/// release present once it has every desired replica healthy (the old
+/// ones are draining), else the current one while the new one starts.
+/// `None` when every container belongs to one release (or none says).
+fn serving_release<'a>(
+    desired: usize,
+    current: Option<&'a str>,
+    containers: &'a [pb::ContainerStatus],
+) -> Option<&'a str> {
+    let mut releases: Vec<&str> = containers
+        .iter()
+        .filter(|c| c.state == "running" && !c.deployment_id.is_empty())
+        .map(|c| c.deployment_id.as_str())
+        .collect();
+    releases.sort_unstable();
+    releases.dedup();
+    if releases.len() < 2 {
+        return None;
+    }
+    // Deployment IDs are UUIDv7: the largest is the newest release.
+    let newest = *releases.last()?;
+    let healthy = |id: &str| {
+        containers
+            .iter()
+            .filter(|c| c.deployment_id == id && is_healthy(c))
+            .count()
+    };
+    if desired > 0 && healthy(newest) >= desired {
+        return Some(newest);
+    }
+    current.filter(|id| releases.contains(id))
+}
+
 /// A resource's status summary from its containers: `running` (all desired
 /// replicas running and none unhealthy), `degraded`, `stopped`, or
-/// `failed` (desired but nothing runs).
+/// `failed` (desired but nothing runs). During a rolling update only the
+/// serving release's replicas count ([`serving_release`]); the others are
+/// `draining` (older) or `starting` (newer) and said so in the summary
+/// ("Running, 1 of 1 healthy, 1 draining").
 #[must_use]
-pub fn summarize(desired: u32, desired_state: &str, containers: &[pb::ContainerStatus]) -> Value {
-    let running = containers.iter().filter(|c| c.state == "running").count();
-    let healthy = containers
-        .iter()
-        .filter(|c| c.state == "running" && c.health != "unhealthy" && c.health != "starting")
-        .count();
+pub fn summarize(
+    desired: u32,
+    desired_state: &str,
+    current: Option<&str>,
+    containers: &[pb::ContainerStatus],
+) -> Value {
     let desired = if desired_state == "stopped" {
         0
     } else {
         desired as usize
     };
+    let serving = serving_release(desired, current, containers);
+    let counted = |c: &&pb::ContainerStatus| serving.is_none_or(|id| c.deployment_id == id);
+    let running = containers
+        .iter()
+        .filter(counted)
+        .filter(|c| c.state == "running")
+        .count();
+    let healthy = containers
+        .iter()
+        .filter(counted)
+        .filter(|c| is_healthy(c))
+        .count();
+    let others = |newer: bool| {
+        serving.map_or(0, |id| {
+            containers
+                .iter()
+                .filter(|c| c.state == "running" && !c.deployment_id.is_empty())
+                .filter(|c| {
+                    if newer {
+                        c.deployment_id.as_str() > id
+                    } else {
+                        c.deployment_id.as_str() < id
+                    }
+                })
+                .count()
+        })
+    };
+    let (draining, starting) = (others(false), others(true));
+    let mut extra = String::new();
+    if draining > 0 {
+        extra.push_str(&format!(", {draining} draining"));
+    }
+    if starting > 0 {
+        extra.push_str(&format!(", {starting} starting"));
+    }
     let state = if desired == 0 {
         if running == 0 { "stopped" } else { "degraded" }
     } else if healthy >= desired {
@@ -73,11 +148,13 @@ pub fn summarize(desired: u32, desired_state: &str, containers: &[pb::ContainerS
         "desired": desired,
         "running": running,
         "healthy": healthy,
+        "draining": draining,
+        "starting": starting,
         "summary": match state {
-            "running" => format!("Running, {healthy} of {desired} healthy"),
-            "stopped" => "Stopped".to_owned(),
-            "failed" => format!("Not running (0 of {desired})"),
-            _ => format!("Degraded, {healthy} of {desired} healthy"),
+            "running" => format!("Running, {healthy} of {desired} healthy{extra}"),
+            "stopped" => format!("Stopped{extra}"),
+            "failed" => format!("Not running (0 of {desired}){extra}"),
+            _ => format!("Degraded, {healthy} of {desired} healthy{extra}"),
         },
         "containers": containers.iter().map(container_json).collect::<Vec<_>>(),
     })
@@ -162,7 +239,8 @@ pub async fn collect_only(
             };
         }
         let containers = by.remove(&r.id.to_string()).unwrap_or_default();
-        let summary = summarize(desired, &r.desired_state, &containers);
+        let current = r.current_deployment_id.map(|d| d.to_string());
+        let summary = summarize(desired, &r.desired_state, current.as_deref(), &containers);
         db::set_status(&state.pool, r.id, &summary)
             .await
             .map_err(|e| e.to_string())?;
@@ -220,11 +298,69 @@ mod tests {
         }
     }
 
+    fn r(release: &str, state: &str, health: &str) -> pb::ContainerStatus {
+        pb::ContainerStatus {
+            deployment_id: release.into(),
+            ..c(state, health)
+        }
+    }
+
+    #[test]
+    fn rolling_update_counts_the_serving_release() {
+        // UUIDv7-shaped IDs: the later one sorts after the earlier one.
+        let old = "01900000-0000-7000-8000-000000000001";
+        let new = "01900000-0000-7000-8000-000000000002";
+        // Traffic switched, the old replica drains (F13: was "2 of 1").
+        let s = summarize(
+            1,
+            "running",
+            Some(old),
+            &[r(old, "running", "none"), r(new, "running", "healthy")],
+        );
+        assert_eq!(s["state"], "running");
+        assert_eq!(s["healthy"], 1);
+        assert_eq!(s["running"], 1);
+        assert_eq!(s["draining"], 1);
+        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 draining");
+        // The same after the deployment finished and became current.
+        let s = summarize(
+            1,
+            "running",
+            Some(new),
+            &[r(old, "running", "none"), r(new, "running", "healthy")],
+        );
+        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 draining");
+        // The new replica is still starting: the current one serves.
+        let s = summarize(
+            1,
+            "running",
+            Some(old),
+            &[r(old, "running", "none"), r(new, "running", "starting")],
+        );
+        assert_eq!(s["state"], "running");
+        assert_eq!(s["starting"], 1);
+        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 starting");
+        // A stopped old container is not draining; one release only.
+        let s = summarize(
+            2,
+            "running",
+            Some(new),
+            &[
+                r(old, "exited", "none"),
+                r(new, "running", "none"),
+                r(new, "running", "none"),
+            ],
+        );
+        assert_eq!(s["summary"], "Running, 2 of 2 healthy");
+        assert_eq!(s["draining"], 0);
+    }
+
     #[test]
     fn summaries() {
         let s = summarize(
             2,
             "running",
+            None,
             &[c("running", "none"), c("running", "healthy")],
         );
         assert_eq!(s["state"], "running");
@@ -232,10 +368,11 @@ mod tests {
         let s = summarize(
             2,
             "running",
+            None,
             &[c("running", "unhealthy"), c("exited", "none")],
         );
         assert_eq!(s["state"], "degraded");
-        assert_eq!(summarize(1, "running", &[])["state"], "failed");
-        assert_eq!(summarize(3, "stopped", &[])["state"], "stopped");
+        assert_eq!(summarize(1, "running", None, &[])["state"], "failed");
+        assert_eq!(summarize(3, "stopped", None, &[])["state"], "stopped");
     }
 }

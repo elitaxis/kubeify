@@ -168,9 +168,17 @@ pub struct ResourceStatusView {
     pub desired: u32,
     /// Replicas running.
     pub running: u32,
-    /// Replicas running and not unhealthy.
+    /// Replicas running and not unhealthy. During a rolling update only
+    /// the serving release's replicas count (`running` too).
     pub healthy: u32,
-    /// Plain-language summary ("Running, 2 of 2 healthy").
+    /// Replicas of an older release still running while they drain.
+    #[serde(default)]
+    pub draining: u32,
+    /// Replicas of a newer release still starting (not yet serving).
+    #[serde(default)]
+    pub starting: u32,
+    /// Plain-language summary ("Running, 2 of 2 healthy", "Running, 1 of
+    /// 1 healthy, 1 draining").
     pub summary: String,
     /// Containers.
     pub containers: Vec<ContainerView>,
