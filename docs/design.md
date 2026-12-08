@@ -140,17 +140,17 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 |---|---|---|
 | `PageHeader` | `page-header.tsx` | Every page. Topbar breadcrumbs (`trail`, `crumb`, `topbarEnd`), title, `status` first in the meta line, `meta` items (separated by dots automatically), `actions` at the right (one primary). `description` exists but most pages shouldn't need it. |
 | `Section` | `section.tsx` | A titled region. `description` is a short aside after the title ("5", "last 5 min"); `actions` sits at the end (often a `link muted` "View all"). `layout="aside"` makes ruled settings rows: title and a line on the left, controls on the right. |
-| `EnvironmentBand`, `Tag` | `environment-band.tsx` | A project's environments side by side, current one marked in ink along the top. `Tag` is a small outlined label for fixed properties like Protected; never status. |
+| `Tag` | `tag.tsx` | A small outlined label for fixed properties like Protected or Build server; never status. |
 | `ResourceTabs` | `resource-tabs.tsx` | The fixed resource tabs (Overview, Deployments, Logs, Terminal, Environment, Domains, Settings) and server tabs. Ink underline on the current tab; the strip scrolls the selected tab into view after every render and resize. `variant="panel"` for the resource panel. |
-| `DataTable`, `StackedCell` | `data-table.tsx` | Every list. Ruled rows, 12px headers, sortable from the header, virtualized past 50 rows. `rowHref` makes the first cell a link that covers the row and adds a chevron; `onRowSelect` a button; `selectedKey` marks the row whose details are open; `dense` for small detail tables; `hideOnNarrow` per column; `StackedCell` for a name with a quieter line under it. |
+| `DataTable`, `StackedCell` | `data-table.tsx` | Every list. Ruled rows, 12px headers, sortable from the header, virtualized past 50 rows. `rowHref` makes the first cell a link that covers the row and adds a chevron; `onRowSelect` a button; `selectedKey` marks the row whose details are open (fill, a full-strength chevron and quieter line; no side mark); a table wider than its frame scrolls sideways with its first column pinned; `dense` for small detail tables; `hideOnNarrow` per column; `StackedCell` for a name with a quieter line under it. |
 | `DetailList` | `detail-list.tsx` | Facts about one thing as ruled term/value rows. `termWidth`, `columns={2}`. |
-| `Status`, `StatusDot`, `Tone` | `status.tsx` | Any state: dot plus sentence. Tones: `success`, `warning`, `danger`, `progress`, `pending`, `idle`. Never use a dot without words. |
+| `Status`, `StatusDot`, `Tone` | `status.tsx` | Any state: dot plus sentence. Tones: `success`, `warning`, `danger`, `progress`, `pending`, `idle`. `detail` is the quieter rest of the sentence ("Running, 3 of 3 healthy"); when either part ends with a period they read as two sentences. Never use a dot without words. |
 | `UsageMeter` | `meter.tsx` | Usage against capacity: label, reading, 2px track filled in ink, warning or failing color once high. `capacity` for "of 1.5 cores"; `variant="compact"` for table cells. |
 | `Sparkline` | `sparkline.tsx` | History under a reading (server CPU, memory, disk over 24 h): one 1.5px line in `text-2` on a hairline baseline, scaled from 0 to a fixed `max` so a quiet day looks quiet. A caption gives the low and high; hovering shows the value and time at that point. Never on its own: it sits beside the `UsageMeter` with the current value. Hidden below two samples. |
-| `DeployStages` | `deploy-stages.tsx` | `layout="steps"` for a deploy in progress (a ruled band, stage marks along the top); `layout="proportional"` for a finished deploy (each stage as wide as it took). |
+| `DeployStages` | `deploy-stages.tsx` | `layout="steps"` for a deploy in progress (a ruled band, stage marks along the top); `layout="proportional"` for a finished deploy: one continuous track, each stage as wide as it took, a failed stage in the failing color, skipped stages folded into the next stage's caption ("Build and push skipped"). |
 | `Button`, `buttonClass` | `button.tsx`, `button-class.ts` | `primary` (one per view), `secondary`, `ghost`, `danger-secondary` (a destructive trigger), `danger` (only the confirm inside a confirm dialog). Sizes `sm` 28, `md` 32, `lg` 40; `iconOnly`, `block`. Server components import `buttonClass` from `button-class.ts`. |
 | `FormField`, `TextInput`, `SearchInput`, `SelectInput`, `NumberField`, `SwitchField`, `Segmented`, `ReferenceInput` | `forms.tsx` | Label above (500), control, 12px hint, error in the same place. `labelAside` for a link in the label row; `inputSize="lg"` on auth screens. |
-| `Notice` | `notice.tsx` | A persistent, framed one-liner about this page: dot, sentence, quieter detail, one small action. |
+| `Notice` | `notice.tsx` | A persistent, framed one-liner about this page: dot, sentence, quieter detail, one small action. `dot={false}` for a caution that isn't a state (what a root shell can do). |
 | `notify`, `ToastViewport` | `toast.tsx` | Passing confirmations and errors with an optional action. |
 | `TaskDialog`, `DestructiveConfirm` | `dialog.tsx` | A focused form over the page; deleting or detaching production things, where the person types the name to arm the button. |
 | `ApprovalCard` | `approval-card.tsx` | A pending change: title, requester and facts, Reject and Approve, the change (usually `ChangeList`), and the policy in a sunken footer. `emphasis` gives Approve the view's primary. |
@@ -158,7 +158,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `ActivityFeed` | `activity.tsx` | The project's single feed, grouped by day: mono time, sentence with names in 500 or as links to the object. Dots only on events worth a second look (warning, danger, progress). `headingLevel` 2 or 3 for the day labels. |
 | `LogViewer` | `log-viewer.tsx` | Build and runtime logs: search with match stepping, a Follow switch that turns off when you scroll up, copy, download, line numbers, UTC timestamps, warning and error tints. Virtualized. |
 | `TerminalFrame` | `terminal-frame.tsx` | The frame xterm.js mounts into: target path, connection status, actions. |
-| `EmptyState` | `empty-state.tsx` | A ruled band with a title, at most one short sentence, and one primary action (disabled with its reason when the person may not take it). |
+| `EmptyState` | `empty-state.tsx` | A ruled band with a title, at most one short sentence, and one primary action (disabled with its reason when the person may not take it; `href` when the fix is a setting elsewhere; none when nothing the person can do would help). |
 | `Skeleton`, `SkeletonLines` | `skeleton.tsx` | Loading placeholders in the shape of what's coming. |
 | `Copyable`, `Ref` | `copyable.tsx` | Values people copy (IDs, URLs, join commands), inline or as a block; `Ref` for a short mono reference like a commit. |
 | `SecretValue` | `secret-value.tsx` | Masked secrets revealed through a server call, hidden again after 30 s. |
@@ -245,6 +245,13 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - `ProjectCanvas`: `ghost` (a dashed tile outside the layout and Fit). `CanvasNode`: `services` (a compose stack's, listed on its tile). `PanelShell`: `kind="add"`; Tab wrapping includes `<summary>`. `PendingFocus`: `{ kind: "element" }`. `CanvasQuery`: `add`.
 - `SourceDraft`: `builder` (null keeps a stored omitted builder omitted), `buildCommand`, `startCommand`; the full form reads a prefill from the add panel's More options. The command palette returns focus to where it was opened from.
 
+### API changes in the UI flow audit (kit, servers, backups)
+
+- `EnvironmentBand` is removed (the top bar's environment switcher replaced it); `Tag` lives in `tag.tsx` (`environment-band.tsx` re-exports it until nothing imports it from there).
+- No side stripes: `DataTable`'s open row, `LogViewer`'s current match and proportional `DeployStages` lost their ink bars. `DeployStage`: new `skipped`.
+- `EmptyState`: `action` is optional, and takes `href`. `Notice`: new `dot`. `LoadError`: new `notFound` (`isNotFound`, `NotFoundNotice` in `features/shared/load-error.tsx`).
+- The first `Section layout="aside"` of a page or tab has no top rule (the tab strip or page head separates it).
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -252,7 +259,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 3. If there's a main subject and context about it, use a main column and the 360px aside (`grid-template-columns: minmax(0, 1fr) var(--aside-width)`, gap 48), stacking below 1180px.
 4. Lists are `DataTable` (add `rowHref` when a row opens a page); facts are `DetailList`; state is `Status`; usage is `UsageMeter`.
 5. Frame only what is one object: an approval, a notice, a log, a terminal, a diff.
-6. Empty: `EmptyState` with one primary action and, if it can't work yet, the reason. Loading: `SkeletonLines` or the table's `loading`. Errors: a `Notice` with tone `danger` and a "Try again" action (`LoadError`).
+6. Empty: `EmptyState` with one primary action and, if it can't work yet, the reason. Loading: `SkeletonLines` or the table's `loading`. Errors: a `Notice` with tone `danger` and a "Try again" action (`LoadError`); a deep link to something missing (404, or an ID the API can't read) gets "<Thing> not found" in the page head and a way back instead (`LoadError`'s `notFound`).
 7. Permissions: ask `usePermissions({ orgId, projectId })` (from `GET /me/permissions`) and hide actions the person can't take. When hiding would confuse (a form they can read but not change), show it disabled with a one-line reason instead. The API enforces everything regardless.
 8. Check it at 390px, in both themes, with the keyboard, and with `pnpm test:e2e` (axe runs on every page in both themes).
 
