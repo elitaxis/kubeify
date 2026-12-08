@@ -31,15 +31,31 @@ export function privateAddress(resource: Pick<Resource, "kind" | "slug" | "spec"
   return port ? `${resource.slug}:${port.container_port}` : null
 }
 
-// One click to publish under a generated name (`POST /resources/{id}/domains/generate`).
+// One click to publish under a generated name (`POST /resources/{id}/domains/generate`). The toast can undo it:
+// that removes the name like Remove on the Domains tab, so the app is private again and, if its environment
+// publishes every app, stays out of that until someone generates a name for it again (a removed name stays removed,
+// decision n55). An app the button could publish had no generated name, so that's the state it goes back to.
 export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id">): { generate: () => Promise<void>; generating: boolean } {
   const [generating, setGenerating] = useState(false)
+  const refresh = () => invalidate(domainsKey(resource.id), `/orgs/${resource.org_id}/certificates/status`)
+  const undo = async (domain: Domain) => {
+    try {
+      await api.delete(`/domains/${domain.id}`)
+      notify.success(`${domain.hostname} removed`, { description: "It’s private again." })
+    } catch (caught) {
+      notify.error(`Couldn’t remove ${domain.hostname}`, { description: errorMessage(caught) })
+    }
+    await refresh()
+  }
   const generate = async () => {
     setGenerating(true)
     try {
       const domain = await api.post<Domain>(`/resources/${resource.id}/domains/generate`)
-      notify.success(`Published at ${domain.hostname}`, { description: "The edge router picks it up within seconds." })
-      await invalidate(domainsKey(resource.id), `/orgs/${resource.org_id}/certificates/status`)
+      notify.success(`Published at ${domain.hostname}`, {
+        description: "The edge router picks it up within seconds.",
+        action: { label: "Undo", onAction: () => void undo(domain) },
+      })
+      await refresh()
     } catch (caught) {
       notify.error("Couldn’t generate a domain", { description: errorMessage(caught) })
     } finally {

@@ -199,3 +199,25 @@ test("Domains tab: a published port is public, not private", async ({ page }) =>
   await open(page, `/resources/${appId}`)
   await expect(page.getByText(new RegExp(`^Public on port ${hostPort} · at ${serverName}’s address`))).toBeVisible()
 })
+
+// Generating a name can be undone from its toast: the name is removed and the app is private again.
+test("Domains tab: undo a generated name", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const appId = (
+    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: "drafts",
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 8080 }] },
+    })
+  ).id
+  await open(page, `/resources/${appId}/domains`)
+  const domains = page.getByRole("region", { name: "Domains" })
+  await domains.getByRole("button", { name: "Generate domain" }).click()
+  const table = page.getByRole("table", { name: "Domains of drafts" })
+  await expect(table.getByRole("row", { name: /^drafts-production-/ })).toBeVisible()
+  await page.getByRole("button", { name: "Undo" }).click()
+  await expect(domains.getByText(/^Private\. Only resources in production can reach drafts/)).toBeVisible()
+  expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
+  await owner.dispose()
+})
