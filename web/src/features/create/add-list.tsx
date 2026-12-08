@@ -5,8 +5,9 @@ import { ArrowDown, ArrowUp, Box, FolderGit2, ChevronRight, CornerDownLeft, Data
 import { useMemo, useState, type ReactNode } from "react"
 import type { CatalogueEngine } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
+import { rank, type Rankable } from "@/lib/rank"
 import type { RepoChoice } from "./github"
-import { pushedAgo, rank, repoName, type AddStep, type Rankable } from "./model"
+import { pushedAgo, repoName, type AddStep } from "./model"
 import styles from "./create.module.css"
 
 export interface AddItem extends Rankable {
