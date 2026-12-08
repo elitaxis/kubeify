@@ -29843,7 +29843,7 @@
         "properties": {
           "auto_domains": {
             "type": "boolean",
-            "description": "Its environment gives apps a generated name automatically."
+            "description": "Its environment gives apps a generated name automatically (an\nexplicit opt-in; off for every new environment)."
           },
           "compose": {
             "type": "boolean",
@@ -29859,6 +29859,13 @@
           "generated_available": {
             "type": "boolean",
             "description": "A generated name can be made for this resource now\n(`POST /resources/{id}/domains/generate`): it is an app or service\nplaced on a server, has a TCP port, is not a compose stack, and its\norg has a base (a wildcard base, or sslip.io-style names and a\npublic address for its server)."
+          },
+          "generated_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when\n`generated_available`."
           },
           "ports": {
             "type": "array",
@@ -30275,7 +30282,7 @@
         "properties": {
           "auto_domains": {
             "type": "boolean",
-            "description": "Every app with a TCP port gets a generated name (under the wildcard\nbase, or an sslip.io-style name when enabled), except one whose\ngenerated name was removed by hand. Services get one only on\nrequest. On by default for environments created while a base\nexists (decision n55)."
+            "description": "Every app with a TCP port gets a generated name (under the wildcard\nbase, or an sslip.io-style name when enabled), except one whose\ngenerated name was removed by hand. Services get one only on\nrequest. Off for every new environment: apps are private until\nsomeone generates or adds a domain, or turns this on (decision n56)."
           },
           "base_available": {
             "type": "boolean",

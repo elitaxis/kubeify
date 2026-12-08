@@ -9494,7 +9494,10 @@ export interface components {
         };
         /** @description A resource's domains. */
         DomainList: {
-            /** @description Its environment gives apps a generated name automatically. */
+            /**
+             * @description Its environment gives apps a generated name automatically (an
+             *     explicit opt-in; off for every new environment).
+             */
             auto_domains: boolean;
             /** @description The resource is a compose stack (domains name a service). */
             compose: boolean;
@@ -9508,6 +9511,13 @@ export interface components {
              *     public address for its server).
              */
             generated_available: boolean;
+            /**
+             * @description Why a generated name cannot be made now, when it cannot: the
+             *     `reason` the generate endpoint would answer with (`no_generated_base`,
+             *     `no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when
+             *     `generated_available`.
+             */
+            generated_unavailable?: string | null;
             /**
              * @description Container ports a domain can target (empty for compose stacks:
              *     any port of the chosen service).
@@ -9703,8 +9713,8 @@ export interface components {
              * @description Every app with a TCP port gets a generated name (under the wildcard
              *     base, or an sslip.io-style name when enabled), except one whose
              *     generated name was removed by hand. Services get one only on
-             *     request. On by default for environments created while a base
-             *     exists (decision n55).
+             *     request. Off for every new environment: apps are private until
+             *     someone generates or adds a domain, or turns this on (decision n56).
              */
             auto_domains: boolean;
             /**
