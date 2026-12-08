@@ -262,7 +262,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
         </FormField>
         <SwitchField
           label="sslip.io-style names without a base"
-          description="Names like web.203-0-113-7.sslip.io resolve to the server with no DNS setup. A third-party DNS service sees every lookup and the names are guessable from the server’s address; served over plain HTTP too."
+          description="Lets apps be published under public names like web.203-0-113-7.sslip.io, with no DNS setup. Turning it on publishes nothing: an app gets a name when someone generates one or turns on an environment’s switch. A third-party DNS service sees every lookup, the names are guessable from the server’s address, and they’re served over plain HTTP too."
           checked={sslip}
           onCheckedChange={(checked: boolean) => setSslip(checked)}
         />

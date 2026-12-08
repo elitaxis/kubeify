@@ -10,6 +10,7 @@ import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Environment, EnvironmentRouting } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
+import { useWorkspace } from "@/lib/workspace"
 import styles from "./resources.module.css"
 
 // Generated names for every app of an environment (environment settings → Domains). Off unless someone turns it on:
@@ -17,6 +18,7 @@ import styles from "./resources.module.css"
 export function EnvironmentDomains({ environment, canEdit }: { environment: Environment; canEdit: boolean }) {
   const key = `/environments/${environment.id}/routing`
   const routing = useApi<EnvironmentRouting>(key)
+  const { instanceAdmin } = useWorkspace()
   return (
     <Section
       id="generated-domains"
@@ -47,8 +49,19 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
               }
             }}
           />
+          {routing.data && !routing.data.base_available ? (
+            <p className={styles.note}>No base for generated names is set up yet, so this names nothing until one is.</p>
+          ) : null}
           <p className={styles.note}>
-            Pull request previews always get a generated name. The base is set in <Link href={"/settings/instance/domains" as Route}>Settings → Domains</Link>.
+            Pull request previews always get a generated name. Names go under the organization’s wildcard base (
+            <Link href={"/settings/certificates#generated-domains" as Route}>Settings → Domains and certificates</Link>)
+            {instanceAdmin ? (
+              <>
+                , else the instance’s base or sslip.io names (<Link href={"/settings/instance/domains" as Route}>Settings → Instance → Panel and generated domains</Link>).
+              </>
+            ) : (
+              ", else the instance’s, which an instance admin sets."
+            )}
           </p>
         </div>
       )}
