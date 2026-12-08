@@ -9,7 +9,6 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
-import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -28,7 +27,8 @@ const columns: Column<Project>[] = [
     cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || row.slug} mono={!row.description} />,
     sortValue: (row) => row.name,
   },
-  { key: "status", header: "Status", cell: () => <Status tone="idle" label="No resources yet" /> },
+  // No status column: the API has no per-project resource summary, and one request per environment of every
+  // project isn't worth a list. The canvas shows each resource's state.
   { key: "created", header: "Created", cell: (row) => formatRelative(row.created_at), sortValue: (row) => row.created_at, align: "end", muted: true, hideOnNarrow: true },
 ]
 
@@ -40,7 +40,11 @@ export function ProjectsScreen() {
   const [creating, setCreating] = useState(false)
   const canCreate = permissions.can("project:create")
   const canRestore = permissions.can("project:delete")
-  const deleted = useApi<ItemList<Project>>(org && view === "deleted" ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
+  const loading = orgsLoading || projectsLoading
+  // With no active projects, the recently deleted ones decide whether there's anything to switch to.
+  const needDeleted = view === "deleted" || (canRestore && !loading && projects.length === 0)
+  const deleted = useApi<ItemList<Project>>(org && needDeleted ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
+  const deletedCount = (deleted.data?.items ?? []).filter((item) => item.deleted_at).length
 
   const rows = useMemo(() => {
     const source = view === "deleted" ? (deleted.data?.items ?? []).filter((item) => item.deleted_at) : projects
@@ -98,8 +102,9 @@ export function ProjectsScreen() {
     )
   }
 
-  const loading = orgsLoading || projectsLoading
   const showEmpty = !loading && !projectsError && projects.length === 0 && view === "active"
+  // Filter and Active / Recently deleted only once there's a project to filter or one to bring back.
+  const toolbar = projects.length > 0 || deletedCount > 0 || view === "deleted"
 
   return (
     <>
@@ -110,7 +115,7 @@ export function ProjectsScreen() {
       />
       {projectsError ? (
         <LoadError error={projectsError} onRetry={() => invalidate(`/orgs/${org?.id}/projects`)} what="projects" />
-      ) : showEmpty && !canRestore ? (
+      ) : showEmpty && !toolbar ? (
         <EmptyState
           id="projects-empty"
           title="No projects yet"
@@ -125,7 +130,9 @@ export function ProjectsScreen() {
       ) : (
         <div>
           <div className={styles.toolbar}>
-            <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+            {showEmpty ? null : (
+              <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+            )}
             {canRestore ? (
               <Segmented
                 aria-label="Show"

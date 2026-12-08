@@ -30,6 +30,8 @@ export interface Workspace {
   // Deployment requests the person can decide now; listed under Projects while any wait.
   approvals?: { count: number; href: Route }
   account: { name: string; email: string; initials: string }
+  // The Kubeify server's version, shown at the foot of the account menu.
+  version?: string
   // Turns the account into a menu (Account, Sign out).
   onSignOut?: () => void
 }

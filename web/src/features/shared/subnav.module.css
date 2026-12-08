@@ -25,8 +25,9 @@
   gap: var(--space-1);
 }
 
+/* On the links' text edge (x = 0); the links' padding is outside it. */
 .groupLabel {
-  padding: 0 var(--space-2);
+  padding: 0;
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
@@ -58,6 +59,30 @@
   background: var(--color-fill-hover);
   color: var(--color-text);
   font-weight: var(--weight-medium);
+}
+
+/* "Instance ›" into a nested list and "‹ Settings" back out: a link with a chevron at its far end. */
+.link[data-step] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+
+.link[data-step="up"] {
+  justify-content: flex-start;
+  color: var(--color-text-3);
+}
+
+.link[data-step="up"]:hover {
+  color: var(--color-text);
+}
+
+.stepIcon {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--color-text-3);
 }
 
 .content {
@@ -103,9 +128,5 @@
   .link:hover,
   .link[aria-current="page"] {
     background: none;
-  }
-
-  .groupLabel {
-    padding: 0;
   }
 }

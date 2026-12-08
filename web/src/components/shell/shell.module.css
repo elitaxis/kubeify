@@ -99,18 +99,31 @@
 
 .railList {
   display: grid;
-  gap: var(--space-1);
+  gap: var(--space-2);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+/* An icon over its name. The current item fills the square behind its icon and sets its name in full weight;
+   nothing else marks it (no side bar). */
 .railItem {
+  display: grid;
+  grid-template-rows: 1.75rem auto;
+  justify-items: center;
+  gap: 2px;
+  width: 3rem;
+  padding-bottom: 2px;
+  border-radius: var(--radius-md);
+  color: var(--color-text-2);
+}
+
+.railIcon {
   position: relative;
   display: grid;
   place-items: center;
-  width: 2.5rem;
-  height: 2.5rem;
+  width: 2.25rem;
+  height: 1.75rem;
   border-radius: var(--radius-md);
   color: var(--color-text-3);
   transition:
@@ -118,26 +131,38 @@
     color var(--duration-fast) ease;
 }
 
-.railItem svg {
+.railIcon svg {
   width: 1.125rem;
   height: 1.125rem;
 }
 
-.railItem:hover,
-.railItem[aria-current="page"] {
+.railLabel {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 0.6875rem;
+  line-height: 0.875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--duration-fast) ease;
+}
+
+.railItem:hover .railIcon,
+.railItem[aria-current="page"] .railIcon {
   background: var(--color-fill-hover);
   color: var(--color-text);
 }
 
-.railItem[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  top: 0.625rem;
-  bottom: 0.625rem;
-  left: -0.5rem;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: var(--color-ink);
+.railItem:hover,
+.railItem[aria-current="page"] {
+  color: var(--color-text);
+}
+
+.railItem[aria-current="page"] .railLabel {
+  font-weight: var(--weight-medium);
+}
+
+.railItem:focus-visible {
+  outline-offset: 0;
 }
 
 .railBadge,
@@ -151,8 +176,8 @@
 }
 
 .railBadge {
-  top: 9px;
-  right: 9px;
+  top: 3px;
+  right: 6px;
 }
 
 .tip {
@@ -160,7 +185,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-1) 0.375rem var(--space-1) var(--space-2);
+  padding: var(--space-1) 0.375rem;
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-md);
   background: var(--color-surface);
@@ -209,8 +234,14 @@
 }
 
 button.accountButton:hover,
-.accountButton[data-open] {
+.accountButton[data-open],
+.accountButton[data-current] {
   background: var(--color-fill-hover);
+}
+
+.accountButton[data-current] .avatar {
+  border-color: var(--color-control-edge);
+  color: var(--color-text);
 }
 
 .avatar {
@@ -302,6 +333,20 @@ button.accountButton:hover,
   height: 0.875rem !important;
 }
 
+/* The server's version at the foot of the account menu: information, not an action. */
+.menuFoot {
+  height: auto;
+  padding-block: var(--space-1);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  cursor: default;
+}
+
+.menuFoot[data-highlighted] {
+  background: none;
+}
+
 .menuSeparator {
   height: 1px;
   margin: var(--space-1) calc(var(--space-1) * -1);
@@ -372,6 +417,12 @@ button.accountButton:hover,
   content: "/";
   flex: none;
   color: var(--color-border-strong);
+}
+
+/* A top-level page (Projects, Servers, Settings) has no trail: its crumb would only repeat the page title
+   right under it, so the bar names just the org. PageHeader renders that echo as an aria-hidden crumb. */
+.slotStart:has(> [aria-hidden="true"]:only-child) {
+  display: none;
 }
 
 .slotEnd {

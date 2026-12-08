@@ -45,7 +45,7 @@ export function AppShell({ children, workspace, commands }: { children: ReactNod
                 <RailNav workspace={workspace} />
                 <div className={styles.railFooter}>
                   {workspace ? null : <ApiStatus className={styles.api} />}
-                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} />
+                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} version={workspace?.version} />
                 </div>
               </aside>
               <header className={styles.topbar} data-shell-chrome="">
@@ -62,7 +62,7 @@ export function AppShell({ children, workspace, commands }: { children: ReactNod
                 <ApprovalsIndicator workspace={workspace} />
                 <CommandPaletteTrigger variant="topbar" />
                 <span className={styles.phoneAccount}>
-                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} placement="bar" />
+                  <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} version={workspace?.version} placement="bar" />
                 </span>
               </header>
               <main id="main" tabIndex={-1} className={styles.main}>

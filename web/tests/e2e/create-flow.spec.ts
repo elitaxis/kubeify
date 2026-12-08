@@ -278,7 +278,7 @@ test.describe("add a resource", () => {
     await expect(palette(page).getByRole("option", { name: /New resource/ }).locator("kbd")).toHaveText("N")
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
     await page.getByRole("switch", { name: "Single-key shortcuts" }).click()
     await expect(page.getByRole("switch", { name: "Single-key shortcuts" })).not.toBeChecked()

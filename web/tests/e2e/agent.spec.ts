@@ -34,7 +34,7 @@ async function callTool(page: import("@playwright/test").Page, name: string, inp
 }
 
 test("an agent can find every control by name and switch the theme", async ({ page }) => {
-  await page.goto("/settings")
+  await page.goto("/account/preferences")
   await hydrated(page)
 
   const snapshot = (await callTool(page, "snapshot", {})) as Entry[]
