@@ -380,3 +380,59 @@ async fn the_last_app_server_stays_one() {
     );
     assert_eq!(v["purpose"], "builds", "{v}");
 }
+
+/// A create racing a purpose change cannot land on a server that has just
+/// become a build server: placement share-locks the chosen row, so it waits
+/// for the change and then sees it (automatic and explicit placement).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placement_waits_for_a_purpose_change() {
+    let c = setup().await;
+    let server = insert_server(&c.db, "app-1", "apps").await;
+    for explicit in [false, true] {
+        // What `PATCH /servers/{id} {purpose: builds}` does, held open.
+        let mut tx = c.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM servers WHERE id = $1 FOR UPDATE")
+            .bind(server)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE servers SET purpose = 'builds' WHERE id = $1")
+            .bind(server)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let create = {
+            let api = c.api.clone();
+            let env = c.env.clone();
+            let body = git_app(explicit.then_some(server));
+            tokio::spawn(async move {
+                api.post(&format!("/api/v1/environments/{env}/resources"), body)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !create.is_finished(),
+            "the create did not wait for the row lock"
+        );
+        tx.commit().await.unwrap();
+        let (status, v) = create.await.unwrap();
+        if explicit {
+            assert_eq!(status, 422, "{v}");
+            assert_eq!(v["errors"][0]["code"], "server_builds_only", "{v}");
+        } else {
+            assert_eq!(status, 409, "{v}");
+        }
+        sqlx::query("UPDATE servers SET purpose = 'apps' WHERE id = $1")
+            .bind(server)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM resources WHERE server_id = $1")
+        .bind(server)
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}

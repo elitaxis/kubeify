@@ -526,6 +526,31 @@ pub async fn lock_server(conn: &mut PgConnection, id: ServerId) -> Result<Option
     .transpose()
 }
 
+/// Reads a server row under a share lock, which waits for (and then
+/// sees) a concurrent [`lock_server`] holder's change and keeps it from
+/// changing the row until the caller's transaction ends: placement uses it
+/// so a resource cannot land on a server that is becoming a build server.
+pub async fn share_lock_server(
+    conn: &mut PgConnection,
+    id: ServerId,
+) -> Result<Option<Server>, DbError> {
+    sqlx::query_as!(
+        ServerRow,
+        r#"SELECT id AS "id: ServerId", name, status, is_control_plane, labels, hostname, machine_id,
+           agent_version, os_id, os_version, arch, facts, facts_at, enrolled_from, mesh,
+           cert_serial, cert_not_after, session_instance AS "session_instance: InstanceId",
+           session_id, session_started_at, last_seen_at,
+           join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
+           enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1 FOR SHARE"#,
+        id as ServerId,
+    )
+    .fetch_optional(conn)
+    .await?
+    .map(TryInto::try_into)
+    .transpose()
+}
+
 /// Servers in the pool (control-plane hosts first, then by name), or every
 /// server including removed ones.
 pub async fn list_servers<'e>(

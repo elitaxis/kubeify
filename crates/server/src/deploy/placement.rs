@@ -33,7 +33,11 @@ pub fn builds_only(name: &str) -> ApiError {
 
 /// Picks the server for a resource: the requested one (must exist, not be
 /// removed and not be a dedicated build server), or the best online one
-/// that runs apps.
+/// that runs apps. The chosen server's row stays share-locked until the
+/// caller's transaction ends, so a concurrent change of its purpose
+/// (`PATCH /servers/{id}`, which locks the row for update) either waits
+/// for the resource to exist and then sees it, or finishes first and is
+/// seen here.
 pub async fn pick(
     conn: &mut PgConnection,
     org: kubeify_core::OrgId,
@@ -42,7 +46,7 @@ pub async fn pick(
 ) -> Result<ServerId, ApiError> {
     if let Some(id) = placement.server_id {
         let id = ServerId::from_uuid(id);
-        return match servers_db::get_server(&mut *conn, id).await? {
+        return match servers_db::share_lock_server(&mut *conn, id).await? {
             Some(s) if s.removed_at.is_none() && s.dedicated_org_id.is_some_and(|o| o != org) => {
                 Err(ApiError::invalid_field(
                     "placement/server_id",
@@ -61,6 +65,33 @@ pub async fn pick(
             )),
         };
     }
+    let chosen = pick_automatic(conn, org, placement, spec).await?;
+    // The list above was read without locks: confirm the choice under the
+    // share lock (it may have just become a build server, been dedicated
+    // to another org or been removed).
+    match servers_db::share_lock_server(&mut *conn, chosen).await? {
+        Some(s)
+            if s.removed_at.is_none()
+                && s.purpose != ServerPurpose::Builds
+                && s.dedicated_org_id.is_none_or(|o| o == org) =>
+        {
+            Ok(s.id)
+        }
+        _ => Err(conflict(
+            "cannot place the resource: the server picked for it changed while it was being \
+             created (it became a build server, was dedicated to another org or was removed); \
+             try again",
+        )),
+    }
+}
+
+/// The best online server that runs apps for `org` (unlocked read).
+async fn pick_automatic(
+    conn: &mut PgConnection,
+    org: kubeify_core::OrgId,
+    placement: &Placement,
+    spec: &ResourceSpec,
+) -> Result<ServerId, ApiError> {
     let servers = servers_db::list_servers(&mut *conn, false).await?;
     let placed = db::placed_specs(&mut *conn).await?;
     let mut reserved: BTreeMap<ServerId, (u64, u32)> = BTreeMap::new();
