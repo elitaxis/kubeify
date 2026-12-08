@@ -101,7 +101,7 @@ export function SetupMock() {
       <form className={styles.form} onSubmit={(event) => event.preventDefault()}>
         <p className={styles.step}>Step 1 of 3</p>
         <h1 className={styles.title}>Create the owner account</h1>
-        <p className={styles.lead}>The owner can change every setting. You can add admins later.</p>
+        <p className={styles.lead}>The owner can change every setting.</p>
         <div className={styles.fields}>
           <div className={styles.fingerprint}>
             <span className={styles.fingerprintLabel}>Certificate fingerprint</span>
