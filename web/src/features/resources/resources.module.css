@@ -391,19 +391,32 @@
   background: var(--color-border);
 }
 
+/* Every item starts with its "·"; the strip is pulled left by one separator and clipped there, so the item that
+   starts a line (the first, or one that wrapped) never shows a dangling dot. 3px stay for focus rings. */
 .panelMeta {
+  --separator: 1.25rem;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1) 0;
-  margin: var(--space-2) 0 0;
+  margin: var(--space-2) 0 0 calc(-1 * var(--separator));
+  clip-path: inset(-0.5rem -0.5rem -0.5rem calc(var(--separator) - 3px));
   color: var(--color-text-2);
 }
 
-.panelMeta > * + *::before {
+.panelMeta > * {
+  position: relative;
+  margin-left: var(--separator);
+}
+
+/* Outside the item's own layout (a status is a flex row with its own gap). */
+.panelMeta > *::before {
   content: "·";
-  margin: 0 var(--space-2);
+  position: absolute;
+  left: calc(-1 * var(--separator));
+  width: var(--separator);
   color: var(--color-text-3);
+  text-align: center;
 }
 
 .panelImage {
@@ -598,6 +611,7 @@
 
 .logFilters {
   display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-3);
@@ -611,7 +625,6 @@
   position: relative;
   flex: 1 1 16rem;
 }
-  flex: 1 1 auto;
 
 .logQuery :global(input) {
   padding-right: 2.5rem;
