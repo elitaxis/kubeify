@@ -21,7 +21,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
       id="generated-domains"
       title="Generated domains"
       layout="aside"
-      description="Every app and service with a port gets a name under the instance’s wildcard base (or an sslip.io-style name, when an admin turned those on)."
+      description="Every app with a port gets a name under the wildcard base (or an sslip.io-style name, when an admin turned those on). Services get one from their Domains tab."
     >
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="domain settings" />
@@ -29,7 +29,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
         <div>
           <SwitchField
             label="Generate a domain for each app"
-            description={canEdit ? "Names appear within seconds and stay when this is turned off; remove them on each resource’s Domains tab." : "Changing this needs domain:manage on the environment."}
+            description={canEdit ? "Names appear within seconds and stay when this is turned off. A name removed on a resource’s Domains tab stays removed." : "Changing this needs domain:manage on the environment."}
             checked={routing.data?.auto_domains ?? false}
             disabled={!canEdit || !routing.data}
             onCheckedChange={async (checked: boolean) => {

@@ -124,6 +124,31 @@ test("instance settings: panel domain, bootstrap port guard and generated names"
   await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeHidden()
 })
 
+// Decision n55: production was created before the wildcard base existed, so it keeps generated names off; an app
+// there gets its name in one click from the empty Domains tab. The projects list says honestly what runs.
+test("Domains tab: an app without a domain gets a generated name in one click", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const appId = (
+    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: "backoffice",
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 8080 }] },
+    })
+  ).id
+  await owner.dispose()
+  await open(page, `/resources/${appId}/domains`)
+  await expect(page.getByText("No domains yet. Generate one, or point a DNS record at the server and add your own.")).toBeVisible()
+  await page.getByRole("button", { name: "Generate a domain" }).click()
+  const row = page.getByRole("table", { name: "Domains of backoffice" }).getByRole("row", { name: /^backoffice-production-.*\.apps\.larchwood\.dev/ })
+  await expect(row).toContainText("Generated name")
+
+  await open(page, "/projects")
+  const projects = page.getByRole("table", { name: "Projects" })
+  await expect(projects.getByRole("columnheader", { name: "Status" })).toBeVisible()
+  await expect(projects.getByRole("row", { name: /storefront/ }).first()).toContainText("Not deployed yet")
+})
+
 test("environment settings: generated domains; server settings: edge routing", async ({ page }) => {
   await open(page, `/projects/${projectId}/environments/${production}?tab=domains`)
   const toggle = page.getByRole("switch", { name: "Generate a domain for each app" })

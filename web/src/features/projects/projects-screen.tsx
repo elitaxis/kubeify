@@ -3,12 +3,13 @@
 import { Plus } from "lucide-react"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
+import { Status, type Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -20,6 +21,40 @@ import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
 import { NewProjectDialog } from "./new-project-dialog"
 
+type ProjectSummary = NonNullable<Project["summary"]>
+
+interface ProjectStatus {
+  tone: Tone
+  label: string
+  // Worst first, for sorting: failing, degraded, deploying, then the rest.
+  rank: number
+}
+
+// One sentence for a project, from the API's summary of the resources you can read: the worst state leads, and it
+// names where it is when that's one place ("1 degraded in production", "Deploying web to staging").
+function projectStatus(summary: ProjectSummary | null | undefined): ProjectStatus | null {
+  if (!summary) return null
+  const { attention } = summary
+  const workloads = summary.running + summary.degraded + summary.failed + summary.deploying + summary.stopped + summary.not_deployed + summary.unknown
+  if (summary.resources === 0) return { tone: "idle", label: "No resources yet", rank: 0 }
+  if (workloads === 0) return { tone: "idle", label: "No apps or databases", rank: 0 }
+  const where = (count: number, state: string) => (count === 1 && attention?.state === state ? ` in ${attention.environment_name}` : "")
+  if (summary.failed) return { tone: "danger", label: `${summary.failed} failing${where(summary.failed, "failed")}`, rank: 4 }
+  if (summary.degraded) return { tone: "warning", label: `${summary.degraded} degraded${where(summary.degraded, "degraded")}`, rank: 3 }
+  if (summary.deploying) {
+    const label =
+      summary.deploying === 1 && attention?.state === "deploying"
+        ? `Deploying ${attention.resource_name} to ${attention.environment_name}`
+        : `Deploying ${plural(summary.deploying, "resource")}`
+    return { tone: "progress", label, rank: 2 }
+  }
+  if (summary.running === workloads) return { tone: "success", label: "All running", rank: 1 }
+  if (summary.not_deployed === workloads) return { tone: "idle", label: "Not deployed yet", rank: 0 }
+  if (summary.stopped === workloads) return { tone: "idle", label: "Stopped", rank: 0 }
+  if (summary.running === 0 && summary.unknown > 0) return { tone: "pending", label: "Waiting for status", rank: 0 }
+  return { tone: "idle", label: `${summary.running} of ${workloads} running`, rank: 0 }
+}
+
 const columns: Column<Project>[] = [
   {
     key: "name",
@@ -27,8 +62,23 @@ const columns: Column<Project>[] = [
     cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || row.slug} mono={!row.description} />,
     sortValue: (row) => row.name,
   },
-  // No status column: the API has no per-project resource summary, and one request per environment of every
-  // project isn't worth a list. The canvas shows each resource's state.
+  {
+    key: "status",
+    header: "Status",
+    cell: (row) => {
+      const status = projectStatus(row.summary)
+      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+    },
+    sortValue: (row) => projectStatus(row.summary)?.rank ?? -1,
+  },
+  {
+    key: "deployed",
+    header: "Last deploy",
+    cell: (row) => formatRelative(row.summary?.last_deployed_at),
+    sortValue: (row) => row.summary?.last_deployed_at ?? "",
+    muted: true,
+    hideOnNarrow: true,
+  },
   { key: "created", header: "Created", cell: (row) => formatRelative(row.created_at), sortValue: (row) => row.created_at, align: "end", muted: true, hideOnNarrow: true },
 ]
 
@@ -45,6 +95,19 @@ export function ProjectsScreen() {
   const needDeleted = view === "deleted" || (canRestore && !loading && projects.length === 0)
   const deleted = useApi<ItemList<Project>>(org && needDeleted ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
   const deletedCount = (deleted.data?.items ?? []).filter((item) => item.deleted_at).length
+  const orgId = org?.id
+
+  // The list carries each project's status: fetch it fresh on arrival (the workspace may hold an older copy), then
+  // every 30 seconds while the tab is visible.
+  useEffect(() => {
+    if (!orgId) return
+    const refresh = () => void invalidate(`/orgs/${orgId}/projects`)
+    refresh()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh()
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [orgId])
 
   const rows = useMemo(() => {
     const source = view === "deleted" ? (deleted.data?.items ?? []).filter((item) => item.deleted_at) : projects

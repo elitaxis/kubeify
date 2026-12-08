@@ -208,6 +208,26 @@ project overview shows the latest eight events with a link to it.
 | Orgs | `GET/POST /orgs` (create: instance admins), `GET/PATCH/DELETE /orgs/{org_id}` |
 | Projects | `GET/POST /orgs/{org_id}/projects`, `GET/PATCH/DELETE /projects/{id}`, `POST /projects/{id}/restore` |
 | Environments | `GET/POST /projects/{id}/environments`, `GET/PATCH/DELETE /environments/{id}`, `POST /environments/{id}/restore` |
+
+**Project status in the list.** Each item of `GET /orgs/{org_id}/projects`
+(live list only, not `?deleted=true`) carries `summary`, computed in one
+query over the org's live resources in live projects and environments and
+filtered per resource by `resource:read` (exactly as the resource lists),
+so a member granted one environment sees only that environment's
+resources: `{resources, running, degraded, failed, deploying, stopped,
+not_deployed, unknown, last_deployed_at, attention}`. Each app, service and
+database counts in one state: `deploying` (a deployment is queued or
+running) wins, then `not_deployed` (no release yet; `failed` when its first
+deploy failed), `stopped` (stopped on purpose), then the reported status
+(`running`, `degraded`, `failed`, `stopped`; `unknown` before the first
+report). Volumes and cron jobs count only in `resources`.
+`last_deployed_at` is when the newest current release finished deploying.
+`attention` names the resource that needs it most (`{state, resource_id,
+resource_name, environment_id, environment_name}`: the first `failed`, else
+`degraded`, else `deploying` one, by environment age then name; `null`
+otherwise), so the list can say "1 degraded in production" or "Deploying
+web to staging" without another request. `GET /projects/{id}` and writes
+return the project without `summary`.
 | Members | `GET/POST /orgs/{org_id}/members` (POST invites an existing user: `202` with the invite), `PATCH/DELETE /memberships/{id}` |
 | Roles | `GET/POST /orgs/{org_id}/roles`, `GET/PUT/DELETE /roles/{id}` (custom roles only for writes) |
 | Invites | `GET/POST /orgs/{org_id}/invites`, `DELETE /invites/{id}`; acceptance is part of authentication |
@@ -594,7 +614,7 @@ audited.
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
 | `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
-| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
+| `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?, app_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice; `app_server_id` (where the resource will run, the create flow's Server fold) is only a hint, as for the build: build servers first, then that server, and ignored when the environment requires a build server. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
 | `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
@@ -678,7 +698,10 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
 - **Environment page / resource list**: `GET
   /environments/{id}/resources`. Each row: name, kind, status dot from
   `status.state` (`running` green, `degraded` amber, `failed` red,
-  `stopped` grey) and `status.summary` ("Running, 2 of 2 healthy"),
+  `stopped` grey) and `status.summary` ("Running, 2 of 2 healthy"; during
+  a rolling update only the serving release's replicas count, and
+  `status.draining` / `status.starting` name the others: "Running, 1 of 1
+  healthy, 1 draining"),
   current release from `release.current` (`number`, `commit`, `image`,
   `deployed_at`), the latest deployment from `release.latest` (`number`,
   `trigger`, `state` — e.g. a failed or running deploy), published ports
@@ -1057,15 +1080,16 @@ edge).
 
 | Route | Purpose |
 |---|---|
-| `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing}`: the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), and the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`). |
+| `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing, generated_available, auto_domains}`: the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`), whether `POST …/domains/generate` would succeed now (an app or service on a server, with a TCP port, not compose, and a base for its org and server), and whether its environment generates names automatically. |
+| `POST /resources/{id}/domains/generate` | Decision [n55](decisions.md#n55): gives this app or service its generated name now (`<resource>-<environment>-<project>` under the org's or instance's wildcard base, else an sslip.io-style name when turned on), whatever the environment's setting, routing the first TCP port, and clears an earlier removal. `201` + `DomainView` (audited `domain.generate` by the caller); `200` with the existing one when it already has a generated or preview name. `409` with `reason`: `no_generated_base`, `no_port`, `not_placed`, `compose`, `kind_not_routed` (databases, volumes, cron jobs), `name_taken`. |
 | `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it). `201` + `DomainView`; `409` name/path taken (also by another org's domain, a www alias, the panel domain or the public base URL's host), a wildcard covering another org's name (or the panel domain, the public base URL's host or the instance's wildcard base), a name under another org's wildcard or wildcard base, a name directly under the instance's wildcard base, or a wildcard base itself (the instance's or another org's); header values may not contain `{`, `}` or backticks (`header_value_invalid`); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
-| `GET/PUT/DELETE /domains/{id}` | One domain; PUT replaces it (same body as POST); a `generated` or `preview` domain keeps its host name (`422 generated_hostname` on `hostname`; its other options change). DELETE `204`. Views never contain password hashes (`basic_auth_users` only); `url` is the domain's URL, `www_alias` the name that redirects to it, `kind` `custom`/`generated`/`preview`. |
+| `GET/PUT/DELETE /domains/{id}` | One domain; PUT replaces it (same body as POST); a `generated` or `preview` domain keeps its host name (`422 generated_hostname` on `hostname`; its other options change). DELETE `204`; deleting a `generated` or `preview` name opts the resource out of automatic names until one is generated on request (n55). Views never contain password hashes (`basic_auth_users` only); `url` is the domain's URL, `www_alias` the name that redirects to it, `kind` `custom`/`generated`/`preview`. |
 | `GET /domains/{id}/dns` | DNS hint: `{hostname, resolved, expected, status, message}` with `status` `ok` / `proxied` (only Cloudflare edge addresses, which hide the origin) / `mismatch` / `unresolved` / `unknown`. A hint only; nothing blocks on it. Wildcards are probed with `kubeify-dns-check.<base>`. |
 | `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname}`). |
 | `GET/PUT /instance/routing` | `panel_domain`, `panel_domain_pending`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`. PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. While the bootstrap port is closed a new `panel_domain` must pass the same check: otherwise it is saved as `panel_domain_pending` (routed and certified next to the current name) and the PUT answers `412`; sending it again switches once it passes, sending the current name cancels it. `409` when an org routes the new panel domain, covers it with a wildcard or holds it under (or as) its wildcard base, or when an org owns the new `preview_base_domain`, has `*.<base>` or uses it as its base. The view carries `warnings`: after a new wildcard base, the custom names orgs already use one label under it (they keep working; generated names avoid them). |
 | `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). `409` when names under the base are used by another org or the instance, or the base (its apex or wildcard) is the instance's base, under it, another org's, or covers the panel domain or the public base URL's host. |
 | `POST /instance/routing/panel-check` | `{panel_domain, dns, certificate, https_ok, instance_ok, ready, message}`: DNS hint against the control-plane hosts, the certificate state (`valid` counts only when delivered to every control-plane Traefik) and `GET https://<panel>[:<deploy.edge_websecure_port>]/api/v1/ready?probe=<nonce>` from the control plane; `instance_ok` when the answer carries the probe's answer only this installation stores (another server reached through the name fails it). `ready` needs the certificate, HTTPS and `instance_ok`. With `instance_ok`, a `mismatch` DNS result becomes `proxied`: a proxy in front of the control plane, confirmed. |
-| `GET/PUT /environments/{id}/routing` | `{auto_domains}`: every app and service with a TCP port gets a generated name. Turning it off keeps existing names. |
+| `GET/PUT /environments/{id}/routing` | `{auto_domains, base_available}`: with `auto_domains`, every app with a TCP port gets a generated name within seconds of being placed (services only on request; not resources whose generated name was removed). New environments start with it on when the org has a base (n55); existing ones keep their setting. Turning it off keeps existing names. `base_available` (read-only, readable by anyone who can read the environment): the org has a wildcard base (its own or the instance's) or sslip.io-style names are on. |
 | `GET/PUT /servers/{id}/routing` | The server's routing state (as in the domain list); PUT `{public_address}` overrides the address used for DNS hints and sslip.io-style names (`null`: detected). |
 
 ### Domains screens (Phase 5)
@@ -1092,6 +1116,11 @@ Guidance for the UI (design option 01; every action in one place):
   port" stays disabled until the check passes and then asks for the typed
   panel domain; "Enable bootstrap port" when closed); *Generated names*
   (wildcard base, the sslip.io switch with its privacy note).
+- **Resource → Domains, no domains yet**: with `generated_available`, the
+  primary is "Generate a domain" (`POST …/domains/generate`, synchronous;
+  the name then shows in the panel header meta) and "Add domain" is
+  secondary; without it, "Add domain" is the primary and a note says that
+  generated names need a wildcard base set by an instance admin.
 - **Environment → Settings → Domains**: the generated-domains switch.
 - **Server → Settings → Domains and edge router** (instance admins): the
   edge's state (revision, published ports, front door) and the public

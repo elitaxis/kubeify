@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO environment_routing (environment_id, auto_domains)\n           SELECT $2, TRUE\n           WHERE EXISTS (SELECT 1 FROM org_routing_settings\n                         WHERE org_id = $1 AND preview_base_domain IS NOT NULL)\n              OR EXISTS (SELECT 1 FROM routing_settings\n                         WHERE singleton AND (preview_base_domain IS NOT NULL OR sslip_enabled))\n           ON CONFLICT (environment_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "48618ae7520b63b13d4d67cfa28775945ea56d0cd5bf81d8c4390b16a142edab"
+}

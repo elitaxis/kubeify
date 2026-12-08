@@ -16,8 +16,8 @@ import type { HostCertStatus } from "@/features/certs/types"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList, EnvironmentRouting } from "@/lib/api/types"
-import { invalidate, setCached, useApi } from "@/lib/data"
+import type { DnsCheck, Domain, DomainList } from "@/lib/api/types"
+import { invalidate, useApi } from "@/lib/data"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -235,7 +235,13 @@ function DomainsPanel() {
         {list.error ? (
           <LoadError error={list.error} onRetry={() => list.reload()} what="domains" />
         ) : list.data && (list.data.domains ?? []).length === 0 && resource.server_id ? (
-          <NoDomains ports={list.data.ports ?? []} compose={list.data.compose ?? false} onAdd={canManage ? () => setEditing("new") : undefined} reload={() => list.reload()} />
+          <NoDomains
+            ports={list.data.ports ?? []}
+            compose={list.data.compose ?? false}
+            generatedAvailable={list.data.generated_available}
+            onAdd={canManage ? () => setEditing("new") : undefined}
+            onGenerated={refresh}
+          />
         ) : (
           <DataTable
             label={`Domains of ${resource.name}`}
@@ -280,70 +286,61 @@ function DomainsPanel() {
   )
 }
 
-// No domains yet: a generated name is one click away (Railway-style), with your own name as the alternative.
-// Generated names are an environment setting (every app with a port gets one), and they need a wildcard base or
-// sslip.io-style names from an instance admin; when none appears, say so instead of waiting forever.
-function NoDomains({ ports, compose, onAdd, reload }: { ports: readonly number[]; compose: boolean; onAdd?: () => void; reload: () => Promise<void> }) {
-  const { resource, environment, perms } = useResource()
-  const key = `/environments/${resource.environment_id}/routing`
-  const routing = useApi<EnvironmentRouting>(key)
-  const [waiting, setWaiting] = useState(false)
-  const canGenerate = perms.can("domain:manage")
-  const envName = environment?.name ?? "this environment"
+// No domains yet: a generated name is one click away (Railway-style) when the org has a base for them, with your own
+// name as the alternative. Without a base, your own name is the way, and the note says who can add a base.
+function NoDomains({
+  ports,
+  compose,
+  generatedAvailable,
+  onAdd,
+  onGenerated,
+}: {
+  ports: readonly number[]
+  compose: boolean
+  generatedAvailable: boolean
+  onAdd?: () => void
+  onGenerated: () => Promise<void>
+}) {
+  const { resource, perms } = useResource()
+  const [generating, setGenerating] = useState(false)
+  const canGenerate = perms.can("domain:manage") && generatedAvailable
   const portless = !compose && ports.length === 0
 
-  // Names are made in the background within seconds: look a few times, then give up and explain.
-  useEffect(() => {
-    if (!waiting) return
-    let tries = 0
-    const timer = window.setInterval(() => {
-      tries += 1
-      void reload()
-      if (tries >= 8) {
-        window.clearInterval(timer)
-        setWaiting(false)
-      }
-    }, 1500)
-    return () => window.clearInterval(timer)
-  }, [waiting, reload])
-
   const generate = async () => {
+    setGenerating(true)
     try {
-      const next = await api.put<EnvironmentRouting>(key, { auto_domains: true })
-      setCached(key, next)
-      notify.success(`Generated domains on in ${envName}`, { description: `Every app in ${envName} gets a name.` })
-      setWaiting(true)
+      const domain = await api.post<Domain>(`/resources/${resource.id}/domains/generate`)
+      notify.success(`Added ${domain.hostname}`, { description: "The edge router picks it up within seconds." })
+      await onGenerated()
     } catch (caught) {
       notify.error("Couldn’t generate a domain", { description: errorMessage(caught) })
+    } finally {
+      setGenerating(false)
     }
   }
 
-  const on = routing.data?.auto_domains === true
+  if (portless) return <p className={styles.muted}>No domains. {resource.name} has no port to route to; add one in Settings first.</p>
   return (
     <div className={styles.emptyBlock}>
-      {portless ? (
-        <p className={styles.muted}>No domains. {resource.name} has no port to route to; add one in Settings first.</p>
-      ) : waiting ? (
-        <Status tone="progress" label="Generating a domain…" live />
-      ) : on ? (
-        <p className={styles.muted}>
-          No domains yet. Generated names are on in {envName}, but none was made: they need a wildcard base or sslip.io-style names, which an instance admin sets in
-          Settings → Instance → Domains.
-        </p>
-      ) : canGenerate || onAdd ? (
+      {canGenerate ? (
         <p className={styles.muted}>No domains yet. Generate one, or point a DNS record at the server and add your own.</p>
+      ) : onAdd ? (
+        <p className={styles.muted}>
+          No domains yet. Point a DNS record at the server, then add the name here.
+          {generatedAvailable || compose ? "" : " Generated names need a wildcard base, which an instance admin sets in Settings → Instance → Domains."}
+        </p>
       ) : (
         <p className={styles.muted}>No domains yet. Adding one needs domain:manage.</p>
       )}
-      {!portless && !waiting && (canGenerate || onAdd) ? (
+      {canGenerate || onAdd ? (
         <div className={styles.formActions}>
-          {canGenerate && routing.data && !on ? (
-            <Button variant="primary" size="sm" onClick={() => void generate()}>
-              Generate a domain
+          {canGenerate ? (
+            <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
+              {generating ? "Generating…" : "Generate a domain"}
             </Button>
           ) : null}
           {onAdd ? (
-            <Button size="sm" onClick={onAdd}>
+            <Button variant={canGenerate ? "secondary" : "primary"} size="sm" onClick={onAdd}>
               <Plus aria-hidden="true" />
               Add domain
             </Button>

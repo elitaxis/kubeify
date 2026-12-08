@@ -653,8 +653,8 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       const lines = ["GET /healthz 200 0.4ms", "GET /v1/tenants/acme/invoices 200 12.8ms", "tenant cache hit ratio 0.94", "GET /v1/tenants/umbra/usage 200 9.1ms", "POST /v1/events 202 3.3ms", "slow query: tenants_by_domain 212ms"]
       return json(route, { scan_limited: false, scanned: 60, next_before: null, items: Array.from({ length: 36 }, (_, index) => ({ seq: index + 1, at: iso(-(36 - index) * 5000, now), container: "api-7f9c4-2xk8q", replica: (index % 3) + 1, role: "replica", level: index % 11 === 5 ? "warn" : "info", stream: "stdout", line: lines[index % lines.length], deployment_id: DEP.d1482 })) })
     }
-    if ((m = /^\/resources\/([^/]+)\/domains$/.exec(path))) return json(route, { domains: [], ports: [8080], compose: false, routing: null })
-    if (/^\/environments\/[^/]+\/routing$/.test(path)) return json(route, { auto_domains: false })
+    if ((m = /^\/resources\/([^/]+)\/domains$/.exec(path))) return json(route, { domains: [], ports: [8080], compose: false, routing: null, generated_available: false, auto_domains: false })
+    if (/^\/environments\/[^/]+\/routing$/.test(path)) return json(route, { auto_domains: false, base_available: false })
     if ((m = /^\/resources\/([^/]+)\/(kubernetes|cron-jobs)/.exec(path))) return json(route, m[2] === "kubernetes" ? { kubernetes: false } : { items: [] }, m[2] === "kubernetes" ? 404 : 200)
     if ((m = /^\/deployments\/([^/]+)$/.exec(path))) {
       const deployment = [...allDeployments, ...[...made.deployments.values()].flat()].find((item) => item.id === m![1])

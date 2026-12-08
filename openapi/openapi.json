@@ -17134,6 +17134,79 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/domains/generate": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Gives one app or service a generated name now (decision n55), whatever\nits environment's setting: `<resource>-<environment>-<project>` under\nthe org's or instance's wildcard base, or an sslip.io-style name. It\nalso undoes an earlier removal (automatic names apply to it again).",
+        "operationId": "generateDomain",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "It already has a generated (or preview) name: that one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Generated; the edge is updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/files/reveal": {
       "post": {
         "tags": [
@@ -29064,13 +29137,21 @@
           "source"
         ],
         "properties": {
+          "app_server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The server the resource will run on (its placement), as a hint: a\nbuild falls back to it when no dedicated build server is free, so\ndetection does too. Unlike `build_server_id` it never makes the\ndetection fail: when the environment requires a build server, it is\nignored."
+          },
           "build_server_id": {
             "type": [
               "string",
               "null"
             ],
             "format": "uuid",
-            "description": "The server to run on. Default: the least busy online dedicated build\nserver, else any ready server (only build servers when the\nenvironment requires one). A chosen server must qualify the same\nway, and its agent must support Railpack."
+            "description": "The server to run on. Default: the least busy online dedicated build\nserver, else `app_server_id`, else any ready server (only build\nservers when the environment requires one). A chosen server must\nqualify the same way, and its agent must support Railpack."
           },
           "resource_id": {
             "type": [
@@ -29755,9 +29836,15 @@
         "required": [
           "domains",
           "ports",
-          "compose"
+          "compose",
+          "generated_available",
+          "auto_domains"
         ],
         "properties": {
+          "auto_domains": {
+            "type": "boolean",
+            "description": "Its environment gives apps a generated name automatically."
+          },
           "compose": {
             "type": "boolean",
             "description": "The resource is a compose stack (domains name a service)."
@@ -29768,6 +29855,10 @@
               "$ref": "#/components/schemas/DomainView"
             },
             "description": "Domains (host name, path order)."
+          },
+          "generated_available": {
+            "type": "boolean",
+            "description": "A generated name can be made for this resource now\n(`POST /resources/{id}/domains/generate`): it is an app or service\nplaced on a server, has a TCP port, is not a compose stack, and its\norg has a base (a wildcard base, or sslip.io-style names and a\npublic address for its server)."
           },
           "ports": {
             "type": "array",
@@ -30184,7 +30275,11 @@
         "properties": {
           "auto_domains": {
             "type": "boolean",
-            "description": "Every app and service with a port gets a generated name (under the\nwildcard base, or an sslip.io-style name when enabled)."
+            "description": "Every app with a TCP port gets a generated name (under the wildcard\nbase, or an sslip.io-style name when enabled), except one whose\ngenerated name was removed by hand. Services get one only on\nrequest. On by default for environments created while a base\nexists (decision n55)."
+          },
+          "base_available": {
+            "type": "boolean",
+            "description": "Read-only (ignored on `PUT`): the org has a base for generated\nnames (its own or the instance's wildcard base, or sslip.io-style\nnames turned on). Without one, nothing is generated."
           }
         }
       },
@@ -37271,10 +37366,56 @@
             "type": "string",
             "description": "Slug (unique in the org)."
           },
+          "summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectStatusSummary",
+                "description": "What its resources are doing (live project lists only; absent\nelsewhere)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "updated_at": {
             "type": "string",
             "format": "date-time",
             "description": "Updated."
+          }
+        }
+      },
+      "ProjectAttention": {
+        "type": "object",
+        "description": "One resource a project summary points at.",
+        "required": [
+          "state",
+          "resource_id",
+          "resource_name",
+          "environment_id",
+          "environment_name"
+        ],
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Its environment."
+          },
+          "environment_name": {
+            "type": "string",
+            "description": "The environment's display name."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          },
+          "resource_name": {
+            "type": "string",
+            "description": "Its display name."
+          },
+          "state": {
+            "type": "string",
+            "description": "`failed`, `degraded` or `deploying`."
           }
         }
       },
@@ -37359,6 +37500,89 @@
               "type": "string"
             },
             "description": "Loosening overrides without an org-level approval: they do not\napply (the org's toggle wins), e.g. after the org turned the rule on.\nSaving them again needs `settings:manage` at the org."
+          }
+        }
+      },
+      "ProjectStatusSummary": {
+        "type": "object",
+        "description": "What a project's resources are doing, across every environment, counting\nonly resources the caller may read (`resource:read`, as the resource\nlists filter). Each app, service and database counts in exactly one of\n`running`, `degraded`, `failed`, `deploying`, `stopped`, `not_deployed`\nand `unknown`; volumes and cron jobs have no running state and count\nonly in `resources`.",
+        "required": [
+          "resources",
+          "running",
+          "degraded",
+          "failed",
+          "deploying",
+          "stopped",
+          "not_deployed",
+          "unknown"
+        ],
+        "properties": {
+          "attention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectAttention",
+                "description": "The resource that needs attention most: the first `failed`, else\n`degraded`, else `deploying` one (by environment age, then name).\n`null` when none does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "degraded": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Running with some replicas unhealthy or missing.",
+            "minimum": 0
+          },
+          "deploying": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A deployment is queued or in progress.",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wanted running but nothing runs, or the first deploy failed.",
+            "minimum": 0
+          },
+          "last_deployed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the most recently deployed current release finished deploying."
+          },
+          "not_deployed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Created, never deployed.",
+            "minimum": 0
+          },
+          "resources": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Live resources the caller can read (every kind).",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Running with every replica healthy.",
+            "minimum": 0
+          },
+          "stopped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stopped on purpose.",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Deployed, but no status reported yet (or its server is not\nreporting).",
+            "minimum": 0
           }
         }
       },
@@ -39338,10 +39562,16 @@
             "description": "Replicas wanted.",
             "minimum": 0
           },
+          "draining": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas of an older release still running while they drain.",
+            "minimum": 0
+          },
           "healthy": {
             "type": "integer",
             "format": "int32",
-            "description": "Replicas running and not unhealthy.",
+            "description": "Replicas running and not unhealthy. During a rolling update only\nthe serving release's replicas count (`running` too).",
             "minimum": 0
           },
           "running": {
@@ -39350,13 +39580,19 @@
             "description": "Replicas running.",
             "minimum": 0
           },
+          "starting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas of a newer release still starting (not yet serving).",
+            "minimum": 0
+          },
           "state": {
             "type": "string",
             "description": "`running`, `degraded`, `failed`, `stopped`."
           },
           "summary": {
             "type": "string",
-            "description": "Plain-language summary (\"Running, 2 of 2 healthy\")."
+            "description": "Plain-language summary (\"Running, 2 of 2 healthy\", \"Running, 1 of\n1 healthy, 1 draining\")."
           }
         }
       },
