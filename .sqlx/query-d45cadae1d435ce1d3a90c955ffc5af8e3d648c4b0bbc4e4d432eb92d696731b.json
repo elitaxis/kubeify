@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE join_tokens SET used_at = now()\n           WHERE secret_hash = $1 AND used_at IS NULL AND revoked_at IS NULL\n             AND expires_at > now()\n           RETURNING id AS \"id: JoinTokenId\", ca_fingerprint, join_address, server_name, labels,\n           is_control_plane, created_by AS \"created_by: UserId\", created_at, expires_at, used_at,\n           used_by_server_id AS \"used_by_server_id: ServerId\", revoked_at",
+  "query": "SELECT id AS \"id: JoinTokenId\", ca_fingerprint, join_address, server_name, labels,\n           is_control_plane, created_by AS \"created_by: UserId\", created_at, expires_at, used_at,\n           used_by_server_id AS \"used_by_server_id: ServerId\", revoked_at, purpose FROM join_tokens WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -134,11 +134,22 @@
             "name": "revoked_at"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "purpose",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "purpose"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Bytea"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -153,8 +164,9 @@
       false,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "8a8566beffae1d526901119f29ab614c191d6ee0ce099159d309f43976ef84a5"
+  "hash": "d45cadae1d435ce1d3a90c955ffc5af8e3d648c4b0bbc4e4d432eb92d696731b"
 }

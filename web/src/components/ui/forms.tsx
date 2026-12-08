@@ -248,7 +248,7 @@ function labelToken(text: string): Token {
   return { id: `label:${text}`, type: "label", value: text, label: text }
 }
 
-// Labels as text: "role=builder zone=ams". Pasting that text makes one token per label.
+// Labels as text: "zone=ams tier=edge". Pasting that text makes one token per label.
 export const labelsCodec: TokenCodec = {
   format: (token) => `${token.value} `,
   parse: (text) =>
@@ -271,7 +271,7 @@ function splitLabels(value: TokenInputValue): { labels: string[]; pending: strin
   return { labels, pending }
 }
 
-// Later entries win, so typing role=web after role=builder replaces it.
+// Later entries win, so typing zone=fra after zone=ams replaces it.
 function dedupeByKey(labels: readonly string[]): string[] {
   const byKey = new Map<string, string>()
   for (const label of labels) {

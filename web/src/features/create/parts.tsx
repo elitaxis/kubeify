@@ -7,6 +7,7 @@ import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
+import { isBuildServer } from "@/features/servers/model"
 import type { Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { dotenvNames, PREFILL_KEY } from "./model"
@@ -98,11 +99,22 @@ export function ServerFold({ value, onChange, error }: { value: string; onChange
   const chosen = list.find((server) => server.id === value)
   return (
     <Fold title="Server" summary={chosen ? chosen.name : "Automatic, most free memory"} defaultOpen={Boolean(error)}>
-      <FormField label="Runs on" description="Each resource runs on one server; its replicas share it. Detection and builds use it too." error={error}>
+      <FormField
+        label="Runs on"
+        description={`Each resource runs on one server; its replicas share it. It builds there too unless you have a build server.${list.some(isBuildServer) ? " Dedicated build servers run builds only." : ""}`}
+        error={error}
+      >
         <SelectInput
           value={value}
           onValueChange={(next) => onChange(next ?? "auto")}
-          options={[{ value: "auto", label: "Automatic (most free memory)" }, ...list.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` }))]}
+          options={[
+            { value: "auto", label: "Automatic (most free memory)" },
+            ...list.map((server) =>
+              isBuildServer(server)
+                ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true }
+                : { value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` },
+            ),
+          ]}
         />
       </FormField>
     </Fold>

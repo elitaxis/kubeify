@@ -28,9 +28,9 @@ const fixes: Record<string, string> = {
   git_ref_not_found: "Check the branch, tag or commit in Source.",
   git_repository_not_found: "Check the repository URL, and that the key or token can see it.",
   git_unreachable: "The build server couldn’t reach the host. Check the URL and the network.",
-  no_build_server: "No online server has the role=builder label. Add one, or allow building on the app’s server.",
-  build_server_unavailable: "The build server is offline.",
-  build_on_app_server_not_allowed: "No build server is available, and building on the app’s server isn’t allowed.",
+  no_build_server: "Nothing can build it right now. Bring this app’s server back online, make a server a dedicated build server (Servers, the server, Settings), or, if this environment requires a build server, turn that off in the environment’s settings.",
+  build_server_unavailable: "The build server chosen in Build is offline. Bring it back, or set Build server to Automatic.",
+  build_server_required: "This environment requires a dedicated build server. Choose one, or Automatic, in Build, or turn off Require a build server in the environment’s settings.",
 }
 
 export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {

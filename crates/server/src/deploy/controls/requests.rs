@@ -105,7 +105,7 @@ pub async fn pin_commit(
             ),
         )
     };
-    let server = crate::deploy::build::choose_builder(state, resource, spec, app)
+    let server = crate::deploy::build::choose_builder(state, resource, spec, Some(app))
         .await
         .map_err(|(c, m)| fail(c, m))?;
     let res =

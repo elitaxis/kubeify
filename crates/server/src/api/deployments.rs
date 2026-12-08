@@ -631,7 +631,7 @@ pub async fn preview_deploy(
     if let (Some((url, git_ref)), Some(app)) =
         (crate::deploy::build::repository_of(&spec), r.server_id)
     {
-        match crate::deploy::build::choose_builder(&state, &r, &spec, app).await {
+        match crate::deploy::build::choose_builder(&state, &r, &spec, Some(app)).await {
             Ok(server) => {
                 match crate::deploy::build::resolve(
                     &state,

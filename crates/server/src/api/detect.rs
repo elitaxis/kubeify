@@ -1,7 +1,7 @@
 //! Source detection for the create flow: how a Git or GitHub source would
 //! build (its Dockerfile, or Railpack) before the resource exists.
 //!
-//! Detection runs on a builder server (`SourceDetect`): the control plane
+//! Detection runs where a build would (`SourceDetect`): the control plane
 //! never fetches user repositories itself. The agent clones shallowly into
 //! a scratch container, checks the Dockerfile path and, when Railpack would
 //! be used, runs `railpack prepare` (no build). Bounded by
@@ -81,9 +81,9 @@ pub struct DetectSourceRequest {
     /// repository URL is the one detected (`resource:update` on it).
     #[serde(default)]
     pub resource_id: Option<Uuid>,
-    /// The builder server to run on. Default: the least busy online server
-    /// labelled `role=builder` (any ready server when the environment
-    /// allows builds on app servers). A chosen server must qualify the same
+    /// The server to run on. Default: the least busy online dedicated build
+    /// server, else any ready server (only build servers when the
+    /// environment requires one). A chosen server must qualify the same
     /// way, and its agent must support Railpack.
     #[serde(default)]
     pub build_server_id: Option<Uuid>,
@@ -126,7 +126,7 @@ pub struct DetectProblem {
     /// `railpack_plan_too_large`, `workspace_full` (too large to check),
     /// `build_context_missing`, `git_auth_failed`, `git_ref_not_found`,
     /// `git_unreachable`, `git_repository_not_found`,
-    /// `build_server_unavailable`, `build_server_not_eligible`,
+    /// `build_server_unavailable`, `build_server_required`, `no_build_server`,
     /// `build_server_busy`, `agent_outdated`, ... (agent failure codes
     /// pass through). Warnings: `commands_ignored`,
     /// `build_variables_not_applied`.
@@ -274,11 +274,12 @@ fn agent_problem(
     }
 }
 
-/// The server detection runs on ([`pick_detect_server`]): the chosen one
-/// when it qualifies, else the least busy (builds plus detections) online
-/// `role=builder` server whose agent supports Railpack (a server dedicated
-/// to another org is never used); any ready server qualifies when the
-/// environment allows builds on app servers.
+/// The server detection runs on ([`pick_detect_server`]), by the build
+/// rule (n54): the chosen one when it qualifies, else the least busy
+/// (builds plus detections) online dedicated build server whose agent
+/// supports Railpack, else any such ready server unless the environment
+/// requires a build server (a server dedicated to another org is never
+/// used).
 async fn detect_server(
     state: &AppState,
     org: OrgId,
@@ -301,9 +302,7 @@ async fn detect_server(
             .await?
             .into_iter()
             .collect();
-    let on_app_servers =
-        kubeify_db::builds::builds_on_app_servers(&state.pool, environment).await?;
-    let (k, v) = kubeify_core::deploy::build::BUILDER_LABEL;
+    let require = !kubeify_db::builds::builds_on_app_servers(&state.pool, environment).await?;
     let count = |m: &std::collections::BTreeMap<ServerId, i64>, id: &ServerId| {
         u32::try_from(m.get(id).copied().unwrap_or(0)).unwrap_or(u32::MAX)
     };
@@ -311,21 +310,19 @@ async fn detect_server(
         .iter()
         .map(|s| {
             let facts = s.facts.clone().unwrap_or_default();
-            let labels: std::collections::BTreeMap<String, String> =
-                serde_json::from_value(s.labels.clone()).unwrap_or_default();
             DetectCandidate {
                 id: s.id.as_uuid(),
                 ready: s.status == ServerStatus::Online
                     && facts["docker"]["state"] == "running"
                     && s.dedicated_org_id.is_none_or(|o| o == org),
-                builder_label: labels.get(k).is_some_and(|x| x == v),
+                build_server: s.purpose == kubeify_core::deploy::build::ServerPurpose::Builds,
                 capable: capable.contains(&s.id),
                 busy: count(&builds, &s.id).saturating_add(count(&detections, &s.id)),
                 detections: count(&detections, &s.id),
             }
         })
         .collect();
-    Ok(pick_detect_server(&candidates, chosen, on_app_servers)
+    Ok(pick_detect_server(&candidates, chosen, require)
         .map(ServerId::from_uuid)
         .map_err(|e| (e.code(), e.to_string())))
 }
@@ -425,13 +422,13 @@ fn start_or_join(d: Detection) -> Running {
 
 /// Detects how a Git or GitHub source would build, before the resource
 /// exists (`resource:create` on the environment): the Dockerfile at the
-/// configured path, or what Railpack makes of the root directory. Runs on
-/// a builder server; nothing is saved (SSH host keys seen for the first
+/// configured path, or what Railpack makes of the root directory. Runs
+/// where a build would; nothing is saved (SSH host keys seen for the first
 /// time are recorded, as on any fetch). Problems such as "nothing to
 /// build" or "no access" are reported in the body.
 #[utoipa::path(
     post, path = "/api/v1/environments/{environment_id}/source/detect", tag = "builds", operation_id = "detectSource",
-    description = "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
+    description = "Runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server) on an agent that supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
     request_body = DetectSourceRequest,
     responses(
@@ -531,8 +528,8 @@ pub async fn detect_source(
     if state.agents.is_none() {
         return Ok(respond(out.problem(
             "build_server_unavailable",
-            "Agents are disabled on this control plane, so there is no build server to detect with.",
-            "Enable agents and add a build server.",
+            "Agents are disabled on this control plane, so no server can check the repository.",
+            "Enable agents and add a server.",
         )));
     }
     // A resource's stored deploy key or token is about to leave the vault.
@@ -611,8 +608,8 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
     let Some(hub) = state.agents.as_ref() else {
         return Ok(out.problem(
             "build_server_unavailable",
-            "Agents are disabled on this control plane, so there is no build server to detect with.",
-            "Enable agents and add a build server.",
+            "Agents are disabled on this control plane, so no server can check the repository.",
+            "Enable agents and add a server.",
         ));
     };
     let server = match detect_server(state, d.org, d.environment, d.build_server_id).await? {
@@ -623,18 +620,19 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
                     "Update the agent on the build server (Servers, Update agent), then try again."
                 }
                 "build_server_busy" => "Wait for the running detections to finish and try again.",
-                "build_server_not_eligible" => {
-                    "Choose a server labelled role=builder, or allow builds on app servers in this environment."
+                "build_server_required" => {
+                    "Choose a dedicated build server or Automatic, or turn off Require a build server in the environment’s settings."
                 }
-                _ => {
-                    "Add a server with the label role=builder (Servers), or bring the chosen one online."
+                "no_build_server" => {
+                    "Make a server a dedicated build server (Servers, the server, Settings), or turn off Require a build server in the environment’s settings."
                 }
+                _ => "Bring a server online (Servers), or choose another build server.",
             };
-            return Ok(out.problem(
-                code,
-                format!("No build server can run detection: {why}."),
-                hint,
-            ));
+            let mut why = why;
+            if let Some(first) = why.get(..1) {
+                why = format!("{}{}", first.to_uppercase(), &why[1..]);
+            }
+            return Ok(out.problem(code, format!("{why}."), hint));
         }
     };
     out.server_id = Some(server.as_uuid());

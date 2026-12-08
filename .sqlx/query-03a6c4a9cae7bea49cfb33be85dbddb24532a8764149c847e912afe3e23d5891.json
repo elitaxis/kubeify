@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO join_tokens (id, secret_hash, ca_fingerprint, join_address, server_name,\n                                    labels, is_control_plane, created_by, expires_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n           RETURNING id AS \"id: JoinTokenId\", ca_fingerprint, join_address, server_name, labels,\n           is_control_plane, created_by AS \"created_by: UserId\", created_at, expires_at, used_at,\n           used_by_server_id AS \"used_by_server_id: ServerId\", revoked_at",
+  "query": "UPDATE join_tokens SET used_at = now()\n           WHERE secret_hash = $1 AND used_at IS NULL AND revoked_at IS NULL\n             AND expires_at > now()\n           RETURNING id AS \"id: JoinTokenId\", ca_fingerprint, join_address, server_name, labels,\n           is_control_plane, created_by AS \"created_by: UserId\", created_at, expires_at, used_at,\n           used_by_server_id AS \"used_by_server_id: ServerId\", revoked_at, purpose",
   "describe": {
     "columns": [
       {
@@ -134,19 +134,22 @@
             "name": "revoked_at"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "purpose",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "purpose"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Bytea",
-        "Bytea",
-        "Text",
-        "Text",
-        "Jsonb",
-        "Bool",
-        "Uuid",
-        "Timestamptz"
+        "Bytea"
       ]
     },
     "nullable": [
@@ -161,8 +164,9 @@
       false,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "ed111d1720add972fe5cb0cb1c009a27855d9b8c9a1efaf91c7e0f6f067c6030"
+  "hash": "03a6c4a9cae7bea49cfb33be85dbddb24532a8764149c847e912afe3e23d5891"
 }

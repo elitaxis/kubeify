@@ -419,9 +419,11 @@ the node's mesh address, the HTTP-01 relay for the cluster's Traefik
 BuildKit daemon of the org (`kubeify-buildkitd-<org>`, one per org that builds there; idle ones stop after 15 minutes) on a build server and the registry on
 the control-plane host the first time something is built, pulling the
 pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
-/ `deploy.registry_image`, e.g. for air-gapped mirrors). Label servers that
-should build with `role=builder`; with a single server, allow builds on it
-per resource (`build.allow_app_server`) or per environment. To build for
+/ `deploy.registry_image`, e.g. for air-gapped mirrors). Builds run on a
+dedicated build server when one is online (Add server or the server's
+Settings → Purpose → Dedicated build server; it then runs builds only),
+else on the app's own server, so a single server builds its own apps. An
+environment can require a build server (its Settings → Builds). To build for
 other CPU architectures, install QEMU emulation on the build server
 yourself (`docker run --privileged --rm tonistiigi/binfmt --install all`).
 
@@ -1419,8 +1421,8 @@ Refused commands fail with `refused_by_agent`.
 
 - Builds: each org gets its own BuildKit daemon and build network, but the
   kernel, CPU/memory/disk and privileged daemons are shared. Give orgs you
-  do not trust their own build servers (`build.server_id`, `role=builder`
-  labels).
+  do not trust their own build servers (dedicated build servers, dedicated
+  to the org, and `build.server_id`).
 - Docker's default `insecure-registries` list includes `127.0.0.0/8`; add
   `"insecure-registries": []` to `/etc/docker/daemon.json` so a registry
   name that resolves to loopback cannot get a plain-HTTP request to the

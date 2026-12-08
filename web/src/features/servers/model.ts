@@ -108,7 +108,20 @@ export function dockerVersion(server: Server): string | null {
   return docker.version
 }
 
-// Labels are key=value pairs: "role=builder zone=ams".
+// What a server is for: it runs apps (and builds them when no build server
+// takes the build), or it is a dedicated build server that runs builds only.
+export type ServerPurpose = Server["purpose"]
+
+export const PURPOSE_OPTIONS: { value: ServerPurpose; label: string; description: string }[] = [
+  { value: "apps", label: "Runs apps", description: "Apps, databases and cron jobs run here. It builds its own apps when there’s no build server." },
+  { value: "builds", label: "Dedicated build server", description: "Builds only. It takes builds first, and nothing else can run here." },
+]
+
+export function isBuildServer(server: Pick<Server, "purpose">): boolean {
+  return server.purpose === "builds"
+}
+
+// Labels are key=value pairs: "zone=ams tier=edge".
 export type Labels = Record<string, string>
 
 export function labelText(key: string, value: string): string {

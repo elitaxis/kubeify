@@ -6,7 +6,7 @@ import { useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/environment-band"
-import { FormField, LabelsInput, TextInput } from "@/components/ui/forms"
+import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
@@ -21,7 +21,7 @@ import { apiKey, invalidate, setCached, useApi, useNow, usePolling } from "@/lib
 import shared from "@/features/shared/screens.module.css"
 import { MANAGE_REASON, useServerAccess } from "./access"
 import { labelsFromText } from "./add-server-dialog"
-import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } from "./model"
+import { dockerVersion, labelList, osName, POLL_MS, PURPOSE_OPTIONS, sameLabels, serverStatus, type ServerPurpose } from "./model"
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
@@ -84,7 +84,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
       <Section
         id="server-details"
         title="Name and labels"
-        description={removed ? "This server was removed." : canManage ? "Labels decide where workloads may run, like role=builder." : MANAGE_REASON}
+        description={removed ? "This server was removed." : canManage ? "Placement can ask for labels, like zone=ams." : MANAGE_REASON}
         layout="aside"
       >
         <form
@@ -117,7 +117,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
             <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} />
           </FormField>
           <FormField label="Labels" description={editable ? "key=value. Space or Enter adds one; Backspace removes the last." : undefined} error={errors.labels} disabled={!editable}>
-            <LabelsInput defaultValue={labelList(server.labels)} onValueChange={setLabels} placeholder="role=builder" disabled={!editable} />
+            <LabelsInput defaultValue={labelList(server.labels)} onValueChange={setLabels} placeholder="zone=ams" disabled={!editable} />
           </FormField>
           {editable ? (
             <div className={shared.formActions}>
@@ -128,6 +128,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           ) : null}
         </form>
       </Section>
+      {removed ? null : <PurposeSection key={server.purpose} server={server} canManage={editable} />}
       {removed ? null : (
         <DedicationSection
           key={server.dedicated_org_id ?? "shared"}
@@ -173,6 +174,58 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
         </Section>
       ) : null}
     </div>
+  )
+}
+
+// Runs apps, or a dedicated build server (builds only). The API refuses the
+// change while apps run here or while the server is a cluster node, and says
+// which; that message shows under the choice.
+function PurposeSection({ server, canManage }: { server: Server; canManage: boolean }) {
+  const [purpose, setPurpose] = useState<ServerPurpose>(server.purpose)
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const inCluster = Boolean(server.cluster)
+  const options = PURPOSE_OPTIONS.map((option) =>
+    option.value === "builds" && inCluster && server.purpose !== "builds"
+      ? { ...option, disabled: true, description: `${option.description} Not while it’s a node of ${server.cluster?.name}.` }
+      : option,
+  )
+  return (
+    <Section id="server-purpose" title="Purpose" description={canManage ? "Builds run on a dedicated build server first, else on the app’s own server." : MANAGE_REASON} layout="aside">
+      <form
+        className={shared.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          if (!canManage) return
+          setError(null)
+          setSaving(true)
+          try {
+            const next = await api.patch<Server>(`/servers/${server.id}`, { purpose })
+            setCached(`/servers/${server.id}`, next)
+            notify.success(purpose === "builds" ? `${next.name} is now a dedicated build server` : `${next.name} now runs apps`)
+            await invalidate("/servers")
+          } catch (caught) {
+            setError(errorMessage(caught))
+          } finally {
+            setSaving(false)
+          }
+        }}
+      >
+        <RadioField label="Purpose" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
+        {error ? (
+          <p className={shared.error} role="alert">
+            {error}
+          </p>
+        ) : null}
+        {canManage ? (
+          <div className={shared.formActions}>
+            <Button type="submit" variant="primary" disabled={purpose === server.purpose || saving} aria-busy={saving || undefined}>
+              Save
+            </Button>
+          </div>
+        ) : null}
+      </form>
+    </Section>
   )
 }
 

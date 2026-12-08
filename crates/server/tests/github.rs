@@ -7,7 +7,8 @@
 //! previews (environment copy, secrets withheld from forks, comments,
 //! teardown on close, limits, TTL) and delivery redelivery.
 //!
-//! Builds fail here on purpose (no build server is online), which
+//! Builds fail here on purpose (the only server never connects, so nothing
+//! can build), which
 //! exercises the `failure` status path; `github_e2e.rs` covers a real
 //! build and a `success` status with Docker.
 
@@ -469,8 +470,8 @@ async fn webhooks_sources_and_push_deploys() {
             .unwrap();
     assert_eq!(label, "github:octocat");
 
-    // Commit statuses: pending first, then failure (no build server is
-    // online), with the dashboard link and the resource's context.
+    // Commit statuses: pending first, then failure (nothing can build: the
+    // app's server never connects), with the dashboard link and the resource's context.
     let mock = c.mock.clone();
     wait_for("failure status", Duration::from_secs(60), || async {
         mock.seen
@@ -1222,7 +1223,7 @@ async fn import_and_installation_sync() {
 }
 
 /// Waits until no deployment of the resource is in flight (builds fail
-/// here: no build server is online).
+/// here: the app's server never connects).
 async fn settled(db: &TestDatabase, resource: &str) {
     let rid = Uuid::parse_str(resource).unwrap();
     wait_for("deployments to end", Duration::from_secs(60), || async {

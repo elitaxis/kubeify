@@ -7,7 +7,7 @@ import { UsageMeter } from "@/components/ui/meter"
 import { Status } from "@/components/ui/status"
 import type { Server } from "@/lib/api/types"
 import { formatRelative } from "@/lib/format"
-import { bytes, DISK_WARN, diskRatio, dockerVersion, MEMORY_WARN, memoryRatio, osShort, serverStatus } from "./model"
+import { bytes, DISK_WARN, diskRatio, dockerVersion, isBuildServer, MEMORY_WARN, memoryRatio, osShort, serverStatus } from "./model"
 import { ago, LabelTags } from "./parts"
 import styles from "./servers.module.css"
 
@@ -97,7 +97,8 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
         cell: (row) => (
           <span className={styles.tags}>
             {row.is_control_plane ? <span className={styles.role}>Control plane</span> : null}
-            <LabelTags labels={row.labels} empty={row.is_control_plane ? null : none} />
+            {isBuildServer(row) ? <span className={styles.role}>Build server</span> : null}
+            <LabelTags labels={row.labels} empty={row.is_control_plane || isBuildServer(row) ? null : none} />
           </span>
         ),
       },

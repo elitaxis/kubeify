@@ -4788,7 +4788,7 @@
         "tags": [
           "builds"
         ],
-        "summary": "Changes an environment's build settings (`settings:manage`: allowing\nbuilds on production servers is a deploy control).",
+        "summary": "Changes an environment's build settings (`settings:manage`: keeping\nbuilds off production servers is a deploy control).",
         "operationId": "setEnvironmentBuildSettings",
         "parameters": [
           {
@@ -5839,8 +5839,8 @@
         "tags": [
           "builds"
         ],
-        "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs on\na builder server; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
-        "description": "Runs on a builder server (or, when the environment allows it, an app server) whose agent supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
+        "summary": "Detects how a Git or GitHub source would build, before the resource\nexists (`resource:create` on the environment): the Dockerfile at the\nconfigured path, or what Railpack makes of the root directory. Runs\nwhere a build would; nothing is saved (SSH host keys seen for the first\ntime are recorded, as on any fetch). Problems such as \"nothing to\nbuild\" or \"no access\" are reported in the body.",
+        "description": "Runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server) on an agent that supports Railpack; nothing is saved. Build variables (the environment's and the resource's) are NOT applied during detection, so Railpack settings made through RAILPACK_* variables do not show in the result. Using `resource_id`'s stored credentials and recording an SSH host key on first use are audited. A repeated identical request while one runs waits for that one. The route has its own 6-minute request timeout.",
         "operationId": "detectSource",
         "parameters": [
           {
@@ -20772,7 +20772,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renames a server or replaces its labels (`instance:servers`).",
+        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there) and while it is a\ncluster node (`server_in_cluster`).",
         "operationId": "updateServer",
         "parameters": [
           {
@@ -20818,7 +20818,7 @@
             }
           },
           "409": {
-            "description": "Name taken.",
+            "description": "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -24727,7 +24727,7 @@
         "properties": {
           "allow_app_server": {
             "type": "boolean",
-            "description": "Allow building on the resource's own server when no build server is\navailable (off by default: builds never run on a production server\nunless allowed here or by the environment)."
+            "description": "Deprecated and ignored (decision n54): builds run on the resource's\nown server by default, and only the environment's \"require a build\nserver\" setting stops that. Still accepted and kept so older\nclients and stored specs keep working."
           },
           "cache_mb": {
             "type": "integer",
@@ -24748,7 +24748,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "Build server. Omit to use any online server labelled\n`role=builder`."
+            "description": "Build server. Omit for automatic: the least busy dedicated build\nserver, else the resource's own server (unless its environment\nrequires a build server)."
           },
           "timeout_seconds": {
             "type": "integer",
@@ -26750,13 +26750,17 @@
           },
           "labels": {
             "type": "object",
-            "description": "Labels for the server, e.g. `{\"role\": \"builder\"}`.",
+            "description": "Labels for the server, e.g. `{\"zone\": \"ams\"}`.",
             "additionalProperties": {
               "type": "string"
             },
             "propertyNames": {
               "type": "string"
             }
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server will be for (default `apps`; `builds`: a dedicated\nbuild server)."
           },
           "server_name": {
             "type": [
@@ -29041,7 +29045,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_not_eligible`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
+            "description": "Stable code: `nothing_to_build`, `dockerfile_missing`,\n`railpack_failed`, `railpack_config_invalid`,\n`railpack_plan_too_large`, `workspace_full` (too large to check),\n`build_context_missing`, `git_auth_failed`, `git_ref_not_found`,\n`git_unreachable`, `git_repository_not_found`,\n`build_server_unavailable`, `build_server_required`, `no_build_server`,\n`build_server_busy`, `agent_outdated`, ... (agent failure codes\npass through). Warnings: `commands_ignored`,\n`build_variables_not_applied`."
           },
           "hint": {
             "type": "string",
@@ -29066,7 +29070,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The builder server to run on. Default: the least busy online server\nlabelled `role=builder` (any ready server when the environment\nallows builds on app servers). A chosen server must qualify the same\nway, and its agent must support Railpack."
+            "description": "The server to run on. Default: the least busy online dedicated build\nserver, else any ready server (only build servers when the\nenvironment requires one). A chosen server must qualify the same\nway, and its agent must support Railpack."
           },
           "resource_id": {
             "type": [
@@ -30150,7 +30154,7 @@
         "properties": {
           "builds_on_app_servers": {
             "type": "boolean",
-            "description": "Allow builds of this environment's resources on their own (app)\nservers when no build server is available. Off by default."
+            "description": "Builds of this environment's resources may run on their own (app)\nservers when no dedicated build server is online. On by default;\n`false` requires a build server (shown as \"Require a build server\";\ndecision n54)."
           }
         },
         "additionalProperties": false
@@ -32890,6 +32894,7 @@
           "id",
           "state",
           "labels",
+          "purpose",
           "join_address",
           "ca_fingerprint",
           "created_at",
@@ -32936,6 +32941,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server will be for."
           },
           "revoked_at": {
             "type": [
@@ -40692,6 +40701,7 @@
           "status",
           "is_control_plane",
           "labels",
+          "purpose",
           "hostname",
           "agent_version",
           "os_id",
@@ -40795,7 +40805,7 @@
           },
           "labels": {
             "type": "object",
-            "description": "Labels (`role=builder`).",
+            "description": "Labels (`zone=ams`), matched by placement labels.",
             "additionalProperties": {
               "type": "string"
             },
@@ -40833,6 +40843,10 @@
           "os_version": {
             "type": "string",
             "description": "OS version."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerPurpose",
+            "description": "What the server is for: `apps` (runs workloads and builds them when\nno build server takes the build) or `builds` (a dedicated build\nserver: takes builds first, runs nothing else)."
           },
           "removed_at": {
             "type": [
@@ -41314,6 +41328,14 @@
             "description": "Ports Kubeify never assigns."
           }
         }
+      },
+      "ServerPurpose": {
+        "type": "string",
+        "description": "What a server is for (decision n54). Stored in `servers.purpose`.",
+        "enum": [
+          "apps",
+          "builds"
+        ]
       },
       "ServerRoutingRequest": {
         "type": "object",
@@ -43792,7 +43814,7 @@
       },
       "UpdateServerRequest": {
         "type": "object",
-        "description": "Change a server's name or labels (omitted fields unchanged).",
+        "description": "Change a server's name, labels or purpose (omitted fields unchanged).",
         "properties": {
           "labels": {
             "type": [
@@ -43813,6 +43835,17 @@
               "null"
             ],
             "description": "New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool)."
+          },
+          "purpose": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerPurpose",
+                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`) or while it is a cluster node (`reason:\nserver_in_cluster`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false

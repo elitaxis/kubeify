@@ -225,7 +225,7 @@ async fn enroll_session_commands_renewal_and_revocation() {
 
     let token = create_token(
         &api,
-        json!({"server_name": "web-1", "labels": {"role": "builder"}}),
+        json!({"server_name": "web-1", "labels": {"zone": "ams"}, "purpose": "builds"}),
     )
     .await;
     // The token pins this installation's CA.
@@ -303,7 +303,9 @@ async fn enroll_session_commands_renewal_and_revocation() {
 
     let sv = server_json(&api, &enrolled.server_id).await;
     assert_eq!(sv["status"], "pending");
-    assert_eq!(sv["labels"]["role"], "builder");
+    assert_eq!(sv["labels"]["zone"], "ams");
+    // The token's purpose reaches the server (n54).
+    assert_eq!(sv["purpose"], "builds");
     assert!(sv["cert_not_after"].is_string());
 
     // Connect.

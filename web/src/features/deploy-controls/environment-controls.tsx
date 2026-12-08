@@ -17,7 +17,7 @@ import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { AllowedSources, Environment, FreezeSchedule, FreezeWindow, FreezeWindowList, ItemList, ProtectionView, RepositoryRule, Role, Weekday } from "@/lib/api/types"
+import type { AllowedSources, Environment, EnvironmentBuildSettings, FreezeSchedule, FreezeWindow, FreezeWindowList, ItemList, ProtectionView, RepositoryRule, Role, Weekday } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { durationLabel, formatRange, formatWhen, weekdays } from "./model"
 import { QuotaSection } from "./quota"
@@ -32,8 +32,45 @@ export function DeployControls({ environment, canEdit }: { environment: Environm
       <ProtectionSection environment={environment} canEdit={canEdit} />
       <FreezeWindowsSection environment={environment} canEdit={canEdit} />
       <AllowedSourcesSection environment={environment} canEdit={canEdit} />
+      <BuildsSection environment={environment} canEdit={canEdit} />
       <QuotaSection path={`/environments/${environment.id}/quota`} scopeLabel="environment" canEdit={canEdit} />
     </div>
+  )
+}
+
+// Where builds run (n54): on a dedicated build server when one is online, else on the app's own server, unless this
+// environment requires a build server. The API keeps the older name, builds_on_app_servers, which is the opposite.
+function BuildsSection({ environment, canEdit }: { environment: Environment; canEdit: boolean }) {
+  const path = `/environments/${environment.id}/build-settings`
+  const settings = useApi<EnvironmentBuildSettings>(path)
+  const [pending, setPending] = useState(false)
+  return (
+    <Section id="builds" title="Builds" layout="aside" description="Builds run on a dedicated build server when you have one, else on the app’s own server.">
+      {settings.error && !settings.data ? (
+        <LoadError error={settings.error} onRetry={() => settings.reload()} what="the build settings" />
+      ) : !settings.data ? (
+        <SkeletonLines lines={1} label="Loading build settings…" />
+      ) : (
+        <SwitchField
+          label="Require a build server"
+          description="Builds wait for a dedicated build server and never run on the servers that run your apps."
+          checked={!settings.data.builds_on_app_servers}
+          disabled={!canEdit || pending}
+          onCheckedChange={async (checked: boolean) => {
+            setPending(true)
+            try {
+              await api.put(path, { builds_on_app_servers: !checked })
+              notify.success(checked ? "Builds here now need a build server" : "Builds here may run on the app’s server")
+              await invalidate(path)
+            } catch (caught) {
+              notify.error("Couldn’t save the build settings", { description: errorMessage(caught) })
+            } finally {
+              setPending(false)
+            }
+          }}
+        />
+      )}
+    </Section>
   )
 }
 
