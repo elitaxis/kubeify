@@ -1900,6 +1900,15 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   with `role=builder` enroll build servers. *Rolling update*: a previous
   release ignores `purpose` and could place an app on a build server;
   instances of this release refuse its deploys there, as in (4).
+  *Amended 2026-12-08 (council R1):* the conversion also skips the
+  control-plane host and converts only when another server is left to run
+  apps; the `builds_on_app_servers` flip skips orgs that still have a
+  dedicated build server after the conversion (shared or dedicated to
+  them), whose owners chose isolation; `PATCH {purpose: builds}` is also
+  refused with `409 last_app_server` when no other non-removed server runs
+  apps and the install has no cluster; and placement share-locks the
+  chosen server row so it cannot race a purpose change (upgrade notes in
+  `docs/install.md`).
 - <a id="n55"></a>**2026-12-08, spec §6 "Domains" (an app gets an address by
   default; UI audit F07).** Before, generated names were an environment
   switch (`environment_routing.auto_domains`), off by default, for every
@@ -1979,15 +1988,20 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   name stays removed), and the environment switch as an explicit opt-in
   that names every app with a TCP port (services only on request).
   `GET /resources/{id}/domains` adds `generated_unavailable`, the reason
-  generate would give when it cannot (`no_generated_base`, `no_port`,
-  `not_placed`, `compose`, `kind_not_routed`), so the Domains tab can say
-  in one line why and where to fix it. (3) *Other exposure paths checked*:
+  generate would give when it cannot (`no_generated_base`,
+  `no_public_address` when sslip.io-style names are on but the server has
+  no usable public IP, `no_port`, `not_placed`, `compose`,
+  `kind_not_routed`), so the Domains tab can say in one line why and where
+  to fix it. (3) *Other exposure paths checked*:
   compose short ports (`"80"`, `expose`) stay internal and only a host
   side (`"8080:80"`, `published`) publishes; image and Git creates never
   set `publish`; one-click databases are created with `public` off;
   Kubernetes renders ClusterIP Services, with a NodePort/LoadBalancer
   Service only for explicitly published ports and IngressRoutes only for
-  domains; there are no server-side templates. Pull request previews keep
+  domains; there are no server-side templates. An app with a published
+  host port or `host_network` is reachable at the server's address without
+  a domain, so the UI labels it "Public on port N" or "Public (host
+  network)", never "Private". Pull request previews keep
   their generated names (posting a URL on the pull request is what they
   are for). (4) *UI*: no domain reads as a calm "Private" state, not an
   error: the Domains tab names who can reach the app and its private

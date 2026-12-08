@@ -1173,6 +1173,35 @@ don't create or edit resources with a `builder` or let them build with a
 default port: the previous release cannot read those settings until every
 instance runs the new one.
 
+**Build servers after the update that adds server purposes.** Builds now
+run on the app's own server unless a dedicated build server is online
+(decision n54). The update's migration changes existing data once, in this
+order, and nothing else:
+
+1. Servers labelled `role=builder` become **dedicated build servers**
+   (purpose *builds*, Servers → the server → Settings) and lose that label,
+   but only when they host nothing (no live resource placed there, not a
+   cluster node), are not the control-plane host, and at least one other
+   server is left to run apps. A labelled server that fails any of these
+   stays an app server and keeps the label, which no longer means anything:
+   move its apps elsewhere and change its purpose by hand if you want it to
+   only build. An install whose only server is labelled `role=builder`
+   keeps it as its app server. Unused join tokens asking for
+   `role=builder` enroll build servers.
+2. Environments set to build only on build servers (the old default of
+   `builds_on_app_servers`) are switched to **build on the app's server**,
+   because before the update such an environment could only fail a build
+   when no builder was free. The exception: in organizations that still
+   have a dedicated build server after step 1 (in the shared pool or
+   dedicated to that organization), environments keep **Require a build
+   server** (Environment → Settings → Builds), so their builds stay off
+   app servers. Every other environment setting is kept as it was.
+
+Afterwards a server becomes a build server only through its Settings, which
+refuses while apps run on it and when it is the last server that runs apps
+(`last_app_server`; an install with a Kubernetes cluster can make every
+Docker server a build server, its apps run on the cluster).
+
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the
 dashboard lets an administrator go ahead with a reason, which is audited;
