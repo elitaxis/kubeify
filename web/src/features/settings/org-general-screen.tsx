@@ -23,7 +23,7 @@ export function OrgGeneralScreen() {
   const { org } = useWorkspace()
   return (
     <>
-      <PageHeader title="General" trail={[{ label: "Settings", href: "/settings" }]} />
+      <PageHeader title="Organization" trail={[{ label: "Settings", href: "/settings" }]} />
       <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <OrgSettings key={org.updated_at} org={org} />}</SettingsBody>
     </>
   )

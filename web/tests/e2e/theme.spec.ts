@@ -4,9 +4,9 @@ import { THEME_KEY, hydrated, themeBackgrounds, themeColors, useSavedTheme } fro
 const bodyBackground = (page: import("@playwright/test").Page) =>
   page.evaluate(() => getComputedStyle(document.body).backgroundColor)
 
-test("the Settings switch changes and saves the theme", async ({ page }) => {
+test("the Preferences switch changes and saves the theme", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" })
-  await page.goto("/settings")
+  await page.goto("/account/preferences")
   await hydrated(page)
   const theme = page.getByRole("radiogroup", { name: "Theme" })
   await expect(theme.getByRole("radio", { name: "System" })).toBeChecked()
@@ -28,7 +28,7 @@ test("the Settings switch changes and saves the theme", async ({ page }) => {
 
 test("System follows the device setting", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "dark" })
-  await page.goto("/settings")
+  await page.goto("/account/preferences")
   await expect(page.locator("html")).toHaveAttribute("data-color-scheme", "system")
   expect(await bodyBackground(page)).toBe(themeBackgrounds.dark)
   await page.emulateMedia({ colorScheme: "light" })

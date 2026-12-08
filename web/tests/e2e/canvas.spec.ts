@@ -352,7 +352,7 @@ test.describe("canvas", () => {
     await expect(filter).toHaveValue("avgs")
     await expect(page).not.toHaveURL(/panel=activity|view=table|\/servers/)
 
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
     const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
     await expect(toggle).toBeChecked()
@@ -370,8 +370,10 @@ test.describe("canvas", () => {
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
     await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production$`))
+    // The rail's names are on screen; its tooltips only ever showed the chord, so there are none now.
     await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).hover()
-    await expect(page.getByRole("tooltip")).not.toContainText("Shortcut")
+    await page.waitForTimeout(500)
+    await expect(page.getByRole("tooltip")).toHaveCount(0)
     await page.keyboard.press("Control+k")
     await expect(palette(page)).toBeVisible()
     await page.keyboard.type("approvals and")
@@ -473,14 +475,14 @@ test.describe("canvas", () => {
 
   test("turning single-key shortcuts off disarms a pending G", async ({ page }) => {
     await installSampleApi(page)
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     await page.keyboard.press("g")
     await page.getByRole("switch", { name: "Single-key shortcuts" }).click()
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
-    await expect(page).toHaveURL(/\/settings$/)
+    await expect(page).toHaveURL(/\/account\/preferences$/)
   })
 
   test("no hydration mismatch on reload with single-key shortcuts off", async ({ page }) => {
@@ -494,7 +496,7 @@ test.describe("canvas", () => {
     })
     await page.goto("/projects")
     await page.evaluate(() => localStorage.setItem("kubeify-single-key-shortcuts", "off"))
-    for (const path of ["/_gallery/screens/project", canvasPath(), "/settings"]) {
+    for (const path of ["/_gallery/screens/project", canvasPath(), "/account/preferences"]) {
       await page.goto(path)
       await hydrated(page)
       await page.waitForTimeout(500)
@@ -599,18 +601,18 @@ test.describe("canvas", () => {
 
   test("a G pressed before shortcuts go off and on again is forgotten", async ({ page }) => {
     await installSampleApi(page)
-    await page.goto("/settings")
+    await page.goto("/account/preferences")
     await hydrated(page)
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     const toggle = page.getByRole("switch", { name: "Single-key shortcuts" })
     await page.keyboard.press("g")
     await toggle.click()
     await toggle.click()
     await expect(toggle).toBeChecked()
-    await page.getByRole("heading", { level: 1, name: "Settings" }).click()
+    await page.getByRole("heading", { level: 1, name: "Preferences" }).click()
     await page.keyboard.press("s")
     await page.waitForTimeout(400)
-    await expect(page).toHaveURL(/\/settings$/)
+    await expect(page).toHaveURL(/\/account\/preferences$/)
   })
 
   test("Try again refetches a key the edge batch owns after its load failed", async ({ page }) => {

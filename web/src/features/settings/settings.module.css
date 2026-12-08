@@ -1,0 +1,114 @@
+/* A tabbed settings page's content: the same 40px between blocks as the sub-nav body gives its own. */
+.tabContent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.tabContent > * + * {
+  margin-top: var(--space-7);
+}
+
+/* The Settings overview: ruled rows on the page's left edge, each one a link. The hover fill reaches 8px
+   past the edge, like the sub-nav's links, without moving the text. */
+.rows {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--color-border);
+  list-style: none;
+}
+
+.rowItem {
+  border-bottom: 1px solid var(--color-border);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 12.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-4);
+  min-height: 3rem;
+  margin-inline: calc(var(--space-2) * -1);
+  padding: var(--space-3) var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--color-text);
+  transition: background-color var(--duration-fast) ease;
+}
+
+.row:hover {
+  background: var(--color-fill-hover);
+}
+
+.row:focus-visible {
+  outline-offset: -2px;
+}
+
+.rowName {
+  font-weight: var(--weight-medium);
+}
+
+.rowSummary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  color: var(--color-text-2);
+}
+
+/* "3 people · 1 pending invite" */
+.part + .part::before {
+  content: "·";
+  margin-inline: var(--space-2);
+  color: var(--color-text-3);
+}
+
+.rowChevron {
+  width: 1rem;
+  height: 1rem;
+  color: var(--color-text-3);
+  transition: color var(--duration-fast) ease;
+}
+
+.row:hover .rowChevron {
+  color: var(--color-text);
+}
+
+.quiet {
+  color: var(--color-text-3);
+}
+
+/* Account → Preferences: the two switches stacked. */
+.preferences {
+  display: grid;
+  gap: var(--space-5);
+}
+
+/* Phones: name over what's in it, the chevron at the end; the hover fill stays inside the gutter. */
+@media (max-width: 56.25rem) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name chevron"
+      "summary chevron";
+    row-gap: 2px;
+    margin-inline: 0;
+    padding-inline: 0;
+    border-radius: 0;
+  }
+
+  .row:hover {
+    background: none;
+  }
+
+  .rowName {
+    grid-area: name;
+  }
+
+  .rowSummary {
+    grid-area: summary;
+  }
+
+  .rowChevron {
+    grid-area: chevron;
+  }
+}
