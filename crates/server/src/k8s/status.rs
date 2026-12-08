@@ -168,11 +168,35 @@ pub fn summarize(p: &Pod) -> PodSummary {
     }
 }
 
-/// The one-line summary of a resource's app pods ("Running, 3 of 3
-/// ready").
+/// The app pods that count toward a resource's health: those of the
+/// serving release (`release`, the `kubeify.dev/release-id` annotation),
+/// so a rollout's draining pods, or a blue-green standby color, do not
+/// read as "2 of 1". Without a known release, or when no pod carries the
+/// annotation, every app pod counts.
 #[must_use]
-pub fn headline(pods: &[PodSummary], desired: Option<i64>) -> (String, &'static str) {
-    let app: Vec<&PodSummary> = pods.iter().filter(|p| p.role == "app").collect();
+pub fn serving<'a>(pods: &'a [PodSummary], release: Option<&str>) -> Vec<&'a PodSummary> {
+    let app = pods.iter().filter(|p| p.role == "app");
+    match release {
+        Some(r)
+            if pods
+                .iter()
+                .any(|p| p.role == "app" && p.release_id.is_some()) =>
+        {
+            app.filter(|p| p.release_id.as_deref() == Some(r)).collect()
+        }
+        _ => app.collect(),
+    }
+}
+
+/// The one-line summary of a resource's serving app pods ("Running, 3 of
+/// 3 ready"); see [`serving`].
+#[must_use]
+pub fn headline(
+    pods: &[PodSummary],
+    desired: Option<i64>,
+    release: Option<&str>,
+) -> (String, &'static str) {
+    let app = serving(pods, release);
     let ready = app.iter().filter(|p| p.ready).count();
     let total = desired.map_or(app.len(), |d| usize::try_from(d).unwrap_or(0));
     if total == 0 && app.is_empty() {
@@ -398,11 +422,13 @@ pub async fn observe(
     client: &kube::Client,
     ns: &str,
     resource: &Resource,
+    release: Option<&str>,
 ) -> Result<Value, kube::Error> {
     let pods = pods(client, ns, resource.id.as_uuid()).await?;
     let summaries: Vec<PodSummary> = pods.iter().map(summarize).collect();
     let desired = None;
-    let (headline, level) = headline(&summaries, desired);
+    let (headline, level) = headline(&summaries, desired, release);
+    let app = serving(&summaries, release);
     let mut nodes: Vec<String> = summaries.iter().filter_map(|p| p.node.clone()).collect();
     nodes.sort();
     nodes.dedup();
@@ -416,8 +442,8 @@ pub async fn observe(
     Ok(json!({
         "summary": headline,
         "level": level,
-        "ready": summaries.iter().filter(|p| p.role == "app" && p.ready).count(),
-        "pods": summaries.iter().filter(|p| p.role == "app").count(),
+        "ready": app.iter().filter(|p| p.ready).count(),
+        "pods": app.len(),
         "restarts": summaries.iter().map(|p| i64::from(p.restarts)).sum::<i64>(),
         "node_pressure": pressure,
         "warnings": warnings,
@@ -426,10 +452,11 @@ pub async fn observe(
 
 /// The resource's status in the shape the Docker status poller stores
 /// (`resources.status`: `state`, `desired`, `running`, `healthy`,
-/// `summary`), so lists and page heads read the same in both modes.
+/// `summary`), so lists and page heads read the same in both modes. Only
+/// the serving release's pods count (see [`serving`]).
 #[must_use]
-pub fn resource_status(pods: &[PodSummary], desired: i64) -> Value {
-    let app: Vec<&PodSummary> = pods.iter().filter(|p| p.role == "app").collect();
+pub fn resource_status(pods: &[PodSummary], desired: i64, release: Option<&str>) -> Value {
+    let app = serving(pods, release);
     let running = app.iter().filter(|p| p.phase == "Running").count();
     let healthy = app.iter().filter(|p| p.ready).count();
     let desired_n = usize::try_from(desired.max(0)).unwrap_or(0);
@@ -465,21 +492,25 @@ pub async fn record(
     ns: &str,
     resource: &Resource,
 ) {
-    let Ok(k8s) = observe(client, ns, resource).await else {
+    let workload = kubeify_db::k8s::get(&state.pool, resource.id)
+        .await
+        .ok()
+        .flatten();
+    let release = workload
+        .as_ref()
+        .and_then(|w| w.release_id)
+        .map(|d| d.to_string());
+    let Ok(k8s) = observe(client, ns, resource, release.as_deref()).await else {
         return;
     };
     let _ = kubeify_db::k8s::set_status(&state.pool, resource.id, &k8s).await;
-    let desired = kubeify_db::k8s::get(&state.pool, resource.id)
-        .await
-        .ok()
-        .flatten()
-        .map_or(0, |w| if w.stopped { 0 } else { i64::from(w.replicas) });
+    let desired = workload.map_or(0, |w| if w.stopped { 0 } else { i64::from(w.replicas) });
     if let Ok(list) = pods(client, ns, resource.id.as_uuid()).await {
         let summaries: Vec<PodSummary> = list.iter().map(summarize).collect();
         let _ = kubeify_db::deploy::set_status(
             &state.pool,
             resource.id,
-            &resource_status(&summaries, desired),
+            &resource_status(&summaries, desired, release.as_deref()),
         )
         .await;
     }
@@ -613,12 +644,49 @@ mod tests {
             Some((2, "Error")),
         ));
         assert_eq!(
-            resource_status(&[ok.clone(), ok.clone()], 2)["summary"],
+            resource_status(&[ok.clone(), ok.clone()], 2, None)["summary"],
             "Running, 2 of 2 healthy"
         );
-        assert_eq!(resource_status(&[ok, bad], 2)["state"], "degraded");
-        assert_eq!(resource_status(&[], 0)["summary"], "Stopped");
-        assert_eq!(resource_status(&[], 3)["state"], "failed");
+        assert_eq!(resource_status(&[ok, bad], 2, None)["state"], "degraded");
+        assert_eq!(resource_status(&[], 0, None)["summary"], "Stopped");
+        assert_eq!(resource_status(&[], 3, None)["state"], "failed");
+    }
+
+    /// During a rollout (or a blue-green standby) the other release's pods
+    /// do not count: one desired replica never reads "2 of 1 healthy".
+    #[test]
+    fn only_the_serving_release_counts() {
+        let at = |release: Option<&str>, ready: bool| {
+            let mut p = summarize(&pod("Running", ready, None, None));
+            p.release_id = release.map(str::to_owned);
+            p
+        };
+        let pods = [at(Some("old"), true), at(Some("new"), true)];
+        assert_eq!(
+            resource_status(&pods, 1, Some("new"))["summary"],
+            "Running, 1 of 1 healthy"
+        );
+        assert_eq!(resource_status(&pods, 1, Some("new"))["running"], 1);
+        assert_eq!(
+            headline(&pods, Some(1), Some("new")),
+            ("Running, 1 of 1 ready".into(), "ok")
+        );
+        // Still rolling: the serving (old) release's pod is what serves.
+        let rolling = [at(Some("old"), true), at(Some("new"), false)];
+        assert_eq!(
+            resource_status(&rolling, 1, Some("old"))["summary"],
+            "Running, 1 of 1 healthy"
+        );
+        // The new release serving but not ready yet is not hidden by the
+        // old one's ready pod.
+        assert_eq!(
+            resource_status(&rolling, 1, Some("new"))["state"],
+            "degraded"
+        );
+        // Unknown release, or pods without the annotation: all count.
+        assert_eq!(resource_status(&pods, 2, None)["healthy"], 2);
+        let bare = [at(None, true), at(None, true)];
+        assert_eq!(resource_status(&bare, 2, Some("new"))["healthy"], 2);
     }
 
     #[test]
@@ -631,15 +699,15 @@ mod tests {
             Some((2, "Error")),
         ));
         assert_eq!(
-            headline(&[ok.clone(), ok.clone()], None),
+            headline(&[ok.clone(), ok.clone()], None, None),
             ("Running, 2 of 2 ready".into(), "ok")
         );
         assert_eq!(
-            headline(std::slice::from_ref(&ok), Some(3)),
+            headline(std::slice::from_ref(&ok), Some(3), None),
             ("Starting, 1 of 3 ready".into(), "progress")
         );
-        assert_eq!(headline(&[], Some(0)), ("Stopped".into(), "neutral"));
-        assert_eq!(headline(&[ok, bad], None).1, "error");
+        assert_eq!(headline(&[], Some(0), None), ("Stopped".into(), "neutral"));
+        assert_eq!(headline(&[ok, bad], None, None).1, "error");
     }
 
     #[test]
