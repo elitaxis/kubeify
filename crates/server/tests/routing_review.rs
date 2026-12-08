@@ -1121,11 +1121,43 @@ async fn resource(
         .to_owned()
 }
 
-/// Decision n55 (UI audit F07): new environments generate names for their
-/// apps when the org has a base; existing environments and services get
-/// one on request; a removed name stays removed.
+/// The routing state of environment `env`.
+async fn env_routing(api: &Api, env: &str) -> Value {
+    expect(
+        &api.get(&format!("/api/v1/environments/{env}/routing")).await,
+        200,
+    )
+}
+
+/// A new project's default environment and one added to it (their IDs).
+async fn new_environments(api: &Api, org: &str, name: &str) -> (String, String) {
+    let p = expect(
+        &api.post(&format!("/api/v1/orgs/{org}/projects"), json!({"name": name}))
+            .await,
+        201,
+    );
+    let pid = p["project"]["id"].as_str().unwrap();
+    let added = expect(
+        &api.post(
+            &format!("/api/v1/projects/{pid}/environments"),
+            json!({"name": "staging"}),
+        )
+        .await,
+        201,
+    );
+    (
+        p["environments"][0]["id"].as_str().unwrap().to_owned(),
+        added["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Decision n56 (private by default, replacing n55's default): every
+/// environment starts with generated names off, whatever base the org has;
+/// an app stays private until a name is generated on request, a custom
+/// domain is added or someone turns the environment's switch on. Services
+/// get a name only on request; a removed name stays removed.
 #[tokio::test]
-async fn apps_get_generated_names_by_default_when_a_base_exists() {
+async fn apps_stay_private_until_a_domain_is_generated() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     // The test runs the generation pass itself.
@@ -1146,6 +1178,18 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
             .unwrap()
         }
     };
+    let domain_count = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM domains WHERE resource_id = $1::uuid",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
     let pass = || async {
         kubeify_server::routing::ensure_generated(s.state())
             .await
@@ -1153,15 +1197,7 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
     };
 
     // Before any base: off, and nothing can be generated.
-    let old = expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/projects"),
-            json!({"name": "old"}),
-        )
-        .await,
-        201,
-    );
-    let old_env = old["environments"][0]["id"].as_str().unwrap().to_owned();
+    let (old_env, _) = new_environments(&api, &org.to_string(), "old").await;
     let legacy = resource(
         &api,
         &old_env,
@@ -1171,18 +1207,17 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
         server,
     )
     .await;
-    let r = expect(
-        &api.get(&format!("/api/v1/environments/{old_env}/routing"))
-            .await,
-        200,
+    assert_eq!(
+        env_routing(&api, &old_env).await,
+        json!({"auto_domains": false, "base_available": false})
     );
-    assert_eq!(r, json!({"auto_domains": false, "base_available": false}));
     let list = expect(
         &api.get(&format!("/api/v1/resources/{legacy}/domains"))
             .await,
         200,
     );
     assert_eq!(list["generated_available"], false, "{list}");
+    assert_eq!(list["generated_unavailable"], "no_generated_base", "{list}");
     let refused = expect(
         &api.post(
             &format!("/api/v1/resources/{legacy}/domains/generate"),
@@ -1193,7 +1228,53 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
     );
     assert_eq!(refused["reason"], "no_generated_base", "{refused}");
 
-    // A base: existing environments keep their setting; new ones are on.
+    // sslip.io-style names on: new environments still start off.
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": true}))
+            .await,
+        200,
+    );
+    let (sslip_env, sslip_added) = new_environments(&api, &org.to_string(), "sslip").await;
+    for env in [&sslip_env, &sslip_added] {
+        assert_eq!(
+            env_routing(&api, env).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "sslip.io names turn nothing on"
+        );
+    }
+    expect(
+        &api.put("/api/v1/instance/routing", json!({"sslip_enabled": false}))
+            .await,
+        200,
+    );
+
+    // An org base: still off.
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org}/routing"),
+            json!({"preview_base_domain": "apps.org.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    let (org_env, org_added) = new_environments(&api, &org.to_string(), "orgbase").await;
+    for env in [&org_env, &org_added] {
+        assert_eq!(
+            env_routing(&api, env).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "an org base turns nothing on"
+        );
+    }
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org}/routing"),
+            json!({"preview_base_domain": null}),
+        )
+        .await,
+        200,
+    );
+
+    // The instance's wildcard base: existing and new environments off.
     expect(
         &api.put(
             "/api/v1/instance/routing",
@@ -1202,47 +1283,20 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
         .await,
         200,
     );
-    let r = expect(
-        &api.get(&format!("/api/v1/environments/{old_env}/routing"))
-            .await,
-        200,
+    assert_eq!(
+        env_routing(&api, &old_env).await,
+        json!({"auto_domains": false, "base_available": true})
     );
-    assert_eq!(r, json!({"auto_domains": false, "base_available": true}));
-    let shop = expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/projects"),
-            json!({"name": "shop"}),
-        )
-        .await,
-        201,
-    );
-    let env = shop["environments"][0]["id"].as_str().unwrap().to_owned();
-    let r = expect(
-        &api.get(&format!("/api/v1/environments/{env}/routing"))
-            .await,
-        200,
-    );
-    assert_eq!(r, json!({"auto_domains": true, "base_available": true}));
-    let pid = shop["project"]["id"].as_str().unwrap();
-    let added = expect(
-        &api.post(
-            &format!("/api/v1/projects/{pid}/environments"),
-            json!({"name": "staging"}),
-        )
-        .await,
-        201,
-    );
-    let r = expect(
-        &api.get(&format!(
-            "/api/v1/environments/{}/routing",
-            added["id"].as_str().unwrap()
-        ))
-        .await,
-        200,
-    );
-    assert_eq!(r["auto_domains"], true, "{r}");
+    let (env, added) = new_environments(&api, &org.to_string(), "shop").await;
+    for e in [&env, &added] {
+        assert_eq!(
+            env_routing(&api, e).await,
+            json!({"auto_domains": false, "base_available": true}),
+            "an instance base turns nothing on"
+        );
+    }
 
-    // Only apps with a TCP port are named automatically.
+    // A placed app with a port stays private: no domain of any kind.
     let web = resource(
         &api,
         &env,
@@ -1263,25 +1317,45 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
     .await;
     let worker = resource(&api, &env, "worker", "app", json!([]), server).await;
     pass().await;
-    assert_eq!(
-        generated(web.clone()).await,
-        vec!["web-production-shop.apps.t3.net"]
-    );
-    assert!(generated(cache.clone()).await.is_empty());
-    assert!(generated(worker.clone()).await.is_empty());
-    assert!(
-        generated(legacy.clone()).await.is_empty(),
-        "existing environments stay off"
-    );
+    for rid in [&web, &cache, &worker, &legacy] {
+        assert_eq!(domain_count(rid.clone()).await, 0, "{rid} stays private");
+    }
     let list = expect(
         &api.get(&format!("/api/v1/resources/{web}/domains")).await,
         200,
     );
-    assert_eq!(list["auto_domains"], true, "{list}");
+    assert_eq!(list["domains"], json!([]), "{list}");
+    assert_eq!(list["auto_domains"], false, "{list}");
     assert_eq!(list["generated_available"], true, "{list}");
+    assert_eq!(list["generated_unavailable"], Value::Null, "{list}");
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{worker}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_unavailable"], "no_port", "{list}");
 
-    // On request: a service, and an app of the older environment.
+    // On request: the app, a service, and an app of the older environment.
     let made = expect(
+        &api.post(
+            &format!("/api/v1/resources/{web}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(made["hostname"], "web-production-shop.apps.t3.net", "{made}");
+    assert_eq!(made["kind"], "generated", "{made}");
+    let again = expect(
+        &api.post(
+            &format!("/api/v1/resources/{web}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(again["id"], made["id"], "{again}");
+    expect(
         &api.post(
             &format!("/api/v1/resources/{cache}/domains/generate"),
             json!({}),
@@ -1289,20 +1363,6 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
         .await,
         201,
     );
-    assert_eq!(
-        made["hostname"], "cache-production-shop.apps.t3.net",
-        "{made}"
-    );
-    assert_eq!(made["kind"], "generated", "{made}");
-    let again = expect(
-        &api.post(
-            &format!("/api/v1/resources/{cache}/domains/generate"),
-            json!({}),
-        )
-        .await,
-        200,
-    );
-    assert_eq!(again["id"], made["id"], "{again}");
     expect(
         &api.post(
             &format!("/api/v1/resources/{legacy}/domains/generate"),
@@ -1327,32 +1387,72 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(audited, 2, "generated on request is the caller's action");
+    assert_eq!(audited, 3, "generated on request is the caller's action");
 
-    // Removing the automatic name keeps it removed; generating brings it back.
-    let list = expect(
-        &api.get(&format!("/api/v1/resources/{web}/domains")).await,
+    // Turning the switch on is the explicit opt-in: apps get names, a
+    // service still only on request.
+    let api_svc = resource(
+        &api,
+        &added,
+        "api",
+        "app",
+        json!([{"container_port": 8080}]),
+        server,
+    )
+    .await;
+    let queue = resource(
+        &api,
+        &added,
+        "queue",
+        "service",
+        json!([{"container_port": 5672}]),
+        server,
+    )
+    .await;
+    pass().await;
+    assert!(generated(api_svc.clone()).await.is_empty(), "off: private");
+    let r = expect(
+        &api.put(
+            &format!("/api/v1/environments/{added}/routing"),
+            json!({"auto_domains": true}),
+        )
+        .await,
         200,
     );
+    assert_eq!(r["auto_domains"], true, "{r}");
+    pass().await;
+    assert_eq!(
+        generated(api_svc.clone()).await,
+        vec!["api-staging-shop.apps.t3.net"]
+    );
+    assert!(generated(queue.clone()).await.is_empty());
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{api_svc}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["auto_domains"], true, "{list}");
+
+    // Removing the automatic name keeps it removed; generating brings it back.
     let id = list["domains"][0]["id"].as_str().unwrap();
     let (st, _) = api.delete(&format!("/api/v1/domains/{id}"), None).await;
     assert_eq!(st.as_u16(), 204);
     pass().await;
     assert!(
-        generated(web.clone()).await.is_empty(),
+        generated(api_svc.clone()).await.is_empty(),
         "a removed name stays removed"
     );
     expect(
         &api.post(
-            &format!("/api/v1/resources/{web}/domains/generate"),
+            &format!("/api/v1/resources/{api_svc}/domains/generate"),
             json!({}),
         )
         .await,
         201,
     );
     assert_eq!(
-        generated(web.clone()).await,
-        vec!["web-production-shop.apps.t3.net"]
+        generated(api_svc.clone()).await,
+        vec!["api-staging-shop.apps.t3.net"]
     );
 
     // Anyone who can read the environment sees whether a base exists, but
@@ -1366,11 +1466,7 @@ async fn apps_get_generated_names_by_default_when_a_base_exists() {
     )
     .await;
     let v = Api::new(&s, Some(&viewer));
-    let r = expect(
-        &v.get(&format!("/api/v1/environments/{env}/routing")).await,
-        200,
-    );
-    assert_eq!(r["base_available"], true, "{r}");
+    assert_eq!(env_routing(&v, &env).await["base_available"], true);
     expect(
         &v.post(
             &format!("/api/v1/resources/{worker}/domains/generate"),
