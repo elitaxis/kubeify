@@ -665,10 +665,14 @@ impl DetectServerError {
 /// servers when `require_build_server`; a chosen server must be eligible
 /// too. Of those, the agent must support Railpack and run fewer than
 /// [`MAX_DETECTIONS_PER_SERVER`] detections; dedicated build servers come
-/// first, then the least busy (builds plus detections).
+/// first, then `app_server` (where the resource will run, which builds it
+/// when no build server is free: a hint, not a choice, so it never makes a
+/// detection fail where the build would not), then the least busy (builds
+/// plus detections).
 pub fn pick_detect_server(
     candidates: &[DetectCandidate],
     chosen: Option<uuid::Uuid>,
+    app_server: Option<uuid::Uuid>,
     require_build_server: bool,
 ) -> Result<uuid::Uuid, DetectServerError> {
     let eligible = |c: &&DetectCandidate| c.ready && (c.build_server || !require_build_server);
@@ -703,7 +707,7 @@ pub fn pick_detect_server(
     capable
         .iter()
         .filter(|c| c.detections < MAX_DETECTIONS_PER_SERVER)
-        .min_by_key(|c| (!c.build_server, c.busy, c.id))
+        .min_by_key(|c| (!c.build_server, Some(c.id) != app_server, c.busy, c.id))
         .map(|c| c.id)
         .ok_or(DetectServerError::Busy)
 }
@@ -1290,52 +1294,79 @@ mod tests {
         let offline = c(5, false, true, true, 0, 0);
         let all = [app, builder, old, full, offline];
         // Automatic: a capable build server with room comes first.
-        assert_eq!(pick_detect_server(&all, None, false), Ok(id(2)));
-        assert_eq!(pick_detect_server(&all, None, true), Ok(id(2)));
+        assert_eq!(pick_detect_server(&all, None, None, false), Ok(id(2)));
+        assert_eq!(pick_detect_server(&all, None, None, true), Ok(id(2)));
         // Default (n54): with no build server, any ready server checks.
-        assert_eq!(pick_detect_server(&[app, old], None, false), Ok(id(1)));
-        assert_eq!(pick_detect_server(&[app], None, false), Ok(id(1)));
         assert_eq!(
-            pick_detect_server(&[app], None, true),
+            pick_detect_server(&[app, old], None, None, false),
+            Ok(id(1))
+        );
+        assert_eq!(pick_detect_server(&[app], None, None, false), Ok(id(1)));
+        assert_eq!(
+            pick_detect_server(&[app], None, None, true),
             Err(DetectServerError::BuildServerRequired)
         );
         // An explicit server must be eligible like an automatic one.
         assert_eq!(
-            pick_detect_server(&all, Some(id(1)), true),
+            pick_detect_server(&all, Some(id(1)), None, true),
             Err(DetectServerError::ChosenNotBuilder)
         );
-        assert_eq!(pick_detect_server(&all, Some(id(1)), false), Ok(id(1)));
         assert_eq!(
-            pick_detect_server(&all, Some(id(3)), false),
+            pick_detect_server(&all, Some(id(1)), None, false),
+            Ok(id(1))
+        );
+        assert_eq!(
+            pick_detect_server(&all, Some(id(3)), None, false),
             Err(DetectServerError::ChosenOutdated)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(4)), false),
+            pick_detect_server(&all, Some(id(4)), None, false),
             Err(DetectServerError::ChosenBusy)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(5)), false),
+            pick_detect_server(&all, Some(id(5)), None, false),
             Err(DetectServerError::ChosenUnavailable)
         );
         assert_eq!(
-            pick_detect_server(&all, Some(id(9)), true),
+            pick_detect_server(&all, Some(id(9)), None, true),
             Err(DetectServerError::ChosenUnavailable)
+        );
+        // The placement server is a hint (the build's own fallback): it
+        // wins over other app servers, never over a build server, and is
+        // ignored when the environment requires a build server.
+        let other = c(6, true, false, true, 0, 0);
+        let busy_app = c(7, true, false, true, 5, 0);
+        assert_eq!(
+            pick_detect_server(&[other, busy_app], None, Some(id(7)), false),
+            Ok(id(7))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app, builder], None, Some(id(7)), false),
+            Ok(id(2))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app, builder], None, Some(id(7)), true),
+            Ok(id(2))
+        );
+        assert_eq!(
+            pick_detect_server(&[other, busy_app], None, Some(id(7)), true),
+            Err(DetectServerError::BuildServerRequired)
         );
         // Nothing usable.
         assert_eq!(
-            pick_detect_server(&[old], None, false),
+            pick_detect_server(&[old], None, None, false),
             Err(DetectServerError::Outdated)
         );
         assert_eq!(
-            pick_detect_server(&[full, old], None, false),
+            pick_detect_server(&[full, old], None, None, false),
             Err(DetectServerError::Busy)
         );
         assert_eq!(
-            pick_detect_server(&[offline], None, false),
+            pick_detect_server(&[offline], None, None, false),
             Err(DetectServerError::NoneAvailable)
         );
         assert_eq!(
-            pick_detect_server(&[app, offline], None, true),
+            pick_detect_server(&[app, offline], None, None, true),
             Err(DetectServerError::BuildServerRequired)
         );
         assert_eq!(DetectServerError::Busy.code(), "build_server_busy");

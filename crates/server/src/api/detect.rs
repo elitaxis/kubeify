@@ -82,11 +82,18 @@ pub struct DetectSourceRequest {
     #[serde(default)]
     pub resource_id: Option<Uuid>,
     /// The server to run on. Default: the least busy online dedicated build
-    /// server, else any ready server (only build servers when the
-    /// environment requires one). A chosen server must qualify the same
-    /// way, and its agent must support Railpack.
+    /// server, else `app_server_id`, else any ready server (only build
+    /// servers when the environment requires one). A chosen server must
+    /// qualify the same way, and its agent must support Railpack.
     #[serde(default)]
     pub build_server_id: Option<Uuid>,
+    /// The server the resource will run on (its placement), as a hint: a
+    /// build falls back to it when no dedicated build server is free, so
+    /// detection does too. Unlike `build_server_id` it never makes the
+    /// detection fail: when the environment requires a build server, it is
+    /// ignored.
+    #[serde(default)]
+    pub app_server_id: Option<Uuid>,
 }
 
 /// The builder a source resolves to.
@@ -229,7 +236,7 @@ fn agent_problem(
         ),
         "host_not_allowed" => (
             message.to_owned(),
-            "Use a public Git host, or ask an instance admin to allow it.".to_owned(),
+            "Use a public Git host, or ask an instance admin to allow private Git hosts.".to_owned(),
         ),
         "git_host_key_changed" => (
             message.to_owned(),
@@ -285,6 +292,7 @@ async fn detect_server(
     org: OrgId,
     environment: EnvironmentId,
     chosen: Option<Uuid>,
+    app_server: Option<Uuid>,
 ) -> Result<Result<ServerId, (&'static str, String)>, ApiError> {
     let servers = servers_db::list_servers(&state.pool, false).await?;
     let builds: std::collections::BTreeMap<ServerId, i64> =
@@ -322,7 +330,7 @@ async fn detect_server(
             }
         })
         .collect();
-    Ok(pick_detect_server(&candidates, chosen, require)
+    Ok(pick_detect_server(&candidates, chosen, app_server, require)
         .map(ServerId::from_uuid)
         .map_err(|e| (e.code(), e.to_string())))
 }
@@ -354,6 +362,7 @@ struct Detection {
     start_command: Option<String>,
     secrets: git::Secrets,
     build_server_id: Option<Uuid>,
+    app_server_id: Option<Uuid>,
     resource_id: Option<Uuid>,
     /// Build variables (and build arguments) that apply to builds of this
     /// source but not to detection, by name.
@@ -387,6 +396,7 @@ impl Detection {
             self.build_command,
             self.start_command,
             self.build_server_id,
+            self.app_server_id,
             self.resource_id,
         ]);
         hex::encode(sha2::Sha256::digest(v.to_string().as_bytes()))
@@ -580,6 +590,7 @@ pub async fn detect_source(
         start_command: b.start_command.map(str::to_owned),
         secrets,
         build_server_id: req.build_server_id,
+        app_server_id: req.app_server_id,
         resource_id: req.resource_id,
         build_variables: build_variables.into_iter().collect(),
     };
@@ -612,7 +623,15 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
             "Enable agents and add a server.",
         ));
     };
-    let server = match detect_server(state, d.org, d.environment, d.build_server_id).await? {
+    let server = match detect_server(
+        state,
+        d.org,
+        d.environment,
+        d.build_server_id,
+        d.app_server_id,
+    )
+    .await?
+    {
         Ok(s) => s,
         Err((code, why)) => {
             let hint = match code {

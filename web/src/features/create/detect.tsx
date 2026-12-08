@@ -13,8 +13,9 @@ export interface DetectInput {
   environmentId: string
   source: ResourceSource
   resourceId?: string | null
-  // The server the Server fold picked; empty lets Kubeify choose (a build server, else any ready server).
-  buildServerId?: string | null
+  // The server the Server fold picked (where the resource will run): a hint, as for the build, which uses a build
+  // server first and falls back to it. Empty lets Kubeify choose.
+  appServerId?: string | null
 }
 
 export type Detection =
@@ -50,7 +51,7 @@ export function useDetection(input: DetectInput | null, delay = 450): { key: str
       try {
         const result = await api.post<DetectSourceResponse>(
           `/environments/${body.environmentId}/source/detect`,
-          { source: body.source, ...(body.resourceId ? { resource_id: body.resourceId } : {}), ...(body.buildServerId ? { build_server_id: body.buildServerId } : {}) },
+          { source: body.source, ...(body.resourceId ? { resource_id: body.resourceId } : {}), ...(body.appServerId ? { app_server_id: body.appServerId } : {}) },
           { signal: controller.signal },
         )
         if (generation.current === mine) setAnswer({ key, detection: { status: "done", result } })

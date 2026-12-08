@@ -83,7 +83,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   // SSH repositories are read with the resource's deploy key, which is generated in its Settings once it exists.
   // Nothing is detected for someone who can't add a resource here.
   const input: DetectInput | null =
-    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, buildServerId: draft.server === "auto" ? null : draft.server } : null
+    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, appServerId: draft.server === "auto" ? null : draft.server } : null
   const { detection, retry } = useDetection(input)
   const what = mode === "github" && repo ? `${repo.full_name}@${draft.branch.trim() || "?"}` : `${nameFromUrl(draft.url) || "the repository"}@${draft.branch.trim() || "?"}`
 

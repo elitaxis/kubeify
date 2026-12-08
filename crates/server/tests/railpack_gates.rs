@@ -292,6 +292,11 @@ async fn detection_server_eligibility_capability_and_cap() {
     let v = expect(&detect(&c.api, &c.env, body(Some(app_server))).await, 200);
     assert_eq!(code(&v), "build_server_required", "{v}");
     assert_eq!(v["server_id"], Value::Null, "{v}");
+    // The placement server (the create flow's Server fold) is a hint, as
+    // for the build: here the build server is used (its agent is too old).
+    let hint = |server: Uuid| json!({"source": git_source("main"), "app_server_id": server});
+    let v = expect(&detect(&c.api, &c.env, hint(app_server)).await, 200);
+    assert_eq!(code(&v), "agent_outdated", "{v}");
     // The only builder's agent predates Railpack, chosen or not.
     let v = expect(&detect(&c.api, &c.env, body(None)).await, 200);
     assert_eq!(code(&v), "agent_outdated", "{v}");
@@ -329,6 +334,14 @@ async fn detection_server_eligibility_capability_and_cap() {
     assert_eq!(code(&v), "build_server_busy", "{v}");
     let v = expect(&detect(&c.api, &c.env, body(None)).await, 200);
     assert_eq!(code(&v), "build_server_busy", "{v}");
+
+    // Where no build server is required and none is free, detection runs
+    // where the build would: the placement server, not another app server.
+    let other_app = insert_server(&c.db, "app-2", false, true).await;
+    for server in [app_server, other_app] {
+        let v = expect(&detect(&c.api, &c.other_env, hint(server)).await, 200);
+        assert_eq!(v["server_id"], json!(server), "{v}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
