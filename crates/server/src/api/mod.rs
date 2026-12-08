@@ -605,6 +605,7 @@ fn routing_routes() -> OpenApiRouter<AppState> {
             routing::update_domain,
             routing::delete_domain
         ))
+        .routes(routes!(routing::generate_domain))
         .routes(routes!(routing::check_domain_dns))
         .routes(routes!(routing::check_hostname_dns))
         .routes(routes!(

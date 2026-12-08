@@ -130,6 +130,65 @@ pub struct DomainList {
     pub compose: bool,
     /// Routing state of the resource's server (null until placed).
     pub routing: Option<ServerRoutingView>,
+    /// A generated name can be made for this resource now
+    /// (`POST /resources/{id}/domains/generate`): it is an app or service
+    /// placed on a server, has a TCP port, is not a compose stack, and its
+    /// org has a base (a wildcard base, or sslip.io-style names and a
+    /// public address for its server).
+    pub generated_available: bool,
+    /// Its environment gives apps a generated name automatically.
+    pub auto_domains: bool,
+}
+
+fn generate_refused(reason: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(kubeify_core::ErrorCode::Conflict, message)
+        .with_extension("reason", serde_json::Value::String(reason.to_owned()))
+}
+
+/// Why no generated name can be made for `r` (a stable reason and a
+/// message), or the base and port it would get.
+async fn generated_blocker(
+    state: &AppState,
+    r: &kubeify_db::deploy::Resource,
+) -> Result<Result<(kubeify_core::routing::names::Base, u16), (&'static str, String)>, ApiError> {
+    use kubeify_core::deploy::ResourceKind;
+    let kind = r.kind()?;
+    if !matches!(kind, ResourceKind::App | ResourceKind::Service) {
+        return Ok(Err((
+            "kind_not_routed",
+            format!("{}s get no generated name", kind.as_str()),
+        )));
+    }
+    let Some(server) = r.server_id else {
+        return Ok(Err((
+            "not_placed",
+            format!("{} is not placed on a server yet; deploy it first", r.name),
+        )));
+    };
+    let spec: kubeify_core::deploy::ResourceSpec =
+        serde_json::from_value(r.spec.clone()).map_err(ApiError::internal)?;
+    if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) {
+        return Ok(Err((
+            "compose",
+            "compose stacks get no generated name; add a domain that names the service".to_owned(),
+        )));
+    }
+    let Some(port) = crate::routing::generated_port(&spec) else {
+        return Ok(Err((
+            "no_port",
+            format!(
+                "{} has no TCP port to route to; add one in its settings first",
+                r.name
+            ),
+        )));
+    };
+    match crate::routing::generated_base(state, r.org_id, server).await? {
+        Some(base) => Ok(Ok((base, port))),
+        None => Ok(Err((
+            "no_generated_base",
+            "generated names are not set up: an instance admin sets a wildcard base in Settings → Instance → Domains".to_owned(),
+        ))),
+    }
 }
 
 #[utoipa::path(
@@ -158,12 +217,99 @@ pub async fn list_domains(
         Some(s) => Some(server_routing_view(&state, s).await?),
         None => None,
     };
+    let generated_available = generated_blocker(&state, &r).await?.is_ok();
     Ok(Json(DomainList {
         domains: list.iter().map(DomainView::from).collect(),
         ports,
         compose,
         routing,
+        generated_available,
+        auto_domains: db::auto_domains(&state.pool, r.environment_id).await?,
     }))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/resources/{resource_id}/domains/generate", tag = "routing", operation_id = "generateDomain",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 201, description = "Generated; the edge is updated in the background.", body = DomainView),
+        (status = 200, description = "It already has a generated (or preview) name: that one.", body = DomainView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+/// Gives one app or service a generated name now (decision n55), whatever
+/// its environment's setting: `<resource>-<environment>-<project>` under
+/// the org's or instance's wildcard base, or an sslip.io-style name. It
+/// also undoes an earlier removal (automatic names apply to it again).
+pub async fn generate_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    // Nothing changed: the name it already has, not audited.
+    let existing = |d: &db::Domain| {
+        let mut res = (StatusCode::OK, Json(DomainView::from(d))).into_response();
+        res.extensions_mut().insert(crate::audit::AuditExempt);
+        res
+    };
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::DomainManage,
+    )
+    .await?;
+    if let Some(d) = db::list_for_resource(&state.pool, r.id)
+        .await?
+        .into_iter()
+        .find(|d| d.kind != "custom")
+    {
+        return Ok(existing(&d));
+    }
+    let (base, port) = generated_blocker(&state, &r)
+        .await?
+        .map_err(|(code, message)| generate_refused(code, message))?;
+    let Some(c) = db::generated_candidate(&state.pool, r.id).await? else {
+        return Err(not_found("resource", r.id));
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_generated_declined(m.conn(), r.id, false).await?;
+    let Some(g) = crate::routing::insert_generated(&state, m.conn(), &c, &base, port).await? else {
+        drop(m);
+        if let Some(d) = db::list_for_resource(&state.pool, r.id)
+            .await?
+            .into_iter()
+            .find(|d| d.kind != "custom")
+        {
+            return Ok(existing(&d));
+        }
+        return Err(generate_refused(
+            "name_taken",
+            format!(
+                "the generated names for {} are already in use; add a custom domain",
+                r.name
+            ),
+        ));
+    };
+    let d = db::get(&mut *m.conn(), g.id)
+        .await?
+        .ok_or_else(|| not_found("domain", g.id))?;
+    let view = DomainView::from(&d);
+    m.commit(
+        AuditEntry::new("domain.generate", domain_audit(&d))
+            .diff(None::<&DomainView>, Some(&view))
+            .metadata(serde_json::json!({
+                "resource_id": r.id, "hostname": g.host, "kind": g.kind,
+            })),
+    )
+    .await?;
+    if let Some(s) = r.server_id {
+        crate::routing::kick(&state, s);
+    }
+    Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
 #[utoipa::path(
@@ -337,6 +483,11 @@ pub async fn delete_domain(
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::delete(m.conn(), d.id).await?;
+    // A generated name removed by hand stays removed (n55): automatic
+    // names skip the resource until one is generated on request.
+    if d.kind != "custom" {
+        db::set_generated_declined(m.conn(), r.id, true).await?;
+    }
     m.commit(
         AuditEntry::new("domain.delete", domain_audit(&d))
             .diff(Some(&DomainView::from(&d)), None::<&DomainView>),
@@ -981,9 +1132,17 @@ pub async fn update_org_routing(
 /// Generated domains of an environment.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct EnvironmentRouting {
-    /// Every app and service with a port gets a generated name (under the
-    /// wildcard base, or an sslip.io-style name when enabled).
+    /// Every app with a TCP port gets a generated name (under the wildcard
+    /// base, or an sslip.io-style name when enabled), except one whose
+    /// generated name was removed by hand. Services get one only on
+    /// request. On by default for environments created while a base
+    /// exists (decision n55).
     pub auto_domains: bool,
+    /// Read-only (ignored on `PUT`): the org has a base for generated
+    /// names (its own or the instance's wildcard base, or sslip.io-style
+    /// names turned on). Without one, nothing is generated.
+    #[serde(default)]
+    pub base_available: bool,
 }
 
 #[utoipa::path(
@@ -1008,6 +1167,7 @@ pub async fn get_environment_routing(
     .await?;
     Ok(Json(EnvironmentRouting {
         auto_domains: db::auto_domains(&state.pool, env.id).await?,
+        base_available: db::base_available(&state.pool, env.org_id).await?,
     }))
 }
 
@@ -1035,8 +1195,14 @@ pub async fn update_environment_routing(
     )
     .await?;
     caller.authorize(Permission::DomainManage, &environment_target(&env))?;
+    let base_available = db::base_available(&state.pool, env.org_id).await?;
     let before = EnvironmentRouting {
         auto_domains: db::auto_domains(&state.pool, env.id).await?,
+        base_available,
+    };
+    let req = EnvironmentRouting {
+        auto_domains: req.auto_domains,
+        base_available,
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::put_auto_domains(m.conn(), env.id, req.auto_domains).await?;

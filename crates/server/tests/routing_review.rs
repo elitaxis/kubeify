@@ -1095,3 +1095,289 @@ async fn routing_settings_writes_never_deadlock() {
     }
     s.shutdown().await;
 }
+
+/// A resource in `env` (returns its ID).
+async fn resource(
+    api: &Api,
+    env: &str,
+    slug: &str,
+    kind: &str,
+    ports: Value,
+    server: ServerId,
+) -> String {
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": slug, "slug": slug, "kind": kind,
+                   "placement": {"server_id": server.to_string()},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"},
+                            "ports": ports}}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Decision n55 (UI audit F07): new environments generate names for their
+/// apps when the org has a base; existing environments and services get
+/// one on request; a removed name stays removed.
+#[tokio::test]
+async fn apps_get_generated_names_by_default_when_a_base_exists() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    // The test runs the generation pass itself.
+    let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let generated = |rid: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT hostname FROM domains WHERE resource_id = $1::uuid AND kind = 'generated'
+                 ORDER BY hostname",
+            )
+            .bind(rid)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let pass = || async {
+        kubeify_server::routing::ensure_generated(s.state())
+            .await
+            .unwrap();
+    };
+
+    // Before any base: off, and nothing can be generated.
+    let old = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "old"}),
+        )
+        .await,
+        201,
+    );
+    let old_env = old["environments"][0]["id"].as_str().unwrap().to_owned();
+    let legacy = resource(
+        &api,
+        &old_env,
+        "legacy",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let r = expect(
+        &api.get(&format!("/api/v1/environments/{old_env}/routing"))
+            .await,
+        200,
+    );
+    assert_eq!(r, json!({"auto_domains": false, "base_available": false}));
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{legacy}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_available"], false, "{list}");
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_generated_base", "{refused}");
+
+    // A base: existing environments keep their setting; new ones are on.
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"preview_base_domain": "apps.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    let r = expect(
+        &api.get(&format!("/api/v1/environments/{old_env}/routing"))
+            .await,
+        200,
+    );
+    assert_eq!(r, json!({"auto_domains": false, "base_available": true}));
+    let shop = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "shop"}),
+        )
+        .await,
+        201,
+    );
+    let env = shop["environments"][0]["id"].as_str().unwrap().to_owned();
+    let r = expect(
+        &api.get(&format!("/api/v1/environments/{env}/routing"))
+            .await,
+        200,
+    );
+    assert_eq!(r, json!({"auto_domains": true, "base_available": true}));
+    let pid = shop["project"]["id"].as_str().unwrap();
+    let added = expect(
+        &api.post(
+            &format!("/api/v1/projects/{pid}/environments"),
+            json!({"name": "staging"}),
+        )
+        .await,
+        201,
+    );
+    let r = expect(
+        &api.get(&format!(
+            "/api/v1/environments/{}/routing",
+            added["id"].as_str().unwrap()
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(r["auto_domains"], true, "{r}");
+
+    // Only apps with a TCP port are named automatically.
+    let web = resource(
+        &api,
+        &env,
+        "web",
+        "app",
+        json!([{"container_port": 80}]),
+        server,
+    )
+    .await;
+    let cache = resource(
+        &api,
+        &env,
+        "cache",
+        "service",
+        json!([{"container_port": 6379}]),
+        server,
+    )
+    .await;
+    let worker = resource(&api, &env, "worker", "app", json!([]), server).await;
+    pass().await;
+    assert_eq!(
+        generated(web.clone()).await,
+        vec!["web-production-shop.apps.t3.net"]
+    );
+    assert!(generated(cache.clone()).await.is_empty());
+    assert!(generated(worker.clone()).await.is_empty());
+    assert!(
+        generated(legacy.clone()).await.is_empty(),
+        "existing environments stay off"
+    );
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{web}/domains")).await,
+        200,
+    );
+    assert_eq!(list["auto_domains"], true, "{list}");
+    assert_eq!(list["generated_available"], true, "{list}");
+
+    // On request: a service, and an app of the older environment.
+    let made = expect(
+        &api.post(
+            &format!("/api/v1/resources/{cache}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(
+        made["hostname"], "cache-production-shop.apps.t3.net",
+        "{made}"
+    );
+    assert_eq!(made["kind"], "generated", "{made}");
+    let again = expect(
+        &api.post(
+            &format!("/api/v1/resources/{cache}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(again["id"], made["id"], "{again}");
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{worker}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_port", "{refused}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'domain.generate' AND actor_user_id = $1",
+    )
+    .bind(owner.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2, "generated on request is the caller's action");
+
+    // Removing the automatic name keeps it removed; generating brings it back.
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{web}/domains")).await,
+        200,
+    );
+    let id = list["domains"][0]["id"].as_str().unwrap();
+    let (st, _) = api.delete(&format!("/api/v1/domains/{id}"), None).await;
+    assert_eq!(st.as_u16(), 204);
+    pass().await;
+    assert!(
+        generated(web.clone()).await.is_empty(),
+        "a removed name stays removed"
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{web}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(
+        generated(web.clone()).await,
+        vec!["web-production-shop.apps.t3.net"]
+    );
+
+    // Anyone who can read the environment sees whether a base exists, but
+    // generating needs domain:manage.
+    let viewer = common::user(&db, "viewer@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
+    let v = Api::new(&s, Some(&viewer));
+    let r = expect(
+        &v.get(&format!("/api/v1/environments/{env}/routing")).await,
+        200,
+    );
+    assert_eq!(r["base_available"], true, "{r}");
+    expect(
+        &v.post(
+            &format!("/api/v1/resources/{worker}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        403,
+    );
+    s.shutdown().await;
+}

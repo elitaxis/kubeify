@@ -480,6 +480,66 @@ pub async fn put_auto_domains(
     Ok(())
 }
 
+/// Whether generated names have a base for `org` without looking at a
+/// server: the org's or the instance's wildcard base, or sslip.io-style
+/// names turned on (those also need the server's public address).
+pub async fn base_available<'e>(e: impl PgExecutor<'e>, org: OrgId) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM org_routing_settings
+                          WHERE org_id = $1 AND preview_base_domain IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM routing_settings
+                          WHERE singleton AND (preview_base_domain IS NOT NULL OR sslip_enabled))
+               AS "available!""#,
+        org as OrgId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Turns generated names on for a new environment when its org has a base
+/// for them ([`base_available`]) — decision n55. Without a base the
+/// environment stays off, so a base configured later never exposes apps
+/// of environments created before it. Returns whether it turned them on.
+pub async fn default_auto_domains(
+    conn: &mut PgConnection,
+    org: OrgId,
+    env: EnvironmentId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"INSERT INTO environment_routing (environment_id, auto_domains)
+           SELECT $2, TRUE
+           WHERE EXISTS (SELECT 1 FROM org_routing_settings
+                         WHERE org_id = $1 AND preview_base_domain IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM routing_settings
+                         WHERE singleton AND (preview_base_domain IS NOT NULL OR sslip_enabled))
+           ON CONFLICT (environment_id) DO NOTHING"#,
+        org as OrgId,
+        env as EnvironmentId,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Records that someone removed a resource's generated name (so the
+/// environment's automatic names leave it alone), or clears that when one
+/// is generated on request.
+pub async fn set_generated_declined(
+    conn: &mut PgConnection,
+    resource: ResourceId,
+    declined: bool,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE resources SET generated_domain_declined = $2 WHERE id = $1",
+        resource as ResourceId,
+        declined,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// A resource that should have a generated domain but has none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedCandidate {
@@ -505,9 +565,11 @@ pub struct GeneratedCandidate {
     pub preview: bool,
 }
 
-/// Apps and services placed on a server, in environments with generated
-/// domains (or active pull request previews), that have no generated or
-/// preview domain yet.
+/// Resources placed on a server that have no generated or preview domain
+/// yet and were not opted out (their generated name removed by hand):
+/// apps of environments with generated domains, and apps and services of
+/// active pull request previews. Services, meant for traffic between
+/// resources, get one only on request (decision n55).
 pub async fn generated_candidates<'e>(
     e: impl PgExecutor<'e>,
 ) -> Result<Vec<GeneratedCandidate>, DbError> {
@@ -527,7 +589,8 @@ pub async fn generated_candidates<'e>(
            LEFT JOIN environment_routing er ON er.environment_id = r.environment_id
            WHERE r.deleted_at IS NULL AND en.deleted_at IS NULL AND p.deleted_at IS NULL
              AND r.server_id IS NOT NULL AND r.kind IN ('app', 'service')
-             AND (COALESCE(er.auto_domains, FALSE)
+             AND NOT r.generated_domain_declined
+             AND ((COALESCE(er.auto_domains, FALSE) AND r.kind = 'app')
                   OR EXISTS (SELECT 1 FROM github_previews g
                              WHERE g.environment_id = r.environment_id AND g.state = 'active'))
              AND NOT EXISTS (SELECT 1 FROM domains d
@@ -536,6 +599,35 @@ pub async fn generated_candidates<'e>(
            LIMIT 200"#,
     )
     .fetch_all(e)
+    .await?)
+}
+
+/// One resource as a [`GeneratedCandidate`], whatever its environment's
+/// setting (a generated name made on request). `None` when it is deleted,
+/// not placed, or not an app or service.
+pub async fn generated_candidate<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Option<GeneratedCandidate>, DbError> {
+    Ok(sqlx::query_as!(
+        GeneratedCandidate,
+        r#"SELECT r.id AS "resource_id: ResourceId", r.org_id AS "org_id: OrgId",
+                  r.project_id AS "project_id: ProjectId",
+                  r.environment_id AS "environment_id: EnvironmentId",
+                  r.slug AS resource_slug, en.slug AS environment_slug, p.slug AS project_slug,
+                  r.server_id AS "server_id!: ServerId", r.spec,
+                  EXISTS (SELECT 1 FROM github_previews g
+                          WHERE g.environment_id = r.environment_id AND g.state = 'active')
+                      AS "preview!"
+           FROM resources r
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE r.id = $1 AND r.deleted_at IS NULL AND en.deleted_at IS NULL
+             AND p.deleted_at IS NULL AND r.server_id IS NOT NULL
+             AND r.kind IN ('app', 'service')"#,
+        resource as ResourceId,
+    )
+    .fetch_optional(e)
     .await?)
 }
 

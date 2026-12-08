@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n54`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n55`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. | [n13](#n13), [n14](#n14), [n15](#n15) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Generated names are on by default only for environments created while the org has a base, and only for apps; services and existing environments get one on request. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -1900,3 +1900,62 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   with `role=builder` enroll build servers. *Rolling update*: a previous
   release ignores `purpose` and could place an app on a build server;
   instances of this release refuse its deploys there, as in (4).
+- <a id="n55"></a>**2026-12-08, spec §6 "Domains" (an app gets an address by
+  default; UI audit F07).** Before, generated names were an environment
+  switch (`environment_routing.auto_domains`), off by default, for every
+  app *and service* with a TCP port; the Domains tab's "Generate a domain"
+  flipped that switch for the whole environment and polled, and a
+  non-admin could not tell whether a base existed. (1) *Model*: the
+  environment setting stays, and a resource can get its name on request:
+  `POST /resources/{id}/domains/generate` (`domain:manage` on the
+  resource) inserts the same `<resource>-<environment>-<project>` name
+  synchronously and returns it (`200` with the existing one; `409` with a
+  `reason` when it cannot: `no_generated_base`, `no_port`, `not_placed`,
+  `compose`, `kind_not_routed`, `name_taken`). The button no longer
+  changes anything but the resource it is on. `GET /resources/{id}/domains`
+  says whether that would work (`generated_available`) and whether the
+  environment is automatic; `GET /environments/{id}/routing` adds
+  read-only `base_available` for anyone who can read the environment (a
+  yes/no, not the base). (2) *Default*: an environment created through
+  the API (project create, `POST /projects/{id}/environments`) starts with
+  automatic names on when its org has a base at that moment (its own or
+  the instance's wildcard base, or sslip.io-style names turned on,
+  n15). Without a base it stays off, and configuring a base later turns
+  nothing on. Pull request previews are unchanged (they always got
+  names). (3) *Existing environments keep their setting*: their apps were
+  deployed when only names someone added were public, and some of them
+  listen on HTTP for other resources only (admin panels, internal APIs);
+  flipping them would publish those at guessable names without anyone
+  asking. They get the one-click button instead. (4) *What is named
+  automatically*: apps (kind `app`) placed on a server with a TCP port,
+  routed to the first one. Services, whose kind says "not expected to
+  receive public traffic", get a name only on request — also in
+  environments that had the switch on (their existing names stay;
+  narrowing exposure needs no migration). Databases (their own public
+  switch), volumes, cron jobs and compose stacks (a domain names a
+  service) never. A port is the only "is this HTTP" signal Kubeify has; an
+  app with a Railpack-defaulted port that serves nothing gets a name that
+  answers 502, which exposes nothing. (5) *Removing sticks*: deleting a
+  `generated` or `preview` name sets `resources.generated_domain_declined`
+  and automatic generation skips the resource; generating one on request
+  clears it (before, a removed name came back within seconds, so an app
+  could not be made private again while the switch was on). Expand
+  migration `20280103120000`; during a rolling update the previous
+  release's routing leader ignores the column and may recreate a removed
+  name once, and still names services of automatic environments.
+  (6) *Security*: a generated name turns a container port that was
+  reachable only inside the environment into one reachable from the
+  internet, at a name derived from public-ish slugs (and, for sslip.io
+  names, from the server's IP, served over plain HTTP too). What limits
+  that: only environments created after a base exists (the people
+  creating them see the setting in Environment → Settings → Domains), only
+  apps, never databases or services by default, never resources whose
+  name was removed, every name audited (`domain.generate`: by the system
+  for automatic ones, by the caller on request), shown on the Domains tab
+  and in the panel header, and removable in one action. What it does not
+  limit: an internal app in a new environment is public until someone
+  removes the name or makes it a service; teams that want nothing public
+  by default turn the environment switch off (or leave the base unset).
+  Routing options of generated names (basic auth, IP allow-list) work as
+  for custom names.
+
