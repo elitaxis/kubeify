@@ -28,7 +28,7 @@ export function OrgRuntimePolicyScreen() {
   const policy = useApi<RuntimePolicy>(org ? path : null)
   return (
     <>
-      <PageHeader title="Runtime policy" trail={[{ label: "Settings", href: "/settings" as Route }]} />
+      <PageHeader title="Security" trail={[{ label: "Settings", href: "/settings" as Route }]} />
       <SettingsBody>
         <Section
           id="runtime-policy"

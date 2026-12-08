@@ -392,7 +392,7 @@ export function TerminalSessionsScreen() {
   const { org } = useWorkspace()
   return (
     <>
-      <PageHeader title="Terminal sessions" trail={trail} />
+      <PageHeader title="Security" trail={trail} />
       <SettingsBody>
         <NeedsPermission permission="audit:read">{org ? <SessionList path={`/orgs/${org.id}/terminal-sessions`} title="Container terminals" /> : null}</NeedsPermission>
       </SettingsBody>

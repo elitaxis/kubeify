@@ -47,7 +47,7 @@ export function RolesScreen() {
   return (
     <>
       <PageHeader
-        title="Roles"
+        title="Members"
         trail={trail}
         meta={roles.data ? <span>{plural(roles.data.items.filter((role) => !role.builtin).length, "custom role")}</span> : undefined}
         actions={
