@@ -431,6 +431,22 @@
   min-width: 0;
 }
 
+/* Where it answers, at the foot's end: the public host name, or "Private" (the default). */
+.tileAddress {
+  min-width: 0;
+  max-width: 55%;
+  margin-inline-start: auto;
+  overflow: hidden;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tileAddress:global(.mono) {
+  font-size: var(--text-mono);
+}
+
 .tilePending {
   display: flex;
   align-items: center;

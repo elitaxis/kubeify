@@ -43,7 +43,7 @@ import { navigate, useReplaceWhen } from "@/lib/navigation"
 import { usePermissions } from "@/lib/workspace"
 import { ProjectCanvas } from "./canvas"
 import { CanvasTable } from "./canvas-table"
-import { toNode, useReferenceEdges } from "./data"
+import { toNode, useReferenceEdges, useTileAddresses } from "./data"
 import type { CanvasNode } from "./model"
 import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
 import { PanelShell } from "./panel-shell"
@@ -203,6 +203,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const pending = useMemo(() => requests.data?.items ?? [], [requests.data])
   // Phones show a list without edges: nothing to fetch there.
   const { edges } = useReferenceEdges(resources, !phone)
+  const addresses = useTileAddresses(resources, !phone)
+  const addressSignature = JSON.stringify(addresses)
 
   const nodes = useMemo<CanvasNode[]>(
     () =>
@@ -211,9 +213,11 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           resource,
           pending.find((request) => request.resource_id === resource.id && request.environment_id === selected.id),
           now,
+          addresses[resource.id],
         ),
       ),
-    [resources, pending, selected.id, now],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `addressSignature` stands for `addresses`
+    [resources, pending, selected.id, now, addressSignature],
   )
   const open = useMemo(() => (resourceSlug ? resources.find((item) => item.slug === resourceSlug) : undefined), [resourceSlug, resources])
   const openId = useMemo(() => open?.id ?? null, [open])
