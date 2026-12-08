@@ -7,7 +7,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { Domain, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 
-export { exposure, exposureLabel, needsDomainsForExposure, servicesPhrase, type Exposure } from "./exposure"
+export { exposure, exposureLabel, isWildcard, needsDomainsForExposure, servicesPhrase, type Exposure } from "./exposure"
 
 // Where a resource answers. Every app is private by default (decision n56): only the other resources of its
 // environment reach it, by its slug and port, until someone generates a domain or adds their own.

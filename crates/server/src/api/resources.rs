@@ -259,7 +259,8 @@ pub struct ExposureView {
     /// environment reach it).
     pub kind: ExposureKind,
     /// The name shown as its public address (`public-domain`): its first
-    /// own name, else its generated one; never a wildcard.
+    /// own name, else its generated one, else (when it has only wildcard
+    /// names) its first wildcard, as `*.example.com`.
     pub domain: Option<ExposedDomainView>,
     /// Published host ports (`public-port`): the ones allocated on its
     /// server, else the ones it asks for. Empty when a published port's
@@ -292,6 +293,9 @@ async fn exposure(
     allocated: &[u16],
 ) -> Result<ExposureView, ApiError> {
     let domains = kubeify_db::routing::list_for_resource(&state.pool, r.id).await?;
+    // The address to show: its own name before a generated one, and a
+    // wildcard only when it has nothing else (a wildcard still routes every
+    // name under it, so it makes the resource public).
     let named: Vec<_> = domains
         .iter()
         .filter(|d| !d.hostname.starts_with("*."))
@@ -300,8 +304,10 @@ async fn exposure(
         .iter()
         .find(|d| d.kind == "custom")
         .or_else(|| named.first())
+        .copied()
+        .or_else(|| domains.first())
         .map(|d| {
-            let v = crate::routing::domains::DomainView::from(*d);
+            let v = crate::routing::domains::DomainView::from(d);
             ExposedDomainView {
                 id: v.id,
                 hostname: v.hostname,

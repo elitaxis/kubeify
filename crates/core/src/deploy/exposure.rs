@@ -169,7 +169,7 @@ pub struct Reach {
 }
 
 /// Resolves the exposure of a resource from what makes it reachable:
-/// `has_domain` (a routed name that is not a wildcard), its spec, the host
+/// `has_domain` (any routed name, a wildcard included), its spec, the host
 /// ports allocated on its server, and, for a compose stack, what its
 /// services publish.
 #[must_use]

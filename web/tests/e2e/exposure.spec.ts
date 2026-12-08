@@ -55,13 +55,15 @@ test("fallback: an app with no domain, published port or host network is private
   expect(exposure(app(), undefined).kind).toBe("private")
 })
 
-test("fallback: a domain wins, its own name before a generated one, never a wildcard", () => {
+test("fallback: a domain wins, its own name before a generated one, a wildcard only when alone", () => {
   const value = exposure(app({ host_network: true }), { domains: [domain("*.shop.example"), domain("web-production-shop.apps.example", "generated"), domain("shop.example")] })
   expect(value.kind).toBe("public-domain")
   expect(value.kind === "public-domain" && value.domain.hostname).toBe("shop.example")
   const generated = exposure(app(), { domains: [domain("*.shop.example"), domain("web-production-shop.apps.example", "generated")] })
   expect(generated.kind === "public-domain" && generated.domain.hostname).toBe("web-production-shop.apps.example")
-  expect(exposure(app(), { domains: [domain("*.shop.example")] }).kind).toBe("private")
+  // A wildcard alone still routes every name under it: public, shown as the wildcard.
+  const wildcard = exposure(app(), { domains: [domain("*.shop.example")] })
+  expect(wildcard.kind === "public-domain" && wildcard.domain.hostname).toBe("*.shop.example")
 })
 
 test("fallback: a published port is public at the server's address", () => {

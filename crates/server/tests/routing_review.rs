@@ -1759,10 +1759,14 @@ async fn the_resource_view_resolves_its_exposure() {
         .unwrap()
         .to_owned();
 
-    // A domain: its own name before a generated one, never a wildcard.
+    // A domain: its own name before a generated one. A wildcard alone
+    // still makes it public (every name under it routes here); it is shown
+    // only until a plain name exists.
     let (st, d) = add_domain(&api, &web, "*.shop.t3.net").await;
     assert_eq!(st, 201, "{d}");
-    assert_eq!(view(web.clone()).await["kind"], "private");
+    let v = view(web.clone()).await;
+    assert_eq!(v["kind"], "public-domain", "{v}");
+    assert_eq!(v["domain"]["hostname"], "*.shop.t3.net", "{v}");
     let (st, d) = add_domain(&api, &web, "shop.t3.net").await;
     assert_eq!(st, 201, "{d}");
     let v = view(web.clone()).await;
@@ -2003,7 +2007,7 @@ async fn settings_say_what_a_base_would_publish() {
     assert!(w["examples"][0]["org"].is_null(), "{mine}");
     // Not a member of B: nothing about B at all.
     expect(&a.get(&format!("/api/v1/orgs/{org_b}/routing")).await, 404);
-    // A viewer of one environment: the count, but only names it may read.
+    // A viewer of one environment: nothing (only those who set the base see it).
     let viewer = common::user(&db, "viewer-a@example.com").await;
     let project: String =
         sqlx::query_scalar("SELECT project_id::text FROM environments WHERE id = $1::uuid")
@@ -2021,14 +2025,9 @@ async fn settings_say_what_a_base_would_publish() {
     .await;
     let v = Api::new(&s, Some(&viewer));
     let seen = expect(&v.get(&format!("/api/v1/orgs/{org_a}/routing")).await, 200);
-    assert_eq!(seen["would_publish"]["resources"], 2, "{seen}");
-    let names: Vec<&str> = seen["would_publish"]["examples"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["resource"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, vec!["orders"], "{seen}");
+    // It can't set the base, so it learns nothing about what waits in the
+    // projects it can't read: not even the counts.
+    assert!(seen["would_publish"].is_null(), "{seen}");
 
     // Once B has its own base (and the pass named its app), the instance's
     // settings would publish only A's; once A's names are out, nothing.

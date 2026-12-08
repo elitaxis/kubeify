@@ -38,7 +38,7 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
-import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed } from "./address"
+import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -368,7 +368,11 @@ function Networking() {
           {
             term: "Public",
             value:
-              reach.kind === "public-domain" ? (
+              reach.kind === "public-domain" && isWildcard(reach.domain) ? (
+                <span className="mono" translate="no">
+                  {reach.domain.hostname}
+                </span>
+              ) : reach.kind === "public-domain" ? (
                 <a className="link mono" href={reach.domain.url} target="_blank" rel="noreferrer" translate="no">
                   {reach.domain.hostname}
                   {reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}

@@ -25,7 +25,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
-import { domainsKey, exposure, exposureLabel, needsDomainsForExposure, routed, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -553,6 +553,16 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
     )
   }
   const domain = reach.domain
+  if (isWildcard(domain)) {
+    return (
+      <span className={styles.address}>
+        Public on{" "}
+        <span className="mono" translate="no">
+          {domain.hostname}
+        </span>
+      </span>
+    )
+  }
   return (
     <span className={styles.address}>
       <a className="link mono" href={domain.url} target="_blank" rel="noreferrer" translate="no">

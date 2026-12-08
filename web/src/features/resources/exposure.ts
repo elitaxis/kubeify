@@ -41,11 +41,18 @@ export function needsDomainsForExposure(resource: Reachable): boolean {
   return !resource.exposure
 }
 
-// The domain to show as the public address: its first own name, else its generated one. Wildcards aren't an address
-// anyone can open. (The server makes the same choice.)
+// A wildcard name (`*.example.com`) routes every name under it, so it makes a resource public, but it isn't an address
+// anyone can open: show it as text, not a link.
+export function isWildcard(domain: Pick<ExposedDomain, "hostname">): boolean {
+  return domain.hostname.startsWith("*.")
+}
+
+// The domain to show as the public address: its first own name, else its generated one, else a wildcard when that is
+// all it has. (The server makes the same choice.)
 function publicDomain(list: Pick<DomainList, "domains"> | undefined): Domain | undefined {
-  const domains = (list?.domains ?? []).filter((domain) => !domain.hostname.startsWith("*."))
-  return domains.find((item) => item.kind === "custom") ?? domains[0]
+  const all = list?.domains ?? []
+  const domains = all.filter((domain) => !isWildcard(domain))
+  return domains.find((item) => item.kind === "custom") ?? domains[0] ?? all[0]
 }
 
 // Without the server's answer: the resource's own fields only (compose services' `network_mode` and ports aren't

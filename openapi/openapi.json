@@ -36167,7 +36167,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/WouldPublish",
-                "description": "What setting a base would publish now in this org (examples only of\nresources the caller may read). Only on `GET`; null in the `PUT`\nanswer."
+                "description": "What setting a base would publish now in this org (examples only of\nresources the caller may read). Only on `GET`, and only for callers\nwho may change the org's settings; null otherwise."
               },
               {
                 "type": "null"
@@ -39351,7 +39351,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ExposedDomainView",
-                "description": "The name shown as its public address (`public-domain`): its first\nown name, else its generated one; never a wildcard."
+                "description": "The name shown as its public address (`public-domain`): its first\nown name, else its generated one, else (when it has only wildcard\nnames) its first wildcard, as `*.example.com`."
               },
               {
                 "type": "null"
