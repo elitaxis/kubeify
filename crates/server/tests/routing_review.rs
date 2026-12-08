@@ -1391,10 +1391,10 @@ async fn apps_stay_private_until_a_domain_is_generated() {
 
     // Turning the switch on is the explicit opt-in: apps get names, a
     // service still only on request.
-    let api_svc = resource(
+    let store = resource(
         &api,
         &added,
-        "api",
+        "store",
         "app",
         json!([{"container_port": 8080}]),
         server,
@@ -1410,7 +1410,7 @@ async fn apps_stay_private_until_a_domain_is_generated() {
     )
     .await;
     pass().await;
-    assert!(generated(api_svc.clone()).await.is_empty(), "off: private");
+    assert!(generated(store.clone()).await.is_empty(), "off: private");
     let r = expect(
         &api.put(
             &format!("/api/v1/environments/{added}/routing"),
@@ -1422,12 +1422,12 @@ async fn apps_stay_private_until_a_domain_is_generated() {
     assert_eq!(r["auto_domains"], true, "{r}");
     pass().await;
     assert_eq!(
-        generated(api_svc.clone()).await,
-        vec!["api-staging-shop.apps.t3.net"]
+        generated(store.clone()).await,
+        vec!["store-staging-shop.apps.t3.net"]
     );
     assert!(generated(queue.clone()).await.is_empty());
     let list = expect(
-        &api.get(&format!("/api/v1/resources/{api_svc}/domains"))
+        &api.get(&format!("/api/v1/resources/{store}/domains"))
             .await,
         200,
     );
@@ -1439,20 +1439,20 @@ async fn apps_stay_private_until_a_domain_is_generated() {
     assert_eq!(st.as_u16(), 204);
     pass().await;
     assert!(
-        generated(api_svc.clone()).await.is_empty(),
+        generated(store.clone()).await.is_empty(),
         "a removed name stays removed"
     );
     expect(
         &api.post(
-            &format!("/api/v1/resources/{api_svc}/domains/generate"),
+            &format!("/api/v1/resources/{store}/domains/generate"),
             json!({}),
         )
         .await,
         201,
     );
     assert_eq!(
-        generated(api_svc.clone()).await,
-        vec!["api-staging-shop.apps.t3.net"]
+        generated(store.clone()).await,
+        vec!["store-staging-shop.apps.t3.net"]
     );
 
     // Anyone who can read the environment sees whether a base exists, but
