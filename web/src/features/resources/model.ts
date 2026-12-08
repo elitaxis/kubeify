@@ -117,8 +117,9 @@ export function deployStages(stages: readonly StageView[], now = Date.now()): De
     const tone: DeployStage["tone"] =
       stage.state === "succeeded" ? "success" : stage.state === "running" ? "progress" : stage.state === "failed" ? "danger" : "idle"
     const elapsed = seconds(stage.started_at, stage.state === "running" ? null : stage.finished_at, now)
-    const duration = stage.state === "skipped" ? "Skipped" : elapsed === null ? undefined : clock(elapsed)
-    return { name: stageNames[stage.stage] ?? stage.stage, tone, duration }
+    const skipped = stage.state === "skipped"
+    const duration = skipped ? "Skipped" : elapsed === null ? undefined : clock(elapsed)
+    return { name: stageNames[stage.stage] ?? stage.stage, tone, duration, skipped }
   })
 }
 
