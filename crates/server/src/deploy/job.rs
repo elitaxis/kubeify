@@ -447,6 +447,22 @@ pub(crate) async fn scrubber(state: &AppState, d: &Deployment) -> Scrubber {
     }
 }
 
+/// The log's first line: "deployment #3 (deploy) by Ada on core-1" (the
+/// server by name; its ID only when the server row is gone).
+async fn first_line(state: &AppState, d: &Deployment, trigger: Trigger) -> String {
+    let server = kubeify_db::servers::get_server(&state.pool, d.server_id)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| format!("server {}", d.server_id), |s| s.name);
+    format!(
+        "deployment #{} ({}) by {} on {server}",
+        d.number,
+        trigger.as_str(),
+        d.requested_label,
+    )
+}
+
 fn opts(state: &AppState, d: &Deployment, what: &str, timeout: Duration) -> DispatchOptions {
     let _ = state;
     DispatchOptions {
@@ -515,19 +531,7 @@ impl DeployHandler {
                 .await?;
         }
         if ctx.attempt() == 1 {
-            log(
-                state,
-                d.id,
-                "system",
-                &format!(
-                    "deployment #{} ({}) by {} on server {}",
-                    d.number,
-                    trigger.as_str(),
-                    d.requested_label,
-                    d.server_id
-                ),
-            )
-            .await;
+            log(state, d.id, "system", &first_line(state, &d, trigger).await).await;
         }
         let timeout = state.config.deploy.rollout_timeout;
         let edge = edge_settings(&state.config.deploy);
