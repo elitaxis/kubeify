@@ -239,7 +239,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
   const [error, setError] = useState<string | undefined>()
   const changed = base.trim().toLowerCase() !== (data.preview_base_domain ?? "") || sslip !== data.sslip_enabled
   return (
-    <Section id="generated-names" title="Generated names" layout="aside" description="Names Kubeify gives apps of environments with generated domains turned on, and pull request previews.">
+    <Section id="generated-names" title="Generated names" layout="aside" description="Names for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
       <form
         className={styles.form}
         onSubmit={async (event) => {

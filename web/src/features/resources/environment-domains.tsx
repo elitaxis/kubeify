@@ -12,7 +12,8 @@ import type { Environment, EnvironmentRouting } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
 import styles from "./resources.module.css"
 
-// Generated names for every app of an environment (environment settings → Domains).
+// Generated names for every app of an environment (environment settings → Domains). Off unless someone turns it on:
+// apps are private by default and each one is published from its own Domains tab (decision n56).
 export function EnvironmentDomains({ environment, canEdit }: { environment: Environment; canEdit: boolean }) {
   const key = `/environments/${environment.id}/routing`
   const routing = useApi<EnvironmentRouting>(key)
@@ -21,22 +22,26 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
       id="generated-domains"
       title="Generated domains"
       layout="aside"
-      description="Every app with a port gets a name under the wildcard base (or an sslip.io-style name, when an admin turned those on). Services get one from their Domains tab."
+      description="Apps are private by default: only resources in this environment reach them. Each one can get a domain from its Domains tab."
     >
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="domain settings" />
       ) : (
         <div>
           <SwitchField
-            label="Generate a domain for each app"
-            description={canEdit ? "Names appear within seconds and stay when this is turned off. A name removed on a resource’s Domains tab stays removed." : "Ask an admin to change this."}
+            label="Publish every app under a generated name"
+            description={
+              canEdit
+                ? "Every app with a port in this environment, now and later, becomes reachable from the internet. Names stay if you turn this off."
+                : "Ask an admin to change this."
+            }
             checked={routing.data?.auto_domains ?? false}
             disabled={!canEdit || !routing.data}
             onCheckedChange={async (checked: boolean) => {
               try {
                 const next = await api.put<EnvironmentRouting>(key, { auto_domains: checked })
                 setCached(key, next)
-                notify.success(checked ? "Generated domains on" : "Generated domains off")
+                notify.success(checked ? "Publishing every app under a generated name" : "New apps stay private", checked ? undefined : { description: "Names already given out stay until removed." })
               } catch (caught) {
                 notify.error("Couldn’t save", { description: errorMessage(caught) })
               }
