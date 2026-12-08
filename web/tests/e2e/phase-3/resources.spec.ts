@@ -161,6 +161,7 @@ test("variables: add, mask a secret and reveal it, edit with a preview, import .
   await dialog.getByLabel("Name").fill("LOG_LEVEL")
   await dialog.locator('[contenteditable="true"]').fill("info")
   await dialog.getByRole("button", { name: "Add variable" }).click()
+  await expect(dialog).toBeHidden()
   await expect(variables.getByRole("row", { name: /LOG_LEVEL/ })).toContainText("info")
 
   await page.getByRole("button", { name: "Add variable" }).click()
