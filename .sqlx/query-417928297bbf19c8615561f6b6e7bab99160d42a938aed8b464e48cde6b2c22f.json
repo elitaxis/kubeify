@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.id AS \"resource_id: kubeify_core::ResourceId\",\n                  r.project_id AS \"project_id: ProjectId\",\n                  r.environment_id AS \"environment_id: EnvironmentId\",\n                  en.name AS environment_name, r.name AS resource_name, r.kind,\n                  r.desired_state, r.status ->> 'state' AS status_state,\n                  (r.current_deployment_id IS NOT NULL) AS \"deployed!\",\n                  cur.finished_at AS \"deployed_at?\",\n                  lat.state AS \"latest_state?\"\n           FROM resources r\n           JOIN environments en ON en.id = r.environment_id AND en.deleted_at IS NULL\n           JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT d.state FROM deployments d WHERE d.resource_id = r.id\n               ORDER BY d.number DESC LIMIT 1\n           ) lat ON TRUE\n           WHERE r.org_id = $1 AND r.deleted_at IS NULL\n           ORDER BY en.created_at, en.id, r.name, r.id",
+  "query": "SELECT r.id AS \"resource_id: kubeify_core::ResourceId\",\n                  r.project_id AS \"project_id: ProjectId\",\n                  r.environment_id AS \"environment_id: EnvironmentId\",\n                  en.name AS environment_name, r.name AS resource_name, r.kind,\n                  r.desired_state, r.status ->> 'state' AS status_state,\n                  (r.current_deployment_id IS NOT NULL) AS \"deployed!\",\n                  cur.finished_at AS \"deployed_at?\",\n                  lat.state AS \"latest_state?\",\n                  ((r.server_id IS NULL OR srv.status = 'online')\n                   AND (en.cluster_id IS NULL OR cl.status IS DISTINCT FROM 'unreachable'))\n                      AS \"reachable!\"\n           FROM resources r\n           JOIN environments en ON en.id = r.environment_id AND en.deleted_at IS NULL\n           JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n           LEFT JOIN servers srv ON srv.id = r.server_id\n           LEFT JOIN clusters cl ON cl.id = en.cluster_id\n           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT d.state FROM deployments d WHERE d.resource_id = r.id\n               ORDER BY d.number DESC LIMIT 1\n           ) lat ON TRUE\n           WHERE r.org_id = $1 AND r.deleted_at IS NULL\n           ORDER BY en.created_at, en.id, r.name, r.id",
   "describe": {
     "columns": [
       {
@@ -113,6 +113,12 @@
             "name": "state"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "reachable!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -131,8 +137,9 @@
       null,
       null,
       true,
-      false
+      false,
+      null
     ]
   },
-  "hash": "36a145d594111568b9c2220f96ff96690d3d62a30c191f846ef050329402fc9b"
+  "hash": "417928297bbf19c8615561f6b6e7bab99160d42a938aed8b464e48cde6b2c22f"
 }
