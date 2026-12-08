@@ -57,6 +57,24 @@ test("an empty pool offers one primary action: Add server", async ({ page }) => 
   await review(page, "servers-empty", phaseTwoShots)
 })
 
+test("a link to /servers?add=1 opens Add server, and Back returns to where it was", async ({ page }) => {
+  // The empty canvas and the empty projects list link here while the pool is empty.
+  await page.goto("/settings")
+  await settledPage(page)
+  await page.goto("/servers?add=1")
+  await expect(page.getByRole("dialog", { name: "Add server" })).toBeVisible()
+  // The dialog opens once: the address drops the parameter, so a reload doesn't reopen it.
+  await expect(page).toHaveURL(/\/servers$/)
+  await expect(page.getByRole("dialog", { name: "Add server" }).getByRole("radio", { name: "Runs apps" })).toBeChecked()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("dialog", { name: "Add server" })).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/settings$/)
+
+  await page.goto("/servers?add=builds")
+  await expect(page.getByRole("dialog", { name: "Add server" }).getByRole("radio", { name: "Dedicated build server" })).toBeChecked()
+})
+
 test("Add server shows the join command once, then it can be revoked", async ({ page }) => {
   const name = unique("ams")
   await page.goto("/servers")
