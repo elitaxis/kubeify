@@ -168,7 +168,10 @@ test.describe("canvas", () => {
     await expect(menu.getByRole("menuitemradio")).toHaveCount(3)
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toHaveAttribute("aria-checked", "true")
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toContainText("protected")
+    // The menu ends with New environment… (owners may create one), after the environments.
     await page.keyboard.press("End")
+    await expect(menu.getByRole("menuitem", { name: "New environment…" })).toBeFocused()
+    await page.keyboard.press("ArrowUp")
     await expect(menu.getByRole("menuitemradio", { name: /preview-482/ })).toBeFocused()
     await page.keyboard.press("Home")
     await expect(menu.getByRole("menuitemradio", { name: /production/ })).toBeFocused()
@@ -432,7 +435,7 @@ test.describe("canvas", () => {
     await expect(panel(page).getByRole("heading", { level: 3, name: "Deploy #1482" })).toBeVisible()
   })
 
-  test("the panel is one history entry: tab changes and closing replace it", async ({ page }) => {
+  test("panel tabs push like the full page's tabs; closing replaces", async ({ page }) => {
     await installSampleApi(page)
     await page.goto("/projects")
     await hydrated(page)
@@ -443,15 +446,17 @@ test.describe("canvas", () => {
     await expect(page).toHaveURL(/tab=logs/)
     await panel(page).getByRole("tab", { name: "Deployments" }).click()
     await expect(page).toHaveURL(/tab=deployments/)
+    // Back returns to the tab you came from, as on the full page.
+    await page.goBack()
+    await expect(page).toHaveURL(/tab=logs/)
+    await expect(panel(page).getByRole("tab", { name: "Logs" })).toHaveAttribute("aria-selected", "true")
+    await page.goForward()
+    await expect(page).toHaveURL(/tab=deployments/)
     await page.keyboard.press("Escape")
     await expect(panel(page)).toHaveCount(0)
-    // History: Projects, the canvas, then the panel's one entry (now the closed canvas). Back lands on the
-    // canvas without reopening any tab, and once more on Projects.
+    // Closing replaced the last entry: History is Projects, the canvas, Overview, Logs, the closed canvas.
     await page.goBack()
-    await expect(page).not.toHaveURL(/resource=|tab=/)
-    await expect(panel(page)).toHaveCount(0)
-    await page.goBack()
-    await expect(page).toHaveURL(/\/projects$/)
+    await expect(page).toHaveURL(/tab=logs/)
   })
 
   test("the panel's log joining a stream the tile opened gets every line so far", async ({ page }) => {
@@ -514,26 +519,24 @@ test.describe("canvas", () => {
     await expect(palette(page).getByRole("option", { name: "api settings" })).toHaveCount(1)
   })
 
-  test("anything that stays in the open panel replaces its entry: Overview's link, the palette", async ({ page }) => {
+  test("another tab from inside the panel adds an entry, like a tab click: Overview's link, the palette", async ({ page }) => {
     await installSampleApi(page)
     await page.goto("/projects")
     await hydrated(page)
-    const backToCanvasThenProjects = async () => {
-      await page.keyboard.press("Escape")
-      await expect(panel(page)).toHaveCount(0)
-      await page.goBack()
-      await expect(page).not.toHaveURL(/resource=|tab=/)
-      await expect(panel(page)).toHaveCount(0)
-      await page.goBack()
-      await expect(page).toHaveURL(/\/projects$/)
-    }
-    // Overview's "All deployments".
+    // Overview's "All deployments": Back returns to Overview, then the canvas, then Projects.
     await page.goto(canvasPath())
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     await tile(page, "api").click()
     await panel(page).getByRole("link", { name: "All deployments" }).click()
     await expect(page).toHaveURL(/resource=api&tab=deployments/)
-    await backToCanvasThenProjects()
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api/)
+    await expect(page).not.toHaveURL(/tab=/)
+    await page.goBack()
+    await expect(page).not.toHaveURL(/resource=|tab=/)
+    await expect(panel(page)).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/\/projects$/)
     // The palette's "api settings" and "api logs".
     await page.goto(canvasPath())
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
@@ -547,8 +550,15 @@ test.describe("canvas", () => {
     await page.keyboard.type("api logs")
     await page.keyboard.press("Enter")
     await expect(page).toHaveURL(/resource=api&tab=logs/)
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api&tab=settings/)
+    // Closing replaces: Back from the closed canvas goes to the tab before it, never forward again.
     await panel(page).getByRole("heading", { level: 2, name: "api" }).focus()
-    await backToCanvasThenProjects()
+    await page.keyboard.press("Escape")
+    await expect(panel(page)).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/resource=api/)
+    await expect(page).not.toHaveURL(/tab=/)
   })
 
   test("a key the edge batch owns loads in its slots, even when a panel reads or invalidates it", async ({ page }) => {

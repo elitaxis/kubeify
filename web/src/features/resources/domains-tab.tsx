@@ -223,7 +223,7 @@ function DomainsPanel() {
                 <Status tone="success" label="Edge up to date" />
               ) : null
             ) : null}
-            {canManage && !(list.data?.domains.length === 0 && resource.server_id) ? (
+            {canManage && !(list.data && (list.data.domains ?? []).length === 0 && resource.server_id) ? (
               <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
                 <Plus aria-hidden="true" />
                 Add domain
@@ -234,8 +234,8 @@ function DomainsPanel() {
       >
         {list.error ? (
           <LoadError error={list.error} onRetry={() => list.reload()} what="domains" />
-        ) : list.data && list.data.domains.length === 0 && resource.server_id ? (
-          <NoDomains ports={list.data.ports} compose={list.data.compose} onAdd={canManage ? () => setEditing("new") : undefined} reload={() => list.reload()} />
+        ) : list.data && (list.data.domains ?? []).length === 0 && resource.server_id ? (
+          <NoDomains ports={list.data.ports ?? []} compose={list.data.compose ?? false} onAdd={canManage ? () => setEditing("new") : undefined} reload={() => list.reload()} />
         ) : (
           <DataTable
             label={`Domains of ${resource.name}`}
@@ -246,7 +246,7 @@ function DomainsPanel() {
             empty={resource.server_id ? "No domains yet. Point a DNS record at the server, then add the name here." : "Domains need the resource to be placed on a server first."}
           />
         )}
-        {list.data?.domains.length ? (
+        {list.data?.domains?.length ? (
           <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
         ) : null}
       </Section>

@@ -528,7 +528,7 @@ function DeployCommands() {
 function usePublicAddress(resource: Resource): ReactNode {
   const routed = (resource.kind === "app" || resource.kind === "service") && Boolean(resource.server_id)
   const list = useApi<DomainList>(routed ? `/resources/${resource.id}/domains` : null)
-  const domains = list.data?.domains.filter((domain) => !domain.hostname.startsWith("*.")) ?? []
+  const domains = (list.data?.domains ?? []).filter((domain) => !domain.hostname.startsWith("*."))
   const domain = domains.find((item) => item.kind === "custom") ?? domains[0]
   if (!domain) return null
   return (

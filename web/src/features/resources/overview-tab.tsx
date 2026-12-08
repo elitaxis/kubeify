@@ -69,9 +69,9 @@ export function OverviewTab() {
   return (
     <OverviewView
       // The resource's last status report already lists its containers: show those until the live list answers.
-      containers={containers.data?.status?.containers ?? (resource.status?.containers.length ? resource.status.containers : undefined)}
+      containers={containers.data?.status?.containers ?? (resource.status?.containers?.length ? resource.status.containers : undefined)}
       containersError={resource.current_deployment_id && !connected ? new Error(AGENT_OFFLINE) : containers.error}
-      containersLoading={containers.loading && !containers.data && !resource.status?.containers.length}
+      containersLoading={containers.loading && !containers.data && !resource.status?.containers?.length}
       reportedAt={containers.data?.reported_at}
       approvals={resource.kind === "volume" ? null : <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
     />
