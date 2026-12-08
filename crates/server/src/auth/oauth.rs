@@ -736,7 +736,7 @@ pub async fn start(
     let redirect = redirect_uri(state, &p.row.slug).ok_or_else(|| {
         ApiError::new(
             ErrorCode::PreconditionFailed,
-            "server.public_base_url must be set to use sign-in providers",
+            "sign-in providers need Kubeify's public URL; an instance admin sets it by re-running kubeify install with --host and the panel domain",
         )
     })?;
     let link_user = link.map(|s| s.user_id);

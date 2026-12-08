@@ -188,8 +188,8 @@ pub async fn check_address(
     for ip in &addrs {
         if let Some(reason) = policy.refusal(host, port, *ip) {
             return Err(AccessError::Address(format!(
-                "the API server {host} ({ip}) is {reason}; Kubeify does not connect there (an \
-                 instance admin can allow it with deploy.allowed_internal_hosts)"
+                "the API server {host} ({ip}) is {reason}, where Kubeify does not connect; ask \
+                 an instance admin to allow private hosts"
             )));
         }
     }

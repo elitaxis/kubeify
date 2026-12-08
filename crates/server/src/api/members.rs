@@ -1006,7 +1006,7 @@ async fn send_invite(
         (_, false) => (false, Some("send_email was false".to_owned())),
         (None, true) => (
             false,
-            Some("server.public_base_url is not set, so no link can be built".to_owned()),
+            Some("Kubeify has no public URL yet, so no invite link can be built".to_owned()),
         ),
         (Some(url), true) => {
             let template = Template::Invite {

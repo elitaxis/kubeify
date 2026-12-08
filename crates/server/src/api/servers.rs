@@ -1132,8 +1132,8 @@ pub async fn issue_join_token(
         .or_else(|| defaults.join_address.clone())
         .ok_or_else(|| {
             CoreError::PreconditionFailed(
-                "no join address: set agent.join_address (or server.public_base_url) or pass \
-                 join_address"
+                "Kubeify does not know the address servers dial to join: pass join_address, or \
+                 re-run kubeify install with --host and the panel domain"
                     .into(),
             )
         })?;

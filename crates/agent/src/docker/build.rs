@@ -1155,7 +1155,7 @@ fn guard_addresses(
             return Err(RuntimeError::new(
                 "host_not_allowed",
                 format!(
-                    "the {what} {bare} resolves to {r}; it is not used (an instance admin can allow private-network hosts with deploy.allowed_internal_hosts)"
+                    "the {what} {bare} resolves to {r}, so it is not used; ask an instance admin to allow private hosts"
                 ),
             ));
         }
