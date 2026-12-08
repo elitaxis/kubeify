@@ -1124,7 +1124,8 @@ async fn resource(
 /// The routing state of environment `env`.
 async fn env_routing(api: &Api, env: &str) -> Value {
     expect(
-        &api.get(&format!("/api/v1/environments/{env}/routing")).await,
+        &api.get(&format!("/api/v1/environments/{env}/routing"))
+            .await,
         200,
     )
 }
@@ -1132,8 +1133,11 @@ async fn env_routing(api: &Api, env: &str) -> Value {
 /// A new project's default environment and one added to it (their IDs).
 async fn new_environments(api: &Api, org: &str, name: &str) -> (String, String) {
     let p = expect(
-        &api.post(&format!("/api/v1/orgs/{org}/projects"), json!({"name": name}))
-            .await,
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": name}),
+        )
+        .await,
         201,
     );
     let pid = p["project"]["id"].as_str().unwrap();
@@ -1242,6 +1246,24 @@ async fn apps_stay_private_until_a_domain_is_generated() {
             "sslip.io names turn nothing on"
         );
     }
+    // The server has no public address to make an sslip.io name from: the
+    // reason says so instead of "no base".
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{legacy}/domains"))
+            .await,
+        200,
+    );
+    assert_eq!(list["generated_available"], false, "{list}");
+    assert_eq!(list["generated_unavailable"], "no_public_address", "{list}");
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{legacy}/domains/generate"),
+            json!({}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "no_public_address", "{refused}");
     expect(
         &api.put("/api/v1/instance/routing", json!({"sslip_enabled": false}))
             .await,
@@ -1344,7 +1366,10 @@ async fn apps_stay_private_until_a_domain_is_generated() {
         .await,
         201,
     );
-    assert_eq!(made["hostname"], "web-production-shop.apps.t3.net", "{made}");
+    assert_eq!(
+        made["hostname"], "web-production-shop.apps.t3.net",
+        "{made}"
+    );
     assert_eq!(made["kind"], "generated", "{made}");
     let again = expect(
         &api.post(
@@ -1427,8 +1452,7 @@ async fn apps_stay_private_until_a_domain_is_generated() {
     );
     assert!(generated(queue.clone()).await.is_empty());
     let list = expect(
-        &api.get(&format!("/api/v1/resources/{store}/domains"))
-            .await,
+        &api.get(&format!("/api/v1/resources/{store}/domains")).await,
         200,
     );
     assert_eq!(list["auto_domains"], true, "{list}");

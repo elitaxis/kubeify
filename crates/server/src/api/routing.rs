@@ -138,8 +138,8 @@ pub struct DomainList {
     pub generated_available: bool,
     /// Why a generated name cannot be made now, when it cannot: the
     /// `reason` the generate endpoint would answer with (`no_generated_base`,
-    /// `no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when
-    /// `generated_available`.
+    /// `no_public_address`, `no_port`, `not_placed`, `compose`,
+    /// `kind_not_routed`). `null` when `generated_available`.
     pub generated_unavailable: Option<String>,
     /// Its environment gives apps a generated name automatically (an
     /// explicit opt-in; off for every new environment).
@@ -190,9 +190,23 @@ async fn generated_blocker(
     };
     match crate::routing::generated_base(state, r.org_id, server).await? {
         Some(base) => Ok(Ok((base, port))),
+        // sslip.io-style names are on, but they are made from the server's
+        // public IP address and this server has none Kubeify can use.
+        None if db::settings(&state.pool).await?.sslip_enabled => Ok(Err((
+            "no_public_address",
+            format!(
+                "sslip.io names are made from the server's public IP address, and the server {} \
+                 runs on has none that can be used: an instance admin sets it in the server's \
+                 Settings (Public address), or a wildcard base can be set instead",
+                r.name
+            ),
+        ))),
         None => Ok(Err((
             "no_generated_base",
-            "generated names are not set up: an instance admin sets a wildcard base in Settings → Instance → Domains".to_owned(),
+            "generated names are not set up: an org admin can set the org's own wildcard base \
+             (Settings → Domains and certificates), or an instance admin a wildcard base or \
+             sslip.io names (Settings → Instance → Panel and generated domains)"
+                .to_owned(),
         ))),
     }
 }
@@ -246,7 +260,7 @@ pub async fn list_domains(
         (status = 200, description = "It already has a generated (or preview) name: that one.", body = DomainView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 /// Gives one app or service a generated name now (decision n55), whatever

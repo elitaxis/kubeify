@@ -5670,8 +5670,9 @@ export interface paths {
          *     takes builds first and runs nothing else: making a server one is
          *     refused (409 with a `reason`) while resources of any org are placed
          *     there or deploying there (`workloads_present`; deleted resources do not
-         *     count, and a restored one cannot deploy there) and while it is a
-         *     cluster node (`server_in_cluster`).
+         *     count, and a restored one cannot deploy there), while it is a cluster
+         *     node (`server_in_cluster`) and when it is the last server that runs
+         *     apps and the install has no cluster (`last_app_server`).
          */
         patch: operations["updateServer"];
         trace?: never;
@@ -9514,8 +9515,8 @@ export interface components {
             /**
              * @description Why a generated name cannot be made now, when it cannot: the
              *     `reason` the generate endpoint would answer with (`no_generated_base`,
-             *     `no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when
-             *     `generated_available`.
+             *     `no_public_address`, `no_port`, `not_placed`, `compose`,
+             *     `kind_not_routed`). `null` when `generated_available`.
              */
             generated_unavailable?: string | null;
             /**
@@ -30172,7 +30173,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`. */
+            /** @description No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -32769,7 +32770,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`). */
+            /** @description Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`). */
             409: {
                 headers: {
                     [name: string]: unknown;

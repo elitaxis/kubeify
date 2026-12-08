@@ -17195,7 +17195,7 @@
             }
           },
           "409": {
-            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.",
+            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20845,7 +20845,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there) and while it is a\ncluster node (`server_in_cluster`).",
+        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server that runs\napps and the install has no cluster (`last_app_server`).",
         "operationId": "updateServer",
         "parameters": [
           {
@@ -20891,7 +20891,7 @@
             }
           },
           "409": {
-            "description": "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`).",
+            "description": "Name taken, or the server cannot become a dedicated build server (`reason`: `workloads_present`, `server_in_cluster`, `last_app_server`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -29865,7 +29865,7 @@
               "string",
               "null"
             ],
-            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_port`, `not_placed`, `compose`, `kind_not_routed`). `null` when\n`generated_available`."
+            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_public_address`, `no_port`, `not_placed`, `compose`,\n`kind_not_routed`). `null` when `generated_available`."
           },
           "ports": {
             "type": "array",
@@ -44083,7 +44083,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ServerPurpose",
-                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`) or while it is a cluster node (`reason:\nserver_in_cluster`)."
+                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`), while it is a cluster node (`reason:\nserver_in_cluster`) or when no other server would run apps and there\nis no cluster (`reason: last_app_server`)."
               },
               {
                 "type": "null"
