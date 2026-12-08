@@ -50,7 +50,7 @@ const revealVariable = async (id: string) => (await api.post<RevealedVariable>(`
 export function EnvironmentTab() {
   const { resource, perms } = useResource()
   if (resource.kind === "volume") return <p className={styles.later}>Volumes have no variables.</p>
-  if (!perms.can("env:read")) return <p className={styles.later}>Reading variables needs the env:read permission.</p>
+  if (!perms.can("env:read")) return <p className={styles.later}>You don’t have access to this resource’s variables. Ask an admin for it.</p>
   return <EnvironmentPanel />
 }
 
@@ -85,7 +85,7 @@ function EnvironmentPanel() {
       header: "Value",
       cell: (row) =>
         row.secret ? (
-          <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Needs env:read_secret." />
+          <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Your role can’t reveal secrets." />
         ) : (
           <span className="mono" translate="no">
             {row.value}
@@ -397,7 +397,7 @@ function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpen
       {canReveal ? (
         <CheckboxField label="Include secret values" description="Recorded in the audit log. Otherwise secrets are left empty." checked={reveal} onCheckedChange={(checked) => setReveal(checked === true)} />
       ) : (
-        <p className={styles.muted}>Secret values are left empty: including them needs env:read_secret.</p>
+        <p className={styles.muted}>Secret values are left empty: your role can’t read secrets.</p>
       )}
     </TaskDialog>
   )
@@ -575,7 +575,7 @@ function Inherited({ vars }: { vars: ReturnType<typeof useApi<ItemList<Variable>
               header: "Value",
               cell: (row) =>
                 row.secret ? (
-                  <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Needs env:read_secret." />
+                  <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Your role can’t reveal secrets." />
                 ) : (
                   <span className="mono">{row.value}</span>
                 ),

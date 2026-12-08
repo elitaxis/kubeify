@@ -90,13 +90,13 @@ export function Fold({ title, summary, children, defaultOpen = false, id }: { ti
 export function VariablesFold({ value, onChange, canWrite, hint, open = false }: { value: string; onChange: (value: string) => void; canWrite: boolean; hint?: ReactNode; open?: boolean }) {
   const count = useMemo(() => dotenvNames(value).length, [value])
   return (
-    <Fold title="Variables" summary={!canWrite ? "Needs env:write" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
+    <Fold title="Variables" summary={!canWrite ? "Your role can’t set them" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
       {canWrite ? (
         <FormField label="KEY=value, one per line" description={hint ?? <>References like <span className="mono">{"${{ postgres.DATABASE_URL }}"}</span> resolve at deploy time.</>}>
           <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
         </FormField>
       ) : (
-        <p className={styles.note}>Setting variables needs env:write here, which your role doesn’t include. Add them later in its Environment tab, or ask an admin.</p>
+        <p className={styles.note}>Your role can’t set variables here. Ask an admin to add them in its Environment tab later.</p>
       )}
     </Fold>
   )

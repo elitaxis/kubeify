@@ -68,7 +68,7 @@ function filterQuery(filters: Filters) {
 export function LogsTab() {
   const { resource, perms } = useResource()
   if (resource.kind === "volume") return <p className={styles.later}>Volumes don’t write logs.</p>
-  if (!perms.can("log:read")) return <p className={styles.later}>Reading logs needs the log:read permission.</p>
+  if (!perms.can("log:read")) return <p className={styles.later}>You don’t have access to this resource’s logs. Ask an admin for it.</p>
   return <LogsPanel />
 }
 

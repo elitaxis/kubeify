@@ -117,7 +117,7 @@ export function requestStatus(request: Pick<DeploymentRequest, "state" | "blocke
 
 const cannotDecide: Record<string, string> = {
   self_approval: "You requested this deploy, so someone else has to approve it.",
-  approval_permission_required: "Your role can’t approve deploys here (deploy:approve).",
+  approval_permission_required: "Your role can’t approve deploys here.",
   approver_role_required: "Only members with the approver role of this environment can decide.",
   request_not_pending: "This request is no longer waiting for a decision.",
   already_decided: "You already decided on this request.",

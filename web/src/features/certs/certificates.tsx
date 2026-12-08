@@ -283,7 +283,7 @@ function CertificatesBlock({
         <EmptyState
           id={`certs-empty-${scope.kind}`}
           title="No certificates yet"
-          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: "Needs domain:manage." }}
+          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: "Ask an admin to order one." }}
         >
           Names routed to your servers get certificates automatically. Order one here for a wildcard
           {canManage ? (
@@ -436,7 +436,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
       ) : !list.data ? (
         <SkeletonLines lines={2} label="Loading DNS providers…" />
       ) : items.length === 0 ? (
-        <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Owners and admins (provider:manage) add DNS providers." }}>
+        <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Ask an owner or admin to add one." }}>
           Wildcard certificates need one. Cloudflare, Route 53 and RFC 2136 servers are supported.
         </EmptyState>
       ) : (

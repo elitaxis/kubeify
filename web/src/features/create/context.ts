@@ -30,7 +30,7 @@ export interface StepContext {
 // "Creates docs in staging and starts deploy #1." and its variants, by what the person may do here.
 export function deploySummary(name: string, ctx: Pick<StepContext, "environment" | "can">, what = "starts deploy #1"): { label: string; summary: string } {
   const env = ctx.environment.name
-  if (!ctx.can.deploy) return { label: `Create ${name || "it"}`, summary: `Creates ${name || "it"} in ${env}. Deploying here needs deploy:create; someone who has it starts the first deploy.` }
+  if (!ctx.can.deploy) return { label: `Create ${name || "it"}`, summary: `Creates ${name || "it"} in ${env}. Your role can’t deploy here, so someone who can starts the first deploy.` }
   if (ctx.environment.protected) return { label: "Request deploy", summary: `Creates ${name || "it"} in ${env} and asks for approval; ${env} is protected.` }
   return { label: "Deploy", summary: `Creates ${name || "it"} in ${env} and ${what}.` }
 }

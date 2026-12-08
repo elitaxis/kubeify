@@ -27,7 +27,7 @@ export function DeployControls({ environment, canEdit }: { environment: Environm
   return (
     <div>
       {!canEdit ? (
-        <Notice title="You can read these settings but not change them.">Changing deploy controls needs settings:manage on this environment.</Notice>
+        <Notice title="You can read these settings but not change them.">Ask an admin to change deploy controls.</Notice>
       ) : null}
       <ProtectionSection environment={environment} canEdit={canEdit} />
       <FreezeWindowsSection environment={environment} canEdit={canEdit} />

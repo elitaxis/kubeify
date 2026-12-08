@@ -565,7 +565,7 @@ export function DeploymentView({
         ) : null}
         <Section id="deploy-log" title="Log">
           {!logsAllowed ? (
-            <p className={styles.muted}>Reading logs needs the log:read permission.</p>
+            <p className={styles.muted}>You don’t have access to this resource’s logs.</p>
           ) : logError ? (
             <Notice tone="danger" title="Couldn’t load the log">{errorMessage(logError)}</Notice>
           ) : (

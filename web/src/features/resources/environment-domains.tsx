@@ -29,7 +29,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
         <div>
           <SwitchField
             label="Generate a domain for each app"
-            description={canEdit ? "Names appear within seconds and stay when this is turned off; remove them on each resource’s Domains tab." : "Changing this needs domain:manage on the environment."}
+            description={canEdit ? "Names appear within seconds and stay when this is turned off; remove them on each resource’s Domains tab." : "Ask an admin to change this."}
             checked={routing.data?.auto_domains ?? false}
             disabled={!canEdit || !routing.data}
             onCheckedChange={async (checked: boolean) => {

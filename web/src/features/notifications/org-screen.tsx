@@ -70,7 +70,7 @@ export function OrgNotificationsScreen() {
                 <EmptyState
                   id="no-channels"
                   title="No channels yet"
-                  action={canManage ? { label: "Add channel", onAction: () => setAdding(true) } : { label: "Add channel", unavailableReason: "Adding channels needs notification:manage." }}
+                  action={canManage ? { label: "Add channel", onAction: () => setAdding(true) } : { label: "Add channel", unavailableReason: "Ask an admin to add a channel." }}
                 >
                   Send deploys, approvals, backups and alerts to email, Slack, Discord, Telegram or a signed webhook.
                 </EmptyState>
@@ -263,7 +263,7 @@ function RulesTable({
   return (
     <>
       <DataTable label="What goes where" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
-      {!canEdit ? <p className={styles.note}>Changing these needs notification:manage.</p> : null}
+      {!canEdit ? <p className={styles.note}>Only admins can change these.</p> : null}
       {editing ? (
         <RuleDialog
           key={editing.id}

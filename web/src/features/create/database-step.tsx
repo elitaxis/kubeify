@@ -49,7 +49,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
   const blocked = !ctx.can.create ? `You can’t add resources to ${environment.name}.` : !engine ? "Loading the engines…" : !currentName.trim() ? "Give it a name." : null
   const label = `Create ${currentName.trim() || "database"}`
   const summary = !ctx.can.deploy
-    ? `Creates it in ${environment.name}. Starting it needs deploy:create; someone who has it deploys it.`
+    ? `Creates it in ${environment.name}. Your role can’t deploy here, so someone who can starts it.`
     : environment.protected
       ? `Creates it in ${environment.name}; its first deploy waits for approval.`
       : "Starts right away. Nothing to build: it pulls a pinned image."

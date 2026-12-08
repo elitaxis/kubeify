@@ -165,7 +165,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
               onCheckedChange={(checked: boolean) => set({ override: checked })}
             />
           ) : null}
-          {frozen && !canOverride ? <p className={styles.note}>Only people allowed to override a freeze (deploy:override_freeze) can deploy before it ends.</p> : null}
+          {frozen && !canOverride ? <p className={styles.note}>Only people allowed to override a freeze can deploy before it ends.</p> : null}
           {canEmergency && (protectedEnv || frozen) ? (
             <CheckboxField
               label="Emergency rollback"

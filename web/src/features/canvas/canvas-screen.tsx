@@ -818,7 +818,7 @@ function useCanvasCommands({
   // Every way to add something, shown to everyone; without resource:create they say so instead of running.
   const addGroup = useMemo<PaletteGroup>(() => {
     const allowed = perms.can("resource:create")
-    const hint = allowed ? selected.name : "needs resource:create"
+    const hint = allowed ? selected.name : "your role can’t add here"
     const add = (id: string, label: string, icon: PaletteCommand["icon"], target: AddQuery, keywords: string[], extra: Partial<PaletteCommand> = {}): PaletteCommand => ({
       kind: "action",
       id,

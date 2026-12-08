@@ -94,7 +94,7 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
         GitHub reports them.
       </p>
       {!ctx.can.providerManage ? (
-        <Notice title="Owners and admins connect GitHub">Connecting GitHub needs provider:manage, which your role doesn’t include. Ask an owner or admin of the organization.</Notice>
+        <Notice title="Owners and admins connect GitHub">Ask an owner or admin of the organization to connect it.</Notice>
       ) : null}
       <ol className={styles.connectSteps}>
         <li data-state={step1Done ? "done" : "current"}>

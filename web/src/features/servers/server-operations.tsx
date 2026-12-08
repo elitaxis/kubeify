@@ -176,7 +176,7 @@ export function HostShellTab({ server }: { server: Server }) {
   if (access === "no-role") {
     return (
       <EmptyState id="host-shell-role" title="Your roles don’t include host shells">
-        Opening one needs the Owner or Admin role in an organization, or a custom role with <span className="mono">host_shell:open</span>.
+        Opening one needs the Owner or Admin role in an organization, or a custom role that allows host shells.
       </EmptyState>
     )
   }

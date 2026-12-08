@@ -333,7 +333,7 @@ function NoDomains({ ports, compose, onAdd, reload }: { ports: readonly number[]
       ) : canGenerate || onAdd ? (
         <p className={styles.muted}>No domains yet. Generate one, or point a DNS record at the server and add your own.</p>
       ) : (
-        <p className={styles.muted}>No domains yet. Adding one needs domain:manage.</p>
+        <p className={styles.muted}>No domains yet. Ask an admin to add one.</p>
       )}
       {!portless && !waiting && (canGenerate || onAdd) ? (
         <div className={styles.formActions}>
