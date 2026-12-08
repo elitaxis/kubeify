@@ -40,10 +40,13 @@ export function labelsFromText(list: readonly string[]): { labels: Record<string
   return { labels }
 }
 
-// The one-line join command, broken before the pipe and the join step so no line starts mid-flag. Still valid
-// shell if someone selects it by hand; Copy gives the original line.
+// The one-line join command, one step per line (download, the token, the installer, the join) so the long token
+// wraps on its own line. Still valid shell if someone selects it by hand; Copy gives the original line.
 export function joinCommandDisplay(command: string): string {
-  return command.replace(/ \| /, " \\\n  | ").replace(/ (join --server )/, " \\\n  $1")
+  return command
+    .replace(/ \| /, " |\n  ")
+    .replace(/' (sh -s )/, "' \\\n  $1")
+    .replace(/ (join --server )/, " \\\n  $1")
 }
 
 // "87:89:26:…:E8:CE": enough to compare by eye; Copy gives the whole fingerprint.
