@@ -20,6 +20,9 @@ interface PaletteCommandBase {
   // A quieter word after the label: where the command acts ("larchwood · production").
   hint?: string
   disabled?: boolean
+  // Hidden while a command with this id is registered: the page's own "open api" replaces the shell's
+  // "api" link to the same resource.
+  yieldsTo?: string
 }
 
 export type PaletteCommand =
@@ -32,26 +35,38 @@ export interface PaletteGroup {
   label: string
   order: number
   commands: PaletteCommand[]
+  // Searched, not browsed: hidden until something is typed. Everything the shell registers (projects,
+  // servers, resources, settings pages) is; the current page's own commands and Go to are not.
+  catalog?: boolean
 }
 
-type Registry = ReadonlyMap<string, PaletteGroup>
-type Register = (group: PaletteGroup) => () => void
+type Registry = ReadonlyMap<string, { group: PaletteGroup; catalog: boolean }>
+type Register = (group: PaletteGroup, catalog: boolean) => () => void
 
 type PaletteController = ReturnType<typeof createDialogController<unknown, unknown>>
 
 const RegisterContext = createContext<Register | null>(null)
 const PaletteContext = createContext<PaletteController | null>(null)
 const GroupsContext = createContext<PaletteGroup[] | null>(null)
+const OpenContext = createContext<readonly [boolean, (open: boolean) => void] | null>(null)
+const CatalogContext = createContext(false)
+
+// Commands registered inside are catalog commands (see `PaletteGroup.catalog`).
+export function CatalogCommands({ children }: { children: ReactNode }) {
+  return <CatalogContext value={true}>{children}</CatalogContext>
+}
 
 export function CommandRegistryProvider({ children }: { children: ReactNode }) {
   const [registry, setRegistry] = useState<Registry>(() => new Map())
   const [palette] = useState(() => createDialogController<unknown, unknown>())
+  const [open, setOpen] = useState(false)
+  const openState = useMemo(() => [open, setOpen] as const, [open])
 
-  const register = useCallback<Register>((group) => {
-    setRegistry((current) => new Map(current).set(group.id, group))
+  const register = useCallback<Register>((group, catalog) => {
+    setRegistry((current) => new Map(current).set(group.id, { group, catalog }))
     return () =>
       setRegistry((current) => {
-        if (current.get(group.id) !== group) return current
+        if (current.get(group.id)?.group !== group) return current
         const next = new Map(current)
         next.delete(group.id)
         return next
@@ -59,15 +74,20 @@ export function CommandRegistryProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const groups = useMemo(
-    () => [...registry.values()].sort((a, b) => a.order - b.order || a.label.localeCompare(b.label)),
+    () =>
+      [...registry.values()]
+        .map(({ group, catalog }) => (catalog && !group.catalog ? { ...group, catalog } : group))
+        .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label)),
     [registry],
   )
 
   return (
     <PaletteContext value={palette}>
-      <RegisterContext value={register}>
-        <GroupsContext value={groups}>{children}</GroupsContext>
-      </RegisterContext>
+      <OpenContext value={openState}>
+        <RegisterContext value={register}>
+          <GroupsContext value={groups}>{children}</GroupsContext>
+        </RegisterContext>
+      </OpenContext>
     </PaletteContext>
   )
 }
@@ -81,7 +101,8 @@ function useRequired<T>(value: T | null): T {
 // Pass a memoized group: a new object on every render re-registers it.
 export function useRegisterCommands(group: PaletteGroup | null): void {
   const register = useRequired(use(RegisterContext))
-  useEffect(() => (group ? register(group) : undefined), [group, register])
+  const catalog = use(CatalogContext)
+  useEffect(() => (group ? register(group, catalog) : undefined), [group, register, catalog])
 }
 
 export function useCommandGroups(): PaletteGroup[] {
@@ -91,4 +112,13 @@ export function useCommandGroups(): PaletteGroup[] {
 // One palette, opened from the sidebar search, the phone bar, or code.
 export function usePaletteController(): PaletteController {
   return useRequired(use(PaletteContext))
+}
+
+// Whether the palette is open, for commands that load what they list only once someone looks.
+export function usePaletteOpen(): boolean {
+  return useRequired(use(OpenContext))[0]
+}
+
+export function usePaletteOpenState(): readonly [boolean, (open: boolean) => void] {
+  return useRequired(use(OpenContext))
 }

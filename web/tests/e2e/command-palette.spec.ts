@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { hydrated, palette } from "./helpers"
+import { installSampleApi, sampleIds } from "./support/sample-api"
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/projects")
@@ -95,4 +96,46 @@ test("reopening while the palette is still fading out starts with an empty searc
   await page.keyboard.type("backups")
   await page.keyboard.press("Enter")
   await expect(page).toHaveURL(/\/backups$/)
+})
+
+test("before anything is typed it shows Go to and Recent; settings pages wait for a search", async ({ page }) => {
+  await page.keyboard.press("Control+k")
+  const dialog = palette(page)
+  await expect(dialog.getByRole("option", { name: "Projects" })).toBeVisible()
+  await expect(dialog.getByRole("option", { name: "Audit log" })).toHaveCount(0)
+  await expect(dialog.getByText("Settings", { exact: true })).toHaveCount(1) // Go to's Settings, not a group
+  await page.keyboard.type("audit")
+  await expect(dialog.getByRole("option").first()).toHaveText(/^Audit log/)
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(/\/settings\/audit$/)
+
+  // What was opened comes back under Recent, first.
+  await page.keyboard.press("Control+k")
+  await expect(dialog.getByRole("group", { name: "Recent" }).getByRole("option")).toHaveText([/^Audit log/])
+  await page.keyboard.press("Escape")
+})
+
+test.describe("resources", () => {
+  test("every resource is found from anywhere, ranked by its name, and opens on its canvas", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto("/projects")
+    await hydrated(page)
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("nightly")
+    const first = palette(page).getByRole("option").first()
+    await expect(first).toContainText("nightly-report")
+    await expect(first).toContainText("larchwood · production")
+    await page.keyboard.press("Enter")
+    await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?environment=production&resource=nightly-report$`))
+  })
+
+  test("on its own canvas the page's command opens it in place, without a second row", async ({ page }) => {
+    await installSampleApi(page)
+    await page.goto(`/projects/${sampleIds.project}?environment=production`)
+    await hydrated(page)
+    await expect(page.locator("[data-node-id]").first()).toBeAttached()
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("worker")
+    await expect(palette(page).getByRole("option", { name: /^worker\s*larchwood · production/ })).toHaveCount(1)
+  })
 })

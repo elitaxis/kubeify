@@ -1,21 +1,59 @@
 "use client"
 
-import { FolderOpen, GitBranch, LogOut, Plus, Server as ServerIcon, Settings2, ShieldCheck, UserRound } from "lucide-react"
+import { Box, Clock, Cog, Database, FolderOpen, GitBranch, HardDrive, LogOut, Plus, Server as ServerIcon, Settings2, ShieldCheck, UserRound, type LucideIcon } from "lucide-react"
 import type { Route } from "next"
-import { useMemo, type ReactNode } from "react"
-import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
+import { useMemo, useState, type ReactNode } from "react"
+import { CatalogCommands, usePaletteOpen, useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
 import { useBackupCommands } from "@/features/backups/commands"
 import { approvalsHref } from "@/features/deploy-controls/model"
 import { useActionableCount } from "@/features/deploy-controls/requests"
 import { requestAddServer } from "@/features/servers/add-intent"
-import { accountNav, instanceSettings, orgSettings, personalSettings } from "@/features/settings/nav"
-import type { Server } from "@/lib/api/types"
-import { useApi } from "@/lib/data"
+import { accountNav, instanceSettings, orgSettings, visibleItems } from "@/features/settings/nav"
+import type { ItemList, Project, ProjectDetail, Resource, ResourceKind, Server, VersionResponse } from "@/lib/api/types"
+import { useApi, useApiMany } from "@/lib/data"
 import { initials } from "@/lib/format"
 import { useSession, useSignedInUser } from "@/lib/session"
 import { useWorkspace } from "@/lib/workspace"
 import { AppShell } from "./app-shell"
 import type { Workspace } from "./workspace"
+
+const kindIcons: Record<ResourceKind, LucideIcon> = { app: Box, service: Cog, cron: Clock, database: Database, volume: HardDrive }
+
+// Every resource the person can see, for the palette: each project's environments, then each environment's
+// resources (the same keys the canvas reads, so they share one cache). There's no org-wide list in the API,
+// so this loads only once the palette has been opened, a few requests at a time.
+function useResourceCommands(projects: readonly Project[]): PaletteGroup | null {
+  const open = usePaletteOpen()
+  const [wanted, setWanted] = useState(false)
+  if (open && !wanted) setWanted(true)
+  const detailKeys = useMemo(() => (wanted ? projects.map((project) => `/projects/${project.id}`) : []), [wanted, projects])
+  const details = useApiMany<ProjectDetail>(detailKeys)
+  const environments = projects.flatMap((project) => (details.get(`/projects/${project.id}`)?.data?.environments ?? []).map((environment) => ({ project, environment })))
+  const resourceKeys = environments.map(({ environment }) => `/environments/${environment.id}/resources`)
+  const lists = useApiMany<ItemList<Resource>>(resourceKeys)
+  const signature = environments.map(({ environment }) => {
+    const items = lists.get(`/environments/${environment.id}/resources`)?.data?.items ?? []
+    return `${environment.id}:${items.map((item) => `${item.id}/${item.name}/${item.slug}`).join(",")}`
+  })
+  const key = `${signature.join("|")}#${projects.map((project) => project.name).join(",")}`
+  return useMemo<PaletteGroup | null>(() => {
+    const commands: PaletteCommand[] = environments.flatMap(({ project, environment }) =>
+      (lists.get(`/environments/${environment.id}/resources`)?.data?.items ?? []).map((resource) => ({
+        kind: "link" as const,
+        id: `resource:${resource.id}`,
+        label: resource.name,
+        hint: `${project.name} · ${environment.name}`,
+        href: `/projects/${project.id}?${new URLSearchParams({ environment: environment.slug, resource: resource.slug }).toString()}` as Route,
+        icon: kindIcons[resource.kind],
+        keywords: [resource.slug, resource.kind, project.slug],
+        // On its own canvas the page registers "open:<id>", which opens the panel in place.
+        yieldsTo: `open:${resource.id}`,
+      })),
+    )
+    return commands.length ? { id: "resources", label: "Resources", order: 11, commands } : null
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `key` stands for the loaded lists
+  }, [key])
+}
 
 function ShellCommands({ servers }: { servers: readonly Server[] }) {
   const { projects, permissions, instanceAdmin } = useWorkspace()
@@ -79,6 +117,8 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
     [projects],
   )
 
+  const resourceGroup = useResourceCommands(projects)
+
   const deployGroup = useMemo<PaletteGroup>(
     () => ({
       id: "deploy-controls",
@@ -89,30 +129,26 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
         ...(permissions.can("provider:manage")
           ? [{ kind: "link" as const, id: "github:connect", label: "Connect GitHub", href: "/settings/integrations/github" as Route, icon: GitBranch, keywords: ["github app", "integration", "push to deploy"] }]
           : []),
-        { kind: "link" as const, id: "runtime-policy", label: "Organization runtime policy", href: "/settings/runtime-policy" as Route, icon: ShieldCheck, keywords: ["privileged", "root", "digest", "policy"] },
       ],
     }),
     [permissions],
   )
 
+  // Every settings page the person can open, tabs included ("Audit log" opens Security's tab); instance pages
+  // read "Instance: …".
   const settingsGroup = useMemo<PaletteGroup>(() => {
-    const groups = [orgSettings, ...(instanceAdmin ? [instanceSettings] : []), personalSettings]
+    const org = visibleItems(orgSettings.items, permissions.can).flatMap((item) => item.tabs ?? [item])
+    const instance = instanceAdmin ? instanceSettings.items : []
+    const command = (href: Route, label: string, keywords?: string[]) => ({ kind: "link" as const, id: `settings:${href}`, label, href, icon: Settings2, keywords })
     return {
       id: "settings",
       label: "Settings",
       order: 20,
-      commands: groups.flatMap((group) =>
-        group.items
-          .filter((item) => !item.permission || permissions.can(item.permission))
-          .map((item) => ({
-            kind: "link" as const,
-            id: `settings:${item.href}`,
-            label: group === instanceSettings && !item.label.startsWith("Instance") ? `Instance: ${item.label}` : item.label,
-            href: item.href,
-            icon: Settings2,
-            keywords: item.keywords,
-          })),
-      ),
+      commands: [
+        ...org.map((item) => command(item.href, item.href === "/settings" ? "Settings overview" : item.label, item.keywords)),
+        command("/settings/org" as Route, "Organization", ["rename", "delete organization", "general", "name", "slug"]),
+        ...instance.map((item) => command(item.href, item.label === "Overview" ? "Instance" : `Instance: ${item.label}`, item.keywords)),
+      ],
     }
   }, [instanceAdmin, permissions])
 
@@ -137,6 +173,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   )
 
   useRegisterCommands(projectGroup)
+  useRegisterCommands(resourceGroup)
   useRegisterCommands(deployGroup)
   useRegisterCommands(serverGroup)
   useRegisterCommands(settingsGroup)
@@ -153,6 +190,7 @@ export function LiveShell({ children }: { children: ReactNode }) {
   const serverList = useApi<Server[]>("/servers")
   const servers = useMemo(() => serverList.data?.filter((server) => !server.removed_at) ?? [], [serverList.data])
   const approvals = useActionableCount()
+  const version = useApi<VersionResponse>("/version")
 
   const workspace = useMemo<Workspace>(
     () => ({
@@ -169,13 +207,21 @@ export function LiveShell({ children }: { children: ReactNode }) {
       serverCount: servers.length > 0 ? servers.length : undefined,
       approvals: { count: approvals, href: approvalsHref },
       account: { name: user.display_name || user.email, email: user.email, initials: initials(user.display_name, user.email) },
+      version: version.data?.version,
       onSignOut: () => void signOut(),
     }),
-    [org, orgs, selectOrg, projects, servers.length, approvals, user, signOut],
+    [org, orgs, selectOrg, projects, servers.length, approvals, user, signOut, version.data?.version],
   )
 
   return (
-    <AppShell workspace={workspace} commands={<ShellCommands servers={servers} />}>
+    <AppShell
+      workspace={workspace}
+      commands={
+        <CatalogCommands>
+          <ShellCommands servers={servers} />
+        </CatalogCommands>
+      }
+    >
       {children}
     </AppShell>
   )
