@@ -73,10 +73,15 @@
   margin: var(--space-3) 0 0;
 }
 
+/* Stacked, the line runs the full width like the controls under it. */
 @media (max-width: 56.25rem) {
   .section[data-layout="aside"] {
     grid-template-columns: minmax(0, 1fr);
     row-gap: var(--space-4);
+  }
+
+  .section[data-layout="aside"] .description {
+    max-width: none;
   }
 }
 
@@ -85,5 +90,9 @@
   .section[data-layout="aside"] {
     grid-template-columns: minmax(0, 1fr);
     row-gap: var(--space-4);
+  }
+
+  .section[data-layout="aside"] .description {
+    max-width: none;
   }
 }

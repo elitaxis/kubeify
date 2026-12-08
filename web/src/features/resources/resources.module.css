@@ -624,10 +624,65 @@
 .logQuery {
   position: relative;
   flex: 1 1 16rem;
+  min-width: 0;
 }
 
-.logQuery :global(input) {
-  padding-right: 2.5rem;
+/* On phones and in a narrow panel the choices get the row under the search (the viewer puts them there). Three
+   choices stay on that one row: the stream and the selects' padding tighten, and the selects share what's left (a
+   long pick such as "Warnings and errors" shortens with an ellipsis). With a fourth (Replica) the row wraps into
+   two full rows of two instead of squeezing all four. */
+@media (max-width: 56.25rem) {
+  .logFilters {
+    flex-wrap: nowrap;
+    gap: var(--space-2);
+  }
+
+  .logFilters:has(> :nth-child(4)) {
+    flex-wrap: wrap;
+  }
+
+  .logFilters > :first-child {
+    flex: none;
+  }
+
+  .logFilters > .filterSelect {
+    flex: 1 1 auto;
+  }
+
+  .logFilters [data-slot="segmented-control-item"] {
+    padding-inline: var(--space-2);
+  }
+
+  .logFilters [data-slot="select-trigger"] {
+    padding-left: var(--space-2);
+  }
+}
+
+@container resource-panel (max-width: 35rem) {
+  .logFilters {
+    flex-wrap: nowrap;
+    gap: var(--space-2);
+  }
+
+  .logFilters:has(> :nth-child(4)) {
+    flex-wrap: wrap;
+  }
+
+  .logFilters > :first-child {
+    flex: none;
+  }
+
+  .logFilters > .filterSelect {
+    flex: 1 1 auto;
+  }
+
+  .logFilters [data-slot="segmented-control-item"] {
+    padding-inline: var(--space-2);
+  }
+
+  .logFilters [data-slot="select-trigger"] {
+    padding-left: var(--space-2);
+  }
 }
 
 /* The regex switch as a ".*" toggle inside the end of the filter it changes. */
@@ -644,8 +699,10 @@
 
 /* On touch screens the input is 44px tall: the toggle's tap area fills its end (44×44) without growing the button. */
 @media (max-width: 56.25rem), (pointer: coarse) {
+  /* The toggle is 2rem wide at the end; its 44 px tap area comes from ::after, not this padding. */
   .logQuery :global(input) {
-    padding-right: 3rem;
+    padding-right: 2.5rem;
+    text-overflow: ellipsis;
   }
 
   .regexToggle::after {

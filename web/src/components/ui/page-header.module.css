@@ -152,8 +152,14 @@
     margin-left: 0;
   }
 
-  .actions > * {
-    flex: 1;
+  /* Two classes, so this beats the button's own `flex: none`. An icon-only button (More actions, named by its
+     aria-label since it has no text) keeps its size. */
+  .head .actions > * {
+    flex: 1 1 0;
+  }
+
+  .head .actions > [aria-label] {
+    flex: none;
   }
 }
 

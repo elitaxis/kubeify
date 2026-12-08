@@ -83,9 +83,10 @@ function LogsPanel() {
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }))
   const [feed, setFeed] = useState<Feed>({ lines: [], status: "Connecting…" })
 
-  // The server-side filters live in the viewer's toolbar, in place of its own search: one search box.
+  // The server-side filters live in the viewer's toolbar, in place of its own search: one search box. The box
+  // comes first so on phones it shares a row with Follow and download, and the choices take the row below.
   const filterBar = (
-    <div className={styles.logFilters} role="group" aria-label="Log filters">
+    <>
       <div className={styles.logQuery}>
         <SearchInput
           aria-label="Show only lines matching"
@@ -104,33 +105,35 @@ function LogsPanel() {
           <span aria-hidden="true">.*</span>
         </Hint>
       </div>
-      <Segmented
-        aria-label="Stream"
-        value={filters.stream}
-        onValueChange={(value) => set({ stream: String(value) })}
-        options={[
-          { value: "all", label: "All" },
-          { value: "stdout", label: "stdout" },
-          { value: "stderr", label: "stderr" },
-        ]}
-      />
-      <div className={styles.filterSelect}>
-        <SelectInput aria-label="Level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
-      </div>
-      {replicas.length > 1 ? (
+      <div className={styles.logFilters} role="group" aria-label="Log filters">
+        <Segmented
+          aria-label="Stream"
+          value={filters.stream}
+          onValueChange={(value) => set({ stream: String(value) })}
+          options={[
+            { value: "all", label: "All" },
+            { value: "stdout", label: "stdout" },
+            { value: "stderr", label: "stderr" },
+          ]}
+        />
         <div className={styles.filterSelect}>
-          <SelectInput
-            aria-label="Replica"
-            options={[{ value: "all", label: "All replicas" }, ...replicas.map((replica) => ({ value: String(replica), label: `Replica ${replica}` }))]}
-            value={filters.replica}
-            onValueChange={(value) => set({ replica: value ?? "all" })}
-          />
+          <SelectInput aria-label="Level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
         </div>
-      ) : null}
-      <div className={styles.filterSelect}>
-        <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => set({ range: value ?? "live" })} />
+        {replicas.length > 1 ? (
+          <div className={styles.filterSelect}>
+            <SelectInput
+              aria-label="Replica"
+              options={[{ value: "all", label: "All replicas" }, ...replicas.map((replica) => ({ value: String(replica), label: `Replica ${replica}` }))]}
+              value={filters.replica}
+              onValueChange={(value) => set({ replica: value ?? "all" })}
+            />
+          </div>
+        ) : null}
+        <div className={styles.filterSelect}>
+          <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => set({ range: value ?? "live" })} />
+        </div>
       </div>
-    </div>
+    </>
   )
 
   // One viewer for every filter: the sources below start over when the filters change (they're keyed by them),
