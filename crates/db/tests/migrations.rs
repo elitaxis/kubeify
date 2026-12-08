@@ -303,3 +303,46 @@ INSERT INTO servers (id, name, status, labels, removed_at) VALUES
     assert!(builds_on_app_servers(&db, "a").await);
     assert!(builds_on_app_servers(&db, "b").await);
 }
+
+/// A server dedicated to one org runs apps only for that org: a shared
+/// idle builder whose only other server is dedicated to org `a` stays an
+/// app server (org `b` would have none), while a builder dedicated to `a`
+/// beside another server dedicated to `a` becomes a build server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_placement_counts_dedicated_servers_only_for_their_org() {
+    const VERSION: i64 = 20_280_101_120_000;
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, is_control_plane, labels, dedicated_org_id) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'cp', 'online', TRUE, '{{}}',
+   '00000000-0000-0000-0000-00000000000a'),
+  ('00000000-0000-0000-0003-000000000002', 'shared-builder', 'online', FALSE,
+   '{{\"role\": \"builder\"}}', NULL);
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+    assert_eq!(
+        purpose_and_role(&db, "shared-builder").await,
+        ("apps".to_owned(), Some("builder".to_owned()))
+    );
+    assert!(builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+
+    let seed = format!(
+        "{BUILD_PLACEMENT_TENANCY}
+INSERT INTO servers (id, name, status, is_control_plane, labels, dedicated_org_id) VALUES
+  ('00000000-0000-0000-0003-000000000001', 'cp', 'online', TRUE, '{{}}',
+   '00000000-0000-0000-0000-00000000000a'),
+  ('00000000-0000-0000-0003-000000000002', 'a-builder', 'online', FALSE,
+   '{{\"role\": \"builder\"}}', '00000000-0000-0000-0000-00000000000a');
+"
+    );
+    let db = upgraded_from_before(VERSION, &seed).await;
+    assert_eq!(
+        purpose_and_role(&db, "a-builder").await,
+        ("builds".to_owned(), None)
+    );
+    // Org a now has a build server and keeps requiring one; b does not.
+    assert!(!builds_on_app_servers(&db, "a").await);
+    assert!(builds_on_app_servers(&db, "b").await);
+}

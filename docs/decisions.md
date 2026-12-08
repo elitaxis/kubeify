@@ -1908,7 +1908,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   refused with `409 last_app_server` when no other non-removed server runs
   apps and the install has no cluster; and placement share-locks the
   chosen server row so it cannot race a purpose change (upgrade notes in
-  `docs/install.md`).
+  `docs/install.md`). *Amended 2026-12-08 (council R2):* a server or
+  cluster dedicated to an org counts only for that org, in both the
+  migration's "another server is left" check and `last_app_server`: a
+  shared server needs a shared replacement or one dedicated to every org,
+  a dedicated one a replacement shared or dedicated to its org; the
+  refusal names the orgs that would be left without one. Clusters count
+  unless deleted or being deleted (unreachable ones too, like offline
+  servers).
 - <a id="n55"></a>**2026-12-08, spec §6 "Domains" (an app gets an address by
   default; UI audit F07).** Before, generated names were an environment
   switch (`environment_routing.auto_domains`), off by default, for every

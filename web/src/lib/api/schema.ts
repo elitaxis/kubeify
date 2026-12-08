@@ -5671,8 +5671,9 @@ export interface paths {
          *     refused (409 with a `reason`) while resources of any org are placed
          *     there or deploying there (`workloads_present`; deleted resources do not
          *     count, and a restored one cannot deploy there), while it is a cluster
-         *     node (`server_in_cluster`) and when it is the last server that runs
-         *     apps and the install has no cluster (`last_app_server`).
+         *     node (`server_in_cluster`) and when it is the last server or cluster
+         *     that runs apps for some org (`last_app_server`: servers and clusters
+         *     dedicated to one org count only for that org).
          */
         patch: operations["updateServer"];
         trace?: never;

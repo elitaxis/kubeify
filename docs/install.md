@@ -1181,8 +1181,9 @@ order, and nothing else:
 1. Servers labelled `role=builder` become **dedicated build servers**
    (purpose *builds*, Servers → the server → Settings) and lose that label,
    but only when they host nothing (no live resource placed there, not a
-   cluster node), are not the control-plane host, and at least one other
-   server is left to run apps. A labelled server that fails any of these
+   cluster node), are not the control-plane host, and every organization
+   that could use them keeps another server to run apps (a shared one, or
+   one dedicated to that organization). A labelled server that fails any of these
    stays an app server and keeps the label, which no longer means anything:
    move its apps elsewhere and change its purpose by hand if you want it to
    only build. An install whose only server is labelled `role=builder`
@@ -1199,8 +1200,10 @@ order, and nothing else:
 
 Afterwards a server becomes a build server only through its Settings, which
 refuses while apps run on it and when it is the last server that runs apps
-(`last_app_server`; an install with a Kubernetes cluster can make every
-Docker server a build server, its apps run on the cluster).
+for some organization (`last_app_server`, naming them; a server or cluster
+dedicated to one organization counts only for it; an install with a shared
+Kubernetes cluster can make every Docker server a build server, its apps
+run on the cluster).
 
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the

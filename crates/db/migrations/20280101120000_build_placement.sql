@@ -11,9 +11,11 @@ ALTER TABLE join_tokens ADD COLUMN purpose TEXT NOT NULL DEFAULT 'apps'
 -- 2. Servers labelled `role=builder` that host nothing (no live resource
 --    placed there, not a cluster node, not the control plane) become
 --    dedicated build servers, and the label, which no longer means
---    anything, is dropped. Only when another server is left to run apps:
---    an install whose every server is such a builder keeps them all as
---    app servers. Labelled servers that host workloads stay `apps` and
+--    anything, is dropped. Only when every org that could use the builder
+--    keeps another server to run apps: a shared one, or one dedicated to
+--    that org (a server dedicated to another org does not count). An
+--    install whose every server is such a builder keeps them all as app
+--    servers. Labelled servers that host workloads stay `apps` and
 --    keep the label (an instance admin moves the workloads and changes the
 --    purpose).
 -- kubeify:expand-safe: fills a column added above; the previous release only loses the label's preference for these servers, and its environments now build on the app's server instead
@@ -31,9 +33,16 @@ UPDATE servers s
    SET purpose = 'builds', labels = s.labels - 'role', updated_at = now()
   FROM builders b
  WHERE s.id = b.id
-   AND EXISTS (SELECT 1 FROM servers o
-                WHERE o.removed_at IS NULL
-                  AND o.id NOT IN (SELECT id FROM builders));
+   AND (EXISTS (SELECT 1 FROM servers o
+                 WHERE o.removed_at IS NULL
+                   AND o.dedicated_org_id IS NULL
+                   AND o.id NOT IN (SELECT id FROM builders))
+        OR NOT EXISTS (SELECT 1 FROM orgs g
+                        WHERE (s.dedicated_org_id IS NULL OR g.id = s.dedicated_org_id)
+                          AND NOT EXISTS (SELECT 1 FROM servers o
+                                           WHERE o.removed_at IS NULL
+                                             AND o.dedicated_org_id = g.id
+                                             AND o.id NOT IN (SELECT id FROM builders))));
 
 -- Unused join tokens asking for `role=builder` enroll build servers.
 -- kubeify:expand-safe: fills a column added above; a server the previous release enrolls with such a token joins without the label, as an app server

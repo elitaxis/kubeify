@@ -20845,7 +20845,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server that runs\napps and the install has no cluster (`last_app_server`).",
+        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server or cluster\nthat runs apps for some org (`last_app_server`: servers and clusters\ndedicated to one org count only for that org).",
         "operationId": "updateServer",
         "parameters": [
           {
@@ -44091,7 +44091,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ServerPurpose",
-                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`), while it is a cluster node (`reason:\nserver_in_cluster`) or when no other server would run apps and there\nis no cluster (`reason: last_app_server`)."
+                "description": "What the server is for. `builds` makes it a dedicated build server:\nrefused (409) while resources are placed there (`reason:\nworkloads_present`), while it is a cluster node (`reason:\nserver_in_cluster`) or when some org would be left with no other\nserver or cluster to run its apps (`reason: last_app_server`; ones\ndedicated to an org count only for that org)."
               },
               {
                 "type": "null"

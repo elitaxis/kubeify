@@ -629,27 +629,78 @@ pub async fn workloads_placed_on<'e>(
     .await?)
 }
 
-/// Whether the install would still have somewhere to run apps without
-/// `except`: another non-removed server whose purpose is `apps`, or a
-/// cluster (Kubernetes mode runs apps on clusters, not on app servers).
+/// Who would be left without a place to run apps if `except` stopped
+/// running them (see [`apps_remain_without`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppsRemain {
+    /// Every org that could use `except` keeps a server or cluster.
+    Yes,
+    /// Nothing else runs apps at all.
+    Nowhere,
+    /// Other servers or clusters run apps, but only for other orgs: these
+    /// orgs (names, sorted) would have none.
+    NotFor(Vec<String>),
+}
+
+/// Whether every org that could run apps on `except` would still have
+/// somewhere to run them without it: another non-removed server whose
+/// purpose is `apps`, or a cluster that is not being deleted (Kubernetes
+/// mode runs apps on clusters; unreachable ones count, like offline
+/// servers, since they run apps again once back). A server or cluster
+/// dedicated to an org counts only for that org: a shared `except` needs
+/// a shared replacement or one dedicated to each org, a dedicated `except`
+/// one shared or dedicated to its own org.
+///
 /// Takes the purpose lock first, so two servers becoming build servers at
 /// the same time cannot both see the other as the remaining app server.
 pub async fn apps_remain_without(
     conn: &mut PgConnection,
     except: ServerId,
-) -> Result<bool, DbError> {
+) -> Result<AppsRemain, DbError> {
     sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended('kubeify.server_purpose', 0))")
         .execute(&mut *conn)
         .await?;
-    Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM servers
-                           WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps')
-               OR EXISTS (SELECT 1 FROM clusters
-                           WHERE deleted_at IS NULL AND status <> 'deleting') AS "ok!""#,
+    let r = sqlx::query!(
+        r#"WITH targets AS (
+               SELECT dedicated_org_id AS org FROM servers
+                WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps'
+               UNION ALL
+               SELECT dedicated_org_id FROM clusters
+                WHERE deleted_at IS NULL AND status <> 'deleting'
+           )
+           SELECT EXISTS (SELECT 1 FROM targets) AS "any!",
+                  EXISTS (SELECT 1 FROM targets WHERE org IS NULL) AS "shared!""#,
         except as ServerId,
     )
-    .fetch_one(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    if r.shared {
+        return Ok(AppsRemain::Yes);
+    }
+    if !r.any {
+        return Ok(AppsRemain::Nowhere);
+    }
+    let left: Vec<String> = sqlx::query_scalar!(
+        r#"WITH targets AS (
+               SELECT dedicated_org_id AS org FROM servers
+                WHERE id <> $1 AND removed_at IS NULL AND purpose = 'apps'
+               UNION ALL
+               SELECT dedicated_org_id FROM clusters
+                WHERE deleted_at IS NULL AND status <> 'deleting'
+           ), mine AS (SELECT dedicated_org_id AS org FROM servers WHERE id = $1)
+           SELECT o.name AS "name!" FROM orgs o, mine
+            WHERE (mine.org IS NULL OR mine.org = o.id)
+              AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.org = o.id)
+            ORDER BY o.name"#,
+        except as ServerId,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(if left.is_empty() {
+        AppsRemain::Yes
+    } else {
+        AppsRemain::NotFor(left)
+    })
 }
 
 /// Marks a server removed and revokes its certificates. Returns false if it

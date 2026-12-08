@@ -381,6 +381,101 @@ async fn the_last_app_server_stays_one() {
     assert_eq!(v["purpose"], "builds", "{v}");
 }
 
+/// A server or cluster dedicated to an org runs apps only for that org, so
+/// it does not keep a shared server from being the last app server of the
+/// other orgs (the refusal names them); one dedicated to each org does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedicated_servers_count_only_for_their_org() {
+    let c = setup().await;
+    let org_b = Uuid::now_v7();
+    sqlx::query("INSERT INTO orgs (id, slug, name) VALUES ($1, 'beta', 'Beta')")
+        .bind(org_b)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let org_a: (Uuid, String) =
+        sqlx::query_as("SELECT id, name FROM orgs WHERE id <> $1 ORDER BY created_at LIMIT 1")
+            .bind(org_b)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    let dedicate = |server: Uuid, org: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            sqlx::query("UPDATE servers SET dedicated_org_id = $2 WHERE id = $1")
+                .bind(server)
+                .bind(org)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let shared = insert_server(&c.db, "shared", "apps").await;
+    let for_b = insert_server(&c.db, "beta-1", "apps").await;
+    dedicate(for_b, org_b).await;
+    // A cluster dedicated to Beta does not help the first org either.
+    let cluster = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO clusters (id, name, kind, status, dedicated_org_id)
+         VALUES ($1, 'k-beta', 'imported', 'unreachable', $2)",
+    )
+    .bind(cluster)
+    .bind(org_b)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/servers/{shared}");
+    let (status, v) = c.api.patch(&path, json!({"purpose": "builds"})).await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["reason"], "last_app_server", "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains(&org_a.1), "{v}");
+    assert!(!detail.contains("Beta"), "{v}");
+
+    // Beta's own server may become a build server: Beta keeps the shared
+    // one (and its cluster).
+    let v = expect(
+        &c.api
+            .patch(
+                &format!("/api/v1/servers/{for_b}"),
+                json!({"purpose": "builds"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(v["purpose"], "builds", "{v}");
+
+    // A server dedicated to the first org leaves every org somewhere to
+    // run apps (Beta has its cluster, unreachable or not).
+    let for_a = insert_server(&c.db, "alpha-1", "apps").await;
+    dedicate(for_a, org_a.0).await;
+    let v = expect(&c.api.patch(&path, json!({"purpose": "builds"})).await, 200);
+    assert_eq!(v["purpose"], "builds", "{v}");
+    expect(&c.api.patch(&path, json!({"purpose": "apps"})).await, 200);
+
+    // A server dedicated to an org is that org's last one when nothing
+    // else serves it.
+    sqlx::query("UPDATE clusters SET deleted_at = now(), status = 'deleting' WHERE id = $1")
+        .bind(cluster)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET purpose = 'builds' WHERE id = $1")
+        .bind(shared)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let (status, v) = c
+        .api
+        .patch(
+            &format!("/api/v1/servers/{for_a}"),
+            json!({"purpose": "builds"}),
+        )
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["reason"], "last_app_server", "{v}");
+}
+
 /// A create racing a purpose change cannot land on a server that has just
 /// become a build server: placement share-locks the chosen row, so it waits
 /// for the change and then sees it (automatic and explicit placement).

@@ -325,8 +325,9 @@ pub struct UpdateServerRequest {
     /// What the server is for. `builds` makes it a dedicated build server:
     /// refused (409) while resources are placed there (`reason:
     /// workloads_present`), while it is a cluster node (`reason:
-    /// server_in_cluster`) or when no other server would run apps and there
-    /// is no cluster (`reason: last_app_server`).
+    /// server_in_cluster`) or when some org would be left with no other
+    /// server or cluster to run its apps (`reason: last_app_server`; ones
+    /// dedicated to an org count only for that org).
     #[serde(default)]
     pub purpose: Option<ServerPurpose>,
 }
@@ -382,16 +383,39 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
             "server_in_cluster",
         ));
     }
-    if !db::apps_remain_without(&mut *conn, server.id).await? {
-        return Err(purpose_refusal(
-            format!(
-                "{} is the last server that runs apps; add another server (or a cluster) before \
-                 making it a dedicated build server, or keep it as is: it already builds its own \
-                 apps",
-                server.name
-            ),
-            "last_app_server",
-        ));
+    match db::apps_remain_without(&mut *conn, server.id).await? {
+        db::AppsRemain::Yes => {}
+        db::AppsRemain::Nowhere => {
+            return Err(purpose_refusal(
+                format!(
+                    "{} is the last server that runs apps; add another server (or a cluster) \
+                     before making it a dedicated build server, or keep it as is: it already \
+                     builds its own apps",
+                    server.name
+                ),
+                "last_app_server",
+            ));
+        }
+        db::AppsRemain::NotFor(orgs) => {
+            let shown: Vec<&str> = orgs.iter().take(10).map(String::as_str).collect();
+            let more = orgs.len().saturating_sub(shown.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(purpose_refusal(
+                format!(
+                    "{} is the last server that runs apps for {}{more}: the other servers and \
+                     clusters are dedicated to other orgs. Add a shared server (or one dedicated \
+                     to them) before making it a dedicated build server, or keep it as is: it \
+                     already builds its own apps",
+                    server.name,
+                    shown.join(", ")
+                ),
+                "last_app_server",
+            ));
+        }
     }
     let slugs = db::workloads_placed_on(&mut *conn, server.id).await?;
     if !slugs.is_empty() {
@@ -421,8 +445,9 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
 /// refused (409 with a `reason`) while resources of any org are placed
 /// there or deploying there (`workloads_present`; deleted resources do not
 /// count, and a restored one cannot deploy there), while it is a cluster
-/// node (`server_in_cluster`) and when it is the last server that runs
-/// apps and the install has no cluster (`last_app_server`).
+/// node (`server_in_cluster`) and when it is the last server or cluster
+/// that runs apps for some org (`last_app_server`: servers and clusters
+/// dedicated to one org count only for that org).
 #[utoipa::path(
     patch, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "updateServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
