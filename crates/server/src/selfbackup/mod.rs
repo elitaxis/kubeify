@@ -576,7 +576,10 @@ pub async fn preflight(state: &AppState) -> Result<Prepared, Error> {
             "no self-backup destination is configured".into(),
         ));
     }
-    // A KMS master key cannot be sealed into the backup.
+    // The master key is sealed into the backup for the recovery key: a key
+    // file's, or the one Vault/OpenBao Transit unwrapped at start-up (both
+    // are held locally). Only a provider that never releases its key (none
+    // ships today) or no master key at all stops the backup here.
     state.keyring.export_master_key().map_err(|e| match e {
         crate::secrets::CryptoError::NotConfigured => {
             Error::PreconditionFailed("secrets encryption is not configured (no master key)".into())

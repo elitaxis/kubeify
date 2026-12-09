@@ -821,7 +821,7 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   with `--master-key-provider vault-transit` there is no key file, see
   External KMS above): generate the key once with 32
   bytes from the OS CSPRNG, write it base64-encoded to
-  `/etc/kubeify/secrets/master.key` (mode `0400`, owned by the server
+  `/etc/kubeify/secrets/master-key` (mode `0400`, owned by the server
   container's user 65532), mount it read-only and set
   `KUBEIFY_SECRETS_MASTER_KEY_FILE`; never regenerate it on repair or
   upgrade. Kubeify self-backups carry it sealed to the offline recovery
@@ -1893,9 +1893,12 @@ one over, create a new database and restore a backup into it.
 Databases are **not published** by default: only resources of the same
 environment reach them, by name, on the environment network. Publishing
 requires `resource:update` + `deploy:create` and typing the slug; the
-answer carries a warning; the published port comes from the server's
-allocated range and the host firewall opens it (and closes it again when
-unpublished). Redis/Valkey passwords are passed through a config file, not
+answer carries a warning; the published port is the one requested (1024
+or above, not reserved, not taken on the server) or, when none is given,
+one from the server's allocated range (`ports.range`); either way the host
+firewall opens it (and closes it again when unpublished). Restricting
+explicit ports to the range would break existing publications, so the
+range governs only automatic allocation. Redis/Valkey passwords are passed through a config file, not
 the command line (visible in the host's process list). Database rollouts
 stop the old server before starting the new one (no two servers on one
 data directory).
