@@ -1240,10 +1240,14 @@ day after expiry.
  API: domains (per resource / compose service), instance settings (panel domain,
       bootstrap port, generated names), org base, environment auto-domains
    └─ validated, conflict-checked under a per-name advisory lock, audited ─▶ kick(server)
+ API: a resource moved to another server (or to Kubernetes) ─▶ kick(old), kick(new);
+      resource / environment / project deleted or restored ─▶ kick(server) / every server
+ deployment succeeded ─▶ sync its server (a fresh push when a route waited for its network)
  `routing` leader (every 15 s): generated + preview domains, preview URLs (kick the servers they touch);
                   (every 3 min, a backstop): sync_server(every server that routes)
- every instance: an agent (re)connecting ─▶ kick(server); mesh change or
-                 `admin open-bootstrap` ─▶ sync every server
+ every instance: an agent (re)connecting ─▶ kick(server); mesh change,
+                 `admin open-bootstrap`, `kubeify restore` adopting a host, or
+                 notifications possibly missed ─▶ sync every server
  sync_server: lock server_routing row ─ build ServerRouting (kubeify_core::routing)
               ─ revision += 1 when its hash changed ─ certs::hosts::set_routed_hosts
               ─ commit ─ EdgeApplyRouting (sealed agent command, tag 70) ─ record result
@@ -3102,12 +3106,17 @@ bound to the channel ID (`notify.channel`). Formatting is in
   one role steps down (`pg_advisory_unlock`) without the others. A tick
   is one statement: while a role is unheld, one campaign for all unheld
   roles (`pg_try_advisory_lock` per role plus the term bump of each role
-  won) that doubles as the liveness check, otherwise a ping. If the session
-  fails, every role it held is lost at once (each `Leadership` token
-  cancelled) and re-campaigned on a new session. The session sets
-  `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
-  a vanished host's session ends within `3 × check_interval + op_timeout`
-  (20 s by default) and a follower takes over at its next retry. Each acquisition bumps a fencing
+  won) that doubles as the liveness check, otherwise a ping. A campaign
+  Postgres rejects (its `statement_timeout`, ¾ of `op_timeout`, or any
+  other server error) costs only the roles campaigned for: the locks it
+  took are released (their term bumps rolled back) and held roles stay.
+  If the session itself fails (ping, I/O error, client-side timeout), every
+  role it held is lost at once (each `Leadership` token cancelled) and
+  re-campaigned on a new session. The session sets `idle_session_timeout`
+  (and TCP keepalives / `tcp_user_timeout`), so even a vanished host's
+  session ends within `3 × max(check_interval, retry_interval) +
+  op_timeout` (20 s by default) and a follower takes over at its next
+  retry. Each acquisition bumps a fencing
   term in `leader_terms`. Singleton tasks must be idempotent because a
   partitioned leader notices loss only at its next connection check.
 - Multi-instance HA requires an external HA Postgres (D10); the bundled

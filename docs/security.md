@@ -378,8 +378,10 @@ install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
   `--firewall=skip` leaves the firewall entirely to the operator.
 - **Persistence and drift**: `kubeify-network.service` re-applies the
   mesh and firewall at boot before Docker; the agent re-applies when the
-  peer set changes and reports drift (live rules differ from what it
-  applied) in `GET /servers/{id}/firewall`.
+  peer set changes, re-creates its `inet kubeify` table within 30 s when
+  something outside Kubeify removed it (`nft flush ruleset`, a firewall
+  service restart), and reports other drift (live rules differ from what
+  it applied) in `GET /servers/{id}/firewall`.
 - **Revert**: `kubeify uninstall` (and `kubeify-agent network down`)
   removes the mesh interface, leaves the tailnet if Kubeify joined it
   (`tailscale logout`; a tailnet the admin joined outside Kubeify is left
@@ -1355,7 +1357,8 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
   renew its lease stops the handler before another worker may reclaim the
   job; cancellation is never undone by a retry.
 - Leadership: Postgres ends a vanished leader's session within
-  `3 × check_interval + op_timeout` (default 20 s), releasing its locks
+  `3 × max(check_interval, retry_interval) + op_timeout` (default 20 s),
+  releasing its locks
   (one session holds all of an instance's roles).
 
 ## Deployments (Phase 3): secrets, workloads, runtime policies
