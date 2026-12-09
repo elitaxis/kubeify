@@ -844,7 +844,6 @@ mod tests {
     #[tokio::test]
     async fn multipart_round_trip() {
         let Ok(spec) = std::env::var("KUBEIFY_TEST_S3") else {
-            eprintln!("KUBEIFY_TEST_S3 unset; skipping");
             return;
         };
         let f: Vec<&str> = spec.split('|').collect();
