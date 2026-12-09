@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,54 @@ pub enum Frame {
 
 type Outbound = mpsc::Sender<Result<pb::Envelope, Status>>;
 
+/// Output bytes queued for one request before further output frames are
+/// dropped (results, progress and disconnects are always delivered). The
+/// stream reader never waits on a slow consumer, so one stalled request
+/// cannot hold up heartbeats and other commands; stored command output is
+/// capped well below this anyway.
+pub const MAX_QUEUED_OUTPUT: usize = 8 * 1024 * 1024;
+
+/// The sending side of a request's frames.
+#[derive(Debug)]
+struct FrameTx {
+    tx: mpsc::UnboundedSender<Frame>,
+    queued: Arc<AtomicUsize>,
+    dropped: bool,
+}
+
+/// The frames of one request (see [`SessionHandle::start`]).
+#[derive(Debug)]
+pub struct Frames {
+    rx: mpsc::UnboundedReceiver<Frame>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Frames {
+    fn taken(&self, f: &Frame) {
+        if let Frame::Log(c) = f {
+            self.queued.fetch_sub(c.data.len(), Ordering::AcqRel);
+        }
+    }
+
+    /// The next frame (`None`: the request was detached).
+    pub async fn recv(&mut self) -> Option<Frame> {
+        let f = self.rx.recv().await;
+        if let Some(f) = &f {
+            self.taken(f);
+        }
+        f
+    }
+
+    /// The next frame if one is queued.
+    pub fn try_recv(&mut self) -> Option<Frame> {
+        let f = self.rx.try_recv().ok();
+        if let Some(f) = &f {
+            self.taken(f);
+        }
+        f
+    }
+}
+
 /// Handle to one agent stream held by this instance.
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
@@ -56,7 +104,7 @@ pub struct SessionHandle {
     /// Stream ID (`servers.session_id`).
     pub session_id: Uuid,
     outbound: Outbound,
-    requests: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>>,
+    requests: Arc<Mutex<HashMap<String, FrameTx>>>,
     closed: CancellationToken,
     close_status: Arc<Mutex<Option<Status>>>,
     /// Set by the first [`Self::decommission`]: the API handler and this
@@ -100,12 +148,20 @@ impl SessionHandle {
     }
 
     /// Registers interest in a request's frames.
-    pub fn attach(&self, request_id: String) -> mpsc::UnboundedReceiver<Frame> {
+    pub fn attach(&self, request_id: String) -> Frames {
         let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         if let Ok(mut r) = self.requests.lock() {
-            r.insert(request_id, tx);
+            r.insert(
+                request_id,
+                FrameTx {
+                    tx,
+                    queued: queued.clone(),
+                    dropped: false,
+                },
+            );
         }
-        rx
+        Frames { rx, queued }
     }
 
     /// Stops routing a request's frames.
@@ -120,7 +176,7 @@ impl SessionHandle {
         &self,
         request_id: String,
         command: pb::Command,
-    ) -> Result<mpsc::UnboundedReceiver<Frame>, CommandError> {
+    ) -> Result<Frames, CommandError> {
         let rx = self.attach(request_id.clone());
         if let Err(e) = self
             .send(envelope(&request_id, Payload::Command(command)))
@@ -165,10 +221,18 @@ impl SessionHandle {
         let mut rx = self
             .start(request_id.clone(), command.to_proto(Some(timeout), None))
             .await?;
+        // A caller dropped mid-request (its task aborted, a select! arm
+        // lost) must not leave the routing entry and its channel behind.
+        let mut guard = RequestGuard {
+            handle: self,
+            request_id: &request_id,
+            done: false,
+        };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(2);
         loop {
             let frame = tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
+                    guard.done = true;
                     self.cancel(&request_id, "timed out").await;
                     self.detach(&request_id);
                     return Err(CommandError::Protocol("no reply before the timeout".into()));
@@ -176,9 +240,15 @@ impl SessionHandle {
                 f = rx.recv() => f,
             };
             match frame {
-                Some(Frame::Result(r)) => return Ok(*r),
+                Some(Frame::Result(r)) => {
+                    guard.done = true;
+                    return Ok(*r);
+                }
                 Some(Frame::Progress(_) | Frame::Log(_)) => {}
-                Some(Frame::Disconnected) | None => return Err(CommandError::Disconnected),
+                Some(Frame::Disconnected) | None => {
+                    guard.done = true;
+                    return Err(CommandError::Disconnected);
+                }
             }
         }
     }
@@ -190,9 +260,21 @@ impl SessionHandle {
         let Ok(mut r) = self.requests.lock() else {
             return false;
         };
-        match r.get(request_id) {
+        match r.get_mut(request_id) {
             Some(tx) => {
-                let _ = tx.send(frame);
+                if let Frame::Log(c) = &frame {
+                    let len = c.data.len();
+                    if tx.queued.load(Ordering::Acquire) + len > MAX_QUEUED_OUTPUT {
+                        if !tx.dropped {
+                            tx.dropped = true;
+                            tracing::warn!(server = %self.server_id, request_id,
+                                "command output arrives faster than it is stored; dropping output");
+                        }
+                        return true;
+                    }
+                    tx.queued.fetch_add(len, Ordering::AcqRel);
+                }
+                let _ = tx.tx.send(frame);
                 if terminal {
                     r.remove(request_id);
                 }
@@ -208,7 +290,7 @@ impl SessionHandle {
     fn disconnect_all(&self) {
         if let Ok(mut r) = self.requests.lock() {
             for (_, tx) in r.drain() {
-                let _ = tx.send(Frame::Disconnected);
+                let _ = tx.tx.send(Frame::Disconnected);
             }
         }
     }
@@ -246,6 +328,31 @@ impl SessionHandle {
             *s = Some(status);
         }
         self.closed.cancel();
+    }
+}
+
+/// Forgets an unfinished [`SessionHandle::request`] whose future was
+/// dropped, and asks the agent to cancel it (best effort, without waiting).
+struct RequestGuard<'a> {
+    handle: &'a SessionHandle,
+    request_id: &'a str,
+    done: bool,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.handle.detach(self.request_id);
+        if !self.handle.closed.is_cancelled() {
+            let _ = self.handle.outbound.try_send(Ok(envelope(
+                self.request_id,
+                Payload::Cancel(pb::Cancel {
+                    reason: "abandoned".to_owned(),
+                }),
+            )));
+        }
     }
 }
 
@@ -926,8 +1033,9 @@ async fn run(
                     let request_id = env.request_id;
                     match env.payload {
                         Some(Payload::Heartbeat(_)) => {
-                            // Persist at most every heartbeat interval.
-                            if last_touch.elapsed() >= interval / 2 {
+                            // Persist (and check the stream is still the
+                            // server's current one) every few heartbeats.
+                            if last_touch.elapsed() >= super::touch_interval(interval) {
                                 last_touch = tokio::time::Instant::now();
                                 match db::touch_session(hub.pool(), handle.server_id, handle.session_id).await {
                                     Ok(true) => {}
