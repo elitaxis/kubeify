@@ -218,9 +218,102 @@ pub fn backup_dir(id: Uuid) -> String {
     format!("{SCOPE_PATH}{id}")
 }
 
-/// Splits the password off a `postgres://user:password@host/db` URL:
-/// `(url without the password, percent-decoded password)`.
-pub fn split_db_password(url: &str) -> Result<(String, Option<String>), String> {
+/// A `postgres://` URL with its secrets taken out
+/// ([`split_db_password`]): what a `pg_dump`/`psql` helper gets on its
+/// command line, and what it gets through its environment.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SplitDbUrl {
+    /// The URL without any password (safe to put in an argument).
+    pub url: String,
+    /// The login password (userinfo or `?password=`), percent-decoded.
+    pub password: Option<String>,
+    /// The client key passphrase (`?sslpassword=`), percent-decoded.
+    pub ssl_password: Option<String>,
+    /// The CA file the URL names (`?sslrootcert=`): a path where the URL
+    /// is normally used (the server container), not where a helper runs,
+    /// so it leaves the URL and its contents go along
+    /// ([`Self::command_with_root_cert`]).
+    pub root_cert_path: Option<String>,
+}
+
+impl std::fmt::Debug for SplitDbUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitDbUrl")
+            .field("url", &self.url)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("ssl_password", &self.ssl_password.as_ref().map(|_| "***"))
+            .field("root_cert_path", &self.root_cert_path)
+            .finish()
+    }
+}
+
+/// The environment variable [`SplitDbUrl::command`] reads the `sslpassword`
+/// from into a libpq service file (libpq has no environment variable for
+/// it).
+const SSL_PASSWORD_ENV: &str = "KUBEIFY_PGSSLPASSWORD";
+/// The environment variable [`SplitDbUrl::command_with_root_cert`] reads
+/// the CA certificate (PEM) from into a file for `PGSSLROOTCERT`.
+pub const ROOT_CERT_ENV: &str = "KUBEIFY_PGSSLROOTCERT_PEM";
+
+impl SplitDbUrl {
+    /// The environment of the helper process: `PGPASSWORD`, and the
+    /// client key passphrase for [`Self::command`]'s service file.
+    #[must_use]
+    pub fn env(&self) -> Vec<String> {
+        let mut env = Vec::new();
+        if let Some(p) = &self.password {
+            env.push(format!("PGPASSWORD={p}"));
+        }
+        if let Some(p) = &self.ssl_password {
+            env.push(format!("{SSL_PASSWORD_ENV}={p}"));
+        }
+        env
+    }
+
+    /// `argv`, run so that libpq finds the `sslpassword`: a private
+    /// service file (`PGSERVICEFILE`, `PGSERVICE`) written by the shell
+    /// from the environment (`printf` is a builtin: no process sees it as
+    /// an argument) and removed afterwards. Without one, `argv` unchanged.
+    #[must_use]
+    pub fn command(&self, argv: Vec<String>) -> Vec<String> {
+        self.command_with_root_cert(argv, false)
+    }
+
+    /// [`Self::command`], also writing the CA certificate the helper gets
+    /// in [`ROOT_CERT_ENV`] (`root_cert`: it is set) to a private file for
+    /// `PGSSLROOTCERT` — the URL's own `sslrootcert` path exists only where
+    /// the URL is normally used.
+    #[must_use]
+    pub fn command_with_root_cert(&self, argv: Vec<String>, root_cert: bool) -> Vec<String> {
+        if self.ssl_password.is_none() && !root_cert {
+            return argv;
+        }
+        let mut script = String::from("umask 077; d=$(mktemp -d); ");
+        if self.ssl_password.is_some() {
+            script.push_str(&format!(
+                "printf '[kubeify]\\nsslpassword=%s\\n' \"${SSL_PASSWORD_ENV}\" > \"$d/service\"; \
+                 unset {SSL_PASSWORD_ENV}; export PGSERVICEFILE=\"$d/service\" PGSERVICE=kubeify; "
+            ));
+        }
+        if root_cert {
+            script.push_str(&format!(
+                "printf '%s\\n' \"${ROOT_CERT_ENV}\" > \"$d/root.crt\"; unset {ROOT_CERT_ENV}; \
+                 export PGSSLROOTCERT=\"$d/root.crt\"; "
+            ));
+        }
+        script.push_str("\"$@\"; rc=$?; rm -rf \"$d\"; exit $rc");
+        let mut out = vec!["sh".to_owned(), "-c".to_owned(), script, "sh".to_owned()];
+        out.extend(argv);
+        out
+    }
+}
+
+/// Splits the secrets off a `postgres://user:password@host/db?…` URL: the
+/// userinfo password and the `password`/`sslpassword` query parameters
+/// (libpq accepts both, and either on a `pg_dump --dbname=` argument would
+/// be readable by every host user in the process list). The query
+/// `password` wins over the userinfo one, as in libpq.
+pub fn split_db_password(url: &str) -> Result<SplitDbUrl, String> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| "the database URL has no scheme".to_owned())?;
@@ -229,14 +322,42 @@ pub fn split_db_password(url: &str) -> Result<(String, Option<String>), String> 
     }
     let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(auth_end);
-    let Some((userinfo, hosts)) = authority.rsplit_once('@') else {
-        return Ok((url.to_owned(), None));
+    let (mut base, mut password) = match authority.rsplit_once('@') {
+        Some((userinfo, hosts)) => match userinfo.split_once(':') {
+            Some((u, p)) => (format!("{scheme}://{u}@{hosts}"), Some(percent_decode(p)?)),
+            None => (format!("{scheme}://{userinfo}@{hosts}"), None),
+        },
+        None => (format!("{scheme}://{authority}"), None),
     };
-    let (user, password) = match userinfo.split_once(':') {
-        Some((u, p)) => (u, Some(percent_decode(p)?)),
-        None => (userinfo, None),
-    };
-    Ok((format!("{scheme}://{user}@{hosts}{tail}"), password))
+    let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+    base.push_str(path);
+    let mut ssl_password = None;
+    let mut root_cert_path = None;
+    let mut kept = Vec::new();
+    for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+        match kv.split_once('=') {
+            Some(("password", v)) => password = Some(percent_decode(v)?),
+            Some(("sslpassword", v)) => {
+                let v = percent_decode(v)?;
+                if v.contains(['\n', '\r']) {
+                    return Err("the database URL's sslpassword contains a line break".into());
+                }
+                ssl_password = Some(v);
+            }
+            Some(("sslrootcert", v)) => root_cert_path = Some(percent_decode(v)?),
+            _ => kept.push(kv),
+        }
+    }
+    if !kept.is_empty() {
+        base.push('?');
+        base.push_str(&kept.join("&"));
+    }
+    Ok(SplitDbUrl {
+        url: base,
+        password,
+        ssl_password,
+        root_cert_path,
+    })
 }
 
 fn percent_decode(s: &str) -> Result<String, String> {
@@ -342,32 +463,147 @@ mod tests {
 
     #[test]
     fn passwords_leave_the_url() {
+        let split = |u: &str| split_db_password(u).unwrap();
+        let s = split("postgres://kb:s%40cret@db.example:5432/kubeify?sslmode=require");
         assert_eq!(
-            split_db_password("postgres://kb:s%40cret@db.example:5432/kubeify?sslmode=require")
-                .unwrap(),
-            (
-                "postgres://kb@db.example:5432/kubeify?sslmode=require".to_owned(),
-                Some("s@cret".to_owned())
-            )
+            s.url,
+            "postgres://kb@db.example:5432/kubeify?sslmode=require"
         );
-        assert_eq!(
-            split_db_password("postgresql://kb@db/k").unwrap(),
-            ("postgresql://kb@db/k".to_owned(), None)
-        );
-        assert_eq!(
-            split_db_password("postgres://db/k").unwrap(),
-            ("postgres://db/k".to_owned(), None)
-        );
+        assert_eq!(s.password.as_deref(), Some("s@cret"));
+        assert_eq!(s.ssl_password, None);
+        assert_eq!(s.env(), vec!["PGPASSWORD=s@cret".to_owned()]);
+        let s = split("postgresql://kb@db/k");
+        assert_eq!((s.url.as_str(), s.password), ("postgresql://kb@db/k", None));
+        let s = split("postgres://db/k");
+        assert_eq!((s.url.as_str(), s.password), ("postgres://db/k", None));
         // `@` inside the password (unencoded) splits at the last `@`.
         assert_eq!(
-            split_db_password("postgres://u:p@ss@h/d")
-                .unwrap()
-                .1
-                .as_deref(),
+            split("postgres://u:p@ss@h/d").password.as_deref(),
             Some("p@ss")
         );
         assert!(split_db_password("mysql://u:p@h/d").is_err());
         assert!(split_db_password("postgres://u:%zz@h/d").is_err());
+    }
+
+    /// Query-parameter secrets never stay on the command line.
+    #[test]
+    fn query_secrets_leave_the_url() {
+        let s = split_db_password(
+            "postgres://kb:userinfo@db.example/k?sslmode=verify-full&password=q%26pw&sslcert=/c.pem&sslkey=/k.pem&sslpassword=k%20ey",
+        )
+        .unwrap();
+        assert_eq!(
+            s.url,
+            "postgres://kb@db.example/k?sslmode=verify-full&sslcert=/c.pem&sslkey=/k.pem"
+        );
+        assert_eq!(s.password.as_deref(), Some("q&pw"), "the query wins");
+        assert_eq!(s.ssl_password.as_deref(), Some("k ey"));
+        assert!(!format!("{s:?}").contains("q&pw"));
+        let env = s.env();
+        assert!(env.contains(&"PGPASSWORD=q&pw".to_owned()));
+        assert!(env.contains(&"KUBEIFY_PGSSLPASSWORD=k ey".to_owned()));
+        let argv = s.command(vec!["pg_dump".into(), format!("--dbname={}", s.url)]);
+        assert_eq!(argv[0], "sh");
+        assert!(
+            argv.iter()
+                .all(|a| !a.contains("k ey") && !a.contains("q&pw"))
+        );
+        assert_eq!(argv[4], "pg_dump");
+        let ca = split_db_password(
+            "postgres://h/d?sslmode=verify-full&sslrootcert=%2Frun%2Fsecrets%2Fkubeify%2Fdb-ca.pem",
+        )
+        .unwrap();
+        assert_eq!(ca.url, "postgres://h/d?sslmode=verify-full");
+        assert_eq!(
+            ca.root_cert_path.as_deref(),
+            Some("/run/secrets/kubeify/db-ca.pem")
+        );
+        let wrapped = ca.command_with_root_cert(vec!["pg_dump".into()], true);
+        assert!(wrapped[2].contains("PGSSLROOTCERT"), "{}", wrapped[2]);
+        let only = split_db_password("postgres://h/d?password=x").unwrap();
+        assert_eq!(only.url, "postgres://h/d");
+        assert_eq!(only.command(vec!["psql".into()]), vec!["psql".to_owned()]);
+        assert!(split_db_password("postgres://h/d?sslpassword=a%0Ab").is_err());
+    }
+
+    /// The service-file wrapper hands libpq the passphrase and cleans up.
+    #[test]
+    fn ssl_password_reaches_libpq_through_a_service_file() {
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let s = split_db_password("postgres://h/d?sslpassword=it%27s%20%24HOME").unwrap();
+        let argv = s.command(vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo "svc=$PGSERVICE"; cat "$PGSERVICEFILE"; ls -l "$PGSERVICEFILE" | cut -c1-10; echo "leak=${KUBEIFY_PGSSLPASSWORD:-none}"; echo "$PGSERVICEFILE" > "$0.path""#.into(),
+            std::env::temp_dir().join(format!("kubeify-svc-{}", Uuid::now_v7().simple())).display().to_string(),
+        ]);
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        for e in s.env() {
+            let (k, v) = e.split_once('=').unwrap();
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("svc=kubeify"), "{text}");
+        assert!(
+            text.contains("[kubeify]\nsslpassword=it's $HOME\n"),
+            "{text}"
+        );
+        assert!(text.contains("-rw-------"), "{text}");
+        assert!(text.contains("leak=none"), "{text}");
+        let marker = format!("{}.path", argv.last().unwrap());
+        let file = std::fs::read_to_string(&marker).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!std::path::Path::new(file.trim()).exists(), "removed");
+    }
+
+    /// The CA certificate reaches libpq as a private file.
+    #[test]
+    fn root_cert_reaches_libpq_through_a_file() {
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let s = split_db_password("postgres://h/d?sslmode=verify-full&sslrootcert=/x.pem").unwrap();
+        let argv = s.command_with_root_cert(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                r#"cat "$PGSSLROOTCERT"; ls -l "$PGSSLROOTCERT" | cut -c1-10; echo "leak=${KUBEIFY_PGSSLROOTCERT_PEM:-none}""#.into(),
+            ],
+            true,
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env(
+                ROOT_CERT_ENV,
+                "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----",
+            )
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.starts_with("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("-rw-------") && text.contains("leak=none"),
+            "{text}"
+        );
     }
 
     #[test]

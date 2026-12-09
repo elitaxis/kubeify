@@ -663,9 +663,18 @@ fn database_source(state: &AppState, install: &InstallSettings) -> DatabaseSourc
         install.prefix.as_str()
     };
     if install.database == "external" {
+        let url = state.config.database.url.expose();
+        // A private CA (`sslrootcert`) exists only in this container: its
+        // contents go to the dump helper.
+        let root_cert_pem = kubeify_core::selfbackup::split_db_password(url)
+            .ok()
+            .and_then(|s| s.root_cert_path)
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
         DatabaseSource::External {
-            url: kubeify_core::SecretString::new(state.config.database.url.expose()),
+            url: kubeify_core::SecretString::new(url),
             image: install.postgres_image.clone().unwrap_or_default(),
+            root_cert_pem,
         }
     } else {
         DatabaseSource::Bundled {

@@ -1645,6 +1645,9 @@ message BackupControlPlaneDatabase {
   // External database: its URL (secret) and a pinned postgres image.
   string url = 4;
   string image = 5;
+  // The CA certificate (PEM) the URL's `sslrootcert` names, read by the
+  // control plane where that path exists; the helper gets it as a file.
+  bytes root_cert_pem = 6;
 }
 
 // Kubernetes mode: how the agent reaches a cluster's API server. The

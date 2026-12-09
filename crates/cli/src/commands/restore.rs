@@ -760,8 +760,7 @@ async fn external_restore(
 ) -> Result<()> {
     use bollard::models::{ContainerCreateBody, HostConfig};
     let image = release_postgres_image(layout)?;
-    let (url, password) =
-        kubeify_core::selfbackup::split_db_password(url).map_err(Error::Invalid)?;
+    let split = kubeify_core::selfbackup::split_db_password(url).map_err(Error::Invalid)?;
     let docker = engine.client();
     if !engine.image_present(&image).await? {
         engine.pull_image(&image).await?;
@@ -787,9 +786,23 @@ async fn external_restore(
         )
         .await
         .map_err(|e| Error::Conflict(format!("creating the restore helper: {e}")))?;
-    let env: Vec<String> = password
-        .map(|p| vec![format!("PGPASSWORD={p}")])
-        .unwrap_or_default();
+    // Secrets in the environment, never in an argument; a private CA
+    // (`sslrootcert`, a path inside the server container) as a file.
+    let mut env: Vec<String> = split.env();
+    let root_cert = match &split.root_cert_path {
+        Some(p) => {
+            let host = crate::extdb::host_path(p, &layout.server_secrets());
+            let pem = std::fs::read(&host).map_err(|e| Error::io(&host, e))?;
+            env.push(format!(
+                "{}={}",
+                kubeify_core::selfbackup::ROOT_CERT_ENV,
+                String::from_utf8_lossy(&pem)
+            ));
+            true
+        }
+        None => false,
+    };
+    let url = &split.url;
     let result = async {
         engine.start_container(&name).await?;
         check(
@@ -797,15 +810,18 @@ async fn external_restore(
             exec_stdin(
                 docker,
                 &name,
-                vec![
-                    "psql".into(),
-                    "-v".into(),
-                    "ON_ERROR_STOP=1".into(),
-                    "--no-password".into(),
-                    format!("--dbname={url}"),
-                    "-c".into(),
-                    RESET_SQL.into(),
-                ],
+                split.command_with_root_cert(
+                    vec![
+                        "psql".into(),
+                        "-v".into(),
+                        "ON_ERROR_STOP=1".into(),
+                        "--no-password".into(),
+                        format!("--dbname={url}"),
+                        "-c".into(),
+                        RESET_SQL.into(),
+                    ],
+                    root_cert,
+                ),
                 env.clone(),
                 None,
             )
@@ -816,15 +832,18 @@ async fn external_restore(
             exec_stdin(
                 docker,
                 &name,
-                vec![
-                    "pg_restore".into(),
-                    "--no-owner".into(),
-                    "--no-acl".into(),
-                    "--exit-on-error".into(),
-                    "--single-transaction".into(),
-                    "--no-password".into(),
-                    format!("--dbname={url}"),
-                ],
+                split.command_with_root_cert(
+                    vec![
+                        "pg_restore".into(),
+                        "--no-owner".into(),
+                        "--no-acl".into(),
+                        "--exit-on-error".into(),
+                        "--single-transaction".into(),
+                        "--no-password".into(),
+                        format!("--dbname={url}"),
+                    ],
+                    root_cert,
+                ),
                 env.clone(),
                 Some(dump),
             )

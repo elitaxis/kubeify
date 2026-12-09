@@ -119,11 +119,35 @@ pub fn sanitize(msg: &str, url: &str) -> String {
     out
 }
 
+/// Where a file the server container sees under its secrets mount
+/// (`/run/secrets/kubeify/…`, e.g. a database CA named by `sslrootcert`)
+/// lives on the host (`server_secrets`); other paths are host paths.
+#[must_use]
+pub fn host_path(path: &str, server_secrets: &std::path::Path) -> std::path::PathBuf {
+    match path.strip_prefix(crate::stack::SECRETS_MOUNT) {
+        Some(rest) => server_secrets.join(rest.trim_start_matches('/')),
+        None => std::path::PathBuf::from(path),
+    }
+}
+
 /// Connects (10 s timeout) and reads the server version and whether a
-/// Kubeify schema exists. Errors never contain the password.
+/// Kubeify schema exists. Errors never contain the password. A CA the URL
+/// names inside the server container (`sslrootcert=/run/secrets/kubeify/…`)
+/// is read from the default state directory's server secrets.
 pub async fn probe(url: &str) -> Result<DbInfo, String> {
     validate(url)?;
-    let opts = PgConnectOptions::from_str(url.trim()).map_err(|e| sanitize(&e.to_string(), url))?;
+    let mut opts =
+        PgConnectOptions::from_str(url.trim()).map_err(|e| sanitize(&e.to_string(), url))?;
+    if let Ok(split) = kubeify_core::selfbackup::split_db_password(url.trim())
+        && let Some(p) = split.root_cert_path
+        && p.starts_with(crate::stack::SECRETS_MOUNT)
+    {
+        let host = host_path(
+            &p,
+            &crate::stack::Layout::new(std::path::Path::new("/etc/kubeify")).server_secrets(),
+        );
+        opts = opts.ssl_root_cert(host);
+    }
     let work = async {
         let mut conn = PgConnection::connect_with(&opts).await?;
         let version: String = sqlx::query_scalar("SHOW server_version")
@@ -180,6 +204,19 @@ mod tests {
             "{clean}"
         );
         assert!(clean.contains("postgres://u:***@h/d"));
+    }
+
+    #[test]
+    fn container_paths_map_to_the_server_secrets() {
+        let s = std::path::Path::new("/etc/kubeify/secrets/server");
+        assert_eq!(
+            host_path("/run/secrets/kubeify/db-ca.pem", s),
+            std::path::PathBuf::from("/etc/kubeify/secrets/server/db-ca.pem")
+        );
+        assert_eq!(
+            host_path("/etc/ssl/db.pem", s),
+            std::path::PathBuf::from("/etc/ssl/db.pem")
+        );
     }
 
     #[test]

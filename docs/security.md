@@ -909,7 +909,12 @@ schema than the restoring binary is refused.
 agent (`pg_dump` inside the stack's Postgres container — only a container
 labelled as Kubeify's own Postgres is accepted — or, for an external
 database, in a throwaway container with the password in the exec
-environment, never in an argument). The agent command is sealed (it carries
+environment, never in an argument: the userinfo password and a
+`?password=` query parameter become `PGPASSWORD`, a `?sslpassword=` (client
+key passphrase, which libpq reads from no environment variable) goes into
+a private service file the helper's shell writes from its environment and
+deletes afterwards; `kubeify restore` into an external database does the
+same). The agent command is sealed (it carries
 the CEK). The master key never reaches the agent: the server seals it to
 the recovery key in-process and hands the agent only the sealed bytes. On
 restore the decrypted dump streams from the destination into `pg_restore`'s
