@@ -120,6 +120,36 @@ pub async fn choose_builder(
     spec: &ResourceSpec,
     app_server: Option<ServerId>,
 ) -> Result<ServerId, (String, String)> {
+    choose_builder_for(state, resource, spec, app_server, false).await
+}
+
+/// The agent capabilities a build needs from its build server: Railpack
+/// support for a build that may use it, and the separate per-org BuildKit
+/// daemon for untrusted code (a fork's pull request; agents without it
+/// ignore `BuildImage.untrusted` and would build on the shared daemon).
+#[must_use]
+pub fn required_capabilities(spec: &ResourceSpec, untrusted: bool) -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    if needs_railpack(spec) {
+        caps.push(kubeify_core::deploy::railpack::CAPABILITY);
+    }
+    if untrusted {
+        caps.push(kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY);
+    }
+    caps
+}
+
+/// [`choose_builder`] for a build that may be untrusted: servers whose
+/// agent has every [`required_capabilities`] are preferred; when none
+/// qualifies the choice falls back to the others and the build then fails
+/// with "update the agent" ([`agent_outdated_for`]).
+pub async fn choose_builder_for(
+    state: &AppState,
+    resource: &Resource,
+    spec: &ResourceSpec,
+    app_server: Option<ServerId>,
+    untrusted: bool,
+) -> Result<ServerId, (String, String)> {
     let fail = |e: kubeify_core::deploy::build::BuilderError| (e.code().to_owned(), e.to_string());
     let db_err = |e: kubeify_db::DbError| ("deploy_failed".to_owned(), e.to_string());
     let servers = servers_db::list_servers(&state.pool, false)
@@ -133,15 +163,15 @@ pub async fn choose_builder(
     for (s, n) in bdb::running_detections(&state.pool).await.map_err(db_err)? {
         *busy.entry(s).or_default() += n;
     }
-    let capable: BTreeSet<ServerId> = if needs_railpack(spec) {
-        servers_db::with_capability(&state.pool, kubeify_core::deploy::railpack::CAPABILITY)
+    let mut capable: BTreeSet<ServerId> = servers.iter().map(|s| s.id).collect();
+    for cap in required_capabilities(spec, untrusted) {
+        let with: BTreeSet<ServerId> = servers_db::with_capability(&state.pool, cap)
             .await
             .map_err(db_err)?
             .into_iter()
-            .collect()
-    } else {
-        servers.iter().map(|s| s.id).collect()
-    };
+            .collect();
+        capable.retain(|s| with.contains(s));
+    }
     let require = !bdb::builds_on_app_servers(&state.pool, resource.environment_id)
         .await
         .map_err(db_err)?;
@@ -182,14 +212,49 @@ pub async fn agent_outdated(
     spec: &ResourceSpec,
     server: &servers_db::Server,
 ) -> Result<Option<(String, String)>, kubeify_db::DbError> {
-    if !needs_railpack(spec) {
-        return Ok(None);
-    }
-    let capable =
-        servers_db::with_capability(&state.pool, kubeify_core::deploy::railpack::CAPABILITY)
+    agent_outdated_for(state, spec, false, server).await
+}
+
+/// [`agent_outdated`] for a build that may be untrusted: also refuses an
+/// agent that cannot keep untrusted code off the shared BuildKit daemon.
+pub async fn agent_outdated_for(
+    state: &AppState,
+    spec: &ResourceSpec,
+    untrusted: bool,
+    server: &servers_db::Server,
+) -> Result<Option<(String, String)>, kubeify_db::DbError> {
+    for cap in required_capabilities(spec, untrusted) {
+        let capable = servers_db::with_capability(&state.pool, cap)
             .await?
             .contains(&server.id);
-    Ok((!capable).then(|| outdated_failure(spec, &server.name, &server.agent_version)))
+        if capable {
+            continue;
+        }
+        return Ok(Some(
+            if cap == kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY {
+                untrusted_outdated_failure(&server.name, &server.agent_version)
+            } else {
+                outdated_failure(spec, &server.name, &server.agent_version)
+            },
+        ));
+    }
+    Ok(None)
+}
+
+/// "This builder's agent cannot isolate untrusted builds; update it."
+#[must_use]
+pub fn untrusted_outdated_failure(name: &str, version: &str) -> (String, String) {
+    (
+        "agent_outdated".to_owned(),
+        format!(
+            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
+            if version.is_empty() {
+                String::new()
+            } else {
+                format!(" (version {version})")
+            },
+        ),
+    )
 }
 
 /// "This builder's agent is too old for Railpack builds; update it."
@@ -471,7 +536,10 @@ pub async fn run(
     // Kubernetes-mode resource has no server of its own (the deployment's
     // is the anchor this same rule chose).
     let app_server = resource.server_id.map(|_| d.server_id);
-    let builder = match choose_builder(state, resource, &spec, app_server).await {
+    // A fork's pull request builds on a separate per-org BuildKit daemon,
+    // which only agents announcing it run.
+    let untrusted = untrusted_build(state, resource, &d.config).await?;
+    let builder = match choose_builder_for(state, resource, &spec, app_server, untrusted).await {
         Ok(b) => b,
         Err((c, m)) => return fail(c, m),
     };
@@ -483,7 +551,7 @@ pub async fn run(
     // An agent of an earlier release would ignore the builder and build a
     // Dockerfile (or fail on a missing one): say what to do instead.
     if let Some(row) = &builder_row
-        && let Some((c, m)) = agent_outdated(state, &spec, row).await?
+        && let Some((c, m)) = agent_outdated_for(state, &spec, untrusted, row).await?
     {
         return fail(c, m);
     }
@@ -714,9 +782,6 @@ pub async fn run(
             Err(e) => return fail("registry_unavailable".into(), e.to_string()),
         };
         // Untrusted code builds on the org's separate untrusted daemon.
-        let untrusted = untrusted_build(state, resource, &d.config)
-            .await
-            .map_err(|e| JobError::retryable(e.to_string()))?;
         if untrusted {
             log(
                 state,
@@ -1727,20 +1792,6 @@ pub fn is_github(spec: &ResourceSpec) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fork_pull_requests_are_untrusted() {
-        let origin = |kind: &str, fork: bool| {
-            serde_json::json!({"origin": {"kind": kind, "provider": "github",
-                "repository": "acme/web", "branch": "f", "commit": "a".repeat(40),
-                "fork": fork}})
-        };
-        assert!(origin_is_fork(&origin("pull_request", true)));
-        assert!(!origin_is_fork(&origin("pull_request", false)));
-        assert!(!origin_is_fork(&origin("push", true)));
-        assert!(!origin_is_fork(&serde_json::json!({"origin": null})));
-        assert!(!origin_is_fork(&serde_json::json!({})));
-    }
-
     /// Railpack's secrets-hash follows variable revisions, never values.
     #[test]
     fn railpack_secrets_hash_uses_revisions_not_values() {
@@ -1773,6 +1824,20 @@ mod tests {
         let mut changed = args("production");
         changed.insert("LITERAL".into(), "2".into());
         assert_ne!(a, railpack_secrets_hash(&config("f1"), &changed, &secrets));
+    }
+
+    #[test]
+    fn fork_pull_requests_are_untrusted() {
+        let origin = |kind: &str, fork: bool| {
+            serde_json::json!({"origin": {"kind": kind, "provider": "github",
+                "repository": "acme/web", "branch": "f", "commit": "a".repeat(40),
+                "fork": fork}})
+        };
+        assert!(origin_is_fork(&origin("pull_request", true)));
+        assert!(!origin_is_fork(&origin("pull_request", false)));
+        assert!(!origin_is_fork(&origin("push", true)));
+        assert!(!origin_is_fork(&serde_json::json!({"origin": null})));
+        assert!(!origin_is_fork(&serde_json::json!({})));
     }
 
     #[test]

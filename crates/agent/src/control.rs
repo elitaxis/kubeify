@@ -614,6 +614,8 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // Railpack builds (the `builder` of a build image) and
         // `SourceDetect`.
         kubeify_core::deploy::railpack::CAPABILITY.to_owned(),
+        // `BuildImage.untrusted` builds on a separate per-org daemon.
+        kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY.to_owned(),
     ];
     caps.extend(mesh.capabilities());
     caps

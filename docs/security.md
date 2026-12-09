@@ -1705,8 +1705,12 @@ fork's Dockerfile cannot write a cache mount or layer that a trusted
 build of the org later reuses, nor reach the trusted builds' network. The
 untrusted daemon follows the same idle-stop, eviction and GC rules
 (counted as its own entry). Agents of earlier releases ignore the flag and
-build untrusted code on the org's daemon: update the build servers'
-agents. The daemon is
+would build untrusted code on the org's daemon, so the control plane never
+sends them one: agents that isolate untrusted builds announce the
+`untrusted_builds` capability, the build-server choice prefers them, and an
+untrusted build placed on a server whose agent lacks it fails with
+`agent_outdated` ("update that agent, or choose another build server")
+before anything is sent. The daemon is
 started on the org's first build, stopped after 15 minutes without one
 (its state is kept), and beyond 8 orgs per build server the least recently
 used org's daemon and state are removed; each daemon garbage-collects its

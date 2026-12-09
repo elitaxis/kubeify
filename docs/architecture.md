@@ -761,7 +761,10 @@ steps share the daemon's network), plus a second daemon per org for
 untrusted builds (pull requests from forks and fork preview
 environments), `kubeify-buildkitd-<org>-untrusted`, with its own state,
 socket volume and `kubeify-build-<org>-untrusted` network (labelled
-`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`),
+`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`,
+and places such builds only on agents announcing the `untrusted_builds`
+capability — an older agent ignores the flag, so the build fails there
+with `agent_outdated`),
 and once per build as
 `kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
 workspace volume and a tmpfs for credentials. A daemon starts on its org's
