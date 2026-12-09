@@ -227,7 +227,7 @@ impl Context {
             None,
         )
         .await?;
-        let policy = crate::deploy::policy::for_kind(project_policy, Some(kind));
+        let policy = crate::deploy::policy::for_kind(project_policy, Some(kind), spec);
         let env_q = dc::quota(
             &state.pool,
             resource.project_id,

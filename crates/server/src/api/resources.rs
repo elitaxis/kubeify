@@ -1052,6 +1052,54 @@ pub async fn get_resource(
     Ok(Json(view(&state, r).await?))
 }
 
+/// The parts of a one-click database's spec the generic resource edit may
+/// change: what the Database settings send (CPU and memory limits, declared
+/// storage, Kubernetes scheduling and storage). Everything else — image,
+/// command, entrypoint, user, ports and their publication, files, volumes,
+/// labels, health check, privileges — is Kubeify's: public access changes
+/// only through `PUT /databases/{id}/exposure` (typed slug, audited as
+/// `database.expose`), and the runtime-policy exemption of databases
+/// relies on their curated image and command.
+pub(crate) const DATABASE_EDITABLE_SPEC: &[&str] = &["limits", "storage_mb", "kubernetes"];
+
+/// Refuses changes to a database's spec outside [`DATABASE_EDITABLE_SPEC`]
+/// (`spec/<field>`, `database_managed`). Compared after a round trip
+/// through [`ResourceSpec`], so defaults and field order do not count.
+pub(crate) fn check_database_spec(
+    fields: &mut Fields,
+    stored: &serde_json::Value,
+    new: &ResourceSpec,
+) {
+    let old = serde_json::from_value::<ResourceSpec>(stored.clone())
+        .ok()
+        .and_then(|s| serde_json::to_value(s).ok());
+    let new = serde_json::to_value(new).ok();
+    let (Some(serde_json::Value::Object(old)), Some(serde_json::Value::Object(new))) = (old, new)
+    else {
+        fields.push(
+            "spec",
+            "database_managed",
+            "a database's configuration is managed by Kubeify",
+        );
+        return;
+    };
+    let keys: std::collections::BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for k in keys {
+        if DATABASE_EDITABLE_SPEC.contains(&k.as_str()) || old.get(k) == new.get(k) {
+            continue;
+        }
+        let message = if k == "ports" {
+            "a database's ports are managed by Kubeify; change public access with PUT /databases/{id}/exposure".to_owned()
+        } else {
+            format!(
+                "managed by Kubeify for databases (only {} can change)",
+                DATABASE_EDITABLE_SPEC.join(", ")
+            )
+        };
+        fields.push(&format!("spec/{k}"), "database_managed", message);
+    }
+}
+
 /// Change a resource (omitted fields unchanged; `spec` is replaced as a
 /// whole). Changes take effect with the next deploy.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1121,6 +1169,18 @@ pub async fn update_resource(
         Some(s) => s,
         None => serde_json::from_value(r.spec.clone()).map_err(internal)?,
     };
+    if kind == ResourceKind::Database {
+        if new_spec {
+            check_database_spec(&mut fields, &r.spec, &spec);
+        }
+        if !req.files.is_empty() {
+            fields.push(
+                "files",
+                "database_managed",
+                "a database's files are managed by Kubeify",
+            );
+        }
+    }
     for e in spec.validate(kind, "spec") {
         fields.push(&e.field, &e.code, e.message);
     }

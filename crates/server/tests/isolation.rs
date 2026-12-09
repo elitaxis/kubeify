@@ -1985,3 +1985,125 @@ async fn cron_runs_send_registry_credentials_only_to_their_registry() {
     assert!(auth("nginx:1").await.is_none());
     c.s.shutdown().await;
 }
+
+/// Security review (secfix-a #1): the generic resource edit cannot change
+/// what Kubeify manages in a database's spec — publishing its port,
+/// swapping its image or command (Redis's `requirepass`), adding files —
+/// only limits, storage and Kubernetes settings. Public access goes through
+/// the exposure endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_spec_is_managed_by_kubeify() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Managed").await;
+    let mut ids = Vec::new();
+    for (slug, engine) in [("main", "postgres"), ("cache", "redis")] {
+        let d = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": engine, "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        );
+        ids.push(d["id"].as_str().unwrap().to_owned());
+    }
+    let (pg, redis) = (ids[0].clone(), ids[1].clone());
+    let resource = |id: &str| {
+        let owner = owner.clone();
+        let id = id.to_owned();
+        async move { expect(&owner.get(&format!("/api/v1/resources/{id}")).await, 200) }
+    };
+    let patch = |id: &str, body: Value| {
+        let owner = owner.clone();
+        let id = id.to_owned();
+        async move { owner.patch(&format!("/api/v1/resources/{id}"), body).await }
+    };
+    let codes = |v: &Value| -> Vec<(String, String)> {
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["field"].as_str().unwrap().to_owned(),
+                    e["code"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    // Publishing the port through the resource edit is refused.
+    let mut spec = resource(&pg).await["spec"].clone();
+    spec["ports"][0]["publish"] = json!({});
+    let r = patch(&pg, json!({"spec": spec})).await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    assert_eq!(
+        codes(&r.1),
+        vec![("spec/ports".to_owned(), "database_managed".to_owned())]
+    );
+    // So are a new command (dropping requirepass), image, user, files.
+    let mut spec = resource(&redis).await["spec"].clone();
+    spec["command"] = json!(["redis-server", "--protected-mode", "no"]);
+    spec["source"]["image"] = json!("mirror.gcr.io/library/redis:8-alpine");
+    spec["user"] = json!("0");
+    let r = patch(&redis, json!({"spec": spec})).await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    let got = codes(&r.1);
+    for f in ["spec/command", "spec/source", "spec/user"] {
+        assert!(
+            got.contains(&(f.to_owned(), "database_managed".to_owned())),
+            "{f}: {got:?}"
+        );
+    }
+    let mut spec = resource(&redis).await["spec"].clone();
+    spec["files"] = json!([{"path": "/etc/x.conf"}]);
+    let r = patch(
+        &redis,
+        json!({"spec": spec, "files": [{"path": "/etc/x.conf", "content": "x"}]}),
+    )
+    .await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    let got = codes(&r.1);
+    assert!(got.contains(&("spec/files".to_owned(), "database_managed".to_owned())));
+    assert!(got.contains(&("files".to_owned(), "database_managed".to_owned())));
+    // Nothing changed, nothing booked.
+    let stored = resource(&pg).await;
+    assert!(stored["spec"]["ports"][0]["publish"].is_null());
+    let ports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM port_allocations WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&pg).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ports, 0);
+
+    // What the Database settings send is accepted: limits and storage
+    // (with the rest unchanged), name and placement without a spec.
+    let mut spec = stored["spec"].clone();
+    spec["limits"] = json!({"cpu_millicores": 500, "memory_mb": 256});
+    spec["storage_mb"] = json!(4096);
+    let ok = expect(&patch(&pg, json!({"spec": spec})).await, 200);
+    assert_eq!(ok["spec"]["limits"]["memory_mb"], 256);
+    assert_eq!(ok["spec"]["storage_mb"], 4096);
+    let placement = stored["placement"].clone();
+    expect(
+        &patch(
+            &pg,
+            json!({"name": "Main DB", "placement": placement, "spec": ok["spec"].clone()}),
+        )
+        .await,
+        200,
+    );
+    // Stored replicas of a stopped database stay at one.
+    let scale = owner
+        .post(
+            &format!("/api/v1/resources/{pg}/scale"),
+            json!({"replicas": 3}),
+        )
+        .await;
+    assert_eq!(scale.0.as_u16(), 409, "{}", scale.1);
+    c.s.shutdown().await;
+}
