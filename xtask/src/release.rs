@@ -502,40 +502,6 @@ mod tests {
         assert!(!run(&key(&kp)).status.success());
     }
 
-    /// The wget fallback follows redirects itself and refuses a hop to
-    /// plain http (a stand-in `wget` answers with the redirects).
-    #[test]
-    fn install_sh_wget_refuses_insecure_redirects() {
-        let fake = r#"
-wget() {
-  for a; do u=$a; done
-  case $u in
-    https://a.example/x) echo '  Location: https://b.example/y' >&2; return 8 ;;
-    https://b.example/y) echo '  location: /z' >&2; return 8 ;;
-    https://b.example/z) echo ok >"$5"; return 0 ;;
-    https://c.example/x) echo '  Location: http://evil.example/x' >&2; return 8 ;;
-    *) return 4 ;;
-  esac
-}
-"#;
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        let o = out.to_str().unwrap();
-        let ok = install_sh(
-            &format!("{fake}wget_fetch https://a.example/x \"$1\""),
-            &[o],
-        );
-        assert!(ok.status.success(), "{ok:?}");
-        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "ok");
-        let bad = install_sh(
-            &format!("{fake}wget_fetch https://c.example/x \"$1\""),
-            &[o],
-        );
-        assert!(!bad.status.success());
-        let plain = install_sh(&format!("{fake}wget_fetch http://a.example/x \"$1\""), &[o]);
-        assert!(!plain.status.success());
-    }
-
     #[test]
     fn tags() {
         assert_eq!(parse_tag("v1.2.3", "1.2.3").unwrap().1, Channel::Stable);

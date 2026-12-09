@@ -578,9 +578,10 @@ kubeify CLI ──minisign (embedded public key)──▶ manifest.json ──SH
                                                            └──digest──▶ images (pulled by digest only)
 ```
 
-1. `install.sh` downloads the CLI over **HTTPS only** (redirects included,
-   also with the wget fallback, which follows each redirect itself;
-   `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts into plain HTTP for a trusted
+1. `install.sh` downloads the CLI with curl over **HTTPS only** (redirects
+   included, `--proto-redir`; there is no wget fallback, so no redirect
+   handling of its own to get wrong; `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts
+   into plain HTTP for a trusted
    mirror) and checks it against `SHA256SUMS`. `SHA256SUMS` carries a
    minisign signature by the release key (`SHA256SUMS.minisig`, trusted
    comment `kubeify-release-sums version=<v>`), checked against the public

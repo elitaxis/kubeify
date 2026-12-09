@@ -283,9 +283,10 @@ them unless you pass new values.
 Environment variables for `install.sh`: `KUBEIFY_VERSION`,
 `KUBEIFY_DOWNLOAD_URL`, `KUBEIFY_NO_COSIGN=1` (skip cosign even when it is
 installed) and `KUBEIFY_ALLOW_INSECURE_HTTP=1` (permit a plain `http://`
-mirror; by default `install.sh` only downloads over `https://`, or `file://`
-with curl; with wget it follows redirects one by one and refuses any to
-`http://`, which needs GNU wget — BusyBox wget is refused, install curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
+mirror; by default `install.sh` only downloads over `https://`, or
+`file://`, redirects included). `install.sh` downloads with curl only (the
+documented `curl … | sh` brings it); without curl it stops and says so.
+`KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 `kubeify install`.
 
 ## What gets installed

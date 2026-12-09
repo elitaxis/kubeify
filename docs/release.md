@@ -81,9 +81,14 @@ release build starts from a clean runner.
    - cosign `sign-blob` signs the release files, then `SHA256SUMS` is written
      and signed with cosign and, by `cargo xtask sign-sums`, with the minisign
      release key (checked against the committed public key before anything
-     is published). `install.sh` embeds that public key; a test
+     is published). `install.sh` embeds that public key and checks the
+     signature with `minisign` or, without it, OpenSSL 3 alone; a test
      (`install_sh_embeds_the_release_key`) keeps the two equal, so a new
      release key means updating `RELEASE_PUBKEY` in `install.sh` too.
+     `install_sh_verifies_minisign_signatures_with_openssl` and
+     `deploy/test/install-sh.sh` (throwaway containers: signed, tampered,
+     wrong version, no OpenSSL, no curl) cover the check; CI keeps
+     `install.sh` at 200 lines or fewer (curl only, no wget fallback).
    - The GitHub Release is created and, if it is the newest on its channel,
      marked "latest" (stable only) and the `stable`/`beta` image tags move.
    - Then (channel head only) `cargo xtask channel-pointer` writes

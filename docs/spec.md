@@ -83,7 +83,7 @@ curl -fsSL https://get.kubeify.dev | sh
 
 The install script:
 - Is POSIX `sh`, short, and readable (under ~200 lines). All real logic lives in the Rust CLI, not in shell.
-- Detects OS and arch (`x86_64`, `aarch64`), downloads the matching `kubeify` CLI binary from GitHub Releases, verifies its SHA-256 checksum and cosign signature, installs it to `/usr/local/bin`, then runs `kubeify install`.
+- Detects OS and arch (`x86_64`, `aarch64`), downloads the matching `kubeify` CLI binary from GitHub Releases, verifies its SHA-256 checksum against `SHA256SUMS` (itself minisign-signed with the release key) and, when cosign is installed, its cosign signature, installs it to `/usr/local/bin`, then runs `kubeify install`.
 - Runs the interactive preflight below. Passes through flags: `curl -fsSL ... | sh -s -- --yes --mode=k8s --mesh=wireguard --domain=example.com`.
 - Is idempotent: re-running it on an installed server offers to repair or upgrade, never reinstalls blindly or wipes data.
 - Fails loudly with a plain-language message and the exact failed step, never half-installs silently. Writes a full log to `/var/log/kubeify/install.log`.

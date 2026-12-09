@@ -11,7 +11,8 @@
 #      `install --dry-run --yes`;
 #   2. a SHA256SUMS changed after signing: refused, nothing installed;
 #   3. --version of another release with this signature: refused;
-#   4. no OpenSSL (and no minisign or cosign) with a mirror: refused.
+#   4. no OpenSSL (and no minisign or cosign) with a mirror: refused;
+#   5. no curl (the only downloader install.sh uses): refused, saying so.
 #
 # Containers are named kubeify-installsh-test-* and removed afterwards; the
 # host's openssl (3.x) makes the throwaway key and signature.
@@ -23,7 +24,7 @@ WORK=$(mktemp -d)
 NAME="kubeify-installsh-test-$$"
 cleanup() {
   docker rm -f "$NAME-prep" >/dev/null 2>&1 || true
-  docker rmi -f "$NAME:with-openssl" "$NAME:without-openssl" >/dev/null 2>&1 || true
+  docker rmi -f "$NAME:with-openssl" "$NAME:without-openssl" "$NAME:without-curl" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -121,5 +122,12 @@ run without-openssl "$WORK/4" --version 9.9.9 --dry-run
 [ "$rc" != 0 ] || fail "an unverifiable mirror was accepted"
 grep -q "cannot check the release signature for the mirror" "$WORK/4" || fail "wrong refusal"
 ! grep -q INSTALLED "$WORK/4" || fail "something was installed"
+
+say "5. no curl: refused"
+docker tag "$IMAGE" "$NAME:without-curl"
+run without-curl "$WORK/5" --version 9.9.9 --dry-run
+[ "$rc" != 0 ] || fail "ran without curl"
+grep -q "curl is required" "$WORK/5" || fail "wrong refusal"
+! grep -q INSTALLED "$WORK/5" || fail "something was installed"
 
 say "all install.sh checks passed"
