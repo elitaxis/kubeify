@@ -135,25 +135,24 @@ struct Ctx {
 }
 
 async fn setup() -> Ctx {
+    setup_with(&[]).await
+}
+
+async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
     let (mock_url, mock) = start_mock("https://git.test", "https://git.test").await;
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let enroll = free_port();
-    let s = common::start_with_key(
-        &db,
-        &common::master_key(),
-        &[
-            (
-                "KUBEIFY_AGENT_ENROLL_LISTEN",
-                &format!("127.0.0.1:{enroll}"),
-            ),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
-            // Teardown jobs wait for the (never running) agent: enough
-            // workers that webhook jobs never queue behind them.
-            ("KUBEIFY_JOBS_CONCURRENCY", "16"),
-        ],
-    )
-    .await;
+    let enroll_addr = format!("127.0.0.1:{enroll}");
+    let mut env = vec![
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll_addr.as_str()),
+        ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll_addr.as_str()),
+        // Teardown jobs wait for the (never running) agent: enough
+        // workers that webhook jobs never queue behind them.
+        ("KUBEIFY_JOBS_CONCURRENCY", "16"),
+    ];
+    env.extend_from_slice(extra);
+    let s = common::start_with_key(&db, &common::master_key(), &env).await;
     let api = Api::new(&s, Some(&owner));
 
     // Manifest flow.
@@ -299,8 +298,14 @@ fn github_app_body(
 
 // ------------------------------------------------------------------ tests
 
-/// Starts a webhook delivery whose body never finishes (`Content-Length`
-/// promises more than is sent). Returns the open connection.
+/// The client address the slow-delivery test sends as (through a trusted
+/// proxy, 127.0.0.1): the read slots are per address and process-wide, so
+/// stalling 127.0.0.1's own would hold up every other test's deliveries.
+const SLOW_CLIENT: &str = "198.51.100.7";
+
+/// Starts a webhook delivery from [`SLOW_CLIENT`] whose body never
+/// finishes (`Content-Length` promises more than is sent). Returns the
+/// open connection.
 async fn stalled_delivery(url: &str) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt as _;
     let rest = url.strip_prefix("http://").unwrap();
@@ -308,6 +313,7 @@ async fn stalled_delivery(url: &str) -> tokio::net::TcpStream {
     let mut s = tokio::net::TcpStream::connect(host).await.unwrap();
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\
+         x-forwarded-for: {SLOW_CLIENT}\r\n\
          x-github-event: push\r\nx-github-delivery: {}\r\n\
          x-hub-signature-256: sha256=00\r\ncontent-length: 1000\r\n\r\n{{",
         Uuid::new_v4()
@@ -318,38 +324,63 @@ async fn stalled_delivery(url: &str) -> tokio::net::TcpStream {
 }
 
 /// Security review (low): slow senders cannot hold the webhook's read
-/// slots. One address reads at most two deliveries at a time (the third
-/// is refused at once), and a body must arrive within the read deadline.
+/// slots. One address reads at most two deliveries at a time (further
+/// ones wait for a slot, and are refused after the slot wait), other
+/// addresses are not held up, and a body must arrive within the read
+/// deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_webhook_deliveries_are_bounded() {
+    use kubeify_server::github::webhook::READ_DEADLINE;
     use tokio::io::AsyncReadExt as _;
-    let c = setup().await;
+    let c = setup_with(&[("KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES", "127.0.0.1")]).await;
+    let slow = Hook {
+        url: c.hook.url.clone(),
+        http: reqwest::Client::builder()
+            .default_headers(
+                [(
+                    "x-forwarded-for".parse().unwrap(),
+                    SLOW_CLIENT.parse().unwrap(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .build()
+            .unwrap(),
+    };
+    let stalled_at = std::time::Instant::now();
     let mut a = stalled_delivery(&c.hook.url).await;
     let mut b = stalled_delivery(&c.hook.url).await;
     // Both hold a read slot.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let (st, v, _) = c.hook.send("push", &push_payload("main", SHA1, "x")).await;
+    // Other addresses are not held up, and a burst from one address waits
+    // its turn instead of being refused.
+    let t = std::time::Instant::now();
+    let ping = json!({});
+    let burst = futures::future::join_all((0..6).map(|_| c.hook.send("ping", &ping))).await;
+    for (st, v, _) in burst {
+        assert_eq!(st, 200, "{v}");
+    }
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // A third delivery from the stalled address waits for a slot, and is
+    // refused when none frees up in time.
+    let t = std::time::Instant::now();
+    let (st, v, _) = slow.send("push", &push_payload("main", SHA1, "x")).await;
     assert_eq!(st, 429, "{v}");
+    assert!(t.elapsed() >= Duration::from_secs(8), "{:?}", t.elapsed());
     // The deadline ends both reads with 408.
-    let started = std::time::Instant::now();
     for conn in [&mut a, &mut b] {
         let mut buf = vec![0_u8; 512];
-        let n = tokio::time::timeout(
-            kubeify_server::github::webhook::READ_DEADLINE + Duration::from_secs(10),
-            conn.read(&mut buf),
-        )
-        .await
-        .expect("the server answers within the read deadline")
-        .unwrap();
+        let n = tokio::time::timeout(READ_DEADLINE + Duration::from_secs(10), conn.read(&mut buf))
+            .await
+            .expect("the server answers within the read deadline")
+            .unwrap();
         let text = String::from_utf8_lossy(&buf[..n]);
         assert!(text.starts_with("HTTP/1.1 408"), "{text}");
     }
-    assert!(
-        started.elapsed() < kubeify_server::github::webhook::READ_DEADLINE + Duration::from_secs(5)
-    );
+    assert!(stalled_at.elapsed() < READ_DEADLINE + Duration::from_secs(5));
     drop((a, b));
     // The slots are free again.
-    let (st, v, _) = c.hook.send("ping", &json!({})).await;
+    let (st, v, _) = slow.send("ping", &json!({})).await;
     assert_eq!(st, 200, "{v}");
     c.s.shutdown().await;
 }

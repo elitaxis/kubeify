@@ -7036,7 +7036,7 @@
             }
           },
           "429": {
-            "description": "Too many deliveries from this address or for this app, or too many being read from this address.",
+            "description": "Too many deliveries from this address or for this app, or two from this address still being read after 10 seconds of waiting.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7046,7 +7046,7 @@
             }
           },
           "503": {
-            "description": "Too many deliveries being read; retry.",
+            "description": "Too many deliveries being read (no read slot within 10 seconds); retry.",
             "content": {
               "application/problem+json": {
                 "schema": {

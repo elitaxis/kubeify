@@ -2217,7 +2217,10 @@ why.
   client address limit (600/min, burst 300; IPv6 by /64, `X-Forwarded-For`
   only from `server.rate_limit.trusted_proxies`), then streams the body —
   at most GitHub's 25 MB, eight deliveries read at a time and at most two
-  of them from one client address (`429` beyond), each body within 15
+  of them from one client address (further deliveries from that address
+  wait their turn, since GitHub sends bursts from a few addresses and does
+  not retry a refused delivery; `429` when no slot of the address frees
+  within 10 seconds, `503` when no shared one does), each body within 15
   seconds of its read starting (`408` after that, so slow uploads cannot
   hold the read slots); the router-wide `server.body_limit` does not apply
   to this route — through HMAC-SHA256
