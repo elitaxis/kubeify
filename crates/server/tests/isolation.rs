@@ -3324,6 +3324,169 @@ async fn old_public_database_switches_to_tls_only_with_its_deploy() {
     c.s.shutdown().await;
 }
 
+/// The TLS switch a waiting deploy request carries is checked again when
+/// it is dispatched (council round 5 S1): a 1.1 public database made
+/// private while the request waited stays private (no host port allocated
+/// again, no `database.tls_enable`) and the request fails as stale; one
+/// switched meanwhile by another request deploys without switching again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn waiting_tls_switch_never_republishes_a_private_database() {
+    use kubeify_server::deploy::controls::requests::dispatch;
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Stale switch").await;
+    let mut ids = Vec::new();
+    for (slug, port) in [("cache", 21237), ("queue", 21238)] {
+        let id = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": "redis", "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uuid = Uuid::parse_str(&id).unwrap();
+        sqlx::query(
+            "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', jsonb_build_object('host_port', $2::int))
+              WHERE id = $1",
+        )
+        .bind(uuid)
+        .bind(port)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+            .bind(uuid)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let (cache, queue) = (ids[0].clone(), ids[1].clone());
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1, "supersede_pending": false}),
+            )
+            .await,
+        200,
+    );
+    let deploy = |id: &str| format!("/api/v1/resources/{id}/deploy");
+    let request_id = |v: &Value, field: &str| Uuid::parse_str(v[field].as_str().unwrap()).unwrap();
+    let ports = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            sqlx::query_as::<_, (i32, i32)>(
+                "SELECT container_port, host_port FROM port_allocations WHERE resource_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let public = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            let public: bool =
+                sqlx::query_scalar("SELECT public FROM database_settings WHERE resource_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let spec: Value = sqlx::query_scalar("SELECT spec FROM resources WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let published = spec["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| !p["publish"].is_null());
+            (public, published)
+        }
+    };
+
+    // User A deploys the old public database (the request carries the TLS
+    // switch); user B makes it private, approved and applied first.
+    let a = request_id(
+        &expect(&owner.post(&deploy(&cache), json!({})).await, 201),
+        "id",
+    );
+    let b = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{cache}/exposure"),
+                json!({"public": false}),
+            )
+            .await,
+        200,
+    );
+    let b = request_id(&b, "deployment_request_id");
+    approve_sql(&c.db, b).await;
+    assert!(dispatch(c.s.state(), b, None).await.unwrap().is_some());
+    finish_deployments(&c.db, &cache).await;
+    assert_eq!(public(&cache).await, (false, false));
+    assert_eq!(ports(&cache).await, vec![]);
+    let deployments = deployment_count(&c.db, &cache).await;
+
+    // A's request is approved now: refused, the database stays private.
+    approve_sql(&c.db, a).await;
+    assert_eq!(dispatch(c.s.state(), a, None).await.unwrap(), None);
+    assert_eq!(
+        request_state(&c.db, a).await,
+        ("failed".to_owned(), Some("exposure_changed".to_owned()))
+    );
+    assert_eq!(public(&cache).await, (false, false), "published again");
+    assert_eq!(ports(&cache).await, vec![], "host port allocated again");
+    assert_eq!(deployment_count(&c.db, &cache).await, deployments);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 0);
+    let fail: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'deployment_request.fail'
+          ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(fail["code"], "exposure_changed", "{fail}");
+
+    // Two deploys of the other one wait; the one dispatched first switches it,
+    // the other deploys without switching (or auditing) again.
+    let first = request_id(
+        &expect(&owner.post(&deploy(&queue), json!({})).await, 201),
+        "id",
+    );
+    let second = request_id(
+        &expect(&owner.post(&deploy(&queue), json!({})).await, 201),
+        "id",
+    );
+    approve_sql(&c.db, second).await;
+    assert!(dispatch(c.s.state(), second, None).await.unwrap().is_some());
+    finish_deployments(&c.db, &queue).await;
+    assert_eq!(ports(&queue).await, vec![(6380, 21238)]);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    approve_sql(&c.db, first).await;
+    assert!(dispatch(c.s.state(), first, None).await.unwrap().is_some());
+    assert_eq!(request_state(&c.db, first).await.0, "dispatched");
+    assert_eq!(ports(&queue).await, vec![(6380, 21238)]);
+    assert_eq!(public(&queue).await, (true, true));
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let (_, cfg) = latest_config(&c.db, &queue).await;
+    assert_eq!(cfg["ports"][0]["container_port"], 6380, "{cfg}");
+    assert_eq!(cfg["ports"][0]["host_port"], 21238, "{cfg}");
+    c.s.shutdown().await;
+}
+
 /// A certificate renewal that falls back to a redeploy ships the running
 /// release with only the new TLS files (council round 4 #3): a variable
 /// saved but not deployed stays staged instead of going out under

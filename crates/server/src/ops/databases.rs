@@ -535,6 +535,139 @@ pub(crate) async fn tls_upgrade_audit(
     )
 }
 
+/// What a deploy carrying the TLS switch of a database published before
+/// public databases served TLS ([`crate::deploy::ops::Exposure::tls_upgrade`])
+/// does, given the database as it stands under its resource row lock.
+/// [`prepare_deploy`] decided the switch without that lock, and a
+/// deployment request may wait for approval long after it: the database
+/// may have been made private (or moved) meanwhile, and the snapshot was
+/// built from the public spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsUpgrade {
+    /// Still public without TLS on the host port it was prepared for:
+    /// switch it with the deployment.
+    Apply,
+    /// Already switched on that host port (another deploy did it):
+    /// nothing left to apply.
+    Done,
+    /// Made private, or published on another host port, since: the
+    /// deploy must be refused (applying it would publish the database
+    /// again).
+    Stale,
+}
+
+/// Why a deploy carrying a TLS switch is refused ([`TlsUpgrade::Stale`]).
+pub(crate) const TLS_UPGRADE_STALE: &str = "the database's public access changed since this deploy was prepared (it was made private or published on another port); deploy it again";
+
+/// [`TlsUpgrade`] from the database's current state: whether it is public
+/// (settings row and a published listener), whether its spec serves TLS,
+/// the host port of its listener, and the host port the switch was
+/// prepared for.
+fn tls_upgrade_check(
+    public: bool,
+    tls: bool,
+    host_port: Option<u16>,
+    prepared: Option<u16>,
+) -> TlsUpgrade {
+    if !public || host_port != prepared {
+        TlsUpgrade::Stale
+    } else if tls {
+        TlsUpgrade::Done
+    } else {
+        TlsUpgrade::Apply
+    }
+}
+
+/// Checks a TLS switch ([`TlsUpgrade`]) against the locked resource `r`,
+/// read in `conn` (the transaction holding its row lock).
+pub(crate) async fn recheck_tls_upgrade(
+    conn: &mut sqlx::PgConnection,
+    r: &Resource,
+    e: crate::deploy::ops::Exposure,
+) -> Result<TlsUpgrade, ApiError> {
+    use kubeify_core::deploy::spec::ResourceSpec;
+    let Some(s) = db::get_database(&mut *conn, r.id.as_uuid()).await? else {
+        return Ok(TlsUpgrade::Stale);
+    };
+    let Some(engine) = Engine::parse(&s.engine) else {
+        return Ok(TlsUpgrade::Stale);
+    };
+    let spec: ResourceSpec = serde_json::from_value(r.spec.clone())
+        .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
+    let tls = catalogue::tls_enabled(&spec);
+    // The published listener: the plain port before the switch, the
+    // public (TLS) port after it.
+    let listener = if tls {
+        engine.public_port()
+    } else {
+        engine.port()
+    };
+    let published = spec
+        .ports
+        .iter()
+        .find(|p| p.container_port == listener)
+        .and_then(|p| p.publish.as_ref());
+    let host_port = ddb::resource_ports(&mut *conn, r.id)
+        .await?
+        .iter()
+        .find(|p| p.container_port == i32::from(listener))
+        .and_then(|p| u16::try_from(p.host_port).ok())
+        .or_else(|| published.and_then(|p| p.host_port));
+    Ok(tls_upgrade_check(
+        s.public && published.is_some(),
+        tls,
+        host_port,
+        e.host_port,
+    ))
+}
+
+#[cfg(test)]
+mod tls_upgrade_tests {
+    use super::{TlsUpgrade, tls_upgrade_check};
+
+    #[test]
+    fn switch_applies_only_to_the_public_database_it_was_prepared_for() {
+        // Untouched since it was prepared: switch it.
+        assert_eq!(
+            tls_upgrade_check(true, false, Some(21235), Some(21235)),
+            TlsUpgrade::Apply
+        );
+        assert_eq!(
+            tls_upgrade_check(true, false, None, None),
+            TlsUpgrade::Apply
+        );
+        // Another deploy switched it on the same port: nothing to apply.
+        assert_eq!(
+            tls_upgrade_check(true, true, Some(21235), Some(21235)),
+            TlsUpgrade::Done
+        );
+        // Made private meanwhile (TLS dropped, port freed): refused, never
+        // published again.
+        assert_eq!(
+            tls_upgrade_check(false, false, None, Some(21235)),
+            TlsUpgrade::Stale
+        );
+        assert_eq!(
+            tls_upgrade_check(false, false, Some(21235), Some(21235)),
+            TlsUpgrade::Stale
+        );
+        // Published on another port (TLS or not): the snapshot's port is
+        // wrong.
+        assert_eq!(
+            tls_upgrade_check(true, true, Some(21300), Some(21235)),
+            TlsUpgrade::Stale
+        );
+        assert_eq!(
+            tls_upgrade_check(true, false, Some(21300), Some(21235)),
+            TlsUpgrade::Stale
+        );
+        assert_eq!(
+            tls_upgrade_check(true, true, Some(21300), None),
+            TlsUpgrade::Stale
+        );
+    }
+}
+
 #[cfg(test)]
 mod tls_tests {
     use super::cert_facts;

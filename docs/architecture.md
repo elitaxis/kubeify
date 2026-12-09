@@ -1062,7 +1062,11 @@ secure. Compression is left to Postgres (TOAST for long lines).
   snapshot fingerprints. A database published before TLS is switched by
   its next deploy: `ops::databases::prepare_deploy` returns the switched
   spec and an `Exposure { tls_upgrade }` that `deploy::ops::start` (or
-  the request dispatch) applies with the deployment. Deployments that reuse a stored release
+  the request dispatch) applies with the deployment, after checking again
+  under the resource row lock (`ops::databases::recheck_tls_upgrade`) that
+  the database is still public without TLS on that host port: already
+  switched skips it, made private or moved refuses the deploy
+  (`exposure_changed`). Deployments that reuse a stored release
   (redeploy, rollback, restart, start, stop, scale; approved rollbacks at
   dispatch) go through `ops::databases::rebase_release`, which swaps in
   the current spec's command, ports and TLS mounts, the current port

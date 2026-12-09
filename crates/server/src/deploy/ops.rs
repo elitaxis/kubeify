@@ -159,6 +159,25 @@ fn stopped_restart() -> ApiError {
         .with_extension("reason", json!("resource_stopped"))
 }
 
+/// Whether the TLS switch `e` ([`Exposure::tls_upgrade`]) is still to be
+/// applied to the locked database `r`: `false` when another deploy made it
+/// already; refused (`exposure_changed`) when the database was made private
+/// or published on another port since the deploy was prepared.
+pub(crate) async fn tls_upgrade_applies(
+    conn: &mut PgConnection,
+    r: &Resource,
+    e: Exposure,
+) -> Result<bool, ApiError> {
+    use crate::ops::databases::{TLS_UPGRADE_STALE, TlsUpgrade, recheck_tls_upgrade};
+    match recheck_tls_upgrade(conn, r, e).await? {
+        TlsUpgrade::Apply => Ok(true),
+        TlsUpgrade::Done => Ok(false),
+        TlsUpgrade::Stale => {
+            Err(conflict(TLS_UPGRADE_STALE).with_extension("reason", json!("exposure_changed")))
+        }
+    }
+}
+
 /// The audit target of a resource.
 #[must_use]
 pub fn resource_audit(r: &Resource) -> AuditTarget {
@@ -608,13 +627,19 @@ async fn start_fresh(
     }
     let mut entries = Vec::new();
     if let Some(e) = req.exposure {
-        crate::api::databases::apply_exposure(state, m.conn(), &locked, e).await?;
+        // The TLS switch of an old public database was decided before the
+        // lock: the database may have been made private (or switched by
+        // another deploy) since.
+        let apply = !e.tls_upgrade || tls_upgrade_applies(m.conn(), &locked, e).await?;
+        if apply {
+            crate::api::databases::apply_exposure(state, m.conn(), &locked, e).await?;
+        }
         // The host port was allocated just now: the snapshot publishes it.
         source.config["ports"] = snapshot::ports_of(m.conn(), locked.id).await?;
         source.config_hash = snapshot::hash_config(&source.config);
         // An exposure change the caller asked for is audited by it; the
         // TLS switch of an old public database here.
-        if e.tls_upgrade {
+        if apply && e.tls_upgrade {
             entries.push(
                 crate::ops::databases::tls_upgrade_audit(m.conn(), &locked, e, Value::Null).await?,
             );

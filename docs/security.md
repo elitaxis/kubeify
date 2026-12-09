@@ -2061,7 +2061,12 @@ the same host port by its next deploy (audited as `database.tls_enable`):
 the switch is an exposure change applied in the deployment's transaction
 (or with its deployment request, when that is dispatched), so a deploy
 refused by a freeze window, quota, policy or approval leaves the database
-as it was. Redis/Valkey become TLS-only on that port; the other engines
+as it was. The switch is decided when the deploy is made but applied under
+the resource row lock, where it is checked again: a database made private
+(or published on another port) since is never published again, the deploy
+is refused (`409`, or the waiting request fails with `exposure_changed`);
+one switched meanwhile by another deploy is deployed without switching
+again. Redis/Valkey become TLS-only on that port; the other engines
 start offering TLS (see the upgrade notes in [install.md](install.md#updating-kubeify)).
 Public access needs the agent listeners (the CA); with them disabled, a
 publish is refused.
