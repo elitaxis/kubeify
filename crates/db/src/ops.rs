@@ -1328,3 +1328,240 @@ pub async fn forget_command_data<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result
     .await?;
     Ok(())
 }
+
+// ------------------------------------------------------------- database TLS
+
+/// TLS state of a public database (`database_tls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseTls {
+    /// Resource.
+    pub resource_id: Uuid,
+    /// `internal` (Kubeify's CA) or `public` (certificate of the linked
+    /// domain).
+    pub issuer: String,
+    /// The public certificate installed.
+    pub certificate_id: Option<Uuid>,
+    /// Its fingerprint when installed.
+    pub certificate_fingerprint: Option<String>,
+    /// Material the container serves (snapshot-style fingerprints).
+    pub delivered_print: Option<String>,
+    /// The deployment that ran when a live reload delivered it.
+    pub delivered_deployment_id: Option<Uuid>,
+    /// Last time a certificate was stored.
+    pub renewed_at: Option<OffsetDateTime>,
+    /// `reload`, `redeploy` or `approval`.
+    pub last_delivery: Option<String>,
+    /// Last delivery attempt.
+    pub attempted_at: Option<OffsetDateTime>,
+    /// No attempt before (backoff after failures).
+    pub next_attempt_at: Option<OffsetDateTime>,
+    /// Failures in a row.
+    pub failures: i32,
+    /// Last failure (no secrets).
+    pub last_error: Option<String>,
+    /// Why the linked domain's public certificate is not installed yet.
+    pub public_pending: Option<String>,
+    /// Expiry the last alert was for.
+    pub alerted_not_after: Option<OffsetDateTime>,
+    /// Threshold (days) of the last alert.
+    pub alerted_threshold: Option<i32>,
+}
+
+/// A database's TLS state.
+pub async fn get_database_tls<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+) -> Result<Option<DatabaseTls>, DbError> {
+    Ok(sqlx::query_as!(
+        DatabaseTls,
+        "SELECT resource_id, issuer, certificate_id, certificate_fingerprint, delivered_print,
+                delivered_deployment_id, renewed_at, last_delivery, attempted_at, next_attempt_at,
+                failures, last_error, public_pending, alerted_not_after, alerted_threshold
+         FROM database_tls WHERE resource_id = $1",
+        resource
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// A public database (a live resource in a live environment and project)
+/// and its domain, if it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicDatabase {
+    /// Resource.
+    pub resource_id: Uuid,
+    /// Org.
+    pub org_id: Uuid,
+    /// Its domain's host name.
+    pub domain: Option<String>,
+}
+
+/// Every public database, oldest first.
+pub async fn public_databases<'e>(e: impl PgExecutor<'e>) -> Result<Vec<PublicDatabase>, DbError> {
+    Ok(sqlx::query_as!(
+        PublicDatabase,
+        r#"SELECT d.resource_id AS "resource_id!", r.org_id AS "org_id!",
+                  (SELECT dm.hostname FROM domains dm WHERE dm.resource_id = r.id
+                   ORDER BY dm.created_at, dm.id LIMIT 1) AS domain
+           FROM database_settings d
+           JOIN resources r ON r.id = d.resource_id
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE d.public AND r.deleted_at IS NULL AND en.deleted_at IS NULL
+             AND p.deleted_at IS NULL
+           ORDER BY d.created_at, d.resource_id"#
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Records the certificate a database now stores (`issuer` with the public
+/// certificate's ID and fingerprint, or internal).
+pub async fn set_database_tls_installed<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    issuer: &str,
+    certificate: Option<(Uuid, &str)>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO database_tls (resource_id, issuer, certificate_id, certificate_fingerprint,
+                                   renewed_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (resource_id) DO UPDATE SET issuer = $2, certificate_id = $3,
+             certificate_fingerprint = $4, renewed_at = now(), updated_at = now()",
+        resource,
+        issuer,
+        certificate.map(|c| c.0),
+        certificate.map(|c| c.1),
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The running container serves `print` (`deployment`: the deployment that
+/// ran when a live reload delivered it).
+pub async fn set_database_tls_delivered<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    print: &str,
+    deployment: Option<Uuid>,
+    delivery: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO database_tls (resource_id, delivered_print, delivered_deployment_id,
+                                   last_delivery, attempted_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (resource_id) DO UPDATE SET delivered_print = $2,
+             delivered_deployment_id = $3, last_delivery = $4, attempted_at = now(),
+             next_attempt_at = NULL, failures = 0, last_error = NULL, updated_at = now()",
+        resource,
+        print,
+        deployment,
+        delivery,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// A delivery was started but completes later (a redeploy, a deployment
+/// request awaiting approval): no attempt before `next_attempt_at`.
+pub async fn set_database_tls_attempt<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    delivery: &str,
+    next_attempt_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO database_tls (resource_id, last_delivery, attempted_at, next_attempt_at)
+         VALUES ($1, $2, now(), $3)
+         ON CONFLICT (resource_id) DO UPDATE SET last_delivery = $2, attempted_at = now(),
+             next_attempt_at = $3, updated_at = now()",
+        resource,
+        delivery,
+        next_attempt_at,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// A renewal or delivery failed: counts it and backs off. Returns the
+/// failures in a row.
+pub async fn set_database_tls_failure<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    error: &str,
+    next_attempt_at: OffsetDateTime,
+) -> Result<i32, DbError> {
+    Ok(sqlx::query_scalar!(
+        "INSERT INTO database_tls (resource_id, attempted_at, next_attempt_at, failures,
+                                   last_error)
+         VALUES ($1, now(), $3, 1, $2)
+         ON CONFLICT (resource_id) DO UPDATE SET attempted_at = now(), next_attempt_at = $3,
+             failures = database_tls.failures + 1, last_error = $2, updated_at = now()
+         RETURNING failures",
+        resource,
+        error,
+        next_attempt_at,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Why the linked domain's public certificate is not installed (`None`:
+/// nothing pending). Returns whether it changed.
+pub async fn set_database_tls_public_pending<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    pending: Option<&str>,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "INSERT INTO database_tls (resource_id, public_pending) VALUES ($1, $2)
+         ON CONFLICT (resource_id) DO UPDATE SET public_pending = $2, updated_at = now()
+         WHERE database_tls.public_pending IS DISTINCT FROM $2",
+        resource,
+        pending,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Records an expiry alert once per (expiry, threshold); `false` when it
+/// was already raised.
+pub async fn record_database_tls_alert<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+    not_after: OffsetDateTime,
+    threshold: i32,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "INSERT INTO database_tls (resource_id, alerted_not_after, alerted_threshold)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (resource_id) DO UPDATE SET alerted_not_after = $2,
+             alerted_threshold = $3, updated_at = now()
+         WHERE database_tls.alerted_not_after IS DISTINCT FROM $2
+            OR database_tls.alerted_threshold IS DISTINCT FROM $3",
+        resource,
+        not_after,
+        threshold,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Forgets a database's TLS state (public access turned off).
+pub async fn delete_database_tls<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM database_tls WHERE resource_id = $1", resource)
+        .execute(e)
+        .await?;
+    Ok(())
+}

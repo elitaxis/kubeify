@@ -395,6 +395,119 @@ pub fn masked_public_url(engine: Engine, host: &str, port: u16, c: &Credentials)
     public_connection_url(engine, host, port, &masked).replace("PASSWORD", "****")
 }
 
+/// What a public client verifies the server certificate against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TlsRoots {
+    /// Kubeify's internal CA (the certificate the API returns).
+    Kubeify,
+    /// The system's public roots: the database serves a publicly trusted
+    /// certificate (Let's Encrypt) for its linked domain.
+    System,
+}
+
+/// [`public_connection_url`] for a certificate verified against `roots`.
+/// With the system's roots, libpq needs `sslrootcert=system` (it reads
+/// `~/.postgresql/root.crt` otherwise); the other drivers verify against
+/// the system's roots by default.
+#[must_use]
+pub fn public_url_for(
+    engine: Engine,
+    host: &str,
+    port: u16,
+    c: &Credentials,
+    roots: TlsRoots,
+) -> String {
+    let url = public_connection_url(engine, host, port, c);
+    match (engine, roots) {
+        (Engine::Postgres, TlsRoots::System) => format!("{url}&sslrootcert=system"),
+        _ => url,
+    }
+}
+
+/// [`public_url_for`] with the password replaced by `****`.
+#[must_use]
+pub fn masked_public_url_for(
+    engine: Engine,
+    host: &str,
+    port: u16,
+    c: &Credentials,
+    roots: TlsRoots,
+) -> String {
+    let masked = Credentials {
+        password: "PASSWORD".into(),
+        ..c.clone()
+    };
+    public_url_for(engine, host, port, &masked, roots).replace("PASSWORD", "****")
+}
+
+/// The command that makes a running database load a renewed certificate
+/// whose files were replaced in place under [`TLS_DIR`] (run as root in
+/// the container, with its environment). It refreshes the server's private
+/// copy of the key first, then asks the engine to reload: PostgreSQL
+/// `pg_reload_conf()`, MariaDB `FLUSH SSL` (as `root@localhost` over the
+/// socket), MongoDB `rotateCertificates`, Redis/Valkey `CONFIG SET` of the
+/// `tls-*` files (to fresh copies: setting the same path may keep the
+/// loaded context). Credentials come from the container's environment,
+/// never the command line. `None`: MySQL, whose `ALTER INSTANCE RELOAD
+/// TLS` needs an administrative account Kubeify does not hold (its root
+/// password is random and unknown); it gets a redeploy instead.
+#[must_use]
+pub fn tls_reload_command(engine: Engine) -> Option<Vec<String>> {
+    let sh = |script: String| Some(vec!["sh".to_owned(), "-c".to_owned(), script]);
+    let user = engine.run_user();
+    let key_copy = |combined: bool| {
+        let chain = if combined {
+            format!("cat {TLS_CERT_PATH} >> {TLS_RUN_DIR}/server.key.new; ")
+        } else {
+            String::new()
+        };
+        format!(
+            "set -e; umask 077; mkdir -p {TLS_RUN_DIR}; cp {TLS_KEY_PATH} {TLS_RUN_DIR}/server.key.new; \
+             {chain}chown {user}:{user} {TLS_RUN_DIR}/server.key.new; \
+             mv -f {TLS_RUN_DIR}/server.key.new {TLS_RUN_DIR}/server.key; "
+        )
+    };
+    match engine {
+        Engine::Postgres => sh(format!(
+            "{}test \"$(psql -v ON_ERROR_STOP=1 -X -At -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" \
+             -c 'SELECT pg_reload_conf()')\" = t",
+            key_copy(false)
+        )),
+        Engine::Mysql => None,
+        Engine::Mariadb => sh(format!(
+            "{}mariadb --protocol=socket -uroot -e 'FLUSH SSL'",
+            key_copy(false)
+        )),
+        Engine::Mongodb => sh(format!(
+            "{}mongosh --quiet --norc --host 127.0.0.1 --eval '\
+             const a = db.getSiblingDB(\"admin\"); \
+             a.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); \
+             const r = a.adminCommand({{rotateCertificates: 1}}); \
+             if (r.ok !== 1) {{ print(JSON.stringify(r)); quit(1); }}'",
+            key_copy(true)
+        )),
+        Engine::Redis | Engine::Valkey => {
+            let cli = if engine == Engine::Redis {
+                "redis-cli"
+            } else {
+                "valkey-cli"
+            };
+            sh(format!(
+                "set -e; umask 077; d={TLS_RUN_DIR}/r$(date +%s)$$; mkdir -p \"$d\"; \
+                 cp {TLS_CERT_PATH} {TLS_KEY_PATH} {TLS_CA_PATH} \"$d/\"; \
+                 out=$(REDISCLI_AUTH=\"$REDIS_PASSWORD\" {cli} -p {port} CONFIG SET \
+                 tls-cert-file \"$d/server.crt\" tls-key-file \"$d/server.key\" \
+                 tls-ca-cert-file \"$d/ca.crt\"); \
+                 for o in {TLS_RUN_DIR}/r*; do [ \"$o\" = \"$d\" ] || rm -rf \"$o\"; done; \
+                 echo \"$out\"; [ \"$out\" = OK ]",
+                port = engine.port()
+            ))
+        }
+    }
+}
+
 /// The container spec of a database. `public`: publish it on the host
 /// (`Some(None)`: any port from the server's range) with TLS
 /// ([`set_public`]).
@@ -836,6 +949,96 @@ mod tests {
         assert!(public_connection_url(Engine::Valkey, "h", 1, &c).starts_with("rediss://"));
         let m = masked_public_url(Engine::Redis, "h", 1, &c);
         assert_eq!(m, "rediss://default:****@h:1/0");
+    }
+
+    #[test]
+    fn public_urls_for_a_publicly_trusted_certificate() {
+        let c = creds();
+        assert_eq!(
+            public_url_for(
+                Engine::Postgres,
+                "db.example.com",
+                20001,
+                &c,
+                TlsRoots::System
+            ),
+            "postgresql://app:p%40ss%20w%2Frd@db.example.com:20001/shop_db?sslmode=verify-full&sslrootcert=system"
+        );
+        assert_eq!(
+            public_url_for(Engine::Postgres, "h", 1, &c, TlsRoots::Kubeify),
+            public_connection_url(Engine::Postgres, "h", 1, &c)
+        );
+        for e in [
+            Engine::Mysql,
+            Engine::Mariadb,
+            Engine::Mongodb,
+            Engine::Redis,
+        ] {
+            assert_eq!(
+                public_url_for(e, "db.example.com", 1, &c, TlsRoots::System),
+                public_connection_url(e, "db.example.com", 1, &c),
+                "{e:?}"
+            );
+        }
+        let m = masked_public_url_for(Engine::Postgres, "db.example.com", 1, &c, TlsRoots::System);
+        assert!(
+            m.contains(":****@") && m.ends_with("sslrootcert=system"),
+            "{m}"
+        );
+    }
+
+    /// Every engine but MySQL reloads a renewed certificate live; the
+    /// commands refresh the private key copy first and never carry a
+    /// password (credentials come from the container's environment).
+    #[test]
+    fn tls_reload_commands() {
+        assert!(tls_reload_command(Engine::Mysql).is_none());
+        for e in [
+            Engine::Postgres,
+            Engine::Mariadb,
+            Engine::Mongodb,
+            Engine::Redis,
+            Engine::Valkey,
+        ] {
+            let c = tls_reload_command(e).unwrap();
+            assert_eq!(&c[..2], &["sh".to_owned(), "-c".to_owned()]);
+            let script = &c[2];
+            assert!(script.starts_with("set -e; umask 077;"), "{e:?}: {script}");
+            assert!(script.contains(TLS_KEY_PATH), "{e:?}: {script}");
+            assert!(
+                !script.contains("PASSWORD=")
+                    || script.contains("REDISCLI_AUTH=\"$REDIS_PASSWORD\""),
+                "{script}"
+            );
+            for arg in ["--password", "-p \"$REDIS", "-p \"$MONGO", "-p\"$"] {
+                assert!(!script.contains(arg), "{e:?}: {script}");
+            }
+        }
+        let pg = tls_reload_command(Engine::Postgres).unwrap();
+        assert!(pg[2].contains("pg_reload_conf()"), "{}", pg[2]);
+        assert!(pg[2].contains("chown postgres:postgres"), "{}", pg[2]);
+        let mongo = tls_reload_command(Engine::Mongodb).unwrap();
+        assert!(mongo[2].contains("rotateCertificates"), "{}", mongo[2]);
+        assert!(
+            mongo[2].contains("process.env.MONGO_INITDB_ROOT_PASSWORD"),
+            "{}",
+            mongo[2]
+        );
+        // Key and chain in one file, as at start.
+        assert!(
+            mongo[2].contains(&format!("cat {TLS_CERT_PATH} >>")),
+            "{}",
+            mongo[2]
+        );
+        let maria = tls_reload_command(Engine::Mariadb).unwrap();
+        assert!(maria[2].contains("FLUSH SSL"), "{}", maria[2]);
+        let valkey = tls_reload_command(Engine::Valkey).unwrap();
+        assert!(
+            valkey[2].contains("valkey-cli -p 6379 CONFIG SET"),
+            "{}",
+            valkey[2]
+        );
+        assert!(valkey[2].contains("tls-cert-file"), "{}", valkey[2]);
     }
 
     /// The Redis/Valkey command still keeps the password off the command

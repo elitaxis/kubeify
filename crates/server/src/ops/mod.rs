@@ -16,6 +16,7 @@
 
 pub mod channels;
 pub mod cron;
+pub mod database_tls;
 pub mod databases;
 pub mod logs;
 pub mod terminal;

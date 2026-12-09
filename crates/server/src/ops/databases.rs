@@ -250,11 +250,14 @@ pub fn org_of(r: &Resource) -> OrgId {
 /// Lifetime of a public database's server certificate (at most the
 /// intermediate CA's remaining lifetime).
 pub const TLS_VALIDITY: time::Duration = time::Duration::days(397);
-/// A deploy renews the certificate when less than this remains.
+/// The certificate is renewed (by the `database.tls` job, or a deploy)
+/// when less than this remains.
 pub const TLS_RENEW_BEFORE: time::Duration = time::Duration::days(30);
 
-/// The names a database's certificate is issued for: its server's public
-/// address (what public clients connect to; an IP or DNS SAN) and its
+/// The names a database's certificate from Kubeify's CA is issued for: its
+/// server's public address (what public clients connect to; an IP or DNS
+/// SAN), its linked domain (while the domain's public certificate is not
+/// in use yet, clients with Kubeify's CA can verify that name too) and its
 /// slug (its host name in the environment).
 pub async fn tls_names(state: &AppState, r: &Resource) -> Vec<String> {
     let mut names = Vec::new();
@@ -271,13 +274,20 @@ pub async fn tls_names(state: &AppState, r: &Resource) -> Vec<String> {
             names.push(addr);
         }
     }
+    if let Ok(domains) = kubeify_db::routing::list_for_resource(&state.pool, r.id).await {
+        for d in domains {
+            if !d.hostname.starts_with("*.") && !names.contains(&d.hostname) {
+                names.push(d.hostname);
+            }
+        }
+    }
     names.push(r.slug.clone());
     names
 }
 
 /// The validity end and SANs (as strings) of the first certificate in
 /// `pem`.
-fn cert_facts(pem: &[u8]) -> Option<(time::OffsetDateTime, Vec<String>)> {
+pub fn cert_facts(pem: &[u8]) -> Option<(time::OffsetDateTime, Vec<String>)> {
     let (_, block) = x509_parser::pem::parse_x509_pem(pem).ok()?;
     let cert = block.parse_x509().ok()?;
     let not_after =
@@ -332,89 +342,15 @@ pub async fn tls_state(state: &AppState, r: &Resource) -> Result<Option<TlsState
     }))
 }
 
-/// Makes sure a database whose spec serves TLS has a server certificate
-/// from Kubeify's internal CA that covers its current names
-/// ([`tls_names`]) and stays valid for [`TLS_RENEW_BEFORE`], and the
-/// current CA certificate; issues a new certificate and key otherwise. The
-/// key is stored sealed like any secret file (never in plain text at rest)
-/// and reaches the container only through the deployment's sealed
-/// snapshot. Returns whether anything was written.
+/// Makes sure a database whose spec serves TLS stores a current server
+/// certificate (see [`crate::ops::database_tls::ensure`]): its linked
+/// domain's public certificate while one is usable, else one from
+/// Kubeify's internal CA, and the current CA certificate. Returns whether
+/// anything was written.
 pub async fn ensure_tls(state: &AppState, r: &Resource) -> Result<bool, ApiError> {
-    let hub = state.agents.as_ref().ok_or_else(|| {
-        ApiError::from(kubeify_core::Error::Conflict(
-            "a public database needs Kubeify's certificate authority, which runs with the agent listeners (disabled on this control plane)".into(),
-        ))
-    })?;
-    let names = tls_names(state, r).await;
-    let ca_pem = hub.ca().trust_bundle_pem();
-    let now = time::OffsetDateTime::now_utc();
-    let files = ddb::list_files(&state.pool, r.id).await?;
-    let get = |p: &str| files.iter().find(|f| f.path == p);
-    let current = get(catalogue::TLS_CERT_PATH).and_then(|f| cert_facts(&f.content));
-    let cert_ok = get(catalogue::TLS_KEY_PATH).is_some_and(|k| k.secret)
-        && current.as_ref().is_some_and(|(not_after, have)| {
-            *not_after - now > TLS_RENEW_BEFORE && names.iter().all(|n| have.contains(n))
-        });
-    let ca_ok = get(catalogue::TLS_CA_PATH).is_some_and(|f| f.content == ca_pem.as_bytes());
-    if cert_ok && ca_ok {
-        return Ok(false);
-    }
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    if !cert_ok {
-        let cert = hub
-            .ca()
-            .issue_service(
-                &format!("kubeify database {}", r.slug),
-                &names,
-                TLS_VALIDITY,
-                now,
-            )
-            .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
-        let key = state
-            .keyring
-            .encrypt(
-                &snapshot::file_context(r.org_id, r.id, catalogue::TLS_KEY_PATH),
-                cert.key_pem.as_bytes(),
-            )
-            .await
-            .map_err(|e| ApiError::from(kubeify_core::Error::from(e)))?;
-        ddb::put_file(
-            &mut tx,
-            r.id,
-            &ddb::StoredFile {
-                path: catalogue::TLS_KEY_PATH.to_owned(),
-                secret: true,
-                content: key,
-            },
-        )
-        .await?;
-        ddb::put_file(
-            &mut tx,
-            r.id,
-            &ddb::StoredFile {
-                path: catalogue::TLS_CERT_PATH.to_owned(),
-                secret: false,
-                content: cert.chain_pem.into_bytes(),
-            },
-        )
-        .await?;
-    }
-    ddb::put_file(
-        &mut tx,
-        r.id,
-        &ddb::StoredFile {
-            path: catalogue::TLS_CA_PATH.to_owned(),
-            secret: false,
-            content: ca_pem.into_bytes(),
-        },
-    )
-    .await?;
-    tx.commit().await.map_err(kubeify_db::DbError::from)?;
-    Ok(true)
+    Ok(crate::ops::database_tls::ensure(state, r, false)
+        .await?
+        .is_some())
 }
 
 /// Drops a database's TLS files (public access turned off).
@@ -425,7 +361,8 @@ pub async fn drop_tls(conn: &mut sqlx::PgConnection, r: &Resource) -> Result<(),
         .map(|f| f.path)
         .filter(|p| !p.starts_with(catalogue::TLS_DIR))
         .collect();
-    ddb::retain_files(conn, r.id, &keep).await?;
+    ddb::retain_files(&mut *conn, r.id, &keep).await?;
+    db::delete_database_tls(&mut *conn, r.id.as_uuid()).await?;
     Ok(())
 }
 
@@ -496,8 +433,8 @@ pub async fn prepare_deploy(
     let current = upgraded.as_ref().unwrap_or(r);
     let spec: ResourceSpec = serde_json::from_value(current.spec.clone())
         .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
-    if catalogue::tls_enabled(&spec) {
-        ensure_tls(state, current).await?;
+    if catalogue::tls_enabled(&spec) && ensure_tls(state, current).await? {
+        crate::ops::database_tls::refresh_public_url(state, current, engine).await?;
     }
     Ok(upgraded)
 }
