@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use http::HeaderMap;
 use kubeify_core::authz::Permission;
@@ -19,9 +19,10 @@ use tokio::sync::broadcast::error::RecvError;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::resources::load_authorized;
+use super::resources::{load_authorized, resource_target};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, Mutation};
+use crate::auth::live::{Need, REVOKED_CLOSE_CODE, StreamAuth, recheck_interval};
 use crate::deploy::ops::resource_audit as resource_audit_target;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
 use crate::http::origin;
@@ -403,7 +404,12 @@ pub async fn live_logs(
     .await?;
     let filter = Filter::new(&q)?;
     let tail = t.tail.unwrap_or(100).clamp(0, MAX_LIMIT);
-    Ok(ws.on_upgrade(move |socket| live(socket, state, r.id.as_uuid(), filter, tail)))
+    let auth = StreamAuth::new(
+        &caller,
+        session.as_ref().map(|s| s.id),
+        Need::Permission(Permission::LogRead, resource_target(&r)),
+    );
+    Ok(ws.on_upgrade(move |socket| live(socket, state, r.id.as_uuid(), filter, tail, auth)))
 }
 
 /// Same-origin check for WebSocket handshakes.
@@ -431,7 +437,14 @@ async fn send(socket: &mut WebSocket, msg: &LogStreamMessage) -> bool {
     }
 }
 
-async fn live(mut socket: WebSocket, state: AppState, resource: Uuid, filter: Filter, tail: i64) {
+async fn live(
+    mut socket: WebSocket,
+    state: AppState,
+    resource: Uuid,
+    filter: Filter,
+    tail: i64,
+    mut auth: StreamAuth,
+) {
     let _open = state.metrics.websocket();
     let mut events = state.ops.log_events.subscribe();
     let Ok(mut last) = db::max_log_seq(&state.pool, resource).await else {
@@ -457,8 +470,9 @@ async fn live(mut socket: WebSocket, state: AppState, resource: Uuid, filter: Fi
     }
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    let mut ping = tokio::time::interval(recheck_interval(&state));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.reset();
     loop {
         let wake = tokio::select! {
             () = state.shutdown.cancelled() => break,
@@ -473,6 +487,15 @@ async fn live(mut socket: WebSocket, state: AppState, resource: Uuid, filter: Fi
             },
             _ = poll.tick() => true,
             _ = ping.tick() => {
+                if let Err(why) = auth.recheck(&state).await {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: REVOKED_CLOSE_CODE,
+                            reason: why.into(),
+                        })))
+                        .await;
+                    return;
+                }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     return;
                 }

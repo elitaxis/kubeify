@@ -316,6 +316,14 @@ impl Authority {
         self.snapshot().intermediate.not_after
     }
 
+    /// The active intermediate certificate (DER): what newly issued
+    /// certificates chain to. A stored certificate chaining to another one
+    /// was issued before a rotation.
+    #[must_use]
+    pub fn intermediate_der(&self) -> Vec<u8> {
+        self.snapshot().intermediate.cert_der.clone()
+    }
+
     /// Trust anchors (DER) handed to agents: every unexpired root, active
     /// first.
     #[must_use]

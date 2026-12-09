@@ -202,7 +202,12 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
   mounted only with `server.dev_endpoints=true`, for instance admins.
 - **Mail** is queued in the caller's transaction (`mail.send`, retried with
   backoff, 8 attempts); the payload is encrypted with the instance data
-  key so single-use links never sit in `jobs` in plaintext.
+  key so single-use links never sit in `jobs` in plaintext. Password reset
+  and verification mails that anonymous clients request go through
+  `auth.account_mail` first (payload: the address and the client's
+  address and user agent, no token): the request does the same work for
+  every address and the job looks the account up, issues the token and
+  queues `mail.send`.
 - **Agents**: see [Servers and agents](#servers-and-agents-phase-2).
 
 ### Job concurrency classes (Phase 10)
@@ -216,7 +221,7 @@ certificate renewals, mail and notifications behind them.
 
 | Class | Kinds | Slots per instance | Per-key cap (cluster-wide) |
 |---|---|---|---|
-| `control` | `mail.send`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
+| `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
 | `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
@@ -523,7 +528,13 @@ provider later is refused):
   `inet kubeify` / ufw / firewalld, Docker-published ports governed by a
   `forward` chain, revert timer, drift; applied by the agent after the
   installer/join asked. `kubeify-network.service` restores mesh and
-  firewall at boot before Docker.
+  firewall at boot before Docker. On a k3s node it also keeps pods and
+  Kubeify's Docker workloads apart (`Policy::cluster_guard`: new
+  connections between the pod interfaces and the workload, stack and
+  build bridges are dropped both ways, except DNATed public ports, and
+  those bridges never reach the cluster's Service network); the
+  namespaces' egress policies leave LAN and VPC ranges, Docker's pools
+  included, reachable.
 
 See `docs/security.md` (mesh trust model, relay, firewall) and
 `docs/install.md` (flags, prompts).
@@ -612,7 +623,13 @@ deployment (10 000 lines); config diffs compare snapshots
 Commands that carry secrets are **sealed**: their payload is stored
 encrypted with the instance data key (`agent_commands.payload_sealed`) and
 decrypted by the holding instance right before it goes onto the agent's
-mTLS stream. The agent finds everything by label (`kubeify.managed`,
+mTLS stream. Only `pending` and `running` rows keep a payload: a trigger
+(`agent_commands_drop_finished_payload`) empties it as a row reaches any
+terminal state, since only delivery reads it (retries queue a new
+command). Sealed commands record their org (`agent_commands.org_id`, from
+the workload, build, resource or backup they name); deleting the org
+cancels its pending commands and empties its running ones
+(`servers::purge_org_commands`). The agent finds everything by label (`kubeify.managed`,
 `kubeify.resource`, …; `kubeify_core::deploy::naming`) and never touches
 other Docker objects.
 
@@ -627,7 +644,9 @@ The agent converges a resource to N healthy replicas of a release
 3. start the new replicas under **unique container names only** (they are
    on the environment network but do not answer to the service name yet);
 4. **health gate**: HTTP/TCP probes run from `kubeify-probe` (a busybox
-   helper on the environment network), command probes inside the replica;
+   helper on the environment network; HTTP is one fixed `GET … HTTP/1.0`
+   through `nc`, reading only the status line: 2xx/3xx are healthy and
+   redirects are never followed), command probes inside the replica;
    failures count once per interval after the start period; a replica that
    exits or restarts fails at once. Failure → the new replicas are removed
    and the old ones never stopped serving (`kept_previous`);
@@ -778,7 +797,13 @@ show `commit` old → new.
 [n54](decisions.md#n54)): the resource's `build.server_id`, else the least
 busy online dedicated build server (`servers.purpose = 'builds'`) other than
 the app's own server, else the app's own server (Kubernetes mode, which has
-none: the least busy ready server). An environment that requires a build
+none: the least busy ready server). Like every builder, it is shared or
+dedicated to the resource's org. In Kubernetes mode an image source is
+only pinned to a digest, on a server that is online with Docker running and
+shared or dedicated to the org (dedicated build servers first;
+`k8s::deploy::pick_pull_server`): it receives the org's registry
+credentials. Nothing usable refuses the deploy (`409`), and the worker
+checks the queued server's dedication again (`target_dedicated_elsewhere`). An environment that requires a build
 server (`builds_on_app_servers = false`) stops at the build servers, and a
 chosen server must be one (`build_server_required`); nothing usable fails
 the deploy with `no_build_server`. Source detection follows the same rule.
@@ -794,7 +819,15 @@ twice: once **per org** as `kubeify-buildkitd-<org>` (the daemon, with
 the org's own state volume — layer cache and `RUN --mount=type=cache`
 mounts never cross orgs; its unix socket is shared with that org's build
 containers through the org's own volume — never a TCP port, because RUN
-steps share the daemon's network) and once per build as
+steps share the daemon's network), plus a second daemon per org for
+untrusted builds (pull requests from forks and fork preview
+environments), `kubeify-buildkitd-<org>-untrusted`, with its own state,
+socket volume and `kubeify-build-<org>-untrusted` network (labelled
+`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`,
+and places such builds only on agents announcing the `untrusted_builds`
+capability — an older agent ignores the flag, so the build fails there
+with `agent_outdated`),
+and once per build as
 `kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
 workspace volume and a tmpfs for credentials. A daemon starts on its org's
 first build and stops after 15 minutes idle (the agent's builder sweeper
@@ -955,6 +988,15 @@ secure. Compression is left to Postgres (TOAST for long lines).
   (`/instance/operations`). Optional recording (asciicast v2) in 64 KiB
   chunks, encrypted with the org data key (container) or instance key
   (host shell), kept for the configured days.
+- **Re-checks**: the bridge's periodic tick (`server.stream_recheck_interval`,
+  30 s by default, at most 60 s) touches the session row and re-checks the
+  caller (`auth::live::StreamAuth`, one query,
+  `tenancy::live_principal`): session or token still live, user active,
+  permission still held with the current grants. A failed check closes
+  the channel and the socket (`1008`, reason recorded on the row and in
+  `terminal.close`). Live log tails and deployment event streams use the
+  same check on their own tick. The check reads Postgres, so it works the
+  same on every control-plane instance.
 
 ### Containers and files
 
@@ -1001,6 +1043,50 @@ secure. Compression is left to Postgres (TOAST for long lines).
   router with a host port from the allocator; the host firewall follows
   the edge routes (the agent refreshes it after every rollout); turning it
   off releases the port and closes the firewall again.
+- A public database serves TLS (`ops::database::set_public`): the control
+  plane issues a server certificate from the internal CA (SANs: the
+  server's public address and the slug) and stores chain, sealed key and
+  CA certificate as the resource's files under `/etc/kubeify-tls`
+  (`ops::database_tls::ensure`, run by deploys and by the `database.tls`
+  job the certificates leader queues hourly per public database: renewing
+  30 days ahead, on new names and after an intermediate rotation); the
+  container copies the key to a private directory owned by the server's
+  user and starts the engine with TLS. A renewal reaches the running
+  container by the sealed agent command `DockerReloadFiles` (files
+  rewritten in place in the host files already bind-mounted, then
+  `catalogue::tls_reload_command` run as root in the container) or, for
+  MySQL, Kubernetes mode and failed reloads, a system `Redeploy` of the
+  running release through `deploy::ops::start` (rebased on the stored TLS
+  files, so staged changes are not shipped). What runs is tracked in `database_tls` (migration
+  `20280108120000_database_tls.sql`) against the current deployment's
+  snapshot fingerprints. A database published before TLS is switched by
+  its next deploy: `ops::databases::prepare_deploy` returns the switched
+  spec and an `Exposure { tls_upgrade }` that `deploy::ops::start` (or
+  the request dispatch) applies with the deployment, after checking again
+  under the resource row lock (`ops::databases::recheck_tls_upgrade`) that
+  the database is still public without TLS on that host port: already
+  switched skips it, made private or moved refuses the deploy
+  (`exposure_changed`). Deployments that reuse a stored release
+  (redeploy, rollback, restart, start, stop, scale; approved rollbacks at
+  dispatch) go through `ops::databases::rebase_release`, which swaps in
+  the current spec's command, ports and TLS mounts, the current port
+  allocations and the stored TLS material (bundle resealed), so the
+  exposure a database runs with is always the one it shows. In Kubernetes
+  mode that holds for redeploys and rollbacks (they create a release);
+  restart, start, stop and scale act on the release the cluster recorded,
+  so their deployment rows carry a rebased config the cluster did not run. A public database may have one domain
+  ([n58](decisions.md#n58); enforced with the resource row locked in the
+  domain's write transaction, `routing::domains::lock_database_domain`):
+  routing lists it as a TLS name only (no
+  HTTP route), the certificates leader issues its Let's Encrypt
+  certificate, and `ensure` installs it (the org's own certificates
+  only) in place of the internal one. Redis/Valkey publish a
+  TLS-only listener (container port 6380) and keep 6379 plain and
+  unpublished; Postgres, MySQL, MariaDB and MongoDB publish their one port
+  with TLS offered but not required (the edge forwards public clients over
+  the environment network, so the engine cannot tell them apart from
+  internal ones). The resource edit cannot change a database's managed
+  spec (`api::resources::check_database_spec`).
 - Backups: `backup_hook(engine)` (pg_dump, mysqldump, mariadb-dump,
   mongodump, RDB) is the Phase 7 interface; nothing runs yet.
 
@@ -1311,6 +1397,14 @@ Per domain `d`: routers `d-<id>-tls` (`websecure`, `tls: {}`) and
 as HTTPS when the redirect is off), alias routers for the www name, and the
 middleware chain **IP allowlist → rate limit → basic auth → strip prefix →
 headers** (denied clients spend no rate budget and cannot guess passwords).
+A domain with an IP allowlist gets its routers' rule extended with
+`&& !ClientIP(<local ranges>)` and a twin router `d-<id>-tls-local` (and
+`-web-local` without the redirect) with `&& ClientIP(<local ranges>)`, the
+same priority, the `kubeify-deny-all` middleware (403) and
+`noop@internal`: the agent lists the subnets of every Docker bridge network
+on the server (plus loopback) when it renders the routing file, keeps them
+in `<state>/edge/internal.json`, and re-renders the routing file at a
+rollout when they changed (a new environment network).
 Services `h-<key>-<port>` list the current replicas; without replicas the
 list is empty and Traefik answers 503. A compose service's key
 (`<resource>_<service>`) also carries a short hash of the full key
@@ -2401,8 +2495,12 @@ Resources in an environment bound to a cluster (StatefulSet databases,
 PersistentVolumeClaims) use the same pipeline, run by an agent, the
 **runner** (`backup::kube::runner`: a Kubeify server that is a node of the
 cluster, k3s servers first; else the server that pinned the resource's
-release; else any online server — it must reach the API server at the
-address Kubeify uses, `ClusterAccess::api_endpoint`).
+release; else any other server, the org's own dedicated ones first — it
+must reach the API server at the address Kubeify uses,
+`ClusterAccess::api_endpoint`). Only an online server that is shared or
+dedicated to the resource's org and is not a dedicated build server runs
+it (`backup::kube::may_run`: it receives the content key, destination
+credentials and a `pods/exec` token); with none the run fails.
 
 ```text
  control plane (cluster admin)                      runner agent
@@ -2475,7 +2573,20 @@ address Kubeify uses, `ClusterAccess::api_endpoint`).
   address), TLS 1.3 with
   both sides' node certificates; the client pins the store's identity URI.
   The store is re-configured on destination changes and resumes from its
-  file after an agent restart.
+  file after an agent restart. `BackupStoreConfigure` also carries, per
+  namespace, the identity URIs it is served to (the storing server and
+  every server the control plane handed the token, recorded in
+  `backup_destination_holders` when a backup run, restore or prune is
+  dispatched) and the URIs of removed servers; the store refuses any other
+  peer whatever token it brings. Removing a server rotates the token of
+  every mesh destination it held and re-syncs every store. The store
+  re-reads the node identity (certificate and CA bundle) at most every
+  minute, so renewals need no restart, and serves at most 64 connections
+  (8 per address) with a 30 s request-line and 120 s idle timeout.
+- **Local** roots are opened again on every operation by walking from `/`
+  with `openat(O_NOFOLLOW)`, refusing a directory on the way that is a
+  link, not root's, world-writable or writable by a group other than
+  root's; keys below the root are walked the same way (links refused).
 
 ### Backups, copies and status
 

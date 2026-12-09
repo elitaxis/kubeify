@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands\n           SET state = 'cancelled', error_code = 'org_deleted',\n               error_message = 'the organization was deleted', finished_at = now()\n           WHERE org_id = $1 AND state = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c2df5ce6fafec8925ff1a43e1ae7755294bb46dac14c3598640818042162ed4"
+}

@@ -942,6 +942,237 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     )
     .await;
 
+    // ---- A public database's domain (secfix-d #2, n58): the domain is
+    // a TLS name of the server (no HTTP route), the CA issues its
+    // certificate over HTTP-01 like any routed name, and the database
+    // installs it in place of Kubeify's (the public connection string
+    // then names the domain and verifies against the system's roots).
+    let project = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Data", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env_id = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/databases"),
+            json!({"name": "pg", "slug": "pg", "engine": "postgres",
+                   "placement": {"server_id": server}, "deploy": false}),
+        )
+        .await,
+        201,
+    );
+    let db_id = created["id"].as_str().unwrap().to_owned();
+    // A domain needs public access first.
+    let refused = api
+        .post(
+            &format!("/api/v1/resources/{db_id}/domains"),
+            json!({"hostname": "db.kp5c-test.net"}),
+        )
+        .await;
+    assert_eq!(refused.0, 409, "{}", refused.1);
+    assert_eq!(refused.1["reason"], "database_private", "{}", refused.1);
+    // Public as a deploy would leave it (spec with TLS, a host port), without
+    // running a database container.
+    let public_spec = kubeify_core::ops::database::spec(
+        kubeify_core::ops::database::lookup(kubeify_core::ops::database::Engine::Postgres, None)
+            .unwrap(),
+        kubeify_core::deploy::spec::Limits::default(),
+        Some(None),
+    );
+    let db_uuid: uuid::Uuid = db_id.parse().unwrap();
+    sqlx::query("UPDATE resources SET spec = $2 WHERE id = $1")
+        .bind(db_uuid)
+        .bind(serde_json::to_value(&public_spec).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+        .bind(db_uuid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let host_port = i32::from(free_port());
+    sqlx::query("INSERT INTO port_allocations (server_id, protocol, host_port, resource_id, container_port) VALUES ($1, 'tcp', $2, $3, 5432)")
+        .bind(server.as_uuid())
+        .bind(host_port)
+        .bind(db_uuid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The name resolves to the server before it is linked, as it must in
+    // production: linking kicks routing for the server, and once the
+    // agent confirms that revision the reconciler orders the certificate
+    // at once, whatever this test does next.
+    let added = reqwest::Client::new()
+        .post(format!("{chall_mgmt}/add-a"))
+        .json(&json!({"host": "db.kp5c-test.net.", "addresses": [traefik_ip]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(added.status().is_success(), "{}", added.status());
+    // Only the name: HTTP routing options are refused.
+    let http = api
+        .post(
+            &format!("/api/v1/resources/{db_id}/domains"),
+            json!({"hostname": "db.kp5c-test.net", "path_prefix": "/x"}),
+        )
+        .await;
+    assert_eq!(http.0, 422, "{}", http.1);
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{db_id}/domains"),
+            json!({"hostname": "db.kp5c-test.net"}),
+        )
+        .await,
+        201,
+    );
+    let second = api
+        .post(
+            &format!("/api/v1/resources/{db_id}/domains"),
+            json!({"hostname": "db2.kp5c-test.net"}),
+        )
+        .await;
+    assert_eq!(second.0, 409, "{}", second.1);
+    assert_eq!(second.1["reason"], "database_domain_exists", "{}", second.1);
+    // Routing lists it as a TLS name of the server, never as an HTTP route.
+    let tls_names = kubeify_db::routing::database_domains_on_server(&db.pool, server)
+        .await
+        .unwrap();
+    assert_eq!(tls_names.len(), 1);
+    assert_eq!(tls_names[0].3, "db.kp5c-test.net");
+    assert!(
+        kubeify_db::routing::routed_on_server(&db.pool, server)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| d.hostname != "db.kp5c-test.net"),
+        "no HTTP route for a database"
+    );
+    // Before issuance: Kubeify's certificate serves, naming the domain too.
+    wait_for(
+        "the internal certificate stored with the domain pending",
+        Duration::from_secs(60),
+        || async {
+            let v = expect(&api.get(&format!("/api/v1/databases/{db_id}")).await, 200);
+            let t = &v["connection"]["tls"];
+            t["issuer"] == "kubeify"
+                && t["public_pending"].is_string()
+                && t["expires_at"].is_string()
+        },
+    )
+    .await;
+    // The test plays routing (as `routing::document` would list it).
+    let rev = route(vec!["db.kp5c-test.net"]).await;
+    confirm(rev).await;
+    wait_for(
+        "HTTP-01 issuance for the database's domain",
+        Duration::from_secs(120),
+        || async {
+            let v = status("db.kp5c-test.net").await;
+            let i = &v["items"][0];
+            assert_ne!(i["state"], "failed", "issuance failed: {i}");
+            i["state"] == "valid"
+        },
+    )
+    .await;
+    let v = status("db.kp5c-test.net").await;
+    let db_cert = v["items"][0]["certificate"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let detail = expect(
+        &api.get(&format!("/api/v1/certificates/{db_cert}")).await,
+        200,
+    );
+    assert!(
+        detail["issuer"].as_str().unwrap().contains("Pebble"),
+        "{detail}"
+    );
+    wait_for(
+        "the database installing the public certificate",
+        Duration::from_secs(90),
+        || async {
+            let v = expect(&api.get(&format!("/api/v1/databases/{db_id}")).await, 200);
+            v["connection"]["tls"]["issuer"] == "public"
+        },
+    )
+    .await;
+    let view = expect(
+        &api.post(
+            &format!("/api/v1/databases/{db_id}/connection/reveal"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let c = &view["connection"];
+    assert_eq!(c["public_host"], "db.kp5c-test.net", "{c}");
+    assert_eq!(c["tls"]["roots"], "system", "{c}");
+    assert_eq!(c["tls"]["domain"], "db.kp5c-test.net", "{c}");
+    assert!(c["tls"]["public_pending"].is_null(), "{c}");
+    let url = c["public_url"].as_str().unwrap();
+    assert!(
+        url.contains(&format!("@db.kp5c-test.net:{host_port}/"))
+            && url.ends_with("?sslmode=verify-full&sslrootcert=system"),
+        "{url}"
+    );
+    // The stored chain is the issued one; its key is sealed.
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM resource_files WHERE resource_id = $1 AND path = '/etc/kubeify-tls/server.crt'",
+    )
+    .bind(db_uuid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let issued: String = sqlx::query_scalar("SELECT chain_pem FROM certificates WHERE id = $1")
+        .bind(db_cert.parse::<uuid::Uuid>().unwrap())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(stored).unwrap(), issued);
+    let (secret, key): (bool, Vec<u8>) = sqlx::query_as(
+        "SELECT secret, content FROM resource_files WHERE resource_id = $1 AND path = '/etc/kubeify-tls/server.key'",
+    )
+    .bind(db_uuid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(secret && !key.starts_with(b"-----BEGIN"), "sealed key");
+    let renewals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'database.tls_renew' AND metadata->>'issuer' = 'public'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(renewals >= 1, "the installation is audited");
+    // Removing the domain: back to Kubeify's certificate.
+    let domains = expect(
+        &api.get(&format!("/api/v1/resources/{db_id}/domains")).await,
+        200,
+    );
+    let domain_id = domains["domains"][0]["id"].as_str().unwrap().to_owned();
+    let deleted = api
+        .delete(&format!("/api/v1/domains/{domain_id}"), None)
+        .await;
+    assert_eq!(deleted.0, 204, "{}", deleted.1);
+    wait_for(
+        "back to Kubeify's certificate",
+        Duration::from_secs(60),
+        || async {
+            let v = expect(&api.get(&format!("/api/v1/databases/{db_id}")).await, 200);
+            v["connection"]["tls"]["issuer"] == "kubeify"
+                && v["connection"]["tls"]["roots"] == "kubeify"
+        },
+    )
+    .await;
+
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
     s.shutdown().await;

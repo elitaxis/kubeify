@@ -173,6 +173,9 @@ pub struct Options {
     pub port: u16,
     /// Database.
     pub database: Database,
+    /// `--database-allow-insecure-tls`: a plaintext-capable URL to a
+    /// public host is a warning instead of a failure.
+    pub database_allow_insecure_tls: bool,
 }
 
 /// The full preflight result.
@@ -607,6 +610,9 @@ pub fn evaluate(f: &Facts, o: &Options) -> Report {
     checks.push(firewall_check(f, family));
     checks.push(kubernetes_check(f, o.mode));
     checks.push(database_check(f, &o.database));
+    if let Some(c) = database_tls_check(f, o) {
+        checks.push(c);
+    }
 
     Report {
         checks,
@@ -1106,6 +1112,58 @@ fn database_check(f: &Facts, db: &Database) -> Check {
     }
 }
 
+/// External database: is the connection encrypted and the server's
+/// certificate verified ([`kubeify_core::pgtls`])?
+fn database_tls_check(f: &Facts, o: &Options) -> Option<Check> {
+    use kubeify_core::pgtls::{ADVICE, TlsVerdict};
+    if o.database != Database::External {
+        return None;
+    }
+    let d = f.database.as_ref()?;
+    let title = "Database TLS";
+    let required = "sslmode=verify-full (or a private network)";
+    Some(match &d.tls {
+        TlsVerdict::Ok => check(
+            "database-tls",
+            title,
+            Status::Ok,
+            "verified TLS, or a private network".into(),
+            required,
+            "",
+        ),
+        TlsVerdict::Weak(m) => check(
+            "database-tls",
+            title,
+            Status::Warn,
+            m.clone(),
+            required,
+            ADVICE,
+        ),
+        TlsVerdict::Insecure(m) if o.database_allow_insecure_tls => check(
+            "database-tls",
+            title,
+            Status::Warn,
+            format!("{m} (accepted with --database-allow-insecure-tls)"),
+            required,
+            ADVICE,
+        ),
+        TlsVerdict::Insecure(m) => {
+            let mut c = check(
+                "database-tls",
+                title,
+                Status::Fail,
+                m.clone(),
+                required,
+                ADVICE,
+            );
+            c.manual = vec![
+                "Point --database-url-file at a URL with ?sslmode=verify-full&sslrootcert=<CA file>, or, to accept plaintext on this network path anyway, pass --database-allow-insecure-tls.".into(),
+            ];
+            c
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::facts::tests::{FakeProbe, ROCKY9, fresh_debian};
@@ -1119,6 +1177,7 @@ mod tests {
             mesh: Mesh::Wireguard,
             port: 8443,
             database: Database::Bundled,
+            database_allow_insecure_tls: false,
         }
     }
 
@@ -1300,6 +1359,52 @@ mod tests {
         assert_eq!(
             r.get("database").unwrap().found,
             "16.4 at postgres://k:***@db:5432/k (existing Kubeify data)"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_database_tls() {
+        let mut o = opts();
+        o.database = Database::External;
+        let p = fresh_debian();
+        let at = |url: &'static str, o: Options| {
+            let p = &p;
+            async move {
+                let g = GatherOptions {
+                    database_url: Some(url.to_owned()),
+                    ..GatherOptions::default()
+                };
+                evaluate(&gather(p, &g).await, &o)
+            }
+        };
+        // Private network (the fixture's `db`): fine whatever the mode.
+        let r = report(&p, &o).await;
+        assert_eq!(status(&r, "database-tls"), Status::Ok);
+        let r = at(
+            "postgres://k:pw@db.example.com/k?sslmode=verify-full",
+            o.clone(),
+        )
+        .await;
+        assert_eq!(status(&r, "database-tls"), Status::Ok);
+        let r = at(
+            "postgres://k:pw@db.example.com/k?sslmode=require",
+            o.clone(),
+        )
+        .await;
+        assert_eq!(status(&r, "database-tls"), Status::Warn);
+        let r = at("postgres://k:pw@db.example.com/k", o.clone()).await;
+        let c = r.get("database-tls").unwrap();
+        assert_eq!(c.status, Status::Fail);
+        assert!(!c.found.contains("pw"), "{}", c.found);
+        assert!(c.manual[0].contains("--database-allow-insecure-tls"));
+        let mut allowed = o.clone();
+        allowed.database_allow_insecure_tls = true;
+        let r = at("postgres://k:pw@db.example.com/k?sslmode=prefer", allowed).await;
+        assert_eq!(status(&r, "database-tls"), Status::Warn);
+        // Bundled: no row.
+        assert_eq!(
+            status(&report(&p, &opts()).await, "database-tls"),
+            Status::Skip
         );
     }
 

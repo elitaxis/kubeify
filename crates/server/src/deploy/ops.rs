@@ -72,6 +72,11 @@ pub struct Request {
     /// applied when it is dispatched). The caller passes the resource with
     /// the prospective spec.
     pub exposure: Option<Exposure>,
+    /// Refuse (`409 resource_stopped`) when the resource is stopped by the
+    /// time its row is locked, like a restart: a system redeploy (a
+    /// certificate renewal's) must not start a resource someone stopped
+    /// after it was decided.
+    pub only_if_running: bool,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -81,6 +86,11 @@ pub struct Exposure {
     pub public: bool,
     /// Requested host port.
     pub host_port: Option<u16>,
+    /// The switch of a database published before public databases served
+    /// TLS to TLS on the same host port, made by its next deploy (audited
+    /// as `database.tls_enable` instead of an exposure change).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_upgrade: bool,
 }
 
 impl Request {
@@ -97,6 +107,7 @@ impl Request {
             override_freeze: false,
             emergency: false,
             exposure: None,
+            only_if_running: false,
         }
     }
 }
@@ -152,6 +163,25 @@ pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
 fn stopped_restart() -> ApiError {
     conflict("the resource is stopped; start it instead (restart only restarts running replicas)")
         .with_extension("reason", json!("resource_stopped"))
+}
+
+/// Whether the TLS switch `e` ([`Exposure::tls_upgrade`]) is still to be
+/// applied to the locked database `r`: `false` when another deploy made it
+/// already; refused (`exposure_changed`) when the database was made private
+/// or published on another port since the deploy was prepared.
+pub(crate) async fn tls_upgrade_applies(
+    conn: &mut PgConnection,
+    r: &Resource,
+    e: Exposure,
+) -> Result<bool, ApiError> {
+    use crate::ops::databases::{TLS_UPGRADE_STALE, TlsUpgrade, recheck_tls_upgrade};
+    match recheck_tls_upgrade(conn, r, e).await? {
+        TlsUpgrade::Apply => Ok(true),
+        TlsUpgrade::Done => Ok(false),
+        TlsUpgrade::Stale => {
+            Err(conflict(TLS_UPGRADE_STALE).with_extension("reason", json!("exposure_changed")))
+        }
+    }
 }
 
 /// The audit target of a resource.
@@ -329,7 +359,7 @@ async fn start_fresh(
     resource: &Resource,
     project: &Project,
     env: &Environment,
-    req: Request,
+    mut req: Request,
 ) -> Result<Outcome, ApiError> {
     check_request(caller, resource, &req)?;
     if env.deleted_at.is_some() || resource.deleted_at.is_some() {
@@ -390,6 +420,26 @@ async fn start_fresh(
             ));
         }
     }
+    // A public database's deploy carries a current TLS certificate. A
+    // database published before TLS is switched to it on the same host
+    // port: an exposure change applied with the deployment below (or with
+    // the deployment request), so a refused deploy leaves it as it was.
+    let prepared;
+    let resource = if req.trigger == Trigger::Deploy && kind == ResourceKind::Database {
+        let (upgraded, upgrade) = crate::ops::databases::prepare_deploy(state, resource).await?;
+        if req.exposure.is_none() {
+            req.exposure = upgrade;
+        }
+        match upgraded {
+            Some(r) => {
+                prepared = r;
+                &prepared
+            }
+            None => resource,
+        }
+    } else {
+        resource
+    };
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let server_id = match resource.server_id {
@@ -490,6 +540,17 @@ async fn start_fresh(
             from_release(&need_release()?, i32::try_from(n).unwrap_or(1), false)?
         }
     };
+    // A database's reused release runs with its current exposure and TLS
+    // material (checked again under the resource lock below).
+    let rebase = req.trigger != Trigger::Deploy && kind == ResourceKind::Database;
+    if rebase {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::ops::databases::rebase_release(state, &mut conn, resource, &mut source).await?;
+    }
     // The workload this deployment would run.
     let run_spec = if req.trigger == Trigger::Deploy {
         spec.clone()
@@ -561,18 +622,40 @@ async fn start_fresh(
     if locked.desired_state == "stopped" && req.trigger == Trigger::Restart {
         return Err(stopped_restart());
     }
+    if locked.desired_state == "stopped" && req.only_if_running {
+        return Err(
+            conflict("the resource was stopped; it is not started again")
+                .with_extension("reason", json!("resource_stopped")),
+        );
+    }
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have
     // been lowered since it started).
     if req.trigger != Trigger::Stop {
         controls::quota::enforce(m.conn(), &locked, &quota_spec, true).await?;
     }
+    if rebase {
+        crate::ops::databases::rebase_release(state, m.conn(), &locked, &mut source).await?;
+    }
     let mut entries = Vec::new();
     if let Some(e) = req.exposure {
-        crate::api::databases::apply_exposure(state, m.conn(), &locked, e).await?;
+        // The TLS switch of an old public database was decided before the
+        // lock: the database may have been made private (or switched by
+        // another deploy) since.
+        let apply = !e.tls_upgrade || tls_upgrade_applies(m.conn(), &locked, e).await?;
+        if apply {
+            crate::api::databases::apply_exposure(state, m.conn(), &locked, e).await?;
+        }
         // The host port was allocated just now: the snapshot publishes it.
         source.config["ports"] = snapshot::ports_of(m.conn(), locked.id).await?;
         source.config_hash = snapshot::hash_config(&source.config);
+        // An exposure change the caller asked for is audited by it; the
+        // TLS switch of an old public database here.
+        if apply && e.tls_upgrade {
+            entries.push(
+                crate::ops::databases::tls_upgrade_audit(m.conn(), &locked, e, Value::Null).await?,
+            );
+        }
     }
     // An emergency rollback replaces whatever approved or pending requests
     // of the resource would have deployed next: they are superseded (and

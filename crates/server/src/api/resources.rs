@@ -719,6 +719,17 @@ fn check_files(
                 "provide the file's content in `files`",
             );
         }
+        // A secret file made non-secret needs new content: re-sealing the
+        // stored secret as plaintext would reveal it to anyone with
+        // `resource:read` without `env:read_secret` (the variable rule).
+        let was_secret = existing.iter().any(|s| s.path == m.path && s.secret);
+        if was_secret && !m.secret && !given {
+            fields.push(
+                &format!("spec/files/{i}/secret"),
+                "file_content_required",
+                "give the file's content when making a secret file non-secret",
+            );
+        }
     }
 }
 
@@ -731,6 +742,7 @@ async fn store_files(
     files: Vec<FileContent>,
     existing: &[StoredFile],
 ) -> Result<(), ApiError> {
+    let written: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     for f in files {
         let secret = spec.files.iter().any(|m| m.path == f.path && m.secret);
         let content = if secret {
@@ -756,40 +768,40 @@ async fn store_files(
         )
         .await?;
     }
-    // A file whose secret flag changed without new content is re-sealed.
+    // A file made secret without new content is sealed. The reverse needs
+    // new content (`check_files`): a stored secret is never unsealed into
+    // a readable file here.
     for m in &spec.files {
+        if written.contains(&m.path) {
+            continue;
+        }
         if let Some(old) = existing.iter().find(|s| s.path == m.path)
             && old.secret != m.secret
         {
-            let plain = if old.secret {
-                state
-                    .keyring
-                    .decrypt(
-                        &snapshot::file_context(r.org_id, r.id, &old.path),
-                        &old.content,
-                    )
-                    .await
-                    .map_err(|e| ApiError::from(CoreError::from(e)))?
-                    .expose()
-                    .to_vec()
-            } else {
-                old.content.clone()
-            };
-            let content = if m.secret {
-                state
-                    .keyring
-                    .encrypt(&snapshot::file_context(r.org_id, r.id, &m.path), &plain)
-                    .await
-                    .map_err(|e| ApiError::from(CoreError::from(e)))?
-            } else {
-                plain
-            };
+            if old.secret {
+                // Unreachable after `check_files`; refused all the same.
+                let mut fields = Fields::default();
+                fields.push(
+                    "spec/files",
+                    "file_content_required",
+                    "give the file's content when making a secret file non-secret",
+                );
+                fields.finish()?;
+            }
+            let content = state
+                .keyring
+                .encrypt(
+                    &snapshot::file_context(r.org_id, r.id, &m.path),
+                    &old.content,
+                )
+                .await
+                .map_err(|e| ApiError::from(CoreError::from(e)))?;
             db::put_file(
                 conn,
                 r.id,
                 &StoredFile {
                     path: m.path.clone(),
-                    secret: m.secret,
+                    secret: true,
                     content,
                 },
             )
@@ -1107,6 +1119,54 @@ pub async fn get_resource(
     Ok(Json(view(&state, r).await?))
 }
 
+/// The parts of a one-click database's spec the generic resource edit may
+/// change: what the Database settings send (CPU and memory limits, declared
+/// storage, Kubernetes scheduling and storage). Everything else — image,
+/// command, entrypoint, user, ports and their publication, files, volumes,
+/// labels, health check, privileges — is Kubeify's: public access changes
+/// only through `PUT /databases/{id}/exposure` (typed slug, audited as
+/// `database.expose`), and the runtime-policy exemption of databases
+/// relies on their curated image and command.
+pub(crate) const DATABASE_EDITABLE_SPEC: &[&str] = &["limits", "storage_mb", "kubernetes"];
+
+/// Refuses changes to a database's spec outside [`DATABASE_EDITABLE_SPEC`]
+/// (`spec/<field>`, `database_managed`). Compared after a round trip
+/// through [`ResourceSpec`], so defaults and field order do not count.
+pub(crate) fn check_database_spec(
+    fields: &mut Fields,
+    stored: &serde_json::Value,
+    new: &ResourceSpec,
+) {
+    let old = serde_json::from_value::<ResourceSpec>(stored.clone())
+        .ok()
+        .and_then(|s| serde_json::to_value(s).ok());
+    let new = serde_json::to_value(new).ok();
+    let (Some(serde_json::Value::Object(old)), Some(serde_json::Value::Object(new))) = (old, new)
+    else {
+        fields.push(
+            "spec",
+            "database_managed",
+            "a database's configuration is managed by Kubeify",
+        );
+        return;
+    };
+    let keys: std::collections::BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for k in keys {
+        if DATABASE_EDITABLE_SPEC.contains(&k.as_str()) || old.get(k) == new.get(k) {
+            continue;
+        }
+        let message = if k == "ports" {
+            "a database's ports are managed by Kubeify; change public access with PUT /databases/{id}/exposure".to_owned()
+        } else {
+            format!(
+                "managed by Kubeify for databases (only {} can change)",
+                DATABASE_EDITABLE_SPEC.join(", ")
+            )
+        };
+        fields.push(&format!("spec/{k}"), "database_managed", message);
+    }
+}
+
 /// Change a resource (omitted fields unchanged; `spec` is replaced as a
 /// whole). Changes take effect with the next deploy.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1176,6 +1236,18 @@ pub async fn update_resource(
         Some(s) => s,
         None => serde_json::from_value(r.spec.clone()).map_err(internal)?,
     };
+    if kind == ResourceKind::Database {
+        if new_spec {
+            check_database_spec(&mut fields, &r.spec, &spec);
+        }
+        if !req.files.is_empty() {
+            fields.push(
+                "files",
+                "database_managed",
+                "a database's files are managed by Kubeify",
+            );
+        }
+    }
     for e in spec.validate(kind, "spec") {
         fields.push(&e.field, &e.code, e.message);
     }

@@ -1,10 +1,18 @@
 //! Health probes.
 //!
 //! - **HTTP / TCP**: run from `kubeify-probe`, a tiny busybox helper
-//!   container on the replica's environment network (`wget` / `nc -z`
-//!   against `<container>:<port>`). Probing from inside Docker works the
-//!   same on every host (including ones where the host cannot route to
-//!   container addresses) and needs no tools in the user's image.
+//!   container on the replica's environment network (`nc` against
+//!   `<container>:<port>`). Probing from inside Docker works the same on
+//!   every host (including ones where the host cannot route to container
+//!   addresses) and needs no tools in the user's image.
+//!
+//!   The helper is attached to every environment network on the server,
+//!   so an HTTP probe sends **one fixed request** ([`http_request`]) and
+//!   reads only the status line ([`parse_status`]): it never follows a
+//!   redirect (busybox `wget` would, and has no flag against it — a
+//!   tenant's app could send it to another org's container), counts 2xx
+//!   and 3xx as healthy, and its failure text carries only the status code
+//!   (never a body, a `Location` or another host's answer).
 //! - **command**: `docker exec` in the replica itself.
 //! - **host-network replicas** are probed by the agent directly on
 //!   `127.0.0.1`.
@@ -128,32 +136,15 @@ pub async fn probe_once(
                 .map_err(|e| e.to_string())
         }
         ("http", false) => {
-            let url = format!("http://{container}:{port}{}", hc.path);
-            let t = hc.timeout_seconds.clamp(1, 60).to_string();
-            let out = exec(
+            http_via(
                 docker,
                 naming::PROBE_CONTAINER,
-                vec![
-                    "wget".into(),
-                    "-q".into(),
-                    "-T".into(),
-                    t,
-                    "-O".into(),
-                    "/dev/null".into(),
-                    url.clone(),
-                ],
-                timeout + Duration::from_secs(2),
+                container,
+                port,
+                &hc.path,
+                hc.timeout_seconds.clamp(1, 60),
             )
             .await
-            .map_err(|e| e.message)?;
-            if out.exit_code == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "GET {url}: {}",
-                    out.output.trim().chars().take(200).collect::<String>()
-                ))
-            }
         }
         ("tcp", false) => {
             let t = hc.timeout_seconds.clamp(1, 60).to_string();
@@ -182,27 +173,138 @@ pub async fn probe_once(
     }
 }
 
+/// The shell run in the probe helper for an HTTP probe: `$1` (the
+/// request) goes to `$3:$4` as is, with `$2` seconds to connect and
+/// answer; only the first line of the answer comes back. The values are
+/// positional arguments, never part of the script.
+const HTTP_SCRIPT: &str = r#"printf '%s' "$1" | timeout "$2" nc -w "$2" "$3" "$4" | head -n 1"#;
+
+/// The bytes of an HTTP probe of `path` on `host:port`: a fixed
+/// `GET … HTTP/1.0` with `Host`, `User-Agent` and `Connection: close`.
+/// Refuses a host that is not a plain name or address and a path that is
+/// not an absolute path without spaces or control characters (CR/LF would
+/// inject request lines).
+///
+/// # Errors
+///
+/// What is wrong with the host or path.
+pub fn http_request(host: &str, port: u16, path: &str) -> Result<String, String> {
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("probe host {host:?} is not a container name"));
+    }
+    if !path.starts_with('/')
+        || path.len() > 2048
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(
+            "the health check path must be an absolute URL path without spaces or \
+                    control characters"
+                .to_owned(),
+        );
+    }
+    let authority = if port == 80 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(format!(
+        "GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: kubeify-probe\r\n\
+         Accept: */*\r\nConnection: close\r\n\r\n"
+    ))
+}
+
+/// The status code of an HTTP answer's first line (`HTTP/1.1 200 OK`);
+/// `None` when the output does not start with an HTTP status line.
+#[must_use]
+pub fn parse_status(output: &str) -> Option<u16> {
+    let line = output.lines().next()?.trim();
+    let mut parts = line.split_ascii_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    let code = parts.next()?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok().filter(|c| (100..600).contains(c))
+}
+
+/// Whether a probe's answer is healthy: 2xx and 3xx (a redirect is an
+/// answer; it is never followed). The failure names only the path, the
+/// port and the status code.
+///
+/// # Errors
+///
+/// The failure for the deployment log.
+pub fn judge(path: &str, port: u16, code: Option<u16>) -> Result<(), String> {
+    match code {
+        Some(c) if (200..400).contains(&c) => Ok(()),
+        Some(c) => Err(format!("GET {path} on port {port}: HTTP {c}")),
+        None => Err(format!(
+            "GET {path} on port {port}: no HTTP answer (connection refused, timed out or not \
+             HTTP)"
+        )),
+    }
+}
+
+/// An HTTP probe of `host:port` from the helper container `helper` (see
+/// the module docs). `Ok(())` = healthy.
+///
+/// # Errors
+///
+/// Why the probe failed.
+pub async fn http_via(
+    docker: &Docker,
+    helper: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout_seconds: u32,
+) -> Result<(), String> {
+    let request = http_request(host, port, path)?;
+    let t = timeout_seconds.clamp(1, 60);
+    let out = exec(
+        docker,
+        helper,
+        vec![
+            "sh".into(),
+            "-c".into(),
+            HTTP_SCRIPT.into(),
+            "probe".into(),
+            request,
+            t.to_string(),
+            host.to_owned(),
+            port.to_string(),
+        ],
+        Duration::from_secs(u64::from(t) + 2),
+    )
+    .await
+    .map_err(|e| e.message)?;
+    judge(path, port, parse_status(&out.output))
+}
+
 async fn http_local(port: u16, path: &str, timeout: Duration) -> Result<(), String> {
+    let request = http_request("localhost", port, path)?;
     let work = async {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| e.to_string())?;
-        s.write_all(format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes())
+        s.write_all(request.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
         let mut buf = vec![0_u8; 64];
         let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
-        let head = String::from_utf8_lossy(&buf[..n]).to_string();
-        let code: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
-        if (200..400).contains(&code) {
-            Ok(())
-        } else {
-            Err(format!("GET {path}: HTTP {code}"))
-        }
+        judge(
+            path,
+            port,
+            parse_status(&String::from_utf8_lossy(&buf[..n])),
+        )
     };
     tokio::time::timeout(timeout, work)
         .await
@@ -291,5 +393,79 @@ pub async fn wait_healthy(
             () = tokio::time::sleep(wait) => {}
         }
         wait = (wait * 2).min(interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_is_fixed() {
+        assert_eq!(
+            http_request("kubeify-web-abc", 8080, "/healthz?x=1").unwrap(),
+            "GET /healthz?x=1 HTTP/1.0\r\nHost: kubeify-web-abc:8080\r\nUser-Agent: kubeify-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        assert!(
+            http_request("web", 80, "/")
+                .unwrap()
+                .starts_with("GET / HTTP/1.0\r\nHost: web\r\n")
+        );
+    }
+
+    #[test]
+    fn request_refuses_injection() {
+        for path in [
+            "/a\r\nHost: other",
+            "/a\nX: y",
+            "/a b",
+            "/a\tb",
+            "/a\u{7f}",
+            "/a\0",
+            "relative",
+            "",
+            "http://other/",
+        ] {
+            assert!(http_request("web", 80, path).is_err(), "{path:?}");
+        }
+        assert!(http_request("web", 80, &"/".repeat(2049)).is_err());
+        for host in ["", "web\r\nX: y", "web:81", "web/x", "a b", "user@web"] {
+            assert!(http_request(host, 80, "/").is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn status_line() {
+        assert_eq!(parse_status("HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(
+            parse_status("HTTP/1.0 302 Found\nLocation: http://x/"),
+            Some(302)
+        );
+        assert_eq!(parse_status("HTTP/2 404"), Some(404));
+        assert_eq!(parse_status(""), None);
+        assert_eq!(parse_status("nc: bad address 'web'"), None);
+        assert_eq!(parse_status("SSH-2.0-OpenSSH_9.6"), None);
+        assert_eq!(parse_status("HTTP/1.1 20 OK"), None);
+        assert_eq!(parse_status("HTTP/1.1 2000 OK"), None);
+        assert_eq!(parse_status("HTTP/1.1 999 Nope"), None);
+        assert_eq!(parse_status("xHTTP/1.1 200 OK"), None);
+    }
+
+    #[test]
+    fn redirects_are_healthy_and_failures_say_little() {
+        assert!(judge("/", 80, Some(200)).is_ok());
+        assert!(judge("/", 80, Some(204)).is_ok());
+        assert!(judge("/", 80, Some(302)).is_ok());
+        assert!(judge("/", 80, Some(399)).is_ok());
+        assert_eq!(
+            judge("/h", 8080, Some(503)).unwrap_err(),
+            "GET /h on port 8080: HTTP 503"
+        );
+        assert!(judge("/", 80, Some(101)).is_err());
+        let none = judge("/h", 8080, None).unwrap_err();
+        assert!(
+            none.starts_with("GET /h on port 8080: no HTTP answer"),
+            "{none}"
+        );
     }
 }

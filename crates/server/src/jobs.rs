@@ -157,6 +157,7 @@ pub const CLASSES: &[BuiltinClass] = &[
         name: "control",
         kinds: &[
             "mail.send",
+            "auth.account_mail",
             "notify.deliver",
             "github.webhook",
             "github.deploy_later",
@@ -263,6 +264,7 @@ mod tests {
         let kinds = [
             DemoJob::KIND,
             crate::mail::SendMailJob::KIND,
+            crate::auth::account_mail::AccountMailJob::KIND,
             crate::deploy::job::DeployJob::KIND,
             crate::deploy::job::TeardownJob::KIND,
             crate::k8s::TeardownJob::KIND,

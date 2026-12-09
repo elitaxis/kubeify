@@ -470,6 +470,7 @@ impl ClusterAccess for ClusterAccessImpl {
             cluster.egress_blocked.extend(m.overlay_cidr);
             if m.provider == "tailscale" {
                 cluster.egress_blocked.push("100.64.0.0/10".into());
+                cluster.egress_blocked.push("fd7a:115c:a1e0::/48".into());
             }
         }
         Ok(Some(EnvironmentTarget { cluster, namespace }))

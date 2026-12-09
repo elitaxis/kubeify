@@ -9,7 +9,7 @@
 //!
 //! | engine | dump | restore (live) | consistency |
 //! |---|---|---|---|
-//! | PostgreSQL | `pg_dump -Fc` | `pg_restore --clean --if-exists --no-owner --no-acl` | one snapshot (repeatable read) |
+//! | PostgreSQL | `pg_dump -Fc` | `pg_restore --clean --if-exists --no-owner --no-acl`, then everything is handed to the app user | one snapshot (repeatable read) |
 //! | MySQL/MariaDB | `mysqldump --single-transaction` | `mysql` | one InnoDB snapshot |
 //! | MongoDB | `mongodump --archive --gzip --db <db>` | `mongorestore --drop`, namespace mapped | point in time per collection (no oplog on standalone) |
 //! | Redis/Valkey | `redis-cli --rdb -` (replication snapshot) | stop, seed RDB + AOF base, start | fork snapshot |
@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use kubeify_core::ops::database::Engine;
+use kubeify_core::ops::database::{self, Engine};
 use kubeify_proto::agent::v1 as pb;
 
 /// Artifact name of a database dump.
@@ -31,67 +31,27 @@ fn sh(script: &str) -> Vec<String> {
     vec!["sh".into(), "-c".into(), script.into()]
 }
 
-/// Writes the MongoDB password into a private config file (`$d/c.yaml`)
-/// instead of an argument (see `kubeify_core::ops::database`).
-const MONGO_CONFIG: &str = r#"umask 077 && d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && printf "password: '%s'\n" "$(printf '%s' "$MONGO_INITDB_ROOT_PASSWORD" | sed "s/'/''/g")" > "$d/c.yaml""#;
-
 const REDIS_CLI: &str = r#"cli=$(command -v valkey-cli || command -v redis-cli)"#;
 
 /// Content type of an engine's dump.
 #[must_use]
 pub const fn content_type(engine: Engine) -> &'static str {
-    match engine {
-        Engine::Postgres => "application/vnd.postgresql.custom",
-        Engine::Mysql | Engine::Mariadb => "application/sql",
-        Engine::Mongodb => "application/gzip",
-        Engine::Redis | Engine::Valkey => "application/x-redis-rdb",
-    }
+    database::dump_content_type(engine)
 }
 
-/// The dump command (stdout = the dump).
+/// The dump command (stdout = the dump); the same command the database
+/// API shows as `backup.dump` ([`database::dump_command`]).
 #[must_use]
 pub fn dump(engine: Engine) -> Vec<String> {
-    match engine {
-        Engine::Postgres => sh(r#"exec pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB""#),
-        Engine::Mysql => sh(
-            r#"MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump --single-transaction --no-tablespaces -u "$MYSQL_USER" "$MYSQL_DATABASE""#,
-        ),
-        Engine::Mariadb => sh(
-            r#"MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb-dump --single-transaction --no-tablespaces -u "$MARIADB_USER" "$MARIADB_DATABASE""#,
-        ),
-        Engine::Mongodb => sh(&format!(
-            r#"{MONGO_CONFIG} && mongodump --quiet --config "$d/c.yaml" --archive --gzip -u "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin --db "$MONGO_INITDB_DATABASE""#
-        )),
-        // `--rdb -` streams the replication snapshot; redis-cli cannot
-        // truncate the 40-byte end-of-transfer mark off a pipe, so `head`
-        // drops it. pipefail keeps a failed transfer a failed dump.
-        Engine::Redis | Engine::Valkey => sh(&format!(
-            r#"set -o pipefail; {REDIS_CLI} && REDISCLI_AUTH="$REDIS_PASSWORD" "$cli" --rdb - 2>/dev/null | head -c -40"#
-        )),
-    }
+    database::dump_command(engine)
 }
 
 /// How a dump is restored into a running database (`None`: through the
-/// data volume, see [`redis_restore_script`]).
+/// data volume, see [`REDIS_RESTORE_SCRIPT`]); the API's `backup.restore`
+/// ([`database::restore_command`]).
 #[must_use]
 pub fn restore(engine: Engine) -> Option<Vec<String>> {
-    match engine {
-        Engine::Postgres => Some(sh(
-            r#"exec pg_restore --clean --if-exists --no-owner --no-acl -U "$POSTGRES_USER" -d "$POSTGRES_DB""#,
-        )),
-        Engine::Mysql => Some(sh(
-            r#"MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u "$MYSQL_USER" "$MYSQL_DATABASE""#,
-        )),
-        Engine::Mariadb => Some(sh(
-            r#"MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb -u "$MARIADB_USER" "$MARIADB_DATABASE""#,
-        )),
-        // The dump holds one database; it is restored into the target's
-        // database (`KUBEIFY_SOURCE_DB` is the dumped database's name).
-        Engine::Mongodb => Some(sh(&format!(
-            r#"{MONGO_CONFIG} && mongorestore --quiet --config "$d/c.yaml" --archive --gzip --drop -u "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin --nsInclude "$KUBEIFY_SOURCE_DB.*" --nsFrom "$KUBEIFY_SOURCE_DB.*" --nsTo "$MONGO_INITDB_DATABASE.*""#
-        ))),
-        Engine::Redis | Engine::Valkey => None,
-    }
+    database::restore_command(engine)
 }
 
 /// Restoring a Redis/Valkey RDB into its (stopped) data volume: the RDB

@@ -42,21 +42,20 @@ struct Ctx {
 }
 
 async fn setup() -> Ctx {
+    setup_with(&[]).await
+}
+
+async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let enroll = free_port();
-    let s = common::start_with_key(
-        &db,
-        &common::master_key(),
-        &[
-            (
-                "KUBEIFY_AGENT_ENROLL_LISTEN",
-                &format!("127.0.0.1:{enroll}"),
-            ),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
-        ],
-    )
-    .await;
+    let enroll_listen = format!("127.0.0.1:{enroll}");
+    let mut overrides = vec![
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll_listen.as_str()),
+        ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll_listen.as_str()),
+    ];
+    overrides.extend_from_slice(extra);
+    let s = common::start_with_key(&db, &common::master_key(), &overrides).await;
     let api = Api::new(&s, Some(&owner));
     let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
         .as_str()
@@ -1752,10 +1751,13 @@ async fn leftover_volume_file_contents_are_swept() {
     };
     assert_eq!(row(done).await, (0, true), "finished file command cleared");
     assert_eq!(row(open).await, (13, false), "a running one is left alone");
+    // Every finished command loses its payload as it finishes (the
+    // `agent_commands_drop_finished_payload` trigger, secfix-e); the sweep
+    // leaves other kinds' results alone.
     assert_eq!(
         row(other).await,
-        (13, false),
-        "other commands are left alone"
+        (0, false),
+        "other commands keep their result"
     );
     c.s.shutdown().await;
 }
@@ -1983,5 +1985,1789 @@ async fn cron_runs_send_registry_credentials_only_to_their_registry() {
     // An image in registry B (the release changed source): nothing of A's.
     assert!(auth("registry-b.test/acme/jobs:2").await.is_none());
     assert!(auth("nginx:1").await.is_none());
+    c.s.shutdown().await;
+}
+
+/// Unticking `secret` on a stored secret file needs new content: the
+/// stored secret is never unsealed into a file anyone with
+/// `resource:read` can see (security review: secret files flipped to
+/// non-secret). Sealing a plain file stays a flag change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_files_are_not_unsealed_by_a_flag_change() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Files").await;
+    let role = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/roles"),
+                json!({"name": "Resource Editor", "permissions": [
+                    "org:read", "project:read", "resource:read", "resource:update", "env:read"]}),
+            )
+            .await,
+        201,
+    );
+    let editor_user = common::user(&c.db, "files-editor@example.com").await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": editor_user.id, "role_id": role["id"], "project_id": p1}),
+    )
+    .await;
+    let editor = Api::new(&c.s, Some(&editor_user));
+    let image = json!({"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"});
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env1}/resources"),
+                json!({"name": "app", "slug": "app", "kind": "app",
+                       "placement": {"server_id": c.server_id},
+                       "spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": true},
+                                          {"path": "/etc/app/plain.txt"}]},
+                       "files": [{"path": "/etc/app/key.pem", "content": "file-s3cret-KEY"},
+                                 {"path": "/etc/app/plain.txt", "content": "plain-text"}]}),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let unsealed = json!({"source": image,
+                          "files": [{"path": "/etc/app/key.pem", "secret": false},
+                                    {"path": "/etc/app/plain.txt"}]});
+
+    // The flag alone is refused (and changes nothing).
+    let refused = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "file_content_required");
+    assert_eq!(refused["errors"][0]["field"], "spec/files/0/secret");
+    let view = expect(&editor.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    assert!(!view.to_string().contains("file-s3cret-KEY"), "{view}");
+    let key = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "/etc/app/key.pem")
+        .unwrap()
+        .clone();
+    assert_eq!(key["secret"], true, "{key}");
+    // Even the owner (who may read secrets) must give the content.
+    expect(
+        &owner
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed}),
+            )
+            .await,
+        422,
+    );
+
+    // With new content it is allowed, and the new content is what's kept.
+    let view = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed,
+                       "files": [{"path": "/etc/app/key.pem", "content": "replaced"}]}),
+            )
+            .await,
+        200,
+    );
+    assert!(!view.to_string().contains("file-s3cret-KEY"), "{view}");
+    let key = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "/etc/app/key.pem")
+        .unwrap()
+        .clone();
+    assert_eq!(key["secret"], false, "{key}");
+    assert_eq!(key["content"], "replaced", "{key}");
+
+    // Sealing a plain file is a flag change; its content is then hidden.
+    let view = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": false},
+                                          {"path": "/etc/app/plain.txt", "secret": true}]}}),
+            )
+            .await,
+        200,
+    );
+    assert!(!view.to_string().contains("plain-text"), "{view}");
+    let revealed = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/files/reveal"),
+                json!({"path": "/etc/app/plain.txt"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(revealed["content"], "plain-text");
+    // A flag change together with new content keeps the new content.
+    expect(
+        &owner
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": true},
+                                          {"path": "/etc/app/plain.txt", "secret": true}]},
+                       "files": [{"path": "/etc/app/key.pem", "content": "sealed-new"}]}),
+            )
+            .await,
+        200,
+    );
+    let revealed = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/files/reveal"),
+                json!({"path": "/etc/app/key.pem"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(revealed["content"], "sealed-new");
+    c.s.shutdown().await;
+}
+
+/// A group's secrets need `env:read_secret` on the group: attaching a
+/// group that holds secrets, and referencing one of its secret variables,
+/// are refused without it (security review: an org-level Viewer who
+/// maintains one project attached an org group of secrets to their app).
+/// A secret added to a group that is already attached is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn group_secrets_need_read_secret_to_attach_or_reference() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Mixed").await;
+    let user = common::user(&c.db, "viewer-maint@example.com").await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user.id, "role_id": role_id(BuiltinRole::Viewer)}),
+    )
+    .await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user.id, "role_id": role_id(BuiltinRole::Maintainer),
+               "project_id": p1}),
+    )
+    .await;
+    let vm = Api::new(&c.s, Some(&user));
+    let group = |name: &'static str| {
+        let owner = owner.clone();
+        let org = org.clone();
+        async move {
+            expect(
+                &owner
+                    .post(
+                        &format!("/api/v1/orgs/{org}/variable-groups"),
+                        json!({"name": name}),
+                    )
+                    .await,
+                201,
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let secrets = group("prod-secrets").await;
+    let plain = group("plain-config").await;
+    for (g, name, value, secret) in [
+        (&secrets, "DB_PASSWORD", "prod-db-s3cret", true),
+        (&secrets, "REGION", "eu-west", false),
+        (&plain, "MODE", "fast", false),
+    ] {
+        expect(
+            &owner
+                .post(
+                    &format!("/api/v1/variable-groups/{g}/variables"),
+                    json!({"name": name, "value": value, "secret": secret}),
+                )
+                .await,
+            201,
+        );
+    }
+    // The org Viewer reads the group (secrets masked) ...
+    let seen = expect(
+        &vm.get(&format!("/api/v1/variable-groups/{secrets}/variables"))
+            .await,
+        200,
+    );
+    assert!(!seen.to_string().contains("prod-db-s3cret"), "{seen}");
+    let app = expect(
+        &vm.post(
+            &format!("/api/v1/environments/{env1}/resources"),
+            image_app(
+                "app",
+                &c.server_id,
+                "mirror.gcr.io/library/nginx:1.29-alpine",
+            ),
+        )
+        .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let attach = format!("/api/v1/resources/{rid}/variable-groups");
+
+    // ... but cannot attach it to their app.
+    let refused = expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 422);
+    assert_eq!(refused["errors"][0]["code"], "group_forbidden", "{refused}");
+    assert_eq!(refused["errors"][0]["field"], "group_ids/0");
+    assert!(
+        expect(&vm.get(&attach).await, 200)["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // A group without secrets attaches.
+    expect(&vm.put(&attach, json!({"group_ids": [plain]})).await, 200);
+
+    // References: a secret variable of the group is refused (create,
+    // import, update); a non-secret one is fine.
+    let refused = expect(
+        &vm.post(
+            &format!("/api/v1/resources/{rid}/variables"),
+            json!({"name": "LEAK", "value": "${{ shared.prod-secrets.DB_PASSWORD }}"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+    let refused = expect(
+        &vm.post(
+            &format!("/api/v1/environments/{env1}/variables/import"),
+            json!({"dotenv": "OK=1\nLEAK=${{ shared.prod-secrets.DB_PASSWORD }}\n"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+    assert_eq!(refused["errors"][0]["field"], "dotenv/1");
+    let region = expect(
+        &vm.post(
+            &format!("/api/v1/resources/{rid}/variables"),
+            json!({"name": "REGION", "value": "${{ shared.prod-secrets.REGION }}"}),
+        )
+        .await,
+        201,
+    );
+    let var_id = region["items"][0]["id"].as_str().unwrap().to_owned();
+    let refused = expect(
+        &vm.patch(
+            &format!("/api/v1/variables/{var_id}"),
+            json!({"value": "${{ shared.prod-secrets.DB_PASSWORD }}"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+
+    // Attached by the owner, the group stays when the maintainer edits the
+    // list (attachments are checked when made).
+    expect(
+        &owner
+            .put(&attach, json!({"group_ids": [plain, secrets]}))
+            .await,
+        200,
+    );
+    expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 200);
+    expect(
+        &vm.put(&attach, json!({"group_ids": [plain, secrets]}))
+            .await,
+        200,
+    );
+
+    // A secret added to an attached group is reported to its writer.
+    let added = expect(
+        &owner
+            .post(
+                &format!("/api/v1/variable-groups/{plain}/variables"),
+                json!({"name": "API_KEY", "value": "late-s3cret-key", "secret": true}),
+            )
+            .await,
+        201,
+    );
+    assert!(
+        added["warnings"]
+            .to_string()
+            .contains("attached to 1 resource"),
+        "{added}"
+    );
+    // Detached and attached again, it now needs `env:read_secret`.
+    expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 200);
+    let refused = expect(
+        &vm.put(&attach, json!({"group_ids": [secrets, plain]}))
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["field"], "group_ids/1", "{refused}");
+    c.s.shutdown().await;
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a WebSocket as `user` (test identity) or with a session cookie.
+async fn open_ws(api: &Api, path: &str, auth: (&str, &str)) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = api.url(path).replacen("http://", "ws://", 1);
+    let mut req = url.into_client_request().unwrap();
+    let name =
+        tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(auth.0.as_bytes()).unwrap();
+    req.headers_mut().insert(name, auth.1.parse().unwrap());
+    // Cookie-authenticated handshakes must come from the dashboard's origin.
+    req.headers_mut()
+        .insert("origin", "https://kubeify.test".parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws
+}
+
+/// Reads until the server closes the socket; returns the close code and
+/// reason (panics after `within`).
+async fn closed_by_server(ws: &mut Ws, within: std::time::Duration) -> (u16, String) {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => panic!("the stream stayed open"),
+            Ok(Some(Ok(Message::Close(Some(f))))) => {
+                return (u16::from(f.code), f.reason.to_string());
+            }
+            Ok(Some(Ok(Message::Close(None))) | None | Some(Err(_))) => {
+                return (0, String::new());
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// The stream is still open after `wait` (messages are drained).
+async fn still_open(ws: &mut Ws, wait: std::time::Duration) {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(Message::Close(f)))) => panic!("closed: {f:?}"),
+            Ok(None | Some(Err(_))) => panic!("stream ended"),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// Open live log tails and deployment event streams re-check their caller
+/// on a timer (`server.stream_recheck_interval`, 1 s here): they close
+/// (1008, with the reason) once the browser session is revoked, the
+/// membership removed or the user disabled — and stay open otherwise
+/// (security review: streams survived revocation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn open_streams_close_when_access_ends() {
+    use kubeify_db::auth as adb;
+    let c = setup_with(&[("KUBEIFY_SERVER_STREAM_RECHECK_INTERVAL", "1s")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Streams").await;
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env1}/resources"),
+                image_app(
+                    "app",
+                    &c.server_id,
+                    "mirror.gcr.io/library/nginx:1.29-alpine",
+                ),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    // The agent never runs: the deployment stays in progress.
+    let d = expect(
+        &owner
+            .post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let deployment = d["id"].as_str().unwrap().to_owned();
+    let viewer = |email: &'static str| {
+        let (owner, org, p1, db) = (owner.clone(), org.clone(), p1.clone(), &c.db);
+        async move {
+            let u = common::user(db, email).await;
+            let m = common::add_member(
+                &owner,
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": u.id, "role_id": role_id(BuiltinRole::Viewer),
+                       "project_id": p1}),
+            )
+            .await;
+            (u, m["id"].as_str().unwrap().to_owned())
+        }
+    };
+    let header = common::TEST_USER_HEADER;
+    let logs = format!("/api/v1/resources/{rid}/logs/live?tail=0");
+    let events = format!("/api/v1/deployments/{deployment}/events");
+
+    // A membership removed mid-stream: live logs and deployment events.
+    let (removed, membership) = viewer("removed@example.com").await;
+    let removed_id = removed.id.to_string();
+    let mut tail = open_ws(&owner, &logs, (header, &removed_id)).await;
+    let mut evs = open_ws(&owner, &events, (header, &removed_id)).await;
+    let mut owner_tail = open_ws(&owner, &logs, (header, &c.owner.id.to_string())).await;
+    still_open(&mut tail, std::time::Duration::from_millis(2500)).await;
+    expect(
+        &owner
+            .delete(&format!("/api/v1/memberships/{membership}"), None)
+            .await,
+        204,
+    );
+    let (code, why) = closed_by_server(&mut tail, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008, "{why}");
+    assert!(why.contains("revoked"), "{why}");
+    let (code, why) = closed_by_server(&mut evs, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008, "{why}");
+    // Everyone else's streams stay open.
+    still_open(&mut owner_tail, std::time::Duration::from_millis(2500)).await;
+
+    // A revoked browser session.
+    let (signed_in, _) = viewer("session@example.com").await;
+    let (token, hash) =
+        kubeify_server::auth::tokens::generate(kubeify_server::auth::tokens::SESSION).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let session = adb::create_session(
+        &c.db.pool,
+        &adb::NewSession {
+            user_id: signed_in.id,
+            token_hash: &hash,
+            auth_methods: &["password".to_owned()],
+            ip: None,
+            user_agent: None,
+            idle_expires_at: now + time::Duration::hours(1),
+            expires_at: now + time::Duration::hours(2),
+        },
+    )
+    .await
+    .unwrap();
+    let cookie = format!("__Host-kubeify_session={}", token.expose());
+    let mut tail = open_ws(&owner, &logs, ("cookie", &cookie)).await;
+    let mut evs = open_ws(&owner, &events, ("cookie", &cookie)).await;
+    still_open(&mut tail, std::time::Duration::from_millis(2500)).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1")
+        .bind(session.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    for ws in [&mut tail, &mut evs] {
+        let (code, why) = closed_by_server(ws, std::time::Duration::from_secs(10)).await;
+        assert_eq!(code, 1008, "{why}");
+        assert!(why.contains("signed out"), "{why}");
+    }
+
+    // A disabled user.
+    let (disabled, _) = viewer("disabled@example.com").await;
+    let disabled_id = disabled.id.to_string();
+    let mut tail = open_ws(&owner, &logs, (header, &disabled_id)).await;
+    still_open(&mut tail, std::time::Duration::from_millis(1500)).await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(disabled.id.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let (code, _) = closed_by_server(&mut tail, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008);
+    still_open(&mut owner_tail, std::time::Duration::from_millis(1500)).await;
+    c.s.shutdown().await;
+}
+
+/// Security review (secfix-a #1): the generic resource edit cannot change
+/// what Kubeify manages in a database's spec — publishing its port,
+/// swapping its image or command (Redis's `requirepass`), adding files —
+/// only limits, storage and Kubernetes settings. Public access goes through
+/// the exposure endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_spec_is_managed_by_kubeify() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Managed").await;
+    let mut ids = Vec::new();
+    for (slug, engine) in [("main", "postgres"), ("cache", "redis")] {
+        let d = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": engine, "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        );
+        ids.push(d["id"].as_str().unwrap().to_owned());
+    }
+    let (pg, redis) = (ids[0].clone(), ids[1].clone());
+    let resource = |id: &str| {
+        let owner = owner.clone();
+        let id = id.to_owned();
+        async move { expect(&owner.get(&format!("/api/v1/resources/{id}")).await, 200) }
+    };
+    let patch = |id: &str, body: Value| {
+        let owner = owner.clone();
+        let id = id.to_owned();
+        async move { owner.patch(&format!("/api/v1/resources/{id}"), body).await }
+    };
+    let codes = |v: &Value| -> Vec<(String, String)> {
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["field"].as_str().unwrap().to_owned(),
+                    e["code"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    // Publishing the port through the resource edit is refused.
+    let mut spec = resource(&pg).await["spec"].clone();
+    spec["ports"][0]["publish"] = json!({});
+    let r = patch(&pg, json!({"spec": spec})).await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    assert_eq!(
+        codes(&r.1),
+        vec![("spec/ports".to_owned(), "database_managed".to_owned())]
+    );
+    // So are a new command (dropping requirepass), image, user, files.
+    let mut spec = resource(&redis).await["spec"].clone();
+    spec["command"] = json!(["redis-server", "--protected-mode", "no"]);
+    spec["source"]["image"] = json!("mirror.gcr.io/library/redis:8-alpine");
+    spec["user"] = json!("0");
+    let r = patch(&redis, json!({"spec": spec})).await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    let got = codes(&r.1);
+    for f in ["spec/command", "spec/source", "spec/user"] {
+        assert!(
+            got.contains(&(f.to_owned(), "database_managed".to_owned())),
+            "{f}: {got:?}"
+        );
+    }
+    let mut spec = resource(&redis).await["spec"].clone();
+    spec["files"] = json!([{"path": "/etc/x.conf"}]);
+    let r = patch(
+        &redis,
+        json!({"spec": spec, "files": [{"path": "/etc/x.conf", "content": "x"}]}),
+    )
+    .await;
+    assert_eq!(r.0.as_u16(), 422, "{}", r.1);
+    let got = codes(&r.1);
+    assert!(got.contains(&("spec/files".to_owned(), "database_managed".to_owned())));
+    assert!(got.contains(&("files".to_owned(), "database_managed".to_owned())));
+    // Nothing changed, nothing booked.
+    let stored = resource(&pg).await;
+    assert!(stored["spec"]["ports"][0]["publish"].is_null());
+    let ports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM port_allocations WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&pg).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ports, 0);
+
+    // What the Database settings send is accepted: limits and storage
+    // (with the rest unchanged), name and placement without a spec.
+    let mut spec = stored["spec"].clone();
+    spec["limits"] = json!({"cpu_millicores": 500, "memory_mb": 256});
+    spec["storage_mb"] = json!(4096);
+    let ok = expect(&patch(&pg, json!({"spec": spec})).await, 200);
+    assert_eq!(ok["spec"]["limits"]["memory_mb"], 256);
+    assert_eq!(ok["spec"]["storage_mb"], 4096);
+    let placement = stored["placement"].clone();
+    expect(
+        &patch(
+            &pg,
+            json!({"name": "Main DB", "placement": placement, "spec": ok["spec"].clone()}),
+        )
+        .await,
+        200,
+    );
+    // Stored replicas of a stopped database stay at one.
+    let scale = owner
+        .post(
+            &format!("/api/v1/resources/{pg}/scale"),
+            json!({"replicas": 3}),
+        )
+        .await;
+    assert_eq!(scale.0.as_u16(), 409, "{}", scale.1);
+    c.s.shutdown().await;
+}
+
+/// Security review (secfix-a #2): a public database serves TLS with a
+/// server certificate from Kubeify's internal CA (key sealed at rest),
+/// its public connection string requires verified TLS, Redis publishes a
+/// TLS-only listener, and turning public access off drops the material. A
+/// database published before TLS existed is switched to TLS by its next
+/// deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn public_databases_serve_tls_from_the_internal_ca() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Tls").await;
+    let mut ids = Vec::new();
+    for (slug, engine) in [("main", "postgres"), ("cache", "redis"), ("old", "mysql")] {
+        let d = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": engine, "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        );
+        ids.push(d["id"].as_str().unwrap().to_owned());
+    }
+    let (pg, redis, old) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let tls_files = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            sqlx::query_as::<_, (String, bool, Vec<u8>)>(
+                "SELECT path, secret, content FROM resource_files
+                  WHERE resource_id = $1 AND path LIKE '/etc/kubeify-tls/%' ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Postgres: TLS offered (not required) on its one port.
+    let exposed = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let warning = exposed["warning"].as_str().unwrap();
+    assert!(warning.contains("cannot refuse unencrypted"), "{warning}");
+    let view = &exposed["database"];
+    assert_eq!(view["public"], true);
+    let tls = &view["connection"]["tls"];
+    assert_eq!(tls["required"], false, "{view}");
+    let ca = tls["ca_certificate"].as_str().unwrap().to_owned();
+    assert!(ca.starts_with("-----BEGIN CERTIFICATE-----"), "{tls}");
+    assert!(tls["expires_at"].is_string(), "{tls}");
+    let url = view["connection"]["public_url"].as_str().unwrap();
+    assert!(
+        url.starts_with("postgresql://") && url.ends_with("?sslmode=verify-full"),
+        "{url}"
+    );
+    let files = tls_files(&pg).await;
+    let paths: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/etc/kubeify-tls/ca.crt",
+            "/etc/kubeify-tls/server.crt",
+            "/etc/kubeify-tls/server.key"
+        ]
+    );
+    let key = &files[2];
+    assert!(key.1, "the key is a secret file");
+    assert!(
+        !String::from_utf8_lossy(&key.2).contains("PRIVATE KEY"),
+        "sealed at rest"
+    );
+    assert_eq!(String::from_utf8_lossy(&files[0].2), ca);
+    // The certificate chains to the CA the view hands out and names the
+    // database.
+    let chain = x509_parser::pem::Pem::iter_from_buffer(&files[1].2)
+        .map(|p| p.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(chain.len(), 2, "leaf and intermediate");
+    let leaf = chain[0].parse_x509().unwrap();
+    let inter = chain[1].parse_x509().unwrap();
+    let roots = x509_parser::pem::Pem::iter_from_buffer(ca.as_bytes())
+        .map(|p| p.unwrap())
+        .collect::<Vec<_>>();
+    let root = roots[0].parse_x509().unwrap();
+    leaf.verify_signature(Some(inter.public_key())).unwrap();
+    inter.verify_signature(Some(root.public_key())).unwrap();
+    let sans: Vec<String> = leaf
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(sans.iter().any(|n| n.contains("main")), "{sans:?}");
+    // The deployment carries the files (the key only in its sealed
+    // bundle) and the TLS command.
+    let cfg: Value = sqlx::query_scalar(
+        "SELECT config FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&pg).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let cfg_paths: Vec<&str> = cfg["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(cfg_paths.contains(&"/etc/kubeify-tls/server.key"), "{cfg}");
+    assert!(
+        cfg["spec"]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("ssl=on"),
+        "{cfg}"
+    );
+    // A later deploy keeps the certificate (still valid, same names).
+    finish_deployments(&c.db, &pg).await;
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{pg}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(tls_files(&pg).await[1].2, files[1].2, "not reissued");
+    finish_deployments(&c.db, &pg).await;
+    // Renewal without a deploy (secfix-d #1): a renewal issues a new
+    // certificate in the background; with no agent to reload it live, the
+    // job redeploys the database through the deploy controls as the system.
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    sqlx::query(
+        "UPDATE deployments SET state = 'succeeded' WHERE id =
+           (SELECT id FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1)",
+    )
+    .bind(pg_uuid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE resources SET current_deployment_id =
+           (SELECT id FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1)
+         WHERE id = $1",
+    )
+    .bind(pg_uuid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let deployments = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id = $1")
+            .bind(pg_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = deployments(c.db.pool.clone()).await;
+    expect(
+        &owner
+            .post(&format!("/api/v1/databases/{pg}/tls/renew"), json!({}))
+            .await,
+        202,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while tls_files(&pg).await[1].2 == files[1].2 || deployments(c.db.pool.clone()).await == before
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewal and redeploy did not happen"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (label, cfg): (String, Value) = sqlx::query_as(
+        "SELECT requested_label, config FROM deployments WHERE resource_id = $1
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(pg_uuid)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(label, "system:database-tls");
+    let renewed_print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    let first_print = renewed_print(
+        &serde_json::from_value::<Value>(
+            sqlx::query_scalar::<_, Value>(
+                "SELECT config FROM deployments WHERE resource_id = $1 ORDER BY created_at LIMIT 1",
+            )
+            .bind(pg_uuid)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_ne!(
+        renewed_print(&cfg),
+        first_print,
+        "the redeploy carries the renewed certificate"
+    );
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'database.tls_renew' ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(meta["reason"], "requested", "{meta}");
+    assert_eq!(meta["delivery"], "redeploy", "{meta}");
+    assert!(meta["reload_error"].is_string(), "{meta}");
+    let v = expect(&owner.get(&format!("/api/v1/databases/{pg}")).await, 200);
+    assert_eq!(v["connection"]["tls"]["last_delivery"], "redeploy", "{v}");
+    assert_eq!(v["connection"]["tls"]["issuer"], "kubeify", "{v}");
+    finish_deployments(&c.db, &pg).await;
+    // Private again: no TLS material, nothing published.
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": false}),
+            )
+            .await,
+        200,
+    );
+    assert!(tls_files(&pg).await.is_empty());
+    let r = expect(&owner.get(&format!("/api/v1/resources/{pg}")).await, 200);
+    assert!(r["spec"]["files"].as_array().unwrap().is_empty(), "{r}");
+    // The private command: the app-user init (secfix-e) and no TLS.
+    let command = r["spec"]["command"][2].as_str().unwrap();
+    assert!(
+        command.contains("50-kubeify-app-user.sh")
+            && command.ends_with("exec docker-entrypoint.sh postgres")
+            && !command.contains("ssl"),
+        "{r}"
+    );
+    finish_deployments(&c.db, &pg).await;
+
+    // Redis: the published listener is the TLS-only one.
+    let exposed = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{redis}/exposure"),
+                json!({"public": true, "confirm": "cache"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(exposed["database"]["connection"]["tls"]["required"], true);
+    assert!(
+        exposed["database"]["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("rediss://")
+    );
+    let booked: Vec<i32> =
+        sqlx::query_scalar("SELECT container_port FROM port_allocations WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&redis).unwrap())
+            .fetch_all(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(booked, vec![6380]);
+    let public_url_var: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM variables WHERE resource_id = $1 AND name = 'DATABASE_PUBLIC_URL'",
+    )
+    .bind(Uuid::parse_str(&redis).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(public_url_var, 1);
+
+    // Published before TLS (as earlier releases stored it): the next deploy
+    // switches it to TLS on the same host port, audited.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', '{\"host_port\": 21234}')
+          WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&old).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+        .bind(Uuid::parse_str(&old).unwrap())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{old}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let r = expect(&owner.get(&format!("/api/v1/resources/{old}")).await, 200);
+    assert_eq!(r["spec"]["ports"][0]["publish"]["host_port"], 21234, "{r}");
+    assert_eq!(tls_files(&old).await.len(), 3);
+    let v = expect(&owner.get(&format!("/api/v1/databases/{old}")).await, 200);
+    assert_eq!(v["connection"]["public_port"], 21234, "{v}");
+    assert!(
+        v["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("?ssl-mode=VERIFY_IDENTITY"),
+        "{v}"
+    );
+    c.s.shutdown().await;
+}
+
+/// The latest deployment of a resource: ID and snapshot.
+async fn latest_config(db: &TestDatabase, resource: &str) -> (Uuid, Value) {
+    sqlx::query_as(
+        "SELECT id, config FROM deployments WHERE resource_id = $1
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(resource).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// The TLS file paths a deployment's snapshot and its sealed bundle carry.
+async fn snapshot_tls(c: &Ctx, resource: &str, deployment: Uuid) -> (Vec<String>, Vec<String>) {
+    let (config, sealed): (Value, Vec<u8>) =
+        sqlx::query_as("SELECT config, secrets_ciphertext FROM deployments WHERE id = $1")
+            .bind(deployment)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    let tls = |p: &str| p.starts_with("/etc/kubeify-tls/");
+    let listed = config["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .filter(|p| tls(p))
+        .map(str::to_owned)
+        .collect();
+    let bundle = kubeify_server::deploy::snapshot::open_bundle(
+        &c.s.state().keyring,
+        OrgId::from_uuid(c.org),
+        ResourceId::from_uuid(Uuid::parse_str(resource).unwrap()),
+        &sealed,
+    )
+    .await
+    .unwrap();
+    let sealed = bundle
+        .files
+        .iter()
+        .filter(|f| tls(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    (listed, sealed)
+}
+
+/// A reused database release runs with the database's current exposure
+/// (council round 4 #1): rolling back to a release from when it was
+/// public, after making it private, publishes nothing and carries no TLS
+/// material; rolling back to the private release while it is public again
+/// publishes the port allocated now with the certificate stored now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn database_rollback_keeps_the_current_exposure() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Rollback").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    let exposure = format!("/api/v1/databases/{pg}/exposure");
+    let host_ports = |cfg: &Value| -> Vec<i64> {
+        cfg["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["host_port"].as_i64())
+            .filter(|h| *h > 0)
+            .collect()
+    };
+    let published = |cfg: &Value| {
+        cfg["spec"]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| !p["publish"].is_null())
+    };
+    let ssl = |cfg: &Value| {
+        cfg["spec"]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("ssl=on")
+    };
+    let allocations = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT host_port FROM port_allocations WHERE resource_id = $1",
+        )
+        .bind(pg_uuid)
+        .fetch_all(&c.db.pool)
+        .await
+        .unwrap()
+    };
+
+    // Release A: public (TLS, a host port).
+    expect(
+        &owner
+            .put(&exposure, json!({"public": true, "confirm": "main"}))
+            .await,
+        200,
+    );
+    let a = succeed_latest(&c.db, &pg).await;
+    let (_, a_cfg) = latest_config(&c.db, &pg).await;
+    let a_port = host_ports(&a_cfg);
+    assert_eq!(a_port.len(), 1, "{a_cfg}");
+    assert!(published(&a_cfg) && ssl(&a_cfg), "{a_cfg}");
+    // Release B: private again (the port freed, the TLS material dropped).
+    expect(&owner.put(&exposure, json!({"public": false})).await, 200);
+    let b = succeed_latest(&c.db, &pg).await;
+    assert!(allocations().await.is_empty());
+
+    // Rolling back to A keeps the database private.
+    let before = audit_count(&c.db, "database.expose").await;
+    let d = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/rollback"),
+                json!({"deployment_id": a}),
+            )
+            .await,
+        202,
+    );
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    assert_eq!(d["id"].as_str().unwrap(), id.to_string());
+    assert!(host_ports(&cfg).is_empty(), "nothing published: {cfg}");
+    assert!(!published(&cfg), "{cfg}");
+    assert!(!ssl(&cfg), "the private command: {cfg}");
+    assert_eq!(
+        snapshot_tls(&c, &pg, id).await,
+        (Vec::new(), Vec::new()),
+        "no TLS material in the snapshot or its bundle"
+    );
+    // What the release ran otherwise is A's.
+    assert_eq!(cfg["image"], a_cfg["image"]);
+    assert_eq!(cfg["variables"], a_cfg["variables"]);
+    let view = expect(&owner.get(&format!("/api/v1/databases/{pg}")).await, 200);
+    assert_eq!(view["public"], false, "{view}");
+    assert!(view["connection"]["public_url"].is_null(), "{view}");
+    assert!(allocations().await.is_empty(), "no port taken again");
+    assert_eq!(audit_count(&c.db, "database.expose").await, before);
+    let r = expect(&owner.get(&format!("/api/v1/resources/{pg}")).await, 200);
+    assert!(r["spec"]["files"].as_array().unwrap().is_empty(), "{r}");
+    finish_deployments(&c.db, &pg).await;
+
+    // Public again (release C), then roll back to the private B: it
+    // publishes the port allocated now, with the certificate stored now.
+    expect(
+        &owner
+            .put(&exposure, json!({"public": true, "confirm": "main"}))
+            .await,
+        200,
+    );
+    succeed_latest(&c.db, &pg).await;
+    let (_, c_cfg) = latest_config(&c.db, &pg).await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/rollback"),
+                json!({"deployment_id": b}),
+            )
+            .await,
+        202,
+    );
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    assert_eq!(host_ports(&cfg), host_ports(&c_cfg), "{cfg}");
+    assert_eq!(
+        host_ports(&cfg)
+            .iter()
+            .map(|p| i32::try_from(*p).unwrap())
+            .collect::<Vec<_>>(),
+        allocations().await
+    );
+    assert!(published(&cfg) && ssl(&cfg), "{cfg}");
+    let tls_paths = vec![
+        "/etc/kubeify-tls/server.crt".to_owned(),
+        "/etc/kubeify-tls/server.key".to_owned(),
+        "/etc/kubeify-tls/ca.crt".to_owned(),
+    ];
+    assert_eq!(
+        snapshot_tls(&c, &pg, id).await,
+        (tls_paths.clone(), tls_paths)
+    );
+    let print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    assert_eq!(print(&cfg), print(&c_cfg), "the certificate stored now");
+    assert!(print(&cfg).is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty())));
+    c.s.shutdown().await;
+}
+
+/// A database published by 1.1 (no TLS) is switched to TLS by its next
+/// deploy together with that deployment (council round 4 #2): a deploy
+/// refused by a freeze window leaves it unswitched and unaudited; one
+/// waiting for approval switches it only when dispatched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn old_public_database_switches_to_tls_only_with_its_deploy() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Upgrade").await;
+    // Two Redis databases as 1.1 left them: the plain port published.
+    let mut ids = Vec::new();
+    for (slug, port) in [("cache", 21235), ("queue", 21236)] {
+        let id = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": "redis", "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uuid = Uuid::parse_str(&id).unwrap();
+        sqlx::query(
+            "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', jsonb_build_object('host_port', $2::int))
+              WHERE id = $1",
+        )
+        .bind(uuid)
+        .bind(port)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+            .bind(uuid)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let state = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            let spec: Value = sqlx::query_scalar("SELECT spec FROM resources WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let ports: Vec<(i32, i32)> = sqlx::query_as(
+                "SELECT container_port, host_port FROM port_allocations WHERE resource_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let url: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM variables WHERE resource_id = $1 AND name = 'DATABASE_PUBLIC_URL'",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (spec, ports, url)
+        }
+    };
+    let tls = |spec: &Value| {
+        spec["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "/etc/kubeify-tls/server.key")
+    };
+    let (cache, queue) = (ids[0].clone(), ids[1].clone());
+    let before = state(&cache).await;
+    assert!(!tls(&before.0));
+
+    // A freeze window refuses the deploy: nothing switched, nothing audited.
+    let now = time::OffsetDateTime::now_utc();
+    let fmt = |t: time::OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let w = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/freeze-windows"),
+                json!({"name": "Freeze", "schedule": {"kind": "one_off",
+                       "starts_at": fmt(now - time::Duration::hours(1)),
+                       "ends_at": fmt(now + time::Duration::hours(1))}}),
+            )
+            .await,
+        201,
+    );
+    let deploy = |id: &str| format!("/api/v1/resources/{id}/deploy");
+    let frozen = expect(&owner.post(&deploy(&cache), json!({})).await, 412);
+    assert_eq!(frozen["reason"], "frozen");
+    assert_eq!(state(&cache).await, before, "the switch was applied");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 0);
+    assert_eq!(deployment_count(&c.db, &cache).await, 0);
+    expect(
+        &owner
+            .delete(
+                &format!("/api/v1/freeze-windows/{}", w["id"].as_str().unwrap()),
+                None,
+            )
+            .await,
+        204,
+    );
+
+    // The deploy that starts switches it with its deployment: the TLS-only
+    // listener on the same host port, `rediss://`, audited once.
+    expect(&owner.post(&deploy(&cache), json!({})).await, 202);
+    let (spec, ports, url) = state(&cache).await;
+    assert!(tls(&spec), "{spec}");
+    assert_eq!(spec["ports"][1]["container_port"], 6380, "{spec}");
+    assert_eq!(spec["ports"][1]["publish"]["host_port"], 21235, "{spec}");
+    assert!(spec["ports"][0]["publish"].is_null(), "{spec}");
+    assert_eq!(ports, vec![(6380, 21235)]);
+    assert_eq!(url, 1);
+    let (_, cfg) = latest_config(&c.db, &cache).await;
+    assert_eq!(cfg["ports"][0]["host_port"], 21235, "{cfg}");
+    assert_eq!(cfg["ports"][0]["container_port"], 6380, "{cfg}");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let v = expect(&owner.get(&format!("/api/v1/databases/{cache}")).await, 200);
+    assert!(
+        v["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("rediss://"),
+        "{v}"
+    );
+
+    // Protected environment: the deploy waits for approval unswitched; the
+    // dispatched request switches it (audited with the request).
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1}),
+            )
+            .await,
+        200,
+    );
+    let before = state(&queue).await;
+    let waiting = expect(&owner.post(&deploy(&queue), json!({})).await, 201);
+    let req = Uuid::parse_str(waiting["id"].as_str().unwrap()).unwrap();
+    assert_eq!(state(&queue).await, before, "switched before approval");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    approve_sql(&c.db, req).await;
+    let d = kubeify_server::deploy::controls::requests::dispatch(c.s.state(), req, None)
+        .await
+        .unwrap();
+    assert!(d.is_some(), "dispatched");
+    let (spec, ports, _) = state(&queue).await;
+    assert!(tls(&spec), "{spec}");
+    assert_eq!(ports, vec![(6380, 21236)]);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 2);
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'database.tls_enable'
+          ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(meta["engine"], "redis", "{meta}");
+    assert_eq!(meta["host_port"], 21236, "{meta}");
+    assert_eq!(meta["deployment_request_id"], json!(req), "{meta}");
+    c.s.shutdown().await;
+}
+
+/// The TLS switch a waiting deploy request carries is checked again when
+/// it is dispatched (council round 5 S1): a 1.1 public database made
+/// private while the request waited stays private (no host port allocated
+/// again, no `database.tls_enable`) and the request fails as stale; one
+/// switched meanwhile by another request deploys without switching again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn waiting_tls_switch_never_republishes_a_private_database() {
+    use kubeify_server::deploy::controls::requests::dispatch;
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Stale switch").await;
+    let mut ids = Vec::new();
+    for (slug, port) in [("cache", 21237), ("queue", 21238)] {
+        let id = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": "redis", "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uuid = Uuid::parse_str(&id).unwrap();
+        sqlx::query(
+            "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', jsonb_build_object('host_port', $2::int))
+              WHERE id = $1",
+        )
+        .bind(uuid)
+        .bind(port)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+            .bind(uuid)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let (cache, queue) = (ids[0].clone(), ids[1].clone());
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1, "supersede_pending": false}),
+            )
+            .await,
+        200,
+    );
+    let deploy = |id: &str| format!("/api/v1/resources/{id}/deploy");
+    let request_id = |v: &Value, field: &str| Uuid::parse_str(v[field].as_str().unwrap()).unwrap();
+    let ports = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            sqlx::query_as::<_, (i32, i32)>(
+                "SELECT container_port, host_port FROM port_allocations WHERE resource_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let public = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            let public: bool =
+                sqlx::query_scalar("SELECT public FROM database_settings WHERE resource_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let spec: Value = sqlx::query_scalar("SELECT spec FROM resources WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let published = spec["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| !p["publish"].is_null());
+            (public, published)
+        }
+    };
+
+    // User A deploys the old public database (the request carries the TLS
+    // switch); user B makes it private, approved and applied first.
+    let a = request_id(
+        &expect(&owner.post(&deploy(&cache), json!({})).await, 201),
+        "id",
+    );
+    let b = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{cache}/exposure"),
+                json!({"public": false}),
+            )
+            .await,
+        200,
+    );
+    let b = request_id(&b, "deployment_request_id");
+    approve_sql(&c.db, b).await;
+    assert!(dispatch(c.s.state(), b, None).await.unwrap().is_some());
+    finish_deployments(&c.db, &cache).await;
+    assert_eq!(public(&cache).await, (false, false));
+    assert_eq!(ports(&cache).await, vec![]);
+    let deployments = deployment_count(&c.db, &cache).await;
+
+    // A's request is approved now: refused, the database stays private.
+    approve_sql(&c.db, a).await;
+    assert_eq!(dispatch(c.s.state(), a, None).await.unwrap(), None);
+    assert_eq!(
+        request_state(&c.db, a).await,
+        ("failed".to_owned(), Some("exposure_changed".to_owned()))
+    );
+    assert_eq!(public(&cache).await, (false, false), "published again");
+    assert_eq!(ports(&cache).await, vec![], "host port allocated again");
+    assert_eq!(deployment_count(&c.db, &cache).await, deployments);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 0);
+    let fail: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'deployment_request.fail'
+          ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(fail["code"], "exposure_changed", "{fail}");
+
+    // Two deploys of the other one wait; the one dispatched first switches it,
+    // the other deploys without switching (or auditing) again.
+    let first = request_id(
+        &expect(&owner.post(&deploy(&queue), json!({})).await, 201),
+        "id",
+    );
+    let second = request_id(
+        &expect(&owner.post(&deploy(&queue), json!({})).await, 201),
+        "id",
+    );
+    approve_sql(&c.db, second).await;
+    assert!(dispatch(c.s.state(), second, None).await.unwrap().is_some());
+    finish_deployments(&c.db, &queue).await;
+    assert_eq!(ports(&queue).await, vec![(6380, 21238)]);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    approve_sql(&c.db, first).await;
+    assert!(dispatch(c.s.state(), first, None).await.unwrap().is_some());
+    assert_eq!(request_state(&c.db, first).await.0, "dispatched");
+    assert_eq!(ports(&queue).await, vec![(6380, 21238)]);
+    assert_eq!(public(&queue).await, (true, true));
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let (_, cfg) = latest_config(&c.db, &queue).await;
+    assert_eq!(cfg["ports"][0]["container_port"], 6380, "{cfg}");
+    assert_eq!(cfg["ports"][0]["host_port"], 21238, "{cfg}");
+    c.s.shutdown().await;
+}
+
+/// A certificate renewal's redeploy never starts a database stopped after
+/// the renewal job read it (council round 5 N1): `only_if_running` is
+/// checked with the resource row locked; a redeploy without it would start
+/// the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_redeploy_leaves_a_stopped_database_stopped() {
+    use kubeify_server::deploy::ops::{Outcome, Request, start};
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Stopped renewal").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres",
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    succeed_latest(&c.db, &pg).await;
+    // Stopped after the renewal job read the resource as running.
+    let rid = ResourceId::from_uuid(Uuid::parse_str(&pg).unwrap());
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(rid.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let r = kubeify_db::deploy::get_resource(&c.db.pool, rid)
+        .await
+        .unwrap()
+        .unwrap();
+    let project = kubeify_db::tenancy::get_project(&c.db.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let envr = kubeify_db::tenancy::get_environment(&c.db.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = kubeify_server::actor::Caller::new(
+        kubeify_core::authz::Actor::system(),
+        kubeify_server::ops::database_tls::ACTOR_LABEL,
+        kubeify_server::actor::RequestMeta::default(),
+    );
+    let deployments = deployment_count(&c.db, &pg).await;
+    let state = c.s.state();
+    let err = start(
+        state,
+        &caller,
+        &r,
+        &project,
+        &envr,
+        Request {
+            only_if_running: true,
+            ..Request::new(kubeify_core::deploy::Trigger::Redeploy)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.reason(), Some("resource_stopped"));
+    assert_eq!(deployment_count(&c.db, &pg).await, deployments);
+    let desired = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT desired_state FROM resources WHERE id = $1")
+            .bind(rid.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(desired(c.db.pool.clone()).await, "stopped");
+    // Without the flag (a user's redeploy) it starts.
+    let out = start(
+        state,
+        &caller,
+        &r,
+        &project,
+        &envr,
+        Request::new(kubeify_core::deploy::Trigger::Redeploy),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, Outcome::Queued { .. }));
+    assert_eq!(desired(c.db.pool.clone()).await, "running");
+    c.s.shutdown().await;
+}
+
+/// A certificate renewal that falls back to a redeploy ships the running
+/// release with only the new TLS files (council round 4 #3): a variable
+/// saved but not deployed stays staged instead of going out under
+/// `system:database-tls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn renewal_redeploys_do_not_ship_staged_changes() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Renewal").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let running = succeed_latest(&c.db, &pg).await;
+    let (_, running_cfg) = latest_config(&c.db, &pg).await;
+    // Saved, not deployed.
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/variables"),
+                json!({"name": "STAGED_ONLY", "value": "not-yet"}),
+            )
+            .await,
+        201,
+    );
+    let print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    // A forced renewal: the agent never answers here, so the live reload
+    // fails and the job falls back to a redeploy.
+    expect(
+        &owner
+            .post(&format!("/api/v1/databases/{pg}/tls/renew"), json!({}))
+            .await,
+        202,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    while deployment_count(&c.db, &pg).await < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the renewal did not redeploy"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    let (trigger, label, source, sealed): (String, String, Option<Uuid>, Vec<u8>) = sqlx::query_as(
+        "SELECT trigger, requested_label, source_deployment_id, secrets_ciphertext
+               FROM deployments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(label, "system:database-tls");
+    assert_eq!(trigger, "redeploy", "a redeploy of the running release");
+    assert_eq!(source, Some(running));
+    // The staged variable is in neither the snapshot nor its bundle.
+    let names = |cfg: &Value| -> Vec<String> {
+        cfg["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(!names(&cfg).contains(&"STAGED_ONLY".to_owned()), "{cfg}");
+    assert_eq!(names(&cfg), names(&running_cfg));
+    let bundle = kubeify_server::deploy::snapshot::open_bundle(
+        &c.s.state().keyring,
+        OrgId::from_uuid(c.org),
+        ResourceId::from_uuid(pg_uuid),
+        &sealed,
+    )
+    .await
+    .unwrap();
+    assert!(!bundle.env.contains_key("STAGED_ONLY"));
+    // Only the certificate changed: the new one, as stored now.
+    assert_ne!(print(&cfg), print(&running_cfg), "the renewed certificate");
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM resource_files WHERE resource_id = $1 AND path = '/etc/kubeify-tls/server.crt'",
+    )
+    .bind(pg_uuid)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        print(&cfg),
+        Some(json!(kubeify_server::ops::database_tls::file_print(
+            &stored
+        )))
+    );
+    let pem = bundle
+        .files
+        .iter()
+        .find(|f| f.path == "/etc/kubeify-tls/server.crt")
+        .unwrap();
+    assert_eq!(pem.content, stored, "the bundle carries the stored chain");
+    assert_eq!(cfg["spec"], {
+        // The spec is the running release's (the TLS mounts are the same).
+        running_cfg["spec"].clone()
+    });
+    assert_eq!(cfg["ports"], running_cfg["ports"]);
+    // Still staged for the next deploy.
+    let vars = expect(
+        &owner
+            .get(&format!("/api/v1/resources/{pg}/variables"))
+            .await,
+        200,
+    );
+    assert!(vars.to_string().contains("STAGED_ONLY"), "{vars}");
+    c.s.shutdown().await;
+}
+
+/// A database has at most one domain, also under concurrent writes
+/// (council round 4 #4): the check runs again with the resource row
+/// locked, so of several domains created at once exactly one is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_database_domains_store_one() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Domains").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let path = format!("/api/v1/resources/{pg}/domains");
+    for round in 0..3 {
+        let results = futures::future::join_all((0..6).map(|i| {
+            owner.post(
+                &path,
+                json!({"hostname": format!("db{round}-{i}.kp5c-race.net")}),
+            )
+        }))
+        .await;
+        let created = results.iter().filter(|r| r.0.as_u16() == 201).count();
+        for r in &results {
+            assert!(
+                r.0.as_u16() == 201
+                    || (r.0.as_u16() == 409 && r.1["reason"] == "database_domain_exists"),
+                "{r:?}"
+            );
+        }
+        assert_eq!(created, usize::from(round == 0), "{results:?}");
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&pg).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
     c.s.shutdown().await;
 }

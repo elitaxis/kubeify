@@ -518,14 +518,9 @@ async fn dispatch_restore(
     let cek = run::unwrap_cek(state, Some(b.org_id), b.id, &manifest.key_wraps)
         .await
         .map_err(|e| e.to_string())?;
-    let spec = destinations::spec(state, source)
+    let spec = destinations::synced_spec(state, source, server)
         .await
         .map_err(|e| e.to_string())?;
-    if source.kind == "mesh"
-        && let destinations::Site::Agent(store) = destinations::site(source)
-    {
-        let _ = destinations::sync_store(state, store).await;
-    }
     let cmd = AgentCommand::BackupRestore(Box::new(pb::BackupRestore {
         backup_id: b.id.to_string(),
         dir: b.dir.clone(),
@@ -918,7 +913,9 @@ impl JobHandler for RestoreHandler {
             // Kubernetes mode: the pipeline runs on a runner agent.
             let site = super::kube::site(state, target.environment_id).await?;
             let server = match &site {
-                Some(s) => super::kube::runner(state, s.cluster(), Some(&target)).await?,
+                Some(s) => {
+                    super::kube::runner(state, s.cluster(), target.org_id, Some(&target)).await?
+                }
                 None => target
                     .server_id
                     .ok_or_else(|| "the target is not placed on a server".to_owned())?,
@@ -1166,7 +1163,13 @@ impl JobHandler for RestoreTestHandler {
                             .flatten(),
                         None => None,
                     };
-                    super::kube::runner(state, s.cluster(), res.as_ref()).await?
+                    super::kube::runner(
+                        state,
+                        s.cluster(),
+                        kubeify_core::OrgId::from_uuid(b.org_id),
+                        res.as_ref(),
+                    )
+                    .await?
                 }
                 None => b
                     .server_id

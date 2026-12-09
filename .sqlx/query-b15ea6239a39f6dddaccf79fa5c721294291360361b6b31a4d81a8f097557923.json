@@ -1,0 +1,172 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.org_id, d.name, d.kind, d.server_id, d.config_ciphertext, d.public_config,\n                d.last_test_at, d.last_test_ok, d.last_test_message, d.created_by, d.created_at,\n                d.updated_at\n           FROM backup_destinations d\n           JOIN backup_destination_holders h ON h.destination_id = d.id\n          WHERE d.kind = 'mesh' AND h.server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "config_ciphertext",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "config_ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "public_config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "public_config"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_test_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "last_test_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_test_ok",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "last_test_ok"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "last_test_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "last_test_message"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backup_destinations",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b15ea6239a39f6dddaccf79fa5c721294291360361b6b31a4d81a8f097557923"
+}

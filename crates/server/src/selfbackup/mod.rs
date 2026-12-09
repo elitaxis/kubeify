@@ -578,7 +578,10 @@ pub async fn preflight(state: &AppState) -> Result<Prepared, Error> {
             "no self-backup destination is configured".into(),
         ));
     }
-    // A KMS master key cannot be sealed into the backup.
+    // The master key is sealed into the backup for the recovery key: a key
+    // file's, or the one Vault/OpenBao Transit unwrapped at start-up (both
+    // are held locally). Only a provider that never releases its key (none
+    // ships today) or no master key at all stops the backup here.
     state.keyring.export_master_key().map_err(|e| match e {
         crate::secrets::CryptoError::NotConfigured => {
             Error::PreconditionFailed("secrets encryption is not configured (no master key)".into())
@@ -665,9 +668,18 @@ fn database_source(state: &AppState, install: &InstallSettings) -> DatabaseSourc
         install.prefix.as_str()
     };
     if install.database == "external" {
+        let url = state.config.database.url.expose();
+        // A private CA (`sslrootcert`) exists only in this container: its
+        // contents go to the dump helper.
+        let root_cert_pem = kubeify_core::selfbackup::split_db_password(url)
+            .ok()
+            .and_then(|s| s.root_cert_path)
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
         DatabaseSource::External {
-            url: kubeify_core::SecretString::new(state.config.database.url.expose()),
+            url: kubeify_core::SecretString::new(url),
             image: install.postgres_image.clone().unwrap_or_default(),
+            root_cert_pem,
         }
     } else {
         DatabaseSource::Bundled {

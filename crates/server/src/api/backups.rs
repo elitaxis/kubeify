@@ -2739,6 +2739,12 @@ async fn create_target_volume(
     if env_row.org_id.as_uuid() != b.org_id {
         return Err(not_found("environment", nt.environment_id));
     }
+    // Authorized before anything is created: a refusal must leave no
+    // resource behind.
+    caller.authorize(
+        Permission::BackupRestore,
+        &super::common::environment_target(&env_row),
+    )?;
     let req: super::resources::CreateResourceRequest = serde_json::from_value(json!({
         "name": nt.name,
         "kind": "volume",
@@ -2781,6 +2787,12 @@ async fn create_target_database(
     if env.org_id.as_uuid() != b.org_id {
         return Err(not_found("environment", nt.environment_id));
     }
+    // Authorized before the database is created and deployed: a refusal
+    // must leave nothing behind.
+    caller.authorize(
+        Permission::BackupRestore,
+        &super::common::environment_target(&env),
+    )?;
     let req: super::databases::CreateDatabaseRequest = serde_json::from_value(json!({
         "name": nt.name,
         "engine": engine,

@@ -346,7 +346,7 @@ pub struct TargetArgs {
     pub port: Option<u16>,
 
     /// Use an external PostgreSQL 16+ instead of the bundled one
-    /// (`postgres://user:password@host:port/db?sslmode=require`). Prefer
+    /// (`postgres://user:password@host:port/db?sslmode=verify-full&sslrootcert=/ca.pem`). Prefer
     /// --database-url-file or KUBEIFY_DATABASE_URL: command lines are
     /// visible to other users.
     #[arg(
@@ -360,6 +360,13 @@ pub struct TargetArgs {
     /// Read the external database URL from this file.
     #[arg(long, value_name = "FILE", conflicts_with = "database_url")]
     pub database_url_file: Option<PathBuf>,
+
+    /// Accept an external database URL on a public network whose sslmode
+    /// may fall back to plaintext (`disable`, `allow`, `prefer` or none).
+    /// Remembered for later runs. Use `sslmode=verify-full` with
+    /// `sslrootcert` instead.
+    #[arg(long, env = "KUBEIFY_DATABASE_ALLOW_INSECURE_TLS")]
+    pub database_allow_insecure_tls: bool,
 
     /// Kubernetes mode: an existing cluster's kubeconfig to check.
     #[arg(long, value_name = "FILE")]

@@ -183,13 +183,27 @@ pub async fn prepare(
     id: Uuid,
     existing: Option<&db::Domain>,
     mut req: DomainRequest,
-) -> Result<db::DomainWrite, CoreError> {
+) -> Result<db::DomainWrite, crate::error::ApiError> {
     let (ports, compose) = target_ports(r);
     // Compose services' ports live in the compose file: any port.
     let ports = if compose { Vec::new() } else { ports };
+    // A database's domain names its public port (TCP through the edge, no
+    // HTTP routing): only the name is configurable.
+    let database = if r.kind == "database" {
+        Some(database_domain_target(state, r, id).await?)
+    } else {
+        None
+    };
+    let ports = match database {
+        Some(port) => vec![port],
+        None => ports,
+    };
     let mut errors = req.config.normalize(&ports, compose);
     if r.kind == "volume" {
         errors.push(field("", "not_routable", "volumes cannot have domains"));
+    }
+    if database.is_some() {
+        errors.extend(database_domain_errors(&req));
     }
     if req.basic_auth.len() > kubeify_core::routing::model::MAX_BASIC_AUTH_USERS {
         errors.push(field("basic_auth", "too_many", "at most 20 users"));
@@ -261,7 +275,7 @@ pub async fn prepare(
         lines.push('\n');
     }
     if !errors.is_empty() {
-        return Err(invalid(errors));
+        return Err(invalid(errors).into());
     }
     let sealed = if users.is_empty() {
         None
@@ -294,6 +308,158 @@ pub async fn prepare(
         basic_auth_users: users,
         basic_auth_sealed: sealed,
     })
+}
+
+/// The public port a database's domain names, after checking that it may
+/// have one: public (exposure on), without another domain (`id` is the
+/// domain being written) and on a server (Docker mode; Kubernetes
+/// environments publish databases through the cluster).
+async fn database_domain_target(
+    state: &AppState,
+    r: &Resource,
+    id: Uuid,
+) -> Result<u16, crate::error::ApiError> {
+    let conflict = |reason: &'static str, msg: String| {
+        crate::auth::with_reason(CoreError::Conflict(msg), reason)
+    };
+    let settings = kubeify_db::ops::get_database(&state.pool, r.id.as_uuid()).await?;
+    let engine = settings
+        .as_ref()
+        .and_then(|s| kubeify_core::ops::database::Engine::parse(&s.engine))
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "database",
+            id: r.id.to_string(),
+        })?;
+    // Checked again under the resource row lock when the domain is written
+    // ([`lock_database_domain`]).
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    database_domain_rules(&mut conn, r, id).await?;
+    drop(conn);
+    if r.server_id.is_none()
+        || crate::k8s::deploy::target(state, r.environment_id)
+            .await?
+            .is_some()
+    {
+        return Err(conflict(
+            "database_domain_unsupported",
+            "databases in Kubernetes environments cannot have a domain yet".to_owned(),
+        ));
+    }
+    Ok(engine.public_port())
+}
+
+/// The rules of a database's domain that depend on other writes: the
+/// database is public (exposure on) and has no other domain (`id` is the
+/// domain being written).
+async fn database_domain_rules(
+    conn: &mut PgConnection,
+    r: &Resource,
+    id: Uuid,
+) -> Result<(), crate::error::ApiError> {
+    let conflict = |reason: &'static str, msg: &str| {
+        crate::auth::with_reason(CoreError::Conflict(msg.to_owned()), reason)
+    };
+    if !kubeify_db::ops::get_database(&mut *conn, r.id.as_uuid())
+        .await?
+        .is_some_and(|s| s.public)
+    {
+        return Err(conflict(
+            "database_private",
+            "a database gets a domain only while it is public: turn public access on first (its domain names the public port)",
+        ));
+    }
+    if db::list_for_resource(&mut *conn, r.id)
+        .await?
+        .iter()
+        .any(|d| d.id != id)
+    {
+        return Err(conflict(
+            "database_domain_exists",
+            "a database has at most one domain: change or remove the one it has",
+        ));
+    }
+    Ok(())
+}
+
+/// In the transaction that writes domain `id` of `r`: for a database, locks
+/// its resource row (`SELECT … FOR UPDATE`) and checks its domain rules
+/// again under the lock. Two concurrent writes of a domain for one database
+/// (or a domain and an exposure change, which locks the same row) are
+/// serialized, so a database never ends up with two domains, or one while
+/// private. (A unique index cannot say this: the domains table does not
+/// know which resources are databases.) Other resources: nothing.
+pub async fn lock_database_domain(
+    conn: &mut PgConnection,
+    r: &Resource,
+    id: Uuid,
+) -> Result<(), crate::error::ApiError> {
+    if r.kind != "database" {
+        return Ok(());
+    }
+    kubeify_db::deploy::lock_resource(&mut *conn, r.id)
+        .await?
+        .filter(|l| l.deleted_at.is_none())
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "resource",
+            id: r.id.to_string(),
+        })?;
+    database_domain_rules(conn, r, id).await
+}
+
+/// What a database's domain may not set: it routes no HTTP (no paths,
+/// headers, redirects, basic auth, rate limits or allowlists) and needs
+/// one name its certificate can cover over HTTP-01 or DNS-01 (no
+/// wildcard).
+#[must_use]
+pub fn database_domain_errors(req: &DomainRequest) -> Vec<FieldError> {
+    let c = &req.config;
+    let mut errors = Vec::new();
+    let not_http = |f: &str| {
+        field(
+            f,
+            "database_domain",
+            "a database's domain only names its public port: no HTTP routing options",
+        )
+    };
+    if c.hostname.starts_with("*.") {
+        errors.push(field(
+            "hostname",
+            "database_domain",
+            "a database's domain is one name, not a wildcard",
+        ));
+    }
+    if c.path_prefix != "/" {
+        errors.push(not_http("path_prefix"));
+    }
+    if c.strip_prefix {
+        errors.push(not_http("strip_prefix"));
+    }
+    if c.component.as_deref().is_some_and(|s| !s.is_empty()) {
+        errors.push(not_http("component"));
+    }
+    if c.www_redirect != kubeify_core::routing::WwwRedirect::None {
+        errors.push(not_http("www_redirect"));
+    }
+    if !c.request_headers.is_empty() {
+        errors.push(not_http("request_headers"));
+    }
+    if !c.response_headers.is_empty() {
+        errors.push(not_http("response_headers"));
+    }
+    if !c.ip_allowlist.is_empty() {
+        errors.push(not_http("ip_allowlist"));
+    }
+    if c.rate_limit.is_some() {
+        errors.push(not_http("rate_limit"));
+    }
+    if !req.basic_auth.is_empty() {
+        errors.push(not_http("basic_auth"));
+    }
+    errors
 }
 
 fn taken(what: &str) -> CoreError {

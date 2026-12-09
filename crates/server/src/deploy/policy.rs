@@ -366,16 +366,37 @@ pub async fn effective(
 }
 
 /// The policy for a resource kind: one-click databases run curated images
-/// whose entrypoints start as root and drop privileges, referenced by tag
-/// from Kubeify's catalogue, so `block_root_user` and
-/// `require_pinned_digest` do not apply to them (the other rules do).
+/// from Kubeify's catalogue whose entrypoints start as root and drop
+/// privileges, so `block_root_user` and `require_pinned_digest` do not
+/// apply to them (the other rules do). The exemption holds only while the
+/// spec runs a catalogue image ([`curated_database`]): a database whose
+/// configuration was changed some other way gets the full policy.
 #[must_use]
-pub fn for_kind(mut p: RuntimePolicy, kind: Option<ResourceKind>) -> RuntimePolicy {
-    if kind == Some(ResourceKind::Database) {
+pub fn for_kind(
+    mut p: RuntimePolicy,
+    kind: Option<ResourceKind>,
+    spec: &ResourceSpec,
+) -> RuntimePolicy {
+    if kind == Some(ResourceKind::Database) && curated_database(spec) {
         p.block_root_user = false;
         p.require_pinned_digest = false;
     }
     p
+}
+
+/// Whether `spec` runs an image of the one-click database catalogue, as
+/// the database spec Kubeify generates does (no explicit user, not
+/// privileged, no host network or host mounts).
+#[must_use]
+pub fn curated_database(spec: &ResourceSpec) -> bool {
+    spec.image().is_some_and(|i| {
+        kubeify_core::ops::database::CATALOGUE
+            .iter()
+            .any(|v| v.image == i)
+    }) && spec.user.is_none()
+        && !spec.privileged
+        && !spec.host_network
+        && spec.host_mounts.is_empty()
 }
 
 /// Checks `spec` against the environment's policy for a workload on
@@ -407,7 +428,7 @@ pub async fn enforce_resource(
         resource.server_id,
     )
     .await?;
-    check(&e, for_kind(e.policy, resource.kind().ok()), spec)
+    check(&e, for_kind(e.policy, resource.kind().ok(), spec), spec)
 }
 
 fn check(e: &Effective, p: RuntimePolicy, spec: &ResourceSpec) -> Result<(), CoreError> {
@@ -588,11 +609,31 @@ mod tests {
             require_pinned_digest: true,
             ..RuntimePolicy::default()
         };
-        let db = for_kind(strict, Some(ResourceKind::Database));
+        let v =
+            kubeify_core::ops::database::lookup(kubeify_core::ops::database::Engine::Redis, None)
+                .unwrap();
+        let curated = kubeify_core::ops::database::spec(v, Default::default(), None);
+        let db = for_kind(strict, Some(ResourceKind::Database), &curated);
         assert!(!db.block_root_user && !db.require_pinned_digest);
         assert!(db.block_privileged && db.block_host_network);
-        assert_eq!(for_kind(strict, Some(ResourceKind::App)), strict);
-        assert_eq!(for_kind(strict, None), strict);
+        assert_eq!(for_kind(strict, Some(ResourceKind::App), &curated), strict);
+        assert_eq!(for_kind(strict, None, &curated), strict);
+        // A database whose spec no longer runs the curated image (or runs
+        // it privileged) gets the full policy.
+        let mut other = curated.clone();
+        other.source = Some(kubeify_core::deploy::Source::Image {
+            image: "mirror.gcr.io/library/alpine:3.22".into(),
+        });
+        assert_eq!(
+            for_kind(strict, Some(ResourceKind::Database), &other),
+            strict
+        );
+        let mut privileged = curated.clone();
+        privileged.privileged = true;
+        assert_eq!(
+            for_kind(strict, Some(ResourceKind::Database), &privileged),
+            strict
+        );
     }
 
     /// Sec B #1: on a shared target the host-escape rules apply whatever

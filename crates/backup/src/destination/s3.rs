@@ -357,8 +357,7 @@ impl S3 {
         } else {
             format!("{}.{ep_host}", cfg.bucket)
         };
-        let addrs: Vec<SocketAddr> =
-            crate::net::resolve_checked(&host_name, port, ctx.allow_private_endpoints).await?;
+        let addrs: Vec<SocketAddr> = crate::net::resolve_checked(&host_name, port, ctx).await?;
         // Plain HTTP carries the SigV4 `Authorization` header (access key ID
         // and signature) in the clear: only to private addresses (a LAN or
         // mesh MinIO) the instance allows, never across the internet.
@@ -1111,8 +1110,7 @@ mod tests {
             &c,
             &OpenContext {
                 allow_private_endpoints: true,
-                mesh_tls: None,
-                read_only: false,
+                ..OpenContext::default()
             },
         )
         .await
@@ -1132,8 +1130,7 @@ mod tests {
         c.endpoint = "http://93.184.216.34".into();
         let allow = OpenContext {
             allow_private_endpoints: true,
-            mesh_tls: None,
-            read_only: false,
+            ..OpenContext::default()
         };
         let e = S3::connect(&c, &allow).await.unwrap_err();
         assert!(

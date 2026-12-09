@@ -9,6 +9,8 @@
 //! - [`probe`]: health probes (HTTP/TCP from the `kubeify-probe` helper on
 //!   the environment network, commands inside the replica).
 //! - [`ops`]: status, stop, remove and image housekeeping.
+//! - [`reload`]: file mounts replaced in place in running containers (a
+//!   database's renewed TLS certificate) and a reload command run in them.
 //!
 //! The agent only touches Docker objects labelled `kubeify.managed=true`
 //! (see `kubeify_core::deploy::naming`); everything is found by label, so
@@ -24,6 +26,7 @@ pub mod logs;
 pub mod ops;
 pub mod probe;
 pub mod registry;
+pub mod reload;
 pub mod rollout;
 
 use std::collections::HashMap;
@@ -300,6 +303,17 @@ pub async fn exec(
     cmd: Vec<String>,
     timeout: Duration,
 ) -> Result<ExecOutput, RuntimeError> {
+    exec_as(docker, container, cmd, None, timeout).await
+}
+
+/// [`exec`] as `user` (`None`: the container's user).
+pub async fn exec_as(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    user: Option<&str>,
+    timeout: Duration,
+) -> Result<ExecOutput, RuntimeError> {
     let work = async {
         let created = docker
             .create_exec(
@@ -308,6 +322,7 @@ pub async fn exec(
                     cmd: Some(cmd),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
+                    user: user.map(str::to_owned),
                     ..Default::default()
                 },
             )
@@ -476,16 +491,17 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
                     port.to_string(),
                 );
             }
-            // Each org builds on its own network.
+            // Each org builds on its own network (untrusted builds on the
+            // org's separate untrusted one).
             let org = uuid::Uuid::parse_str(&b.org_id).ok();
-            return ensure_build_network(&docker, org).await;
+            return ensure_build_network(&docker, org, b.untrusted).await;
         }
         // Git lookups run in a helper container on the system build
         // network (no org, no user code).
-        Kind::GitResolve(_) => return ensure_build_network(&docker, None).await,
+        Kind::GitResolve(_) => return ensure_build_network(&docker, None, false).await,
         // Detection reads the checkout and runs `railpack prepare` (no
         // build, no user code) in a helper container of no org.
-        Kind::SourceDetect(_) => return ensure_build_network(&docker, None).await,
+        Kind::SourceDetect(_) => return ensure_build_network(&docker, None, false).await,
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
@@ -508,7 +524,7 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
 /// Ensures a build network exists: the org's own (`kubeify-build-<org>`)
 /// or, for helpers of no org, the system build network. Labelled, so the
 /// host firewall treats every one of them as a build network.
-async fn ensure_build_network(docker: &Docker, org: Option<uuid::Uuid>) -> bool {
+async fn ensure_build_network(docker: &Docker, org: Option<uuid::Uuid>, untrusted: bool) -> bool {
     let mut labels = HashMap::from([
         (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
         (
@@ -517,6 +533,14 @@ async fn ensure_build_network(docker: &Docker, org: Option<uuid::Uuid>) -> bool 
         ),
     ]);
     let name = match org {
+        Some(o) if untrusted => {
+            labels.insert(naming::LABEL_BUILD_ORG.to_owned(), o.to_string());
+            labels.insert(
+                naming::LABEL_BUILD_TRUST.to_owned(),
+                naming::BUILD_TRUST_UNTRUSTED.to_owned(),
+            );
+            naming::untrusted_build_network(o)
+        }
         Some(o) => {
             labels.insert(naming::LABEL_BUILD_ORG.to_owned(), o.to_string());
             naming::build_network(o)

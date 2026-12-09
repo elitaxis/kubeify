@@ -767,7 +767,7 @@ async fn try_dispatch(
         replicas: r.replicas,
     };
     // A database exposure change waits with the request: applied now.
-    let exposure = match &r.pending_exposure {
+    let mut exposure = match &r.pending_exposure {
         Some(v) => Some(
             serde_json::from_value::<ops::Exposure>(v.clone())
                 .map_err(|e| Blocked::Fail("invalid_snapshot".into(), e.to_string()))?,
@@ -782,6 +782,29 @@ async fn try_dispatch(
         None => false,
     };
     let mut source = source;
+    // A database rollback runs with the exposure and TLS material the
+    // database has now (it may have changed while the request waited).
+    if trigger != Trigger::Deploy {
+        crate::ops::databases::rebase_release(state, &mut *conn, &locked, &mut source)
+            .await
+            .map_err(api_fail)?;
+    }
+    // The TLS switch of an old public database was decided when the request
+    // was made: the database may have been made private (or switched by
+    // another deploy) while it waited. Made private: refused
+    // (`exposure_changed`), never published again; switched: nothing to
+    // apply.
+    if let Some(e) = exposure.filter(|e| e.tls_upgrade)
+        && !ops::tls_upgrade_applies(&mut *conn, &locked, e)
+            .await
+            .map_err(api_fail)?
+    {
+        exposure = None;
+        source.config["ports"] = snapshot::ports_of(&mut *conn, locked.id)
+            .await
+            .map_err(db_fail)?;
+        source.config_hash = snapshot::hash_config(&source.config);
+    }
     if let Some(e) = exposure {
         crate::api::databases::apply_exposure(state, &mut *conn, &locked, e)
             .await
@@ -825,14 +848,15 @@ async fn try_dispatch(
         return Err(Blocked::Gone);
     }
     if let Some(e) = exposure {
-        record(
-            &mut *conn,
-            actor,
-            crate::api::databases::exposure_audit(&locked, was_public, e)
-                .metadata(json!({"deployment_request_id": r.id, "deployment_id": d.id})),
-        )
-        .await
-        .map_err(db_fail)?;
+        let ids = json!({"deployment_request_id": r.id, "deployment_id": d.id});
+        let entry = if e.tls_upgrade {
+            crate::ops::databases::tls_upgrade_audit(&mut *conn, &locked, e, ids)
+                .await
+                .map_err(api_fail)?
+        } else {
+            crate::api::databases::exposure_audit(&locked, was_public, e).metadata(ids)
+        };
+        record(&mut *conn, actor, entry).await.map_err(db_fail)?;
     }
     let approvers = dc::approvals(&mut *conn, r.id)
         .await

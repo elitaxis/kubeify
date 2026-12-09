@@ -1,0 +1,102 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.instance_admin,\n                  m.org_id AS \"org_id?: OrgId\", m.project_id AS \"project_id?: ProjectId\",\n                  m.environment_id AS \"environment_id?: EnvironmentId\",\n                  m.role_id AS \"role_id?: RoleId\", r.builtin AS \"builtin?\",\n                  r.permissions AS \"permissions?\"\n           FROM users u\n           LEFT JOIN memberships m ON m.user_id = u.id\n           LEFT JOIN roles r ON r.id = m.role_id\n           WHERE u.id = $1 AND u.status = 'active' AND u.deleted_at IS NULL\n             AND ($2::uuid IS NULL OR EXISTS (\n                   SELECT 1 FROM sessions s\n                   WHERE s.id = $2 AND s.user_id = u.id AND s.revoked_at IS NULL\n                     AND s.expires_at > now() AND s.idle_expires_at > now()))\n             AND ($3::uuid IS NULL OR EXISTS (\n                   SELECT 1 FROM api_tokens t\n                   WHERE t.id = $3 AND t.user_id = u.id AND t.revoked_at IS NULL\n                     AND t.expires_at > now()))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "instance_admin",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "instance_admin"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id?: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id?: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "environment_id?: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "role_id?: RoleId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "builtin?",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "roles",
+            "name": "builtin"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "permissions?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "roles",
+            "name": "permissions"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "6035dfa55b63c8311f27f4da66cc2a4869982395c7536fb307e44a819f07948d"
+}

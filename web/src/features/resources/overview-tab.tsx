@@ -1,8 +1,9 @@
 "use client"
 
 import Link from "next/link"
-import { useMemo, useState, type ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
 import { Copyable, Ref } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
@@ -482,19 +483,87 @@ function PublicAccess({ database }: { database: DatabaseView }) {
     }
   }
 
-  const items = useMemo<DetailItem[]>(
-    () =>
-      database.public && connection.public_host
-        ? [{ term: "Address", value: <Copyable value={`${connection.public_host}:${connection.public_port ?? ""}`} label="public address" /> }]
-        : [],
-    [database.public, connection.public_host, connection.public_port],
-  )
+  const canRenew = perms.can("resource:operate")
+  const [renewing, setRenewing] = useState(false)
+  const renew = async () => {
+    setRenewing(true)
+    try {
+      await api.post(`/databases/${database.id}/tls/renew`, {})
+      notify.success("Renewing the certificate", { description: "The database loads it without a restart where its engine can; otherwise a short redeploy applies it." })
+      await reload()
+    } catch (caught: unknown) {
+      notify.error("Couldn’t renew the certificate", { description: errorMessage(caught) })
+    } finally {
+      setRenewing(false)
+    }
+  }
+
+  // Redis and Valkey get a TLS-only public listener; the other engines share one port with the environment and can't refuse plain connections there.
+  const tlsOnly = database.engine === "redis" || database.engine === "valkey"
+  const tls = connection.tls
+  const items = ((): DetailItem[] => {
+    if (!database.public || !connection.public_host) return []
+    const out: DetailItem[] = [{ term: "Address", value: <Copyable value={`${connection.public_host}:${connection.public_port ?? ""}`} label="public address" /> }]
+    if (tls) {
+      out.push({ term: "TLS", value: tls.required ? "Required" : "Offered, not required" })
+      out.push({
+        term: "Issuer",
+        value: tls.issuer === "public" ? `Let’s Encrypt for ${tls.domain ?? "its domain"}; clients verify it with their system’s roots` : "Kubeify’s CA",
+      })
+      if (tls.domain && tls.public_pending) out.push({ term: "Domain", value: `${tls.domain}: ${tls.public_pending}. Kubeify’s certificate serves meanwhile.` })
+      if (tls.issuer !== "public" && tls.ca_certificate) {
+        out.push({
+          term: "CA certificate",
+          value: (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                const url = URL.createObjectURL(new Blob([tls.ca_certificate], { type: "application/x-pem-file" }))
+                const link = document.createElement("a")
+                link.href = url
+                link.download = "kubeify-ca.crt"
+                link.click()
+                URL.revokeObjectURL(url)
+              }}
+            >
+              Download kubeify-ca.crt
+            </Button>
+          ),
+        })
+      }
+      if (tls.expires_at) {
+        out.push({
+          term: "Certificate",
+          value: (
+            <span>
+              Expires {new Date(tls.expires_at).toLocaleDateString()}; renewed automatically 30 days ahead
+              {tls.last_delivery === "reload" ? ", loaded without a restart" : tls.last_delivery === "approval" ? ", the redeploy waits for approval" : ""}.{" "}
+              {canRenew ? (
+                <Button size="sm" variant="ghost" disabled={renewing} onClick={() => void renew()}>
+                  Renew now
+                </Button>
+              ) : null}
+            </span>
+          ),
+        })
+      }
+      if (tls.last_error) out.push({ term: "Last renewal", value: `Failed: ${tls.last_error}. Kubeify retries automatically.` })
+    }
+    return out
+  })()
 
   return (
     <Section id="public-access" title="Public access">
       <SwitchField
         label="Reachable from the internet"
-        description={database.public ? "Anyone who has the password can connect." : "Off: only resources in this environment can connect."}
+        description={
+          database.public
+            ? tlsOnly
+              ? "Anyone who has the password can connect. Public connections must use TLS."
+              : "Anyone who has the password can connect. TLS is offered, but unencrypted connections are accepted too: use the public URL, which requires TLS and verifies the certificate."
+            : "Off: only resources in this environment can connect."
+        }
         checked={database.public}
         disabled={!allowed || pending}
         onCheckedChange={(checked: boolean) => {
@@ -518,6 +587,11 @@ function PublicAccess({ database }: { database: DatabaseView }) {
         onSubmit={() => apply(true)}
       >
         <Notice tone="danger" title="Keep it off unless something outside this environment must connect." />
+        <p className={styles.note}>
+          {tlsOnly
+            ? "The public port accepts only TLS connections, with a certificate from Kubeify’s CA (or Let’s Encrypt once you link a domain), renewed automatically."
+            : "The database offers TLS with a certificate from Kubeify’s CA, but can’t refuse unencrypted connections on its public port. Clients must require TLS themselves (the public URL does)."}
+        </p>
         <FormField label="Type the database name to confirm" description={<>Enter <span className="mono">{database.slug}</span> exactly.</>}>
           <TextInput mono value={typed} onValueChange={(value: string) => setTyped(value)} spellCheck={false} autoCapitalize="off" name="confirm-database" />
         </FormField>

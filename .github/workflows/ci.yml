@@ -233,6 +233,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm check:contrast
+      - run: pnpm test:unit
       - name: API client is generated from openapi/openapi.json
         run: |
           pnpm gen:api

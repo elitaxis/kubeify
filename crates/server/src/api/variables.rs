@@ -301,9 +301,10 @@ fn check_value(fields: &mut Fields, field: &str, value: &str) {
 }
 
 /// Refuses `${{ shared.GROUP.NAME }}` references (in `values`, as
-/// `(field, value)`) to groups the caller cannot read
+/// `(field, value)`) to groups the caller cannot read, or to a secret
+/// `NAME` in a group where the caller lacks `env:read_secret`
 /// (`reference_group_forbidden`, 422). A reference only resolves through a
-/// group attached to the consuming resource (and attaching checks read
+/// group attached to the consuming resource (and attaching checks the same
 /// access), but refusing it at write time keeps a later attachment by
 /// someone else from handing the author a group they were never allowed
 /// to see.
@@ -313,11 +314,11 @@ async fn check_group_references(
     o: &Owner,
     values: &[(String, &str)],
 ) -> Result<(), ApiError> {
-    let mut wanted: Vec<(&str, String)> = Vec::new();
+    let mut wanted: Vec<(&str, String, String)> = Vec::new();
     for (field, v) in values {
         for r in vars::references(v).unwrap_or_default() {
-            if let vars::Reference::Shared { group, .. } = r {
-                wanted.push((field.as_str(), group));
+            if let vars::Reference::Shared { group, name } = r {
+                wanted.push((field.as_str(), group, name));
             }
         }
     }
@@ -327,7 +328,7 @@ async fn check_group_references(
     let groups = db::list_groups(&state.pool, o.org).await?;
     let mut fields = Fields::default();
     let mut reported = BTreeSet::new();
-    for (field, slug) in wanted {
+    for (field, slug, name) in wanted {
         let same: Vec<&VariableGroup> = groups.iter().filter(|g| g.slug == slug).collect();
         // The groups the reference can meet: in a project, its own group
         // shadows the org one; an org-level group's variables are resolved
@@ -353,15 +354,66 @@ async fn check_group_references(
             kubeify_core::authz::authorize(&caller.actor, Permission::EnvRead, &group_target(g))
                 .is_err()
         });
-        if forbidden && reported.insert((field.to_owned(), slug.clone())) {
-            fields.push(
-                field,
-                "reference_group_forbidden",
-                format!("you cannot read the shared group '{slug}'"),
-            );
+        let message = if forbidden {
+            Some(format!("you cannot read the shared group '{slug}'"))
+        } else {
+            let mut secret_forbidden = false;
+            for g in &candidates {
+                if kubeify_core::authz::authorize(
+                    &caller.actor,
+                    Permission::EnvReadSecret,
+                    &group_target(g),
+                )
+                .is_ok()
+                {
+                    continue;
+                }
+                if db::list_variables(&state.pool, VarOwner::Group(g.id))
+                    .await?
+                    .iter()
+                    .any(|v| v.secret && v.name == name)
+                {
+                    secret_forbidden = true;
+                    break;
+                }
+            }
+            secret_forbidden.then(|| {
+                format!("you cannot read the secrets of the shared group '{slug}' ({name})")
+            })
+        };
+        if let Some(message) = message
+            && reported.insert((field.to_owned(), slug.clone()))
+        {
+            fields.push(field, "reference_group_forbidden", message);
         }
     }
     fields.finish()
+}
+
+/// A warning for a secret written into a group that is already attached:
+/// attachments are checked when made (`env:read_secret` on a group that
+/// holds secrets), so a secret added later reaches whoever controls the
+/// resources it is attached to.
+async fn attached_secret_warning(
+    state: &AppState,
+    o: &Owner,
+    secret: bool,
+) -> Result<Option<String>, ApiError> {
+    let VarOwner::Group(g) = o.owner else {
+        return Ok(None);
+    };
+    if !secret {
+        return Ok(None);
+    }
+    let n = db::group_resources(&state.pool, g).await?.len();
+    Ok((n > 0).then(|| {
+        format!(
+            "{} is attached to {n} resource{}: whoever controls {} can read this secret",
+            o.label,
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "it" } else { "them" },
+        )
+    }))
 }
 
 /// Refuses `${{ RESOURCE.NAME }}` references (in the `pending`
@@ -598,6 +650,7 @@ async fn create_impl(
     check_resource_references(state, caller, &o, &pending, &["value".to_owned()]).await?;
     let mut warnings = check_resolution(state, &o, &pending).await?;
     warnings.extend(short_secret_warning(name.as_str(), req.secret, &req.value));
+    warnings.extend(attached_secret_warning(state, &o, req.secret).await?);
     let sealed;
     let value = if req.secret {
         sealed = state
@@ -759,6 +812,10 @@ async fn import_impl(
             warnings.extend(short_secret_warning(&d.name, d.secret, &d.value));
         }
     }
+    let any_secret = pending
+        .iter()
+        .any(|(_, def, _)| def.as_ref().is_some_and(|d| d.secret));
+    warnings.extend(attached_secret_warning(state, &o, any_secret).await?);
     let mut m = Mutation::begin(&state.pool, caller).await?;
     let mut written = Vec::new();
     let mut entries = Vec::new();
@@ -804,8 +861,15 @@ async fn import_impl(
             Some(&value),
         )
         .await?;
-        if secret && current.as_ref().is_some_and(|c| !c.secret) {
+        if let Some(c) = current.as_ref().filter(|c| secret && !c.secret) {
             db::redact_variable_history(m.conn(), o.owner, &name).await?;
+            redact_snapshots(
+                m.conn(),
+                &o,
+                std::slice::from_ref(&name),
+                c.value.as_deref(),
+            )
+            .await?;
         }
         entries.push(variable_audit(
             &format!("variable.{action}"),
@@ -1259,6 +1323,7 @@ pub async fn update_variable(
     check_resource_references(&state, &caller, &o, &pending, &["value".to_owned()]).await?;
     let mut warnings = check_resolution(&state, &o, &pending).await?;
     warnings.extend(short_secret_warning(name.as_str(), secret, &value));
+    warnings.extend(attached_secret_warning(&state, &o, secret && !v.secret).await?);
     let sealed;
     let stored = if secret {
         sealed = state
@@ -1293,6 +1358,13 @@ pub async fn update_variable(
     if secret && !v.secret {
         db::redact_variable_history(m.conn(), o.owner, &v.name).await?;
         db::redact_variable_history(m.conn(), o.owner, &updated.name).await?;
+        redact_snapshots(
+            m.conn(),
+            &o,
+            &[v.name.clone(), updated.name.clone()],
+            Some(current.as_str()),
+        )
+        .await?;
     }
     m.commit(variable_audit(
         "variable.update",
@@ -1306,6 +1378,20 @@ pub async fn update_variable(
         items: vec![view(&updated)],
         warnings,
     }))
+}
+
+/// A variable became secret: its old plaintext value leaves the stored
+/// deployment snapshots of every resource it resolves for (and of
+/// variables that embedded it), like it leaves the variable history.
+async fn redact_snapshots(
+    conn: &mut sqlx::PgConnection,
+    o: &Owner,
+    names: &[String],
+    old_value: Option<&str>,
+) -> Result<(), ApiError> {
+    let environments: Vec<Uuid> = o.environments.iter().map(|e| e.as_uuid()).collect();
+    db::redact_snapshot_values(conn, &environments, names, old_value).await?;
+    Ok(())
 }
 
 /// Deletes a variable (`env:write`).
@@ -1817,6 +1903,11 @@ pub async fn set_attached_groups(
     let r = load_resource(&state, &caller, ResourceId::from_uuid(resource_id), false).await?;
     caller.authorize(Permission::EnvWrite, &resource_target(&r))?;
     let all = db::list_groups(&state.pool, r.org_id).await?;
+    let attached: BTreeSet<VariableGroupId> = db::resource_groups(&state.pool, r.id)
+        .await?
+        .iter()
+        .map(|g| g.id)
+        .collect();
     let mut fields = Fields::default();
     let mut chosen = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1854,6 +1945,26 @@ pub async fn set_attached_groups(
             .is_err()
         {
             fields.push(&field, "group_forbidden", "you cannot read this group");
+        } else if !attached.contains(&g.id)
+            && kubeify_core::authz::authorize(
+                &caller.actor,
+                Permission::EnvReadSecret,
+                &group_target(g),
+            )
+            .is_err()
+            && db::list_variables(&state.pool, VarOwner::Group(g.id))
+                .await?
+                .iter()
+                .any(|v| v.secret)
+        {
+            // Attaching hands every variable of the group to the resource
+            // (and to whoever controls it): a group with secrets needs
+            // `env:read_secret` on it. Groups already attached stay.
+            fields.push(
+                &field,
+                "group_forbidden",
+                "the group holds secrets you cannot read",
+            );
         }
         chosen.push(g.clone());
     }

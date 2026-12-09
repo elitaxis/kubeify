@@ -210,6 +210,7 @@ impl Server {
                 .map_err(ServerError::Worker)?;
             crate::notify::register(&mut registry, &state, &metrics)
                 .map_err(ServerError::Worker)?;
+            crate::auth::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.classes = config.jobs.classes.clone();

@@ -573,7 +573,18 @@ pub struct Limits {
     /// Memory limit per replica in MiB.
     #[serde(default)]
     pub memory_mb: Option<u32>,
+    /// Docker mode: the most processes/threads a replica may run
+    /// (unset: [`DEFAULT_PIDS_LIMIT`]). Kubernetes sets this per node, not
+    /// per pod, so it is ignored there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u32>,
 }
+
+/// The process limit of a Docker-mode container whose spec sets none
+/// ([`Limits::pids`]): enough for any ordinary server (PostgreSQL forks one
+/// process per connection), low enough to stop a fork bomb from
+/// exhausting the host's PIDs.
+pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 
 /// Docker restart policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1249,6 +1260,15 @@ impl ResourceSpec {
                 "limits/memory_mb",
                 "memory_out_of_range",
                 "between 6 and 1048576 MiB",
+            );
+        }
+        if let Some(n) = self.limits.pids
+            && !(16..=4_194_304).contains(&n)
+        {
+            p.push(
+                "limits/pids",
+                "pids_out_of_range",
+                "between 16 and 4194304 processes",
             );
         }
         if let Some(h) = &self.health_check {

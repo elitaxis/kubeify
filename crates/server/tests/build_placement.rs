@@ -637,3 +637,281 @@ async fn placement_waits_for_a_purpose_change() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+/// Security review (medium 1): in Kubernetes mode the server that pins an
+/// image (it receives the org's registry credentials) and the agent that
+/// runs a backup pipeline (content key, destination credentials, a
+/// `pods/exec` token) are shared or dedicated to the resource's org — never
+/// a server dedicated to another org, and never "any online server". The
+/// backup runner is never a dedicated build server (n54).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kubernetes_anchors_and_backup_runners_respect_dedication() {
+    let c = setup().await;
+    let pool = &c.db.pool;
+    let org_b = Uuid::now_v7();
+    sqlx::query("INSERT INTO orgs (id, slug, name) VALUES ($1, 'beta', 'Beta')")
+        .bind(org_b)
+        .execute(pool)
+        .await
+        .unwrap();
+    let dedicate = |server: Uuid, org: Uuid| async move {
+        sqlx::query("UPDATE servers SET dedicated_org_id = $2 WHERE id = $1")
+            .bind(server)
+            .bind(org)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let set_online = |server: Uuid| async move {
+        sqlx::query("UPDATE servers SET status = 'online' WHERE id = $1")
+            .bind(server)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+
+    // An image app; then its environment moves to a cluster (Kubernetes
+    // mode: no server of its own).
+    let shared = insert_server(&c.db, "shared", "apps").await;
+    let app = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/resources", c.env),
+                json!({"name": "img", "kind": "app",
+                       "spec": {"source": {"type": "image",
+                                           "image": "mirror.gcr.io/library/nginx:1"}}}),
+            )
+            .await,
+        201,
+    );
+    let rid: Uuid = app["id"].as_str().unwrap().parse().unwrap();
+    let cluster = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO clusters (id, name, kind, status, api_url, load_balancer, kubeconfig,
+                               credentials_revision)
+         VALUES ($1, 'k-alpha', 'k3s', 'ready', 'https://10.213.128.1:6443', 'servicelb',
+                 '\\x00'::bytea, 1)",
+    )
+    .bind(cluster)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE environments SET cluster_id = $2, cluster_namespace = 'alpha-prod' WHERE id = $1",
+    )
+    .bind(c.env.parse::<Uuid>().unwrap())
+    .bind(cluster)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET server_id = NULL WHERE id = $1")
+        .bind(rid)
+        .execute(pool)
+        .await
+        .unwrap();
+    let load = || async move {
+        kubeify_db::deploy::get_resource(pool, kubeify_core::ResourceId::from_uuid(rid))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let res = load().await;
+    let org_a = res.org_id;
+    let spec: ResourceSpec = serde_json::from_value(res.spec.clone()).unwrap();
+    let anchor = || async {
+        kubeify_server::k8s::deploy::anchor_server(c.s.state(), &res, &spec)
+            .await
+            .map(|s| s.as_uuid())
+            .map_err(|e| format!("{} {e:?}", e.status()))
+    };
+
+    // Only Beta's servers online (its build server would be preferred):
+    // refused, not handed Alpha's registry credentials.
+    let b_builder = insert_server(&c.db, "beta-builds", "builds").await;
+    dedicate(b_builder, org_b).await;
+    let b_apps = insert_server(&c.db, "beta-apps", "apps").await;
+    dedicate(b_apps, org_b).await;
+    set_offline(&c.db, shared).await;
+    let refused = anchor().await.unwrap_err();
+    assert!(
+        refused.starts_with("409") && refused.contains("dedicated to this org"),
+        "{refused}"
+    );
+    // A shared server resolves the image.
+    set_online(shared).await;
+    assert_eq!(anchor().await, Ok(shared));
+    // A build server dedicated to Alpha is preferred.
+    let a_builder = insert_server(&c.db, "alpha-builds", "builds").await;
+    dedicate(a_builder, org_a.as_uuid()).await;
+    assert_eq!(anchor().await, Ok(a_builder));
+
+    // The job checks the queued server again (it may have been dedicated
+    // elsewhere since).
+    let elsewhere = |server: Uuid| async move {
+        kubeify_server::deploy::dedication::anchor_dedicated_elsewhere(
+            pool,
+            org_a,
+            kubeify_core::ServerId::from_uuid(server),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(elsewhere(b_builder).await.is_some());
+    assert!(elsewhere(a_builder).await.is_none());
+    assert!(elsewhere(shared).await.is_none());
+
+    // The backup runner: a node of the cluster first, then the server
+    // that pinned the release; Beta's servers and build servers never.
+    let state = c.s.state();
+    let runner = |res: kubeify_db::deploy::Resource| async move {
+        kubeify_server::backup::kube::runner(state, cluster, org_a, Some(&res))
+            .await
+            .map(|s| s.as_uuid())
+    };
+    for (server, name) in [(b_apps, "beta-node"), (a_builder, "builder-node")] {
+        sqlx::query(
+            "INSERT INTO cluster_nodes (id, cluster_id, server_id, name, role, state)
+             VALUES ($1, $2, $3, $4, 'server', 'active')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(cluster)
+        .bind(server)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // The only shared server offline: nothing may run it.
+    set_offline(&c.db, shared).await;
+    let none = runner(load().await).await.unwrap_err();
+    assert!(none.contains("no online Kubeify server"), "{none}");
+    // A release pinned by Beta's build server (from before its
+    // dedication) does not make it a runner either.
+    let pinned_on = |server: Uuid| async move {
+        let d = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id,
+                                      server_id, number, trigger, state)
+             SELECT $1, org_id, project_id, environment_id, id, $3,
+                    (SELECT count(*) + 1 FROM deployments WHERE resource_id = $2),
+                    'deploy', 'succeeded'
+             FROM resources WHERE id = $2",
+        )
+        .bind(d)
+        .bind(rid)
+        .bind(server)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+            .bind(rid)
+            .bind(d)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    pinned_on(b_builder).await;
+    assert!(runner(load().await).await.is_err());
+    // Without a node or pinning server that may run it: any shared server,
+    // the org's own dedicated ones first (never Beta's, never a build
+    // server).
+    set_online(shared).await;
+    assert_eq!(runner(load().await).await, Ok(shared));
+    let a_apps = insert_server(&c.db, "alpha-apps", "apps").await;
+    dedicate(a_apps, org_a.as_uuid()).await;
+    assert_eq!(runner(load().await).await, Ok(a_apps));
+    // The server that pinned the release comes before those.
+    pinned_on(shared).await;
+    assert_eq!(runner(load().await).await, Ok(shared));
+    // A shared node of the cluster comes first.
+    let node = insert_server(&c.db, "node-1", "apps").await;
+    sqlx::query(
+        "INSERT INTO cluster_nodes (id, cluster_id, server_id, name, role, state)
+         VALUES ($1, $2, $3, 'node-1', 'agent', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(cluster)
+    .bind(node)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(runner(load().await).await, Ok(node));
+}
+
+/// Fork pull requests build on a per-org BuildKit daemon that only agents
+/// announcing `untrusted_builds` run: such servers are preferred, and an
+/// older agent is refused with "update the agent" instead of building
+/// untrusted code on its shared daemon. Trusted builds are unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn untrusted_builds_need_an_agent_that_isolates_them() {
+    use kubeify_server::deploy::build::{agent_outdated_for, choose_builder_for};
+    let c = setup().await;
+    // An older agent (announces Railpack, not untrusted builds).
+    let old = insert_server(&c.db, "app-old", "apps").await;
+    let app = expect(&create_app(&c, None).await, 201);
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let res = kubeify_db::deploy::get_resource(
+        &c.db.pool,
+        kubeify_core::ResourceId::from_uuid(rid.parse().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let spec: ResourceSpec = serde_json::from_value(res.spec.clone()).unwrap();
+    let row = |id: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            kubeify_db::servers::get_server(&pool, kubeify_core::ServerId::from_uuid(id))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let pick = |untrusted: bool| {
+        let (s, res, spec) = (&c.s, &res, &spec);
+        async move {
+            choose_builder_for(s.state(), res, spec, res.server_id, untrusted)
+                .await
+                .map(|s| s.as_uuid())
+                .map_err(|(code, _)| code)
+        }
+    };
+    // Trusted: the old agent builds as before.
+    assert_eq!(pick(false).await, Ok(old));
+    assert_eq!(
+        agent_outdated_for(c.s.state(), &spec, false, &row(old).await)
+            .await
+            .unwrap(),
+        None
+    );
+    // Untrusted: no capable server, so it falls back to the old agent,
+    // and the build is refused there with what to do.
+    assert_eq!(pick(true).await, Ok(old));
+    let (code, msg) = agent_outdated_for(c.s.state(), &spec, true, &row(old).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, "agent_outdated");
+    assert!(
+        msg.contains("update that agent") && msg.contains("app-old"),
+        "{msg}"
+    );
+
+    // A build server whose agent isolates untrusted builds takes them.
+    let isolating = insert_server(&c.db, "builder-new", "builds").await;
+    sqlx::query(
+        "UPDATE servers SET agent_capabilities = agent_capabilities || 'untrusted_builds'::text
+         WHERE id = $1",
+    )
+    .bind(isolating)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pick(true).await, Ok(isolating));
+    assert_eq!(
+        agent_outdated_for(c.s.state(), &spec, true, &row(isolating).await)
+            .await
+            .unwrap(),
+        None
+    );
+}

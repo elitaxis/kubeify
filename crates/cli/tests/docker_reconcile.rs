@@ -174,6 +174,7 @@ async fn reconcile_real_stack_against_docker() {
         jobs_classes: Vec::new(),
         jobs_class_kinds: Vec::new(),
         vault_transit: None,
+        database_allow_insecure_tls: false,
     };
 
     let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))
@@ -283,6 +284,69 @@ async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
         .await
         .unwrap()
         .unwrap();
+
+    // The server's least-privilege role: objects an older release's
+    // superuser created are handed over, and the role has no superuser
+    // rights. Running it again changes nothing.
+    let pg = Names::new(&cfg.prefix).container("postgres");
+    let sh = |sql: &str| {
+        [
+            "psql",
+            "-X",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "kubeify",
+            "-d",
+            "kubeify",
+            "-c",
+            sql,
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let out = engine
+        .exec(&pg, &sh("CREATE TABLE legacy_owned (id serial)"))
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    stack::ensure_server_role(engine, &cfg.prefix)
+        .await
+        .unwrap();
+    stack::ensure_server_role(engine, &cfg.prefix)
+        .await
+        .unwrap();
+    let pw = std::fs::read_to_string(
+        layout
+            .server_secrets()
+            .join(stack::SERVER_ROLE_PASSWORD_FILE),
+    )
+    .unwrap();
+    let out = engine
+        .exec(
+            &pg,
+            &[
+                "psql".to_owned(),
+                "-X".into(),
+                "-tA".into(),
+                format!("postgresql://{}:{pw}@127.0.0.1/kubeify", stack::SERVER_ROLE),
+                "-c".into(),
+                "SELECT r.rolsuper::text || ',' || r.rolcreaterole::text || ',' || \
+                 pg_get_userbyid(d.datdba) || ',' || t.tableowner \
+                 FROM pg_roles r, pg_database d, pg_tables t \
+                 WHERE r.rolname = current_user AND d.datname = current_database() \
+                 AND t.tablename = 'legacy_owned'"
+                    .into(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout.trim(),
+        "false,false,kubeify_server,kubeify_server",
+        "{out:?}"
+    );
 
     // Idempotent: nothing to do on a second run.
     let again = reconcile::plan(engine, &desired).await.unwrap();

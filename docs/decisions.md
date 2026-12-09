@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n57`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n58`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -17,7 +17,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Area (spec) | Current deviation | Decision |
 |---|---|---|
 | Components (§1, §2) | The agent is a static binary under systemd, as root; there is no `kubeify-agent` image. | D5 |
-| Signing (§1, §2) | `install.sh` checks SHA-256 and cosign only when `cosign` is installed; releases are trusted through a minisign manifest with an embedded key; the updater binds images by digest and does not check cosign (needs online Sigstore). | D6, [n32](#n32) |
+| Signing (§1, §2) | `install.sh` checks the release key's minisign signature on `SHA256SUMS` (with `minisign` or OpenSSL 3), then SHA-256, and cosign only when `cosign` is installed; releases are trusted through a minisign manifest with an embedded key; the updater binds images by digest and does not check cosign (needs online Sigstore). | D6, [n32](#n32) |
 | Exposure (§1) | Public: WireGuard UDP, the join endpoint on 443, the bootstrap port (8443), and the agent control endpoint until the control-plane host's mesh is up. | D7, [n4](#n4) |
 | Dashboard access (§2) | Bootstrap port with the installer's **self-signed** certificate (fingerprint printed), not an internal-CA one; "disable the bootstrap port" closes the dashboard, not the socket. | D8, [n2](#n2), [n16](#n16) |
 | Tenancy (§4) | An install-wide instance admin level above orgs (providers, mail, registration, updates, server pool). | D4 |
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -56,7 +56,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
 | D3 | Install testing | Never run the installer or any host-modifying step on the developer workstation. Real install tests run on the dummy server `vps3.spwnd.dev` (only with the owner's go-ahead at a checkpoint) and in CI containers. |
 | D4 | Tenancy | Multiple orgs supported in the data model; a fresh install creates exactly one default org and the UI stays single-org until a second org is created. There is an install-wide **instance admin** level (first owner gets it) governing sign-in providers, mail, registration, self-update and the server pool; org roles (Owner/Admin/Maintainer/Deployer/Viewer/custom) govern everything inside an org. "Billing-free org settings" means "all org settings; there is no billing." |
 | D5 | Agent packaging | `kubeify-agent` is a static (musl) binary installed on the host and run by systemd, as root — **not** a container (it manages firewall, WireGuard, packages, Docker/k3s upgrades and reboots). No `kubeify-agent` image. `kubeify-server` and `kubeify-web` are containers. |
-| D6 | Signing | `install.sh` verifies SHA-256 against `SHA256SUMS`, and additionally verifies the cosign signature when `cosign` is present. After that, the CLI, agent and self-updater verify a **minisign** (ed25519) signed release manifest with a public key embedded at build time (works offline/air-gapped). Images, SBOMs and provenance are signed with cosign keyless (GitHub OIDC). Minisign private key lives in a GitHub Actions secret. |
+| D6 | Signing | `install.sh` verifies the minisign signature of `SHA256SUMS` with the release key written into the script (with `minisign`, or OpenSSL 3 alone; the signed version must match `--version`), then SHA-256 against `SHA256SUMS`, and additionally the cosign signature when `cosign` is present. After that, the CLI, agent and self-updater verify a **minisign** (ed25519) signed release manifest with a public key embedded at build time (works offline/air-gapped). Images, SBOMs and provenance are signed with cosign keyless (GitHub OIDC). Minisign private key lives in a GitHub Actions secret. |
 | D7 | Mesh exposure & enrollment | WireGuard UDP port (default 51820, configurable) is public, restricted by nftables to known peer IPs where possible, with a relay over 443 for NAT'd nodes. Enrollment happens on a single narrow join endpoint on 443 via Traefik that only accepts join tokens; the token embeds the CA fingerprint so the agent pins it. Everything else (API, gRPC, Postgres, Docker socket, kube API) stays mesh/localhost-only. |
 | D8 | Dashboard bootstrap access | After install the dashboard is reachable on a dedicated **bootstrap port** on the server's address: Traefik entrypoint, HTTPS (default port 8443, configurable via `--port`) with a cert issued by the internal Kubeify CA; the CLI prints the URL and the cert SHA-256 fingerprint (HTTPS is required because session cookies are `Secure`). The kubeify-server process itself still binds only to mesh/localhost; Traefik proxies `/api` and the web app on the same origin. When an admin sets a panel domain in Settings, Traefik routes that domain on 443 with Let's Encrypt; the admin can then disable the bootstrap port. |
 | D9 | Control plane placement | The control plane (server, web, bundled Postgres, Traefik) always runs in Docker on the control-plane host(s), outside any Kubernetes cluster, in both modes. |
@@ -156,7 +156,19 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   there is no environment-level attachment, so environment variables that
   reference a group resolve for the resources that attach it. Accepted
   consequence: whoever controls a resource can read the groups attached to
-  it (through its own variables or the running container).
+  it (through its own variables or the running container). *Amended
+  2026-12-08 (security review):* attaching a group that holds any secret
+  variable also needs `env:read_secret` on the group, and a reference to
+  a secret variable of a group needs it too (`group_forbidden` /
+  `reference_group_forbidden`) — an org Viewer who maintains one project
+  could otherwise attach an org group of secrets to their app and read it
+  from the container. Attachments are checked when made, not again: a
+  secret written later into an already-attached group reaches those
+  resources (the write's response warns how many), and groups already
+  attached stay when the list is edited. Re-checking at deploy time would
+  need the attacher's identity on every attachment and would break
+  deploys silently when a secret is added; the group's writers already
+  decide what the group holds.
 - <a id="n8"></a>**2026-12-02 (after the Phase 3 backend review): deviations kept.**
   (1) Git and registry host checks resolve names on the build server right
   before use; git and BuildKit resolve again themselves, so DNS rebinding
@@ -2052,3 +2064,28 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   for `kubeify rollback`); manifests keep a `web` image entry (the server
   image) because 1.1 requires one. See
   [architecture.md § Dashboard](architecture.md#dashboard).
+
+- <a id="n58"></a>**2026-12-09, spec §6 "Domains" and §3 one-click
+  databases (a public database may have a domain with a Let's Encrypt
+  certificate).** A public database (exposure on) in a Docker environment
+  may have one custom domain. The domain names the database's public
+  port (TCP through the edge, the same host port), never an HTTP route;
+  only the host name is configurable. While the database is public the
+  name is a TLS name of the server's routing, so the certificates leader
+  orders and renews its certificate like any routed name (HTTP-01 when
+  the name resolves to the server, DNS-01 with the org's DNS provider),
+  and the database installs it as its server certificate once usable,
+  only if the certificate belongs to the database's own org. Kubeify's
+  internal certificate (naming the domain too) serves while issuance is
+  pending or failing and is the fallback when the public certificate
+  stops being usable. The public connection string then uses the domain,
+  verified against the system's roots. *Unexposing keeps the domain* (the
+  user's configuration, like a stopped app's domains) but takes it out of
+  the routing and drops the TLS material, so a private database neither
+  advertises the name nor keeps renewing its certificate; publishing
+  again restores both. Generated names (and sslip.io-style names) are not
+  given to databases (`kind_not_routed`), and Kubernetes environments
+  refuse database domains for now (`database_domain_unsupported`).
+  Renewal of database certificates no longer waits for a deploy: a live
+  reload where the engine supports it, else a system redeploy through the
+  deploy controls (see security.md, "Databases").

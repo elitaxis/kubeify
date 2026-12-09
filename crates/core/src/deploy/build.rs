@@ -28,6 +28,12 @@ pub const DEFAULT_BUILD_TIMEOUT: u32 = 1800;
 pub const MAX_BUILD_TIMEOUT: u32 = 4 * 3600;
 /// Default build cache cap per resource (MiB).
 pub const DEFAULT_CACHE_MB: u32 = 4096;
+/// What an agent announces in its `Hello` capabilities when it builds
+/// `BuildImage.untrusted` code (a fork's pull request) on a separate
+/// per-org BuildKit daemon. Agents of earlier releases ignore that field
+/// and would build it on the shared daemon, so the control plane never
+/// sends them one.
+pub const UNTRUSTED_BUILDS_CAPABILITY: &str = "untrusted_builds";
 /// Largest build cache cap per resource (MiB, 200 GiB).
 pub const MAX_CACHE_MB: u32 = 200 * 1024;
 /// Platforms a build may target.

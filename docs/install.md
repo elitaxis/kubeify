@@ -29,11 +29,18 @@ curl -fsSL <url> | sh -s -- --uninstall           # or: uninstall, preflight, st
 The script is short POSIX `sh`; all logic lives in the `kubeify` binary.
 
 1. Checks for Linux on `x86_64` or `aarch64` and root.
-2. Downloads `kubeify-<arch>-unknown-linux-musl` and `SHA256SUMS` from the
-   release (latest, or `--version` / `KUBEIFY_VERSION`).
-3. Verifies the SHA-256 checksum. If `cosign` is installed, it also verifies the
-   binary's keyless signature, which must come from this repository's release
-   workflow.
+2. Downloads `kubeify-<arch>-unknown-linux-musl`, `SHA256SUMS` and
+   `SHA256SUMS.minisig` from the release (latest, or `--version` /
+   `KUBEIFY_VERSION`).
+3. Verifies that `SHA256SUMS` is signed by the Kubeify release key (its
+   public key is written into the script; checked with `minisign` when it is
+   installed, otherwise with OpenSSL 3, which current distributions ship)
+   and, for `--version`, that the signature names that release; then the
+   binary's SHA-256 against it. If `cosign` is installed, it also verifies
+   the binary's keyless signature, which must come from this repository's
+   release workflow. Without minisign or OpenSSL 3 (or for a release before
+   1.2 without the signature) the GitHub source falls back to HTTPS and the
+   checksum with a warning; a mirror then needs cosign.
 4. Installs the binary to `/usr/local/bin/kubeify` and runs
    `kubeify install <your flags>`.
 
@@ -197,7 +204,8 @@ systemctl enable --now docker
 | `--firewall ask\|skip` | `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; Kubeify never touches it (`--no-firewall` is the old spelling). |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
-| `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=require`). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity and version; never printed or logged. |
+| `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=verify-full`, with `&sslrootcert=/run/secrets/kubeify/db-ca.pem` for a private CA). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity, version and TLS (see [External database](#external-database)); never printed or logged. |
+| `--database-allow-insecure-tls` | off | Accept an external database on a public network whose `sslmode` may fall back to plaintext (`disable`, `allow`, `prefer`, or none). Remembered; also `KUBEIFY_DATABASE_ALLOW_INSECURE_TLS=true`. |
 | `--kubeconfig FILE` | | `--mode=k8s` with an existing cluster: checks that its API server is reachable. |
 | `--registry HOST[/PATH]` | | Pull every image through a mirror (see below). |
 | `--new-setup-token` | | Issue a new one-time setup token (only useful before the owner account exists). |
@@ -222,14 +230,63 @@ systemctl enable --now docker
 The bundled database cannot be switched to an external one (or back) by
 re-running the installer: that needs a dump and restore.
 
+### External database
+
+The control-plane database holds every encrypted secret, session and audit
+record, so the connection to it must be encrypted **and** must check the
+server's certificate:
+
+```text
+postgres://kubeify:PASSWORD@db.example.com:5432/kubeify?sslmode=verify-full
+```
+
+That trusts the public CAs. For a database whose certificate a private CA
+signed (most managed databases publish theirs), copy the CA certificate to
+`/etc/kubeify/secrets/server/db-ca.pem` (readable by uid 65532) and add
+`&sslrootcert=/run/secrets/kubeify/db-ca.pem` — the path inside the server
+container. The preflight reads it from the host path, and self-backups and
+`kubeify restore` hand its contents to their `pg_dump`/`pg_restore`
+helper containers. The preflight (`Database TLS` row) and
+the server at start-up classify the URL:
+
+| Host | `sslmode` | Result |
+|---|---|---|
+| loopback, private (RFC 1918, 100.64/10, fc00::/7, link-local), a Unix socket, a single-label name, or `*.internal`, `*.local`, `*.lan`, `*.svc`, `*.cluster.local`, … | any | OK |
+| anything else | `verify-full`, or `verify-ca` with `sslrootcert` | OK |
+| anything else | `require`, or `verify-ca` without `sslrootcert` | a loud warning (encrypted, but anyone on the path can present a certificate) |
+| anything else | `disable`, `allow`, `prefer`, or none (libpq's default, `prefer`) | **refused** (can send the password in plaintext) unless `--database-allow-insecure-tls` / `database.allow_insecure_tls = true` |
+
+An existing installation whose external URL is refused stops at the
+preflight of its next `kubeify install`/`kubeify update` (nothing is
+changed): fix the URL (`--database-url-file`) or pass
+`--database-allow-insecure-tls`.
+
+**Minimum privileges.** The role in the URL needs no superuser rights: it
+must be able to log in and **own** the database (or at least its `public`
+schema and every object Kubeify creates), because migrations create and
+alter tables. Create it like this (as the database's administrator):
+
+```sql
+CREATE ROLE kubeify LOGIN PASSWORD '…' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+CREATE DATABASE kubeify OWNER kubeify;
+-- PostgreSQL 15+: the owner of a database also owns its public schema's
+-- rights through pg_database_owner; nothing else is needed.
+```
+
+Kubeify needs no extensions, no `CREATEROLE`/`CREATEDB`, no replication and
+no `ALTER SYSTEM`. Self-backups run `pg_dump` with the same URL, which the
+owner can do.
+
 Settings are remembered. A later `kubeify install` (repair or upgrade) reuses
 them unless you pass new values.
 
 Environment variables for `install.sh`: `KUBEIFY_VERSION`,
 `KUBEIFY_DOWNLOAD_URL`, `KUBEIFY_NO_COSIGN=1` (skip cosign even when it is
 installed) and `KUBEIFY_ALLOW_INSECURE_HTTP=1` (permit a plain `http://`
-mirror; by default `install.sh` only downloads over `https://`, or `file://`
-with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
+mirror; by default `install.sh` only downloads over `https://`, or
+`file://`, redirects included). `install.sh` downloads with curl only (the
+documented `curl … | sh` brings it); without curl it stops and says so.
+`KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 `kubeify install`.
 
 ## What gets installed
@@ -266,8 +323,17 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 - Host files:
   - `/etc/kubeify/install.json`: install state
   - `/etc/kubeify/release/`: the verified manifest and its signature
-  - `/etc/kubeify/secrets/`: the generated database password (or the
-    external database URL), readable only by the consuming container's user
+  - `/etc/kubeify/secrets/`: the generated database passwords (or the
+    external database URL), readable only by the consuming container's user:
+    `postgres/password` is the bundled Postgres's bootstrap superuser
+    (only the installer uses it), `postgres/server-role-password` and
+    `server/server-role-password` the password of `kubeify_server`, the
+    non-superuser role that owns the `kubeify` database and that the
+    server logs in as. Every `kubeify install` (first install, upgrade,
+    repair, restore) creates or repairs that role before the server starts
+    and moves any object someone else created over to it; an upgrade from
+    a release before it also deletes the server's old copy of the superuser
+    password (`server/database-password`) once the new server answers
   - `/etc/kubeify/secrets/master-key`: the secrets-encryption master key
     (below; absent with `--master-key-provider vault-transit`, whose Vault
     credentials live in `/etc/kubeify/secrets/server/vault-*`)
@@ -1211,6 +1277,30 @@ dedicated to one organization counts only for it; an install with a shared
 Kubernetes cluster can make every Docker server a build server, its apps
 run on the cluster).
 
+**Public databases after the update to 1.2 (TLS).** Public one-click
+databases now serve TLS with a certificate from Kubeify's CA (or the
+linked domain's Let's Encrypt certificate). A database made public under
+1.1 keeps running as it is after the update; its **next deploy** switches
+it to TLS on the same host port (audited as `database.tls_enable`; a
+deploy refused by a freeze window, quota or approval leaves it unswitched
+until one goes through):
+
+- **Redis and Valkey become TLS-only on their public port.** Plain
+  `redis://` clients connecting from outside stop working: use
+  `rediss://` and verify against the Kubeify CA (Database page →
+  *Download CA*, or `connection.tls.ca_certificate`), or link a domain so
+  the server presents a publicly trusted certificate. The new
+  `DATABASE_PUBLIC_URL` is already in that form. Resources inside the
+  environment keep connecting without TLS on the unpublished port.
+- **PostgreSQL, MySQL, MariaDB and MongoDB start offering TLS** on the
+  same port and still accept unencrypted connections, so existing clients
+  keep working; switch them to the new `DATABASE_PUBLIC_URL`
+  (`sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`, `tls=true`) to get
+  verified encryption.
+
+Deploy each public database when its external clients are ready (Redis
+and Valkey above all), or make it private first.
+
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the
 dashboard lets an administrator go ahead with a reason, which is audited;
@@ -1539,8 +1629,9 @@ installer's values, so a disaster recovery restores them. Raise
   `beta.json` for update checks). Then set `KUBEIFY_DOWNLOAD_URL=<base>`. `https://`, `http://`
   and `file:///path` all work for `kubeify install`: the manifest is
   signature-checked, so the transport is not the trust anchor. `install.sh`
-  is stricter, because it verifies the CLI binary only against `SHA256SUMS`
-  from the same source (plus cosign when installed): it refuses `http://`
+  checks `SHA256SUMS.minisig` against the release key too, so copy it
+  along; a mirror without it (or a host with neither minisign nor OpenSSL
+  3) is refused unless cosign is installed. It still refuses `http://`
   unless `KUBEIFY_ALLOW_INSECURE_HTTP=1` is set.
 - **Images**: mirror `ghcr.io/elitaxis/kubeify-server` (it carries the
   dashboard too), `docker.io/library/postgres` and

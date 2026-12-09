@@ -395,6 +395,41 @@ pub fn certificate_expiring(
     e
 }
 
+/// `certificate.expiring` for a public database whose certificate renewal
+/// or delivery keeps failing (the same event as other certificates, so the
+/// same subscriptions receive it).
+#[must_use]
+pub fn database_certificate_failing(
+    r: &kubeify_db::deploy::Resource,
+    days_left: i64,
+    error: &str,
+) -> Event {
+    let when = match days_left {
+        0 => "has expired".to_owned(),
+        1 => "expires within a day".to_owned(),
+        n => format!("expires in {n} days"),
+    };
+    Event::new(
+        "certificate.expiring",
+        format!("TLS certificate of database {} {when}", r.slug),
+    )
+    .severity(Severity::Error)
+    .detail(format!(
+        "Renewing or delivering its certificate keeps failing; Kubeify retries automatically. Last error: {error}"
+    ))
+    .org(r.org_id.as_uuid())
+    .project(r.project_id.as_uuid())
+    .environment(r.environment_id.as_uuid())
+    .resource(r.id.as_uuid())
+    .link(format!("/resources/{}", r.id))
+    .coalesce(format!("certificate.expiring:database:{}", r.id))
+    .meta(json!({
+        "resource_id": r.id,
+        "days_left": days_left,
+        "source": "database",
+    }))
+}
+
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {

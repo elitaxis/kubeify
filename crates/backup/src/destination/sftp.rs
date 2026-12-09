@@ -203,8 +203,7 @@ async fn tcp(
     cfg: &SftpConfig,
     ctx: &OpenContext,
 ) -> Result<tokio::net::TcpStream, DestinationError> {
-    let addrs =
-        crate::net::resolve_checked(&cfg.host, cfg.port, ctx.allow_private_endpoints).await?;
+    let addrs = crate::net::resolve_checked(&cfg.host, cfg.port, ctx).await?;
     let mut last = None;
     for a in addrs {
         match tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(a)).await

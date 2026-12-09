@@ -10,9 +10,12 @@
 //!   [`authz::Actor`] and the central policy function [`authz::authorize`].
 //! - [`cluster`]: Kubernetes clusters (Phase 6): the pinned k3s catalogue,
 //!   node configuration, kubeconfig validation, upgrade and drain planning.
+//! - [`dbrole`]: the control plane's least-privilege database role.
 //! - [`deploy`]: Docker-mode deployments (resource spec and validation,
 //!   environment variable references, `.env`, the deployment state machine,
 //!   runtime policies, port allocation, placement).
+//! - [`pgtls`]: how well a `postgres://` URL protects the connection
+//!   (`sslmode` against public/private hosts).
 //! - [`registration`]: who may create an account.
 //! - [`routing`]: domains, redirects, middlewares and the Traefik dynamic
 //!   configuration generated per server (Phase 5).
@@ -29,6 +32,7 @@
 
 pub mod authz;
 pub mod cluster;
+pub mod dbrole;
 pub mod deploy;
 pub mod error;
 pub mod hostmaint;
@@ -37,6 +41,7 @@ pub mod join_token;
 pub mod mesh;
 pub mod node;
 pub mod ops;
+pub mod pgtls;
 pub mod registration;
 pub mod routing;
 pub mod secret;

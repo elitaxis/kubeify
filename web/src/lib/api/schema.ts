@@ -15,8 +15,10 @@ export interface paths {
         put?: never;
         /**
          * Re-sends the verification email. Always `202` (never reveals whether
-         *     the account exists). At most 5 per address and 30 per client network
-         *     per hour; requests beyond that are answered the same but send nothing.
+         *     the account exists, neither by the answer nor by its timing: the mail
+         *     is prepared by a queued job). At most 5 per address and 30 per client
+         *     network per hour; requests beyond that are answered the same but send
+         *     nothing.
          */
         post: operations["resendVerification"];
         delete?: never;
@@ -209,9 +211,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Emails a password reset link. Always `202`. At most 5 per address and
-         *     30 per client network per hour; requests beyond that are answered the
-         *     same but send nothing.
+         * Emails a password reset link. Always `202`, and the same work for every
+         *     address (the token and the mail are prepared by a queued job, so the
+         *     timing does not tell whether the account exists). At most 5 per
+         *     address and 30 per client network per hour; requests beyond that are
+         *     answered the same but send nothing.
          */
         post: operations["forgotPassword"];
         delete?: never;
@@ -1153,6 +1157,10 @@ export interface paths {
         /**
          * Publishes the database on its server's public address (or takes it off
          *     again) — `resource:update` and `deploy:create`; audited. Off by default.
+         *     A public database serves TLS with a certificate from Kubeify's CA
+         *     (`connection.tls`); Redis and Valkey publish a TLS-only listener, the
+         *     other engines offer TLS without being able to refuse plain connections
+         *     on their shared port (see the warning).
          *     Publishing needs the slug in `confirm` and answers with a warning. The
          *     change redeploys the database (it restarts: stop, then start) and the
          *     host firewall follows the published port. A refused deploy (one in
@@ -1162,6 +1170,30 @@ export interface paths {
          */
         put: operations["setDatabaseExposure"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{resource_id}/tls/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renews a public database's certificate now (`resource:operate`;
+         *     audited as `database.tls_renew_request`, and `database.tls_renew` by
+         *     the system when it runs). Normally
+         *     not needed: certificates renew 30 days before expiry, when the
+         *     server's address or the linked domain changes, and when Kubeify's
+         *     intermediate CA rotates.
+         */
+        post: operations["renewDatabaseCertificate"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4396,7 +4428,10 @@ export interface paths {
          * Replaces a project's rules (`notification:manage` or `project:update`
          *     on the project). For each channel listed, the project rule replaces
          *     the org default for this project's events; an empty `events` list
-         *     mutes the channel for the project.
+         *     mutes the channel for the project. Muting or narrowing an org default
+         *     (fewer events or a higher severity than the default) needs
+         *     `notification:manage`; a narrowing rule already stored may be kept
+         *     unchanged.
          */
         put: operations["setProjectNotificationRules"];
         post?: never;
@@ -4931,9 +4966,10 @@ export interface paths {
         };
         /**
          * The YAML Kubeify generates for the resource's current release (with
-         *     its override patches applied; Secret values redacted). Before the
-         *     first deploy: what the saved spec would render, without variables
-         *     (`resource:read`).
+         *     its override patches applied; Secret values redacted, and the values
+         *     of the ConfigMaps holding variables too unless the caller has
+         *     `env:read`). Before the first deploy: what the saved spec would
+         *     render, without variables (`resource:read`).
          */
         get: operations["getKubernetesManifests"];
         put?: never;
@@ -6899,10 +6935,11 @@ export interface components {
             version: string;
         };
         /**
-         * @description How Phase 7 backs a database up: a logical dump run inside the database
-         *     container (`docker exec`), streamed to the backup destinations, and the
-         *     matching restore. Nothing runs it yet; the API shows it as
-         *     `backup.method` so the UI can explain what a backup will be.
+         * @description How a database is backed up: a logical dump run inside the database
+         *     container (`docker exec` / `kubectl exec`), streamed to the backup
+         *     destinations, and the matching restore. The API shows it as `backup`;
+         *     these are the commands the backup runner executes ([`dump_command`],
+         *     [`restore_command`]).
          */
         BackupHook: {
             /** @description MIME type of the dump. */
@@ -6915,7 +6952,10 @@ export interface components {
             dump: string[];
             /** @description `pg_dump`, `mysqldump`, `mariadb-dump`, `mongodump`, `redis_rdb`. */
             method: string;
-            /** @description Restore command reading the dump from stdin. */
+            /**
+             * @description Restore command reading the dump from stdin (empty: Redis/Valkey
+             *     are restored through their stopped data volume).
+             */
             restore: string[];
         };
         /** @description Backups (Phase 7). */
@@ -7768,10 +7808,17 @@ export interface components {
              * @description Public port while exposed.
              */
             public_port?: number | null;
-            /** @description Public connection string while exposed (masked unless revealed). */
+            /**
+             * @description Public connection string while exposed (masked unless revealed):
+             *     TLS with the certificate verified against `tls.ca_certificate`, or
+             *     against the system's public roots while the linked domain's public
+             *     certificate is installed (`tls.issuer = "public"`; the host is then
+             *     the domain).
+             */
             public_url?: string | null;
             /** @description How other resources reference it. */
             reference: string;
+            tls?: components["schemas"]["TlsInfo"] | null;
             /** @description Internal connection string (password masked unless revealed). */
             url: string;
             /** @description User (empty for Redis/Valkey). */
@@ -7901,7 +7948,10 @@ export interface components {
             deploy?: boolean;
             /** @description Engine. */
             engine: components["schemas"]["Engine"];
-            /** @description CPU and memory limits. */
+            /**
+             * @description CPU and memory limits. Without `memory_mb` the database gets the
+             *     engine's default (1024 MiB; Redis/Valkey 512 MiB).
+             */
             limits?: components["schemas"]["Limits"];
             /** @description Display name. */
             name: string;
@@ -9817,7 +9867,7 @@ export interface components {
              * @description Protected environment: the deployment request waiting for approval.
              */
             deployment_request_id?: string | null;
-            /** @description Shown when public. */
+            /** @description Shown when public (says whether the public port requires TLS). */
             warning?: string | null;
         };
         /** @description OpenAPI schema of [`FieldError`]. */
@@ -11518,6 +11568,13 @@ export interface components {
              * @description Memory limit per replica in MiB.
              */
             memory_mb?: number | null;
+            /**
+             * Format: int32
+             * @description Docker mode: the most processes/threads a replica may run
+             *     (unset: [`DEFAULT_PIDS_LIMIT`]). Kubernetes sets this per node, not
+             *     per pod, so it is ignored there.
+             */
+            pids?: number | null;
         };
         /** @description A port in use on the host. */
         ListeningPortView: {
@@ -15832,6 +15889,81 @@ export interface components {
          * @enum {string}
          */
         TimeSyncState: "synchronized" | "not_synchronized" | "unknown";
+        /**
+         * @description TLS of a public database: the server presents a certificate issued by
+         *     Kubeify's internal CA for the server's public address (its linked
+         *     domain and its slug), or, once issued, the public (Let's Encrypt)
+         *     certificate of its linked domain.
+         */
+        TlsInfo: {
+            /**
+             * @description Kubeify's root CA certificate(s), PEM: what clients verify the
+             *     server certificate against while `issuer` is `kubeify` (not a
+             *     secret).
+             */
+            ca_certificate: string;
+            /** @description The linked domain (`POST /resources/{id}/domains`), if any. */
+            domain?: string | null;
+            /**
+             * Format: date-time
+             * @description When the server certificate expires (renewed automatically 30 days
+             *     ahead, without a deploy; set when the database has been deployed
+             *     public).
+             */
+            expires_at?: string | null;
+            /**
+             * @description Who issued the server certificate: `kubeify` (the internal CA;
+             *     verify against `ca_certificate`) or `public` (the linked domain's
+             *     certificate, verified against the system's roots).
+             */
+            issuer: string;
+            /**
+             * @description How the last renewal reached the running database: `reload` (live,
+             *     no restart), `redeploy`, `approval` (a deployment request waits).
+             */
+            last_delivery?: string | null;
+            /** @description The last renewal or delivery failure (retried automatically). */
+            last_error?: string | null;
+            /**
+             * @description Why the linked domain's public certificate is not in use yet
+             *     (issuing, waiting for the order, failed); the internal certificate
+             *     serves meanwhile.
+             */
+            public_pending?: string | null;
+            /**
+             * Format: date-time
+             * @description When the certificate was last renewed (stored).
+             */
+            renewed_at?: string | null;
+            /**
+             * @description The public listener refuses connections without TLS (Redis, Valkey:
+             *     a separate TLS-only listener). `false`: the server offers TLS on its
+             *     one port, which the environment's resources share, and also accepts
+             *     unencrypted connections — clients must require TLS themselves (the
+             *     public connection string does).
+             */
+            required: boolean;
+            /** @description What clients verify against: `kubeify` or `system`. */
+            roots: components["schemas"]["TlsRoots"];
+        };
+        /** @description Queued renewal. */
+        TlsRenewal: {
+            /**
+             * @description The check runs in the background: a new certificate (the linked
+             *     domain's public one when usable, else one from Kubeify's CA) is
+             *     delivered to the running database by a live reload where the engine
+             *     supports it, else by a redeploy of the running release with only
+             *     the certificate files swapped (subject to freeze windows; changes
+             *     saved but not deployed stay staged). `connection.tls` shows the
+             *     outcome.
+             */
+            queued: boolean;
+        };
+        /**
+         * @description What a public client verifies the server certificate against.
+         * @enum {string}
+         */
+        TlsRoots: "kubeify" | "system";
         /** @description A single-use token from an emailed link. */
         TokenRequest: {
             /**
@@ -17283,6 +17415,9 @@ export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
 export type SchemaTestOutcome = components['schemas']['TestOutcome'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
+export type SchemaTlsInfo = components['schemas']['TlsInfo'];
+export type SchemaTlsRenewal = components['schemas']['TlsRenewal'];
+export type SchemaTlsRoots = components['schemas']['TlsRoots'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
 export type SchemaToleration = components['schemas']['Toleration'];
 export type SchemaTolerationOperator = components['schemas']['TolerationOperator'];
@@ -19843,6 +19978,47 @@ export interface operations {
             };
         };
     };
+    renewDatabaseCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Database (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TlsRenewal"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The database is not public (`reason`: `database_private`) or a renewal reached it less than a minute ago (`renewed_recently`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getDeploymentRequest: {
         parameters: {
             query?: never;
@@ -20871,6 +21047,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EnvironmentBuildSettings"];
+                };
+            };
+            /** @description Missing project:read on the environment. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -22450,6 +22635,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The body did not arrive within 15 seconds. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Body too large. */
             413: {
                 headers: {
@@ -22468,7 +22662,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Too many deliveries from this address or for this app. */
+            /** @description Too many deliveries from this address or for this app, or two from this address still being read after 10 seconds of waiting. */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -22477,7 +22671,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Too many deliveries being read; retry. */
+            /** @description Too many deliveries being read (no read slot within 10 seconds); retry. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -29210,7 +29404,7 @@ export interface operations {
                     "application/json": components["schemas"]["NotificationRules"];
                 };
             };
-            /** @description Missing notification:manage / project:update. */
+            /** @description Missing notification:manage / project:update, or notification:manage to mute or narrow an org default. */
             403: {
                 headers: {
                     [name: string]: unknown;

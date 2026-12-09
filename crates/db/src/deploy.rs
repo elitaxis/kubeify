@@ -1190,6 +1190,91 @@ pub async fn redact_variable_history(
     Ok(())
 }
 
+/// A variable became secret: its old plaintext value leaves the stored
+/// deployment snapshots too (`deployments.config`, and a deploy request's
+/// `config` and `diff`), which `GET /deployments/{id}` and deploy previews
+/// show to anyone with `env:read`. Applies to every resource of
+/// `environments` (where the variable resolves). A snapshot entry is
+/// blanked when it is one of `names`, or when its value contains
+/// `old_value` (a variable that referenced it: `${{ X }}`); `old_value` is
+/// only matched when it has at least 4 characters. Returns how many
+/// snapshots changed.
+pub async fn redact_snapshot_values(
+    conn: &mut PgConnection,
+    environments: &[Uuid],
+    names: &[String],
+    old_value: Option<&str>,
+) -> Result<u64, DbError> {
+    let needle = old_value.filter(|v| v.chars().count() >= 4);
+    let deployments = sqlx::query!(
+        r#"WITH hit AS (
+               SELECT d.id,
+                      jsonb_agg(CASE WHEN v->>'value' IS NOT NULL
+                                      AND (v->>'name' = ANY($2)
+                                           OR ($3::text IS NOT NULL AND strpos(v->>'value', $3) > 0))
+                                     THEN jsonb_set(v, '{value}', 'null'::jsonb) ELSE v END
+                                ORDER BY ord) AS vars
+               FROM deployments d,
+                    jsonb_array_elements(CASE WHEN jsonb_typeof(d.config->'variables') = 'array'
+                                              THEN d.config->'variables' ELSE '[]'::jsonb END)
+                        WITH ORDINALITY AS e(v, ord)
+               WHERE d.environment_id = ANY($1)
+               GROUP BY d.id
+           )
+           UPDATE deployments d SET config = jsonb_set(d.config, '{variables}', hit.vars)
+           FROM hit
+           WHERE d.id = hit.id AND d.config->'variables' IS DISTINCT FROM hit.vars"#,
+        environments,
+        names,
+        needle,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let requests = sqlx::query!(
+        r#"WITH hit AS (
+               SELECT r.id,
+                      (SELECT jsonb_agg(CASE WHEN v->>'value' IS NOT NULL
+                                              AND (v->>'name' = ANY($2)
+                                                   OR ($3::text IS NOT NULL AND strpos(v->>'value', $3) > 0))
+                                             THEN jsonb_set(v, '{value}', 'null'::jsonb) ELSE v END
+                                        ORDER BY ord)
+                       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.config->'variables') = 'array'
+                                                      THEN r.config->'variables' ELSE '[]'::jsonb END)
+                            WITH ORDINALITY AS e(v, ord)) AS vars,
+                      (SELECT jsonb_agg(CASE WHEN (jsonb_exists(v, 'before') OR jsonb_exists(v, 'after'))
+                                              AND (v->>'name' = ANY($2)
+                                                   OR ($3::text IS NOT NULL
+                                                       AND (strpos(COALESCE(v->>'before', ''), $3) > 0
+                                                            OR strpos(COALESCE(v->>'after', ''), $3) > 0)))
+                                             THEN v || '{"before": null, "after": null, "secret": true}'::jsonb
+                                             ELSE v END
+                                        ORDER BY ord)
+                       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.diff->'variables') = 'array'
+                                                      THEN r.diff->'variables' ELSE '[]'::jsonb END)
+                            WITH ORDINALITY AS e(v, ord)) AS diff_vars
+               FROM deployment_requests r
+               WHERE r.environment_id = ANY($1)
+           )
+           UPDATE deployment_requests r
+           SET config = CASE WHEN hit.vars IS NULL THEN r.config
+                             ELSE jsonb_set(r.config, '{variables}', hit.vars) END,
+               diff = CASE WHEN hit.diff_vars IS NULL THEN r.diff
+                           ELSE jsonb_set(r.diff, '{variables}', hit.diff_vars) END
+           FROM hit
+           WHERE r.id = hit.id
+             AND (r.config->'variables' IS DISTINCT FROM COALESCE(hit.vars, r.config->'variables')
+                  OR r.diff->'variables' IS DISTINCT FROM COALESCE(hit.diff_vars, r.diff->'variables'))"#,
+        environments,
+        names,
+        needle,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(deployments + requests)
+}
+
 /// History of an owner's variables, newest first (before `before` when
 /// given).
 pub async fn variable_history<'e>(

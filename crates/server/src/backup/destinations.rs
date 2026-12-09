@@ -128,22 +128,30 @@ pub fn usable_from(d: &db::Destination, server: ServerId) -> Result<(), String> 
     }
 }
 
+/// How the control plane reaches S3 and SFTP endpoints. The server runs
+/// in a container, so its own interface addresses are not the host's:
+/// the control-plane hosts' addresses (as their agents report them), the
+/// mesh and the stack's Docker networks come from
+/// [`crate::deploy::git::internal_networks`], like the Git, GitHub and
+/// notification guards. Fails closed when they cannot be loaded.
+pub async fn control_plane_context(state: &AppState) -> Result<OpenContext, CoreError> {
+    let settings = db::get_settings(&state.pool).await?;
+    Ok(OpenContext {
+        allow_private_endpoints: settings.allow_private_endpoints,
+        mesh_tls: None,
+        read_only: false,
+        refused_networks: crate::deploy::git::internal_networks(state).await?,
+    })
+}
+
 /// Opens a destination in the control plane (S3, SFTP).
 pub async fn open_here(
     state: &AppState,
     cfg: &DestinationConfig,
 ) -> Result<Box<dyn Destination>, CoreError> {
-    let settings = db::get_settings(&state.pool).await?;
-    destination::open(
-        cfg,
-        &OpenContext {
-            allow_private_endpoints: settings.allow_private_endpoints,
-            mesh_tls: None,
-            read_only: false,
-        },
-    )
-    .await
-    .map_err(|e| CoreError::Conflict(format!("the destination cannot be reached: {e}")))
+    destination::open(cfg, &control_plane_context(state).await?)
+        .await
+        .map_err(|e| CoreError::Conflict(format!("the destination cannot be reached: {e}")))
 }
 
 /// Result of a connection test.
@@ -176,17 +184,7 @@ pub async fn test(state: &AppState, d: &db::Destination) -> Result<TestOutcome, 
     let cfg = open_config(state, d).await?;
     let out = match site(d) {
         Site::ControlPlane => {
-            let settings = db::get_settings(&state.pool).await?;
-            match destination::test_connection(
-                &cfg,
-                &OpenContext {
-                    allow_private_endpoints: settings.allow_private_endpoints,
-                    mesh_tls: None,
-                    read_only: false,
-                },
-            )
-            .await
-            {
+            match destination::test_connection(&cfg, &control_plane_context(state).await?).await {
                 Ok(r) => TestOutcome {
                     ok: r.ok,
                     message: r.message,
@@ -309,33 +307,92 @@ pub async fn check_store_port(state: &AppState, store_port: i32) -> Result<(), C
     Ok(())
 }
 
-/// [`spec`] for a command that reaches the destination now: a mesh
-/// destination's store is configured first (best effort, like a backup
-/// run), so it listens on the port [`spec`] points at — after an upgrade
-/// the agent may still serve the store on an earlier port (DS 7–8 N8).
+/// [`spec`] for a command `user` runs now that reaches the destination: a
+/// mesh destination records `user` as a holder of its token and its store
+/// is configured first (best effort, like a backup run), so it serves the
+/// namespace to `user` and listens on the port [`spec`] points at — after
+/// an upgrade the agent may still serve the store on an earlier port (DS
+/// 7–8 N8).
 pub async fn synced_spec(
     state: &AppState,
     d: &db::Destination,
+    user: ServerId,
 ) -> Result<pb::BackupDestinationSpec, CoreError> {
-    if d.kind == "mesh"
-        && let Site::Agent(store) = site(d)
-        && let Err(e) = sync_store(state, store).await
-    {
-        tracing::warn!(destination = %d.id, error = %e, "cannot configure the mesh backup store");
+    if d.kind == "mesh" {
+        db::record_destination_holder(&state.pool, d.id, user.as_uuid()).await?;
+        if let Site::Agent(store) = site(d)
+            && let Err(e) = sync_store(state, store).await
+        {
+            tracing::warn!(destination = %d.id, error = %e, "cannot configure the mesh backup store");
+        }
     }
     spec(state, d).await
 }
 
+/// After `server` was removed: the mesh destinations whose token it was
+/// handed get a new token (the removed server keeps the old one, and its
+/// node certificate is refused by the stores anyway), and every store is
+/// told about the removal. Best effort per destination; returns the
+/// stores to re-sync.
+pub async fn rotate_after_removal(state: &AppState, server: ServerId) -> Vec<ServerId> {
+    let mut stores = std::collections::BTreeSet::new();
+    match db::mesh_destinations_held_by(&state.pool, server.as_uuid()).await {
+        Ok(dests) => {
+            for d in dests {
+                if let Err(e) = rotate_token(state, &d).await {
+                    tracing::warn!(destination = %d.id, error = %e, "cannot rotate a mesh backup destination's token");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot list the mesh destinations a removed server held")
+        }
+    }
+    match db::mesh_store_servers(&state.pool).await {
+        Ok(all) => stores.extend(all.into_iter().map(ServerId::from_uuid)),
+        Err(e) => tracing::warn!(error = %e, "cannot list the mesh backup stores"),
+    }
+    stores.remove(&server);
+    stores.into_iter().collect()
+}
+
+async fn rotate_token(state: &AppState, d: &db::Destination) -> Result<(), CoreError> {
+    let mut cfg = open_config(state, d).await?;
+    if let DestinationConfig::Mesh(m) = &mut cfg {
+        m.token = crate::ops::databases::random_secret(43);
+        let sealed = seal(state, d.org_id, d.id, &cfg).await?;
+        db::set_destination_config(&state.pool, d.id, &sealed).await?;
+    }
+    Ok(())
+}
+
 /// Configures the mesh store of `server` with every mesh destination
-/// stored there (namespaces and token hashes; an empty set stops it).
+/// stored there (namespaces and token hashes; an empty set stops it), the
+/// nodes each namespace is served to (the store's own server and the
+/// servers handed the token) and the removed servers (refused).
 pub async fn sync_store(state: &AppState, server: ServerId) -> Result<(), CoreError> {
     let dests = db::mesh_destinations_on(&state.pool, server.as_uuid()).await?;
+    let trust_domain = super::hub(state)?.ca().trust_domain();
+    let uri = |id: ServerId| NodeIdentity::Server(id).uri(&trust_domain);
     let mut namespaces = HashMap::new();
+    let mut allowed = HashMap::new();
     for d in &dests {
         if let DestinationConfig::Mesh(m) = open_config(state, d).await? {
             namespaces.insert(m.namespace.clone(), mesh_dest::token_hash(&m.token));
+            let mut uris = vec![uri(server)];
+            for h in db::destination_holders(&state.pool, d.id).await? {
+                uris.push(uri(ServerId::from_uuid(h)));
+            }
+            uris.sort();
+            uris.dedup();
+            allowed.insert(m.namespace.clone(), pb::BackupStoreIdentities { uris });
         }
     }
+    let revoked: Vec<String> = kubeify_db::servers::removed_server_ids(&state.pool)
+        .await?
+        .into_iter()
+        .map(uri)
+        .collect();
     let address = db::mesh_address(&state.pool, server.as_uuid()).await?;
     let settings = db::get_settings(&state.pool).await?;
     if !namespaces.is_empty() {
@@ -349,6 +406,8 @@ pub async fn sync_store(state: &AppState, server: ServerId) -> Result<(), CoreEr
         bind_address: bind,
         port: u32::try_from(settings.mesh_store_port).unwrap_or(u32::from(mesh_dest::DEFAULT_PORT)),
         namespaces,
+        allowed,
+        revoked,
     }));
     let o = super::hub(state)?
         .run(
@@ -391,9 +450,13 @@ pub async fn delete_dirs(
             Ok((ok, errs))
         }
         Site::Agent(server) => {
-            let r =
-                super::run::prune_on_agent_spec(state, server, synced_spec(state, d).await?, dirs)
-                    .await?;
+            let r = super::run::prune_on_agent_spec(
+                state,
+                server,
+                synced_spec(state, d, server).await?,
+                dirs,
+            )
+            .await?;
             Ok((r.deleted, r.errors.into_iter().collect()))
         }
     }

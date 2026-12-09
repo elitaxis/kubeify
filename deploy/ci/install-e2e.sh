@@ -18,6 +18,7 @@
 # Runs as a normal user with passwordless sudo and Docker access. A local
 # registry on 127.0.0.1:5000 stands in for ghcr.io/Docker Hub (exercising
 # --registry), and a file:// mirror signed with a throwaway minisign key
+# (manifest and SHA256SUMS; install.sh runs from a copy embedding that key)
 # stands in for GitHub Releases (exercising KUBEIFY_DOWNLOAD_URL and the
 # development-build --dev-trust-key path). Needs: docker, curl, jq, openssl,
 # sudo and `cargo xtask` (override with XTASK=/path/to/xtask).
@@ -97,6 +98,14 @@ cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
   $XTASK sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
 (cd "$REL" && sha256sum kubeify-x86_64-unknown-linux-musl install.sh manifest.json manifest.json.minisig > SHA256SUMS)
+(cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+  $XTASK sign-sums --file "$REL/SHA256SUMS" --version "$VERSION" --pubkey "$WORK/key/minisign.pub")
+# install.sh trusts only the release key: run a copy that embeds the
+# throwaway key instead (the mirror keeps serving the real script).
+TEST_PUBKEY=$(sed -n 2p "$WORK/key/minisign.pub")
+mkdir -p "$WORK/script"
+sed "s|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY='$TEST_PUBKEY'|" "$ROOT/deploy/install/install.sh" >"$WORK/script/install.sh"
+grep -q "^RELEASE_PUBKEY='$TEST_PUBKEY'\$" "$WORK/script/install.sh" || fail "could not put the test key into install.sh"
 
 ARGS="--yes --registry $REG --dev-trust-key $WORK/key/minisign.pub --host 127.0.0.1 --port $PORT"
 # With --yes the installer confirms the host firewall only with proof that
@@ -117,7 +126,9 @@ confirm_firewall() {
 say "fresh install through install.sh"
 # shellcheck disable=SC2086 # ARGS is a list of flags
 sudo env KUBEIFY_DOWNLOAD_URL="file://$MIRROR" KUBEIFY_NO_COSIGN=1 \
-  sh "$ROOT/deploy/install/install.sh" --version "$VERSION" $ARGS 2>&1 | tee "$WORK/install.out"
+  sh "$WORK/script/install.sh" --version "$VERSION" $ARGS 2>&1 | tee "$WORK/install.out"
+grep -q "SHA256SUMS signed by the Kubeify release key (release $VERSION)" "$WORK/install.out" \
+  || fail "install.sh did not check the SHA256SUMS signature"
 grep -q "is running" "$WORK/install.out" || fail "install did not report success"
 confirm_firewall "$WORK/install.out"
 

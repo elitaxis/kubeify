@@ -313,7 +313,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         }
     }
 
-    // 4. Alerts, housekeeping.
+    // 4. Public databases: renewal of their certificates without a deploy,
+    //    and the public certificates of their domains (`database.tls`).
+    if let Err(e) = crate::ops::database_tls::pass(state, &certs, now).await {
+        tracing::warn!(error = %e, "queueing database certificate checks");
+    }
+
+    // 5. Alerts, housekeeping.
     alerts::check(state, &certs, &in_use, now).await;
     db::purge_http_challenges(&state.pool).await?;
     if let Err(e) = acme::sweep_dns_records(state).await {

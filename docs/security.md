@@ -572,15 +572,30 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
 ## Release signing and verification (D6)
 
 ```text
-install.sh ──SHA-256 (SHA256SUMS)──▶ kubeify CLI binary ──(+ cosign keyless, if cosign installed)
+install.sh ──minisign (key inline in the script)──▶ SHA256SUMS ──SHA-256──▶ kubeify CLI binary
+                                                    (+ cosign keyless, if cosign installed)
 kubeify CLI ──minisign (embedded public key)──▶ manifest.json ──SHA-256──▶ binaries
                                                            └──digest──▶ images (pulled by digest only)
 ```
 
-1. `install.sh` downloads the CLI over **HTTPS only** (redirects included;
-   `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts into plain HTTP for a trusted mirror)
-   and checks it against `SHA256SUMS`. With `cosign` installed it also
-   verifies the keyless signature against the release workflow identity.
+1. `install.sh` downloads the CLI with curl over **HTTPS only** (redirects
+   included, `--proto-redir`; there is no wget fallback, so no redirect
+   handling of its own to get wrong; `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts
+   into plain HTTP for a trusted
+   mirror) and checks it against `SHA256SUMS`. `SHA256SUMS` carries a
+   minisign signature by the release key (`SHA256SUMS.minisig`, trusted
+   comment `kubeify-release-sums version=<v>`), checked against the public
+   key written into the script — with `minisign` when installed, otherwise
+   with OpenSSL 3 alone (Ed25519 over the BLAKE2b-512 hash, minisign's
+   default "ED" form; the global signature over the trusted comment too;
+   the legacy unhashed form is refused). A mirror (`KUBEIFY_DOWNLOAD_URL`)
+   therefore cannot change what is installed. For an explicit
+   `--version`, the signed version must match. When neither tool is there
+   (or the release predates 1.2 and has no signature), the default GitHub
+   source falls back to HTTPS + `SHA256SUMS` with a warning, and a mirror
+   is refused unless cosign is installed. With `cosign` installed the
+   binary's keyless signature is also verified against the release
+   workflow identity.
 2. The CLI verifies `manifest.json` with **minisign** against the public key
    embedded at build time (`deploy/release/minisign.pub`), including the
    signed trusted comment (version and channel). This works offline and does
@@ -798,7 +813,15 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   `secrets.previous_master_key_files`, restart (all data keys are
   re-wrapped), then remove the old key.
 - **Crypto-shredding**: deleting an org deletes its data keys and evicts
-  them from every instance's in-memory cache. The deleting transaction
+  them from every instance's in-memory cache. Agent commands carry an
+  org's resolved secrets sealed with the *instance* key, which an org's
+  deletion does not shred, so they are handled separately: a command
+  keeps its payload only while it is `pending` or `running` (a trigger
+  empties it as the row reaches any terminal state; results and logs are
+  kept for `agent.metrics_retention`, without the payload), and deleting
+  an org cancels its pending commands and empties its running ones
+  (`org_id` recorded per secret-carrying command). Nothing re-sends a
+  finished command: retries queue a new one. The deleting transaction
   sends `NOTIFY kubeify_keys, '<org id>'`; every control-plane instance
   `LISTEN`s and drops that org's unwrapped keys when it commits. Data-key
   rotation does the same for each rotated owner. An instance whose
@@ -815,7 +838,7 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   with `--master-key-provider vault-transit` there is no key file, see
   External KMS above): generate the key once with 32
   bytes from the OS CSPRNG, write it base64-encoded to
-  `/etc/kubeify/secrets/master.key` (mode `0400`, owned by the server
+  `/etc/kubeify/secrets/master-key` (mode `0400`, owned by the server
   container's user 65532), mount it read-only and set
   `KUBEIFY_SECRETS_MASTER_KEY_FILE`; never regenerate it on repair or
   upgrade. Kubeify self-backups carry it sealed to the offline recovery
@@ -911,7 +934,12 @@ schema than the restoring binary is refused.
 agent (`pg_dump` inside the stack's Postgres container — only a container
 labelled as Kubeify's own Postgres is accepted — or, for an external
 database, in a throwaway container with the password in the exec
-environment, never in an argument). The agent command is sealed (it carries
+environment, never in an argument: the userinfo password and a
+`?password=` query parameter become `PGPASSWORD`, a `?sslpassword=` (client
+key passphrase, which libpq reads from no environment variable) goes into
+a private service file the helper's shell writes from its environment and
+deletes afterwards; `kubeify restore` into an external database does the
+same). The agent command is sealed (it carries
 the CEK). The master key never reaches the agent: the server seals it to
 the recovery key in-process and hands the agent only the sealed bytes. On
 restore the decrypted dump streams from the destination into `pg_restore`'s
@@ -991,7 +1019,11 @@ decides. Everything below produces that identity.
   them too.
 - **Reset**: `POST /auth/password/forgot` always answers `202`; when the
   account exists a single-use link (`/reset-password#token=kbr_...`, 1 hour,
-  SHA-256 at rest, earlier links invalidated) is mailed. Using it sets the
+  SHA-256 at rest, earlier links invalidated) is mailed. The request only
+  checks the send limits and queues an `auth.account_mail` job — the same
+  work for every address — and the job looks the account up, issues the
+  token and queues the mail (so the response time does not tell whether
+  the account exists); resend-verification works the same way. Using it sets the
   password, signs out everywhere, **revokes every live API token** (whoever
   had the account before recovery may have minted them; audited as
   `tokens_revoked`) and clears the account lockout (not the second-factor
@@ -1051,7 +1083,7 @@ decides. Everything below produces that identity.
   add/remove and linking a sign-in provider; other sessions are revoked on
   password change and reset.
   Role and instance-admin changes need no rotation: grants are loaded on
-  every request.
+  every request (and re-read by open streams, below).
 - **Session management**: `GET /me/sessions` (device, IP, sign-in methods,
   last seen), `DELETE /me/sessions/{id}` (remote revoke),
   `POST /me/sessions/revoke-all` (sign out everywhere, optionally keeping
@@ -1059,6 +1091,29 @@ decides. Everything below produces that identity.
   API token; the dashboard offers that checked; the count is returned and
   audited as `tokens_revoked`), `POST /auth/logout`. Disabled users' sessions and
   tokens stop working immediately.
+- **Open streams re-check their caller.** A WebSocket is authorized at
+  its handshake; terminals, host shells, live log tails and deployment
+  event streams then re-check the caller every
+  `server.stream_recheck_interval` (30 s by default, at most 60 s) with one
+  query: the browser session or API token the handshake used must still be
+  live (not revoked, not expired, not idle-expired), the user active and
+  not deleted, and the stream's permission (`terminal:open`, host-shell
+  access, `log:read`, `resource:read`) must still hold on its target with
+  the user's current grants. Otherwise the stream closes with WebSocket
+  code 1008 and the reason (`signed out: …` or `access revoked: …`;
+  terminals also send a `closed` message and record it as the session's
+  close reason and in `terminal.close`). A deployment event stream that
+  loses only `log:read` stays open without log lines. The check reads the
+  database, so a revocation on any control-plane instance reaches streams
+  held by every other one within an interval. Three failed checks in a row
+  (database errors) also close the stream.
+- **Return paths after sign-in** (`return_to`) are same-origin paths only:
+  the server refuses anything else; the dashboard refuses values with a
+  control character or a backslash (browsers drop tab and newline from
+  URLs, so `/%09/evil.example` would become `//evil.example`), resolves the
+  rest against its own origin, keeps it only when the origin is unchanged
+  and the path does not start with `//`, and navigates to the normalised
+  path.
 - **Mandatory 2FA** (`require_two_factor`, instance setting): a session of
   a user without TOTP or a passkey may only reach sign-in, session and
   enrollment routes (`403`, `reason: two_factor_setup_required`); that
@@ -1247,7 +1302,12 @@ decides. Everything below produces that identity.
   for capping mail bombing of any one inbox. Sign-up never signs in and answers the same status and body for
   new and existing addresses in every registration mode (`202`,
   `verification_required` or `sign_in`, decided only by the instance's
-  settings and the invite). Token comparisons
+  settings and the invite), and takes as long: the password is hashed
+  first either way, and for an existing address the writes of a new
+  account (user, password hash, audit record, verification token and mail)
+  are made for a throwaway address inside a savepoint that is rolled back
+  (accepting an invite is not rehearsed; an invite names its address
+  already). Token comparisons
   (setup, CSRF, TOTP, binding cookie) are constant time.
 
 ### Security notifications
@@ -1341,6 +1401,51 @@ entrypoint starts as root to prepare the data directory, then runs as
 `postgres`), with `no-new-privileges`, on the internal network only.
 It is not tightened further (capabilities, read-only root).
 
+**Database roles of the control plane.** The bundled Postgres's bootstrap
+account (`POSTGRES_USER=kubeify`) is a superuser; only the installer uses
+it (setting up roles, `kubeify restore`). `kubeify-server` logs in as
+`kubeify_server`, a role without `SUPERUSER`, `CREATEDB`, `CREATEROLE`,
+`REPLICATION` or `BYPASSRLS` that owns the `kubeify` database, its schemas
+and every table, sequence, view, routine and type in it — all its
+migrations need (none creates extensions, roles or uses `ALTER SYSTEM`; a
+test runs every migration as such a role). Every `kubeify install`
+(first install, upgrade, repair, restore) re-runs the setup inside the
+Postgres container before the server starts, idempotently: create the role
+if missing, re-assert its attributes, give it the database, and move any
+object someone else created (an older release's migrations, a restore)
+over. Its password (24 random bytes, hex) is in
+`/etc/kubeify/secrets/postgres/server-role-password` (uid 70, 0400; read by
+psql itself from the setup script, never an argument) and
+`/etc/kubeify/secrets/server/server-role-password` (uid 65532, 0400). The
+server's old copy of the superuser password
+(`secrets/server/database-password`) is deleted once the upgraded server
+answers. Self-backups of the bundled database keep running `pg_dump`
+inside the Postgres container as the bootstrap superuser over its local
+socket (no password involved); `kubeify restore` loads as the superuser and
+the install that follows hands every restored object to `kubeify_server`.
+
+**User workloads (Docker mode).** Every container Kubeify runs for a
+resource — replicas, hooks, jobs — gets `no-new-privileges` (setuid and
+file capabilities cannot raise privileges; entrypoints that *drop*
+privileges with `gosu`/`su-exec`, like the database images', still work)
+and a PID limit: `limits.pids` from the spec, else 4096 (enough for any
+ordinary server, low enough to stop a fork bomb from exhausting the
+host's PIDs). Only a `privileged` container (instance admins allow those
+per org) is left without `no-new-privileges`: it is root on the host
+anyway, and tools inside it (sudo) rely on setuid. Kubernetes mode sets
+`allowPrivilegeEscalation: false` instead; pod PID limits are a node
+setting there, so `limits.pids` is ignored. One-click databases get a
+memory limit unless created with one (`limits.memory_mb`: 1024 MiB for
+PostgreSQL, MySQL, MariaDB and MongoDB, 512 MiB for Redis/Valkey);
+databases created before keep theirs (none) until their limits are
+changed. Restore-test containers (a throwaway database, or the helper
+that extracts a tenant's volume archive) run without network, with
+`no-new-privileges`, all capabilities dropped except what the entrypoint
+needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, and `SETUID`,
+`SETGID`, `KILL` for engines that drop to their own user; no `MKNOD`,
+`NET_RAW`, `SETFCAP`, `SYS_CHROOT`), and, for the volume-archive helper,
+a read-only root filesystem.
+
 No container mounts the Docker socket; all restart `unless-stopped` with
 bounded JSON logs.
 
@@ -1383,15 +1488,32 @@ Reveals (`POST /variables/{id}/reveal`, `POST
 /resources/{id}/files/reveal`, `GET …/variables/export?reveal=true`) need
 `env:read_secret` and record a `secret.read` audit event before returning
 anything. Variable history and audit entries never contain secret values;
-when a variable becomes secret its earlier history values are scrubbed.
-(Audit entries written while it was not secret keep the value: the audit
-log is append-only.) Registry passwords are write-only.
+when a variable becomes secret its earlier history values are scrubbed, and
+so are the values stored in deployment snapshots (`GET
+/deployments/{id}`, deploy requests and their diffs, which show non-secret
+values to `env:read`): in every resource of every environment where the
+variable resolves (an environment's, a resource's, or — for a shared group
+— each environment of a resource it is attached to), the entry of that
+name, and any entry whose value contains the old value (a variable that
+embedded it through `${{ … }}`; matched when the old value has at least 4
+characters), lose their value. Rollbacks are unaffected: they use the
+encrypted runtime environment, not these display copies. (Audit entries
+written while it was not secret keep the value: the audit log is
+append-only.) Registry passwords are write-only. A secret
+variable or secret file becomes non-secret only with a new value or new
+content (`required` / `file_content_required`, 422): the stored secret is
+never unsealed into a value that `env:read` or `resource:read` shows. A
+plain variable or file made secret is sealed in place.
 
 **Secrets on the server.** Environment variables are visible to whoever
 can run `docker inspect` (root). For values that must not be, set
 `secret_env: file`: secret variables are then delivered as
 `/run/secrets/<NAME>` (mode 0400) plus `<NAME>_FILE`, and are absent from
-the container's environment and `docker inspect`. Secret file mounts are
+the container's environment and `docker inspect`. In Docker mode the files
+belong to the container's `user` when it is numeric (`1000` → uid 1000,
+gid 0; `1000:1000`); with a user **name** (`node`, `app:app`) the agent
+cannot resolve it outside the image, so the files stay `root`-owned and
+only a container running as root can read them: use a numeric `user`. Secret file mounts are
 always files: written under the agent's state directory
 (`/var/lib/kubeify-agent/files/<container>/`, directory 0700, files with
 the configured mode and owner, default 0400) and bind-mounted read-only;
@@ -1408,16 +1530,25 @@ command ends — by the request, by a guard when the request is dropped
 first, or by housekeeping after a crash.
 
 **Shared variable groups.** `${{ shared.GROUP.NAME }}` resolves only
-through a group attached to the resource being resolved (attaching needs
-`env:read` on the group); otherwise it is `reference_group_not_attached`
-(a warning when written, a refused deploy). Writing a reference to a group
-the author cannot read is refused outright (`reference_group_forbidden`,
-on create, update and `.env` import), so a later attachment by someone
-else does not hand the author a group they were never allowed to see. An
-attached group is visible to whoever controls the resource it is attached
-to (they can reference it from the resource's own variables and read the
-running container's environment): attach a group only where its readers
-should be.
+through a group attached to the resource being resolved; otherwise it is
+`reference_group_not_attached` (a warning when written, a refused
+deploy). Attaching hands the resource every variable of the group, so it
+needs `env:read` on the group and, when the group holds any secret
+variable, `env:read_secret` on it too (`group_forbidden`, 422); groups
+already attached stay when someone edits the list. Writing a reference to
+a group the author cannot read, or to a **secret** variable of a group
+where the author lacks `env:read_secret`, is refused outright
+(`reference_group_forbidden`, on create, update and `.env` import), so a
+later attachment by someone else does not hand the author secrets they
+were never allowed to see. An attached group is visible to whoever
+controls the resource it is attached to (they can reference it from the
+resource's own variables and read the running container's environment):
+attach a group only where its readers should be. Attachments are checked
+when made: a secret added to (or a variable made secret in) a group that
+is already attached reaches those resources' controllers like the rest of
+the group; the write's response warns how many resources the group is
+attached to, so the group's writers decide what goes where it is
+attached.
 
 **Workload isolation.** Each environment gets its own Docker bridge
 network; Docker isolates bridge networks from each other, so projects and
@@ -1426,6 +1557,15 @@ environments cannot reach each other's containers. The per-server helpers
 bound to its own loopback) and `kubeify-probe` (busybox, read-only root
 filesystem, no capabilities, nobody user, 32 MiB) are attached to every
 environment network that needs them; they do not forward between networks.
+The probe's HTTP check sends one fixed request (`GET <path> HTTP/1.0`,
+`Host: <replica>[:<port>]`, `Connection: close`) through `nc` and reads
+only the status line: it **never follows a redirect** (busybox `wget`
+did, so a tenant's app could send it with a `302` to another org's
+container on another network, a cross-org `GET` whose result came back in
+the deployment failure), counts 2xx and 3xx as healthy, and reports only
+the path, port and status code. The path is refused with spaces or control
+characters (CR/LF would inject request lines) and the host must be a
+plain container name, at save time and again in the agent.
 Replicas never publish host ports; only the edge does, and only ports a
 user explicitly published. The allocator never hands out a port the
 server's agent reports as listening (another program, the bootstrap port,
@@ -1465,8 +1605,14 @@ Docker-mode server, or the environment's cluster — an instance admin
 apply whatever the org's policy says, and the deploy is refused naming the
 rule and saying the target is shared (`deploy::policy::effective`; Pod
 Security levels in Kubernetes mode follow the same capped policy). A
-dedicated server takes only its org's resources and builds; a dedicated
-cluster binds only its org's environments; dedicating is refused while
+dedicated server takes only its org's resources and builds (in
+Kubernetes mode also the image pinning, which receives the org's registry
+credentials, and the backup runner, which receives the content key,
+destination credentials and a `pods/exec` token: both pick only servers
+shared or dedicated to the org, never one dedicated to another org, and the worker
+checks the pinning server's dedication again before it pulls; the backup
+runner is never a dedicated build server); a dedicated cluster binds only
+its org's environments; dedicating is refused while
 another org uses the target. Single-org installs dedicate explicitly too
 (one click on the server or cluster page): automatic dedication would
 silently widen when a second org appears. Dedicating the control-plane
@@ -1563,13 +1709,36 @@ and registry credentials) on the agent before it leaves the build server
 (`kubeify_core::deploy::build::Scrubber`; values under four characters are
 not masked). Non-secret build variables become build arguments, which are
 visible in the image's history by design. The integration test checks the
-secret is neither in the logs nor in `docker history`/`inspect`.
+secret is neither in the logs nor in `docker history`/`inspect`. Railpack
+builds mount every build variable as a BuildKit secret and pass Railpack's
+`secrets-hash` build argument (it invalidates cached layers when a variable
+changes) on the `buildctl` command line, where it also lands in the build
+metadata: it is a SHA-256 over each variable's *revision fingerprint*
+(random, new on every write) and literal spec build arguments, never over
+a value, so it cannot be brute-forced back into a low-entropy secret.
+Agents given none by an older control plane use a random one (no cache for
+the layers that read variables, nothing derived from a value).
 
 **BuildKit: one daemon per org.** Each org builds on its own daemon,
 `kubeify-buildkitd-<org>`, with its own state volume: the layer cache and
 `RUN --mount=type=cache` mounts never cross orgs (the integration test
 writes a cache mount in one org and reads it back as empty in another;
-inside one org, resources share them, as with any BuildKit). The daemon is
+inside one org, resources share them, as with any BuildKit). **Untrusted
+builds** — pull requests from forks (the deployment's origin says so) and
+anything deployed in a fork's preview environment — run on the org's
+second daemon, `kubeify-buildkitd-<org>-untrusted`, with its own state
+volume, socket volume and bridge (`kubeify-build-<org>-untrusted`, a build
+network for the firewall), labelled `kubeify.build-trust=untrusted`: a
+fork's Dockerfile cannot write a cache mount or layer that a trusted
+build of the org later reuses, nor reach the trusted builds' network. The
+untrusted daemon follows the same idle-stop, eviction and GC rules
+(counted as its own entry). Agents of earlier releases ignore the flag and
+would build untrusted code on the org's daemon, so the control plane never
+sends them one: agents that isolate untrusted builds announce the
+`untrusted_builds` capability, the build-server choice prefers them, and an
+untrusted build placed on a server whose agent lacks it fails with
+`agent_outdated` ("update that agent, or choose another build server")
+before anything is sent. The daemon is
 started on the org's first build, stopped after 15 minutes without one
 (its state is kept), and beyond 8 orgs per build server the least recently
 used org's daemon and state are removed; each daemon garbage-collects its
@@ -1683,7 +1852,11 @@ collection deletes only images no current, in-flight or kept release runs.
   entries (host-shell tickets: `host_shell.ticket`). Sessions close after
   15 minutes without input and after 8 hours; at most 5 per user (the
   count and the new session's insert run under a per-user lock, so
-  concurrent opens cannot exceed it).
+  concurrent opens cannot exceed it). An open session closes within
+  `server.stream_recheck_interval` (30 s) once its browser session or API
+  token ends, its user is disabled, or `terminal:open` (host shells: the
+  host-shell access above) is removed — see "Open streams re-check their
+  caller".
 - **Recording** is off by default (`terminal_recording`). When on, it
   covers **both kinds, host shells included** — the most privileged
   sessions; an instance admin turns it on knowingly. Output
@@ -1726,15 +1899,180 @@ from the command record after each operation.
 **Databases.** Credentials are generated (32 random characters from the
 OS RNG) and stored only as encrypted variables; API views mask them
 (`****`) and reveal needs `env:read_secret` (audited as `secret.read`).
+Clients never get the engine's administrator: PostgreSQL and MongoDB
+databases have two accounts — the administrator (`postgres` superuser /
+`admin` with `root`, random password in `POSTGRES_PASSWORD` /
+`MONGO_INITDB_ROOT_PASSWORD`), used only inside the container by
+Kubeify (initialization, backups, restores), and the app user (`app`,
+`KUBEIFY_APP_USER` / `KUBEIFY_APP_PASSWORD`), which the container's first
+start creates as a role without superuser rights that owns the app
+database and its `public` schema (PostgreSQL), or with `dbOwner` on the
+app database only (MongoDB, `authSource=<database>`). `DATABASE_URL`,
+`DATABASE_USER`/`DATABASE_PASSWORD` and the public URL name the app user.
+The init script reads the password from the environment (psql's
+backquoted `printf`, mongosh's `process.env`), never from an argument.
+MySQL and MariaDB already worked this way (`MYSQL_USER` next to a random
+root password). A restore into PostgreSQL runs as the superuser and then
+hands every object to the app user. **Databases created before** keep
+their single account (the administrator doubles as the client user;
+nothing about them changes on upgrade or redeploy — migrating the live
+credentials of a running app's database is left to its owner): to move
+one over, create a new database and restore a backup into it.
 Databases are **not published** by default: only resources of the same
 environment reach them, by name, on the environment network. Publishing
 requires `resource:update` + `deploy:create` and typing the slug; the
-answer carries a warning; the published port comes from the server's
-allocated range and the host firewall opens it (and closes it again when
-unpublished). Redis/Valkey passwords are passed through a config file, not
+answer carries a warning; the published port is the one requested (1024
+or above, not reserved, not taken on the server) or, when none is given,
+one from the server's allocated range (`ports.range`); either way the host
+firewall opens it (and closes it again when unpublished). Restricting
+explicit ports to the range would break existing publications, so the
+range governs only automatic allocation. Redis/Valkey passwords are passed through a config file, not
 the command line (visible in the host's process list). Database rollouts
 stop the old server before starting the new one (no two servers on one
 data directory).
+
+*Managed configuration.* A database's image, command, entrypoint, user,
+ports and their publication, files, volumes, labels, health check and
+privileges are Kubeify's: the generic resource edit
+(`PATCH /resources/{id}`) refuses changes to them (`422`,
+`database_managed` per `spec/<field>`) and accepts only `limits`,
+`storage_mb` and `kubernetes` (what the Database settings send) plus
+name, slug, description and placement; it takes no `files` for a
+database. Publishing is therefore possible only through
+`PUT /databases/{id}/exposure` (typed slug, `database.expose`), and a
+database's stored replicas stay at one even while it is stopped.
+
+*TLS of public databases.* Publishing a database also turns on TLS: the
+server presents a certificate issued by Kubeify's internal CA
+(intermediate-signed, 397 days at most and never beyond the
+intermediate) for the server's public address and the database's slug.
+Its key is generated by the control plane, stored sealed like a secret
+file (`/etc/kubeify-tls/server.key`), reaches the host only in the
+deployment's sealed snapshot, and is copied at start into a private
+directory owned by the server's user; the certificate chain and the CA
+certificate are plain files next to it. The certificate is renewed
+without a deploy (`ops::database_tls`, a `database.tls` job queued by the
+certificates leader every hour per public database): when less than 30
+days remain, when the names change (server address, linked domain), when
+it was issued by an intermediate that has since been rotated, and on
+request (`POST /databases/{id}/tls/renew`, `resource:operate`). Deploys
+apply the same rules. The renewed material reaches the running container
+by a *live reload* where the engine supports one, in Docker mode: the
+sealed `DockerReloadFiles` command carries chain, key and CA file, the
+agent writes them in place into the host files already bind-mounted at
+those paths (only paths that are file mounts of that container from its
+own files directory, found by the path manifest the agent writes next to
+them; nothing else on the host; read-only modes are restored) and runs the engine's
+reload as root in the container with its own environment (credentials
+never on a command line): PostgreSQL `pg_reload_conf()`, MariaDB `FLUSH
+SSL` (`root@localhost` over the socket), MongoDB `rotateCertificates`,
+Redis/Valkey `CONFIG SET tls-*-file` to fresh copies. MySQL (its
+`ALTER INSTANCE RELOAD TLS` needs an administrative account; the root
+password is random and unknown to Kubeify), Kubernetes mode (file mounts
+are `subPath` mounts of Secrets, which do not change in a running pod), a
+failed reload and agents without the command get a **redeploy** through
+the deploy entry point as the system (`system:database-tls`): a
+`redeploy` of the running release with only the TLS files (and the
+exposure, see below) taken from what is stored now, so variables,
+limits or a version saved but not deployed are never shipped under the
+system's name; freeze windows refuse it (retried with backoff), and like
+any redeploy it needs no approval (it deploys nothing new); a database
+redeploy restarts it (stop, then start). It never starts a stopped
+database: a stop that lands after the renewal job read the database is
+seen with its row locked and the redeploy is dropped (the next start
+carries the stored certificate). What the container serves is tracked from the current
+deployment's snapshot (file fingerprints) or the last live reload, so a
+rollback to an older release is caught up again. Renewals are audited
+(`database.tls_renew`, `database.tls_deliver`, `database.tls_renew_failed`
+by the system), failures back off (10 minutes doubling to a day) and,
+after three in a row or within 21/7/3/1 days of expiry, notify through
+`certificate.expiring`. The API shows `connection.tls.expires_at`,
+`renewed_at`, `last_delivery` and `last_error`.
+Turning public access off removes the files and the TLS state.
+Every deployment that reuses a stored release of a database (redeploy,
+rollback, restart, start, stop, scale, and an approved rollback when it is
+dispatched) runs with the database's **current** exposure
+(`ops::databases::rebase_release`, under the resource row lock): the
+release's command, ports and TLS file mounts are replaced by those of the
+current spec, its host ports by the allocations now, its TLS files (and
+the sealed bundle) by the material stored now. A rollback to a release
+from when the database was public therefore publishes nothing once it is
+private (before, it published the old, freed host port again, without
+TLS or with a certificate no longer renewed, while the database read
+private), and a rollback to a private release of a public database
+publishes its current port with its current certificate. Exposure
+changes only through `PUT /databases/{id}/exposure` (typed slug,
+audited).
+
+*Public certificates for a database's domain.* A public database in a
+Docker environment may have one custom domain (`POST
+/resources/{id}/domains`, `domain:manage`, the same ownership, cross-org
+conflict and audit checks as an app's domain; "public" and "one" are
+checked again in the write transaction with the database's resource row
+locked, the lock exposure changes take too, so concurrent writes cannot
+store a second domain or one for a database just made private; only the host name:
+paths, headers, redirects, basic auth, rate limits, allow-lists and
+wildcards are refused, `database_domain`). The domain names the public
+port; it is never an HTTP route (before this, a custom domain on a
+database became an HTTP route to the engine's port; databases are now
+excluded from HTTP routing in Docker and Kubernetes). The routing
+document lists it as a TLS name only while the database is public, so
+the certificates leader orders and renews a Let's Encrypt certificate for
+it as for any routed name (HTTP-01 through the edge's challenge route on
+port 80, which serves every name, or DNS-01 with the org's DNS
+provider). Once usable, the database installs **only a certificate owned
+by its own org** (never the instance's or another org's, e.g. an
+instance wildcard, whose key the org's members could read from the
+container) as its server certificate, re-sealing the key with the
+database's file context; it is delivered and renewed as above
+(installed again whenever its fingerprint changes). Kubeify's
+certificate (which then also names the domain) serves while issuance is
+pending or failing (`connection.tls.public_pending` says why) and again
+when the public certificate stops being usable (domain removed,
+expired). With the public certificate, `DATABASE_PUBLIC_URL` uses the
+domain and verifies against the system's roots
+(`sslmode=verify-full&sslrootcert=system` for libpq); clients need no CA
+download. Turning public access off keeps the domain row but takes it
+out of the routing (its automatic certificate is no longer wanted and is
+cleaned up like any unused one), and removes the installed material;
+publishing again brings both back ([n58](decisions.md#n58)). Clients verify against the
+CA certificate the API returns with the connection
+(`connection.tls.ca_certificate`, also a download on the Database page);
+`DATABASE_PUBLIC_URL` requires verified TLS (`sslmode=verify-full`,
+`ssl-mode=VERIFY_IDENTITY`, `tls=true`, `rediss://`). What the server
+enforces differs by engine, because public connections reach a database
+through the edge router over the environment network, from the same
+network as the environment's own resources:
+
+- **Redis, Valkey: TLS required.** The published port is a separate
+  TLS-only listener (`tls-port 6380`); the plain port (6379) stays
+  unpublished for the environment. Plain connections to the public port
+  get no answer.
+- **PostgreSQL, MySQL, MariaDB, MongoDB: TLS offered, not required.** They
+  listen on one port that the environment's resources share (and whose
+  internal connection strings must keep working without TLS), so the
+  server cannot tell a public client from an internal one and accepts
+  unencrypted connections on the public port too (`ssl=on`;
+  `--ssl-cert`/`--ssl-key`; `--tlsMode preferTLS`). A client that does not
+  require TLS sends the password and data unencrypted: use the public
+  connection string. The publish warning, the API (`connection.tls.required
+  = false`) and the Database page say so. Why this stays so is under
+  [Known residual risks](#tenancy-and-workloads).
+
+A database published by an earlier release (no TLS) is switched to TLS on
+the same host port by its next deploy (audited as `database.tls_enable`):
+the switch is an exposure change applied in the deployment's transaction
+(or with its deployment request, when that is dispatched), so a deploy
+refused by a freeze window, quota, policy or approval leaves the database
+as it was. The switch is decided when the deploy is made but applied under
+the resource row lock, where it is checked again: a database made private
+(or published on another port) since is never published again, the deploy
+is refused (`409`, or the waiting request fails with `exposure_changed`);
+one switched meanwhile by another deploy is deployed without switching
+again. Redis/Valkey become TLS-only on that port; the other engines
+start offering TLS (see the upgrade notes in [install.md](install.md#updating-kubeify)).
+Public access needs the agent listeners (the CA); with them disabled, a
+publish is refused.
 
 **Scheduled jobs.** Jobs run with the app's environment (sealed agent
 command), as the app's image user, on the app's network — the same
@@ -1835,8 +2173,12 @@ root). `require_pinned_digest` requires `image@sha256:…` in the
 configuration for image sources (builds always produce digests).
 **Exception:** one-click databases run Kubeify's curated images, whose
 entrypoints start as root to prepare the data directory and then drop
-privileges, referenced by catalogue tag — `block_root_user` and
+privileges, pinned by digest in the catalogue — `block_root_user` and
 `require_pinned_digest` do not apply to them; the other four rules do.
+The exemption is the same at the deploy entry point, in the deploy job and
+for Kubernetes, and holds only while the database's spec runs a catalogue
+image without an explicit user, privileges, host network or host mounts
+(which the resource edit cannot change, see "Databases").
 
 **Quotas.** Per project and per environment: resources, replicas, CPU,
 memory, storage. With a CPU or memory quota, workloads must declare the
@@ -1874,8 +2216,14 @@ why.
   and unauthenticated by design. Before anything else it applies a per
   client address limit (600/min, burst 300; IPv6 by /64, `X-Forwarded-For`
   only from `server.rate_limit.trusted_proxies`), then streams the body —
-  at most GitHub's 25 MB, eight deliveries read at a time; the router-wide
-  `server.body_limit` does not apply to this route — through HMAC-SHA256
+  at most GitHub's 25 MB, eight deliveries read at a time and at most two
+  of them from one client address (further deliveries from that address
+  wait their turn, since GitHub sends bursts from a few addresses and does
+  not retry a refused delivery; `429` when no slot of the address frees
+  within 10 seconds, `503` when no shared one does), each body within 15
+  seconds of its read starting (`408` after that, so slow uploads cannot
+  hold the read slots); the router-wide `server.body_limit` does not apply
+  to this route — through HMAC-SHA256
   with the app's webhook secret (decrypted at most once a minute and again
   whenever the app changes) and compares `X-Hub-Signature-256` in constant
   time (`Mac::verify_slice`). Unsigned or mis-signed deliveries get `401`
@@ -1928,7 +2276,10 @@ why.
   `include_secrets`. Same-repository pull requests get secret values only
   with `include_secrets` (turning it on needs `env:read_secret`). Previews
   inherit the template's protection and deploy controls. A deleted fork
-  counts as a fork. Inside a preview environment, `${{ RESOURCE.NAME }}`
+  counts as a fork. A fork's builds run on the org's separate untrusted
+  BuildKit daemon (own layer cache and cache mounts, see "BuildKit: one
+  daemon per org"), so they cannot plant content that a trusted build —
+  one that receives secrets — reuses. Inside a preview environment, `${{ RESOURCE.NAME }}`
   references between its own (copied) resources resolve although the copies
   have no author and the event no person: their values were copied under
   the preview's secret policy, so a fork's preview resolves them to empty
@@ -2040,6 +2391,20 @@ What changes in exposure:
   80 and, through PROXY v2, on 443 of a control-plane host). They are
   checked before basic auth. A CDN or load balancer in front makes its
   addresses the clients: allow those ranges, or leave the allowlist empty.
+  The edge sits on every environment network of its server, so another
+  tenant's container there reaches it with a private address that an
+  allowlist (`10.0.0.0/8`, `172.16.0.0/12`, ...) may cover: a route with an
+  allowlist never serves this server's own containers. The agent renders
+  it as an exclusive pair of routers with the same rule and priority —
+  `… && !ClientIP(<local ranges>)` with the allowlist, and
+  `… && ClientIP(<local ranges>)` answering `403` — where the local ranges
+  are the subnets of every Docker bridge network on the server and
+  loopback (any co-located container connects from one of them, directly
+  or through a bridge gateway). A network created later (another tenant's
+  first deploy) re-renders the routing at that rollout. Residual: a
+  container started on a brand-new network between its creation and that
+  rollout's edge update (seconds); Kubernetes ingress allowlists are not
+  covered (pods reach the cluster's Traefik from the pod network).
 - **Input that reaches Traefik rules** is validated at the API: host names
   (LDH, lowercase, punycode), path prefixes (`[A-Za-z0-9._~-]` segments),
   header names and printable header values (no CR/LF, no `{`, `}` or
@@ -2225,7 +2590,9 @@ blocks:
 2. *Kubeify's own check* of every pod template it applies (after override
    patches), the same rules as Docker mode read from the pod spec:
    `privileged`, added capabilities outside the `baseline` set, unmasked
-   `/proc`, unconfined seccomp (`block_privileged`); `hostNetwork`,
+   `/proc`, unconfined seccomp or AppArmor (pod or container level),
+   sysctls outside the `baseline` safe set, Windows `hostProcess`
+   (`block_privileged`); `hostNetwork`,
    `hostPID`, `hostIPC`, `hostPort` (`block_host_network`); `hostPath`
    volumes (`block_host_path_mounts`) and runtime sockets
    (`block_docker_socket_mounts`, checked separately); `runAsUser: 0`,
@@ -2255,9 +2622,13 @@ namespace, to the cluster DNS (`kube-system`, `k8s-app: kube-dns`, port
 the ingress controller's pods), Kubeify's mesh (the nodes' API server,
 kubelets, agents and relay) and cloud metadata (`169.254.0.0/16`,
 `100.100.100.200`, `168.63.129.16`, `fe80::/10`, `fd00:ec2::254`,
-`fd20:ce::/48`). What stays reachable: the internet, the nodes' own
-public and LAN addresses (and what listens there), and other machines of
-the LAN. Residual: k3s's policy controller (kube-router) programs a new
+`fd20:ce::/48`), plus Tailscale's ranges (`100.64.0.0/10`,
+`fd7a:115c:a1e0::/48`) on a Tailscale mesh. What stays reachable: the
+internet, the nodes' own public and LAN addresses (and what listens
+there), and other machines of the LAN or VPC, Docker's default address
+pools (`172.16.0.0/12`, `192.168.0.0/16`) included: pods and Docker-mode
+workloads on one node are kept apart by the host firewall (see "Pods and
+Docker workloads on one node"), not by the egress policy. Residual: k3s's policy controller (kube-router) programs a new
 pod's rules a few seconds after the pod starts, so a pod's first seconds
 are not yet filtered (the host firewall's mesh and metadata rules apply
 throughout). Longhorn is installed with its chart's own NetworkPolicies
@@ -2321,8 +2692,12 @@ above and the **final checks of the rendered set** (`check_rendered`,
 also on every deploy and reconciler pass whatever produced the objects):
 every container image is one of the releases' images (pinned by digest
 under `require_pinned_digest`), pods reference only Secrets rendered for
-the resource, and Services never carry `externalIPs`, an `externalName`,
-a requested load balancer address, source ranges or class. Deploys also
+the resource, Services never carry `externalIPs`, an `externalName`,
+a requested load balancer address, source ranges or class, and pods are
+scheduled by the tenant rules below (no `nodeName`, no node selector or
+required node affinity on node-identity keys, nothing on
+`node-role.kubernetes.io/*`, none of the refused tolerations, no pod
+affinity across namespaces). Deploys also
 check the allowed sources (images) again on what they apply. Validation
 then runs a server-side `dryRun=All` apply of the patched objects when the
 namespace exists. Saving needs `resource:update` and is audited
@@ -2330,6 +2705,24 @@ namespace exists. Saving needs `resource:update` and is audited
 with the next deploy, so approvals in protected environments cover them.
 A release whose stored patches cannot be read fails instead of running
 without them.
+
+**Scheduling in the resource spec** (`kubernetes.scheduling`) follows the
+same rules as the override patches, from one rule set
+(`kubeify_core::deploy::kubernetes::refused_toleration` and
+`refused_node_key`, used by both): `node_selector` (a required selection)
+refuses `node-role.kubernetes.io/*` and the node-identity keys
+(`kubernetes.io/hostname`, `k3s.io/hostname`, `k3s.io/internal-ip`,
+`k3s.io/external-ip`, `kubeify.dev/server-id`); `preferred_node_labels`
+refuses `node-role.kubernetes.io/*` only (a preference does not pin);
+`tolerations` refuse an empty key with `exists` (every taint),
+`node-role.kubernetes.io/*`, `CriticalAddonsOnly`,
+`node.kubernetes.io/unschedulable` and any key containing `kubeify`
+(`node_key_refused`, `toleration_refused` on save). Before, the spec only
+checked syntax and the renderer copied these into every pod template, so
+a tenant could tolerate every taint and pin pods to a control-plane
+server. The final checks above repeat the rules on the rendered pod specs,
+so a release saved before them is refused whenever it would be applied
+again (a deploy, the reconciler) instead of being re-applied as it was.
 
 **Preemption.** Every environment namespace gets a `kubeify-priority`
 ResourceQuota of zero pods scoped to the PriorityClasses above the
@@ -2359,6 +2752,9 @@ path, header or auth line cannot change a rule or add a route.
 TLS keys and pull credentials become Kubernetes Secrets (stored as the
 cluster stores Secrets — encrypt them at rest in the cluster if that
 matters). The YAML view and the API never return their values (redacted).
+Without `env:read` the YAML view also hides the values of the ConfigMaps
+that become environment variables (`envFrom` / `configMapKeyRef`), as
+deployment snapshots do; names stay visible.
 Pod logs read from the cluster and collected into the store are scrubbed of
 the release's secret values like agent logs.
 
@@ -2410,6 +2806,28 @@ disabled`). The VXLAN socket is a kernel socket on every address; the host
 firewall drops it everywhere but the mesh interface, like every other
 non-public port. Kubeify reaches the API at `https://<mesh address>:6443`
 from the control plane (D9: the control plane never runs in the cluster).
+
+**Pods and Docker workloads on one node.** A k3s node may also run
+Docker-mode workloads. Docker before 28 routes to unpublished container
+addresses (Kubeify supports Docker from 24.0), and kube-proxy DNATs a
+Service address such as `10.43.0.1:443` (the API server) to its endpoint
+before the host firewall's mesh guard, which matches the *original*
+destination, sees it. So the host firewall, in the `forward` chain on
+every backend and before any bridge is trusted, drops **new connections
+between the pod interfaces and the bridges of Kubeify's workload, stack
+and build networks in both directions**, except DNATed connections to
+public ports (reachable from the internet anyway); and in `input` and
+`forward` it drops those bridges' connections whose original destination
+is the cluster's **Service network** (recorded at install, k3s's
+`10.43.0.0/16` when an older install did not record it). Established
+connections are unaffected. These rules are what isolates pods from
+Docker-mode workloads: the namespaces' egress policies do not exclude
+Docker's address pools (`172.16.0.0/12`, `192.168.0.0/16`), so pods keep
+reaching LAN and VPC machines in those ranges (e.g. AWS's default VPC
+`172.31.0.0/16`, a home LAN in `192.168.0.0/16`). Residual: a container
+address on *another* host is not covered by these rules; it is reachable
+from a pod only if the network routes those ranges to that host, as it
+would be from any machine there.
 
 **Host firewall.** A k3s node's pod interfaces (`cni0`, `flannel.1`) are
 trusted like container bridges (pods reach the host and leave through
@@ -2661,18 +3079,20 @@ What protects a backup of a database or volume (`docs/architecture.md`,
 | A restore overwrites live data by mistake | `backup:restore` on the target, typing the target's slug, a safety backup of the target first (default on), audit entries for the request and the outcome. The target volume is resolved once, when the restore is requested (one of the target's own volumes, stored on the restore), and both the safety backup and the write use it (n48) |
 | A restore reads or overwrites another resource's volume with a colliding name | Docker volume names carry the resource ID and the agent checks the volume's `kubeify.resource` label before reading or writing. Kubernetes claim names are built from slug and mount name (`web` + `cache-data` = `web-cache` + `data`), so archive backups, the safety backup and the restore refuse a claim without the target's `kubeify.dev/resource-id` label, before anything changes (n48) |
 | A control-plane crash in the middle of a Kubernetes restore | The restore records its plan before the first change — the original replica counts, the helper and grant names, for CSI restores the replacement claim with its snapshot source — and each step when done (`scaled`, `helper`, `grant`, `claim_deleted`, `claim_created`). A re-run resumes from the steps (never reads replica counts of 0 from the first attempt, never reads a claim it deleted); the sweep's cleanup creates the recorded claim when the original is gone and scales back to the recorded counts (n48) |
-| A restore copies data where its readers should not see it | Restoring into **another** or a **new** resource needs `backup:restore` on the backup's own resource (its environment once the resource was deleted) as well as on the target: a Viewer of production who administers staging cannot copy production data into staging. In-place restores need it on the target, which is the source |
+| A restore copies data where its readers should not see it | Restoring into **another** or a **new** resource needs `backup:restore` on the backup's own resource (its environment once the resource was deleted) as well as on the target: a Viewer of production who administers staging cannot copy production data into staging. For a **new** resource it is checked on the target environment *before* the database or volume is created, so a refusal leaves nothing behind (a Maintainer of the target, who may create resources but not restore, gets 403 and no new database). In-place restores need it on the target, which is the source |
 | Retention deletes a backup that is being restored | Retention takes a backup out of service under its row lock before deleting its copies and skips backups with a queued or running restore or restore test; restores and restore tests are queued under the same lock and refused while a backup is being pruned. Retention counts copies per destination, so `partial` backups that reached one destination never push the last copies off another |
 | Destination credentials leak | S3 secret keys, SFTP passwords and private keys, mesh tokens: encrypted with the org's data key (instance key for instance-scope destinations), bound to the destination row; write-only in the API (the view shows `<field>_set`); omitted on update means "keep"; never logged. They reach agents only in sealed commands |
-| SSRF through a destination | S3 endpoints and SFTP hosts are resolved and every address checked before connecting; the connection goes to the checked addresses (no second lookup), redirects are not followed, and proxy settings from the environment are ignored (`no_proxy`: a proxy would connect elsewhere and resolve the name again). Cloud metadata, link-local, unspecified and multicast addresses are always refused; loopback, RFC 1918, CGNAT and ULA only with the instance setting `backup.allow_private_endpoints` (instance admins; off by default) |
+| SSRF through a destination | S3 endpoints and SFTP hosts are resolved and every address checked before connecting; the connection goes to the checked addresses (no second lookup), redirects are not followed, and proxy settings from the environment are ignored (`no_proxy`: a proxy would connect elsewhere and resolve the name again). Cloud metadata, link-local, unspecified and multicast addresses are always refused; loopback, RFC 1918, CGNAT and ULA only with the instance setting `backup.allow_private_endpoints` (instance admins; off by default). Without that setting, the machine's own addresses are refused too: on agents their interface addresses, and in the control plane (whose container cannot see the host's) the control-plane hosts' addresses as their agents report them, the mesh and the stack's Docker networks — the same list as the Git, GitHub and notification guards (`internal_networks`); a destination test or backup fails closed when it cannot be loaded |
 | SFTP man-in-the-middle | The host key is pinned per destination; nothing authenticates until it is. The connection test of an unpinned destination only reports the key and its SHA-256 fingerprint (the handshake is aborted before authentication); pinning is an explicit update by a `provider:manage` user. A changed key fails every operation |
-| Another tenant's agent reads mesh backups | The mesh store accepts only node certificates of the Kubeify CA **and** the destination's token (stored as SHA-256 on the storing server); clients pin the store's identity URI. Objects are ciphertext anyway |
-| Local destinations used to write into system paths or other users' files | Absolute, normalized paths; `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`, `/run`, `/sbin`, `/sys`, `/usr`, `/var/lib/{docker,containerd,kubelet,rancher,kubeify-agent}`, `/var/run` and `/` are refused, and so are home, temporary and other services' directories (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/spool`, `/var/mail`, `/var/cache`, `/var/lib/{postgresql,mysql,redis,mongodb,kubeify,systemd,apt,dpkg}`, `/opt/kubeify`). The agent opening the destination also refuses a symlink or a world-writable directory anywhere from `/` to the root (another local user could redirect or replace the backups). Objects are written as root with 0600 files in 0700 directories, under keys Kubeify generates (`workloads/<resource>/<backup>/...`). Disaster recovery only *reads* a copy and accepts any non-system path |
+| Another tenant's agent reads mesh backups | The mesh store accepts only node certificates of the Kubeify CA **and** the destination's token (stored as SHA-256 on the storing server); clients pin the store's identity URI. The control plane records every server it hands a namespace's token to (`backup_destination_holders`: backup runs, restores, prunes) and the store serves the namespace only to those servers and itself (by the identity URI of the presented certificate); certificates of removed servers are refused whatever token they bring. Removing a server rotates the token of every mesh destination it held and pushes the new state to every store. Objects are ciphertext anyway |
+| A mesh store kept busy or stuck | At most 64 connections at once and 8 per address (more are closed at once); the request line must arrive within 30 s and a connection without progress for 120 s is closed; frames stay capped at 1 MiB and lines at 4 MiB |
+| A store serving an expired certificate | The store's certificate and CA bundle follow the node identity: re-read at most every minute on a new connection, so a renewal (about every two weeks) or CA rotation needs no agent restart |
+| Local destinations used to write into system paths or other users' files | Absolute, normalized paths; `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`, `/run`, `/sbin`, `/sys`, `/usr`, `/var/lib/{docker,containerd,kubelet,rancher,kubeify-agent}`, `/var/run` and `/` are refused, and so are home, temporary and other services' directories (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/spool`, `/var/mail`, `/var/cache`, `/var/lib/{postgresql,mysql,redis,mongodb,kubeify,systemd,apt,dpkg}`, `/opt/kubeify`). The agent refuses a symlink, a directory owned by a user other than root, a world-writable directory or one writable by a group other than root's anywhere from `/` to the root (such a user could swap a directory for a link and redirect root's writes) — checked again on **every** operation, walking from `/` with `openat(O_NOFOLLOW)` and checking each directory it opened, and every key below the root is walked the same way (a link planted inside the destination is refused, never followed; files are created `O_EXCL|O_NOFOLLOW`, read only when they are regular files). Objects are written as root with 0600 files in 0700 directories, under keys Kubeify generates (`workloads/<resource>/<backup>/...`). Disaster recovery only *reads* a copy and accepts any non-system path (still without following links below it) |
 | Org admins writing to any pool server's disk | Servers are a shared pool (no server belongs to an org), so creating or re-configuring a `local` or `mesh` destination in an org also needs the instance permission `instance:servers`; instance-scope destinations need `instance:settings` |
 | Plaintext on disk | Dumps stream from the container's stdout into the encryptor and restores stream from the decryptor into the container's stdin. Restores spool **ciphertext** (0600, removed afterwards). Exceptions: Redis restores write the RDB into the (stopped) database's own data volume, where the data lives anyway; restore tests write into a throwaway volume that is removed |
 | Credentials in process lists | Dump/restore commands run `sh -c` in the database container and read credentials from its environment (`MYSQL_PWD`, `REDISCLI_AUTH`, MongoDB's password in a private config file). Throwaway restore-test containers use generated passwords that die with them, kept in their environment (the MongoDB check authenticates from `process.env` inside `mongosh`, never with `-p`) |
 | Helper containers as an escape hatch | busybox pinned by digest, no network, read-only root filesystem, all capabilities dropped except file ownership/permission ones, `no-new-privileges`, PID and memory limits; they mount only the one volume (read-only for archives) |
-| Kubernetes mode: what the cluster gets | No Kubeify secret. The content key and destination credentials go only to the runner agent (sealed command), as in Docker mode; the control plane never sees backup data. Dump credentials stay in the database pod's environment |
+| Kubernetes mode: what the cluster gets | No Kubeify secret. The content key and destination credentials go only to the runner agent (sealed command), as in Docker mode; the control plane never sees backup data. Dump credentials stay in the database pod's environment. The runner is a node of the cluster, else the server that pinned the release, else another server (the org's own dedicated ones first), and only one that is online, shared or dedicated to the resource's org and not a dedicated build server (`backup::kube::may_run`; before, the fallback took any online server, even one dedicated to another org or a build server); with none the run fails |
 | Kubernetes mode: the runner's cluster access | A per-run ServiceAccount whose Role allows only `pods/exec` (`create`, `get`) on the pods named for that run (the database pod, the run's helper pod or the restore-test pod) — no reads of Secrets, no other verbs or resources. Its token comes from the TokenRequest API (expires within 5 h, never stored in a Secret) and travels only in the sealed command; the agent pins the cluster CA and uses no proxy. The ServiceAccount (owning the Role and binding) is deleted when the run ends, which revokes the token; leftovers of a crashed run are swept by their `kubeify.dev/expires-at` annotation on the next run in that namespace |
 | Kubernetes mode: helper and restore-test pods | Helper: busybox pinned by digest, root with every capability dropped except `DAC_OVERRIDE` (archives) or `CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`FSETID` (restores), no privilege escalation, no service-account token, CPU/memory limits, `activeDeadlineSeconds`, only the one claim (read-only for archives), not selected by any Service. Restore tests: their own namespace (PSA baseline, deny-all NetworkPolicy), generated credentials in a Secret of that namespace, no token; the namespace is deleted afterwards |
 | Kubernetes mode: CSI snapshots mistaken for backups | Opt-in per backup or schedule (`method: snapshot`); documented and shown as in-cluster restore points (often on the same storage system), not off-site backups — they have no destinations, no Kubeify encryption (the storage system's applies) and no restore tests; they restore only within their namespace |
@@ -2793,7 +3213,9 @@ self-backup and its reason; `self_update.available` is a system event
 the agent verified the manifest itself; the run ID is restricted to
 `[A-Za-z0-9-]`. `ReleaseFetch` serves only `channel/{stable,beta}.json`
 and `v<semver>/manifest.json(.minisig)` under the base URL (no arbitrary
-host files). A compromised control plane can already run commands on
+host files), and only from a local `file://` mirror: the control plane
+fetches HTTP(S) sources itself, so an agent never requests a URL it is
+handed. A compromised control plane can already run commands on
 agents; these commands add no new capability beyond installing a release
 the embedded key signed.
 
@@ -2852,7 +3274,11 @@ other hosts still on the old release.
 **Who configures what.** Channels and org rules need `notification:manage`
 (owners and admins); project rules `notification:manage` or
 `project:update` on the project, and may only name channels of the same
-org. Members with `org:read` see channel names and kinds, not where they
+org. With `project:update` alone (Maintainers) a project may add channels
+and widen an org default, but muting or narrowing an org default for the
+project (fewer events, a higher lowest severity) needs
+`notification:manage`: the org's alerting is not a project's to switch
+off (`403`). A narrowing rule stored earlier may be kept unchanged. Members with `org:read` see channel names and kinds, not where they
 send, their errors or their delivery health (failure count, last
 failure, last success, why Kubeify turned one off: `notification:manage`
 only). Every
@@ -3008,6 +3434,36 @@ you apply on your installation.
 
 ### Tenancy and workloads
 
+- **Plain connections on public PostgreSQL, MySQL, MariaDB and MongoDB
+  ports.** These engines offer TLS on their public port but cannot refuse
+  plaintext there: public clients arrive through the edge router over
+  the environment network, from the same subnet as the environment's own
+  resources, whose internal connection strings use no TLS. Options
+  examined: (1) reject non-TLS from the edge's address (`pg_hba`
+  `hostnossl … <edge-ip>/32 reject`; a MySQL account bound to the edge's
+  host with `REQUIRE SSL`) — environment networks get Docker-assigned
+  subnets and the edge router is recreated on routing changes, so its
+  address is not fixed; giving it a static address needs networks with
+  configured subnets (existing ones would have to be recreated) and a
+  stale address would either let plaintext through or refuse an
+  unrelated container; (2) match the edge by name (`pg_hba` host names,
+  resolved per connection through Docker's reverse DNS) — depends on
+  Docker DNS PTR behaviour, and the MySQL image runs with
+  `skip-name-resolve` and would need a second account kept in sync with
+  password rotation; (3) a dedicated edge network per database with a
+  configured subnet — a larger edge and network change; MongoDB has no
+  per-client rule at all. None was clean enough to ship with this change,
+  so these engines keep "TLS offered, not required" (`connection.tls.required
+  = false`, said in the warning and on the Database page). *Users*: use
+  the public connection string, which requires and verifies TLS; Redis
+  and Valkey's public port is TLS-only.
+- **Database certificate delivery by redeploy.** MySQL databases and
+  every database in Kubernetes mode get a renewed certificate by a
+  redeploy (a restart, seconds of downtime), within the 30-day renewal
+  window; freeze windows and approvals can hold it back, and the
+  organization is notified as expiry nears. *Operator*: approve renewal
+  deployment requests in protected environments.
+
 - **Shared servers.** On a server or cluster shared between orgs the
   host-escape rules (privileged, host network, host paths, runtime
   sockets) always apply, and dedication is explicit. The agent's own
@@ -3044,7 +3500,9 @@ you apply on your installation.
   Pod Security `baseline` at most and only warn on `restricted` (Kubeify's
   own check enforces non-root per workload). ([n10](decisions.md#n10), [n23](decisions.md#n23))
 - **Kubernetes isolation.** Egress NetworkPolicies still allow the
-  internet, the nodes' public and LAN addresses and other LAN machines; a
+  internet, the nodes' public and LAN addresses and other LAN machines
+  (Docker's default pools included: pods and Docker workloads on one node
+  are kept apart by the host firewall); a
   new pod's first seconds are unfiltered until kube-router programs it.
   Traefik reads all Secrets of every namespace (it serves every
   namespace's TLS and basic-auth Secrets, but a Traefik compromise also
@@ -3099,7 +3557,10 @@ you apply on your installation.
   recovery key, which therefore decrypts everything without Vault. AWS KMS
   and GCP KMS are not built. ([n44](decisions.md#n44))
 - **Whoever controls a resource reads its attached variable groups**
-  (through its own variables or the running container). ([n7](decisions.md#n7))
+  (through its own variables or the running container). Attaching a group
+  that holds secrets needs `env:read_secret` on it, but the check is made
+  when attaching: a secret written later into an already-attached group
+  reaches those resources too (the writer is warned). ([n7](decisions.md#n7))
 - **Crypto-shredding is as fast as the eviction notification.** Another
   control-plane instance drops a deleted org's unwrapped data keys when it
   receives the `kubeify_keys` notification, normally within milliseconds of

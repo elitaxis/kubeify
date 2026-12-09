@@ -101,13 +101,18 @@ REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
 cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
 if [ -n "$AGENT_BIN" ]; then cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-linux-musl"; fi
-cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
+# install.sh trusts only the release key: the mirror serves a copy
+# that trusts the throwaway key its SHA256SUMS is signed with.
+sed "s|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY='$(sed -n 2p "$WORK/key/minisign.pub")'|" \
+  "$ROOT/deploy/install/install.sh" >"$REL/install.sh"
 (cd "$ROOT" && cargo xtask release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
   --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
   --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
 (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
   cargo xtask sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
 (cd "$REL" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
+(cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+  cargo xtask sign-sums --file "$REL/SHA256SUMS" --version "$VERSION" --pubkey "$WORK/key/minisign.pub")
 tar -C "$WORK" -czf - mirror key/minisign.pub | on "tar -C $R -xzf -"
 scp -q "$BIN" "$SSH_TARGET:$R/kubeify"
 
@@ -199,7 +204,7 @@ if [ -n "$AGENT_BIN" ]; then
     || fail "the join command does not carry the token and the 443 join address"
   on "{ docker image inspect $NODE_IMAGE >/dev/null 2>&1 || { docker pull -q $NODE_IMAGE >/dev/null && touch $R/node-image-pulled; }; } && docker run -d --name $NODE --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock $NODE_IMAGE \
-    sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv curl ca-certificates >/dev/null && exec /sbin/init' >/dev/null"
+    sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv curl ca-certificates openssl >/dev/null && exec /sbin/init' >/dev/null"
   wait_for "systemd in the node container" 180 on "docker exec $NODE test -d /run/systemd/system"
   on "docker cp $R/mirror $NODE:/mirror && docker cp $R/key $NODE:/key"
   # Exactly the dashboard's command, with the release source pointed at the test mirror.

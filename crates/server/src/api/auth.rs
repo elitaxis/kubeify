@@ -27,6 +27,7 @@ use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredent
 use super::common::Fields;
 use crate::actor::RequestMeta;
 use crate::audit::{self, AuditEntry, AuditTarget};
+use crate::auth::account_mail::{AccountMail, AccountMailJob};
 use crate::auth::login::{self, MfaMethod, MfaState, Reauth, SignIn};
 use crate::auth::oauth::{self, Callback, FlowMode};
 use crate::auth::session::{self, MaybeSession};
@@ -936,7 +937,7 @@ fn accepted(status: &str) -> Response {
         .into_response()
 }
 
-async fn send_verification(
+pub(crate) async fn send_verification(
     state: &AppState,
     conn: &mut PgConnection,
     user: &User,
@@ -1048,6 +1049,19 @@ pub async fn signup(
         .await?
         .is_some()
     {
+        // The same work as for a new account, rolled back, so the answer
+        // takes as long for an existing address.
+        rehearse_signup(
+            &state,
+            &mut tx,
+            display.as_str(),
+            &hash,
+            mail_ready,
+            must_verify,
+            &meta,
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
         return Ok(accepted(outcome));
     }
     let user = match tenancy::create_user(
@@ -1089,6 +1103,60 @@ pub async fn signup(
     }
     tx.commit().await.map_err(db_err)?;
     Ok(accepted(outcome))
+}
+
+/// For a sign-up with an address that already has an account: the
+/// writes a new account causes (user, password hash, audit record,
+/// verification token and mail), for a throwaway address inside a
+/// savepoint that is then rolled back. Nothing of it remains and no mail
+/// is sent; the response just takes as long as a real sign-up, so its
+/// timing does not tell that the address is registered. (Accepting an
+/// invite is not rehearsed: an invite names its address already.)
+async fn rehearse_signup(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    display: &str,
+    hash: &str,
+    mail_ready: bool,
+    must_verify: bool,
+    meta: &RequestMeta,
+) -> Result<(), ApiError> {
+    use sqlx::Connection as _;
+    let mut sp = (**tx).begin().await.map_err(db_err)?;
+    let user = tenancy::create_user(
+        &mut *sp,
+        &NewUser {
+            email: format!(
+                "signup-rehearsal-{}@kubeify.invalid",
+                Uuid::now_v7().simple()
+            ),
+            display_name: display.to_owned(),
+            instance_admin: false,
+            email_verified: false,
+        },
+    )
+    .await?;
+    db::set_password_hash(&mut *sp, user.id, hash).await?;
+    audit::record(
+        &mut sp,
+        &auth::user_principal(user.id),
+        &user.email,
+        meta,
+        AuditEntry::new(
+            "auth.sign_up",
+            AuditTarget::instance("user", Some(user.id.to_string()), &user.email),
+        )
+        .metadata(json!({"method": "password", "invite": false})),
+    )
+    .await?;
+    if mail_ready {
+        send_verification(state, &mut sp, &user).await?;
+    }
+    if must_verify {
+        db::set_must_verify_email(&mut *sp, user.id, true).await?;
+    }
+    sp.rollback().await.map_err(db_err)?;
+    Ok(())
 }
 
 /// A single-use token from an emailed link.
@@ -1171,8 +1239,10 @@ pub struct EmailRequest {
 }
 
 /// Re-sends the verification email. Always `202` (never reveals whether
-/// the account exists). At most 5 per address and 30 per client network
-/// per hour; requests beyond that are answered the same but send nothing.
+/// the account exists, neither by the answer nor by its timing: the mail
+/// is prepared by a queued job). At most 5 per address and 30 per client
+/// network per hour; requests beyond that are answered the same but send
+/// nothing.
 #[utoipa::path(
     post, path = "/api/v1/auth/email/resend", tag = "auth", operation_id = "resendVerification",
     request_body = EmailRequest,
@@ -1183,33 +1253,55 @@ pub async fn resend_verification(
     meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
+    queue_account_mail(&state, &meta, AccountMail::Verification, &req.email).await
+}
+
+/// Queues an account mail ([`AccountMailJob`]) within the send limits.
+/// The same work for every address, so neither the answer nor its timing
+/// tells whether an account exists: the job looks the account up, issues
+/// the token and queues the mail.
+async fn queue_account_mail(
+    state: &AppState,
+    meta: &RequestMeta,
+    mail: AccountMail,
+    email: &str,
+) -> Result<Response, ApiError> {
+    let email = email.trim();
+    // Nothing that long is an address (RFC 5321 caps a path at 256).
+    if email.is_empty() || email.len() > 320 {
+        return Ok(accepted("sent_if_applicable"));
+    }
     let mut tx = state.pool.begin().await.map_err(db_err)?;
-    let Some(slot) = throttle::reserve_send(
-        &mut tx,
-        throttle::SendKind::Verification,
-        req.email.trim(),
-        meta.ip,
-    )
-    .await?
+    let Some(slot) = throttle::reserve_send(&mut tx, mail.send_kind(), email, meta.ip).await?
     else {
         return Ok(accepted("sent_if_applicable"));
     };
-    let mut mailed = false;
-    if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
-        && user.status == UserStatus::Active
-        && user.email_verified_at.is_none()
-    {
-        mailed = send_verification(&state, &mut tx, &user).await?;
-    }
-    // Counted once the mail is queued, in the same transaction.
-    slot.count(&mut tx, mailed).await?;
+    state
+        .queue
+        .enqueue_in(
+            &mut tx,
+            &AccountMailJob {
+                mail,
+                email: email.to_owned(),
+                ip: meta.ip,
+                user_agent: meta.user_agent.clone(),
+                request_id: meta.request_id.clone(),
+            },
+            kubeify_db::queue::EnqueueOptions::new(),
+        )
+        .await?;
+    // The client network is counted now; the address once the job has
+    // queued a mail.
+    slot.count(&mut tx, false).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(accepted("sent_if_applicable"))
 }
 
-/// Emails a password reset link. Always `202`. At most 5 per address and
-/// 30 per client network per hour; requests beyond that are answered the
-/// same but send nothing.
+/// Emails a password reset link. Always `202`, and the same work for every
+/// address (the token and the mail are prepared by a queued job, so the
+/// timing does not tell whether the account exists). At most 5 per
+/// address and 30 per client network per hour; requests beyond that are
+/// answered the same but send nothing.
 #[utoipa::path(
     post, path = "/api/v1/auth/password/forgot", tag = "auth", operation_id = "forgotPassword",
     request_body = EmailRequest,
@@ -1220,64 +1312,7 @@ pub async fn forgot_password(
     meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
-    let mut tx = state.pool.begin().await.map_err(db_err)?;
-    let Some(slot) = throttle::reserve_send(
-        &mut tx,
-        throttle::SendKind::PasswordReset,
-        req.email.trim(),
-        meta.ip,
-    )
-    .await?
-    else {
-        return Ok(accepted("sent_if_applicable"));
-    };
-    let mut mailed = false;
-    if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
-        && user.status == UserStatus::Active
-    {
-        let (token, hash) = tokens::generate(tokens::PASSWORD_RESET)?;
-        db::issue_user_token(
-            &mut tx,
-            user.id,
-            UserTokenPurpose::PasswordReset,
-            &hash,
-            None,
-            OffsetDateTime::now_utc() + auth::RESET_TTL,
-        )
-        .await?;
-        let sent = auth::notify(
-            &state,
-            &mut tx,
-            &user.email,
-            &Template::PasswordReset {
-                name: user.display_name.clone(),
-                reset_url: format!(
-                    "{}#token={}",
-                    auth::link(&state, paths::RESET_PASSWORD),
-                    token.expose()
-                ),
-                expires_in: auth::human_duration(auth::RESET_TTL),
-            },
-        )
-        .await?;
-        audit::record(
-            &mut tx,
-            &auth::user_principal(user.id),
-            &user.email,
-            &meta,
-            AuditEntry::new(
-                "auth.password_reset_requested",
-                AuditTarget::instance("user", Some(user.id.to_string()), &user.email),
-            )
-            .metadata(json!({"mailed": sent})),
-        )
-        .await?;
-        mailed = sent;
-    }
-    // Counted once the mail is queued, in the same transaction.
-    slot.count(&mut tx, mailed).await?;
-    tx.commit().await.map_err(db_err)?;
-    Ok(accepted("sent_if_applicable"))
+    queue_account_mail(&state, &meta, AccountMail::PasswordReset, &req.email).await
 }
 
 /// Choose a new password with a reset token.

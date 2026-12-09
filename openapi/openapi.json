@@ -18,7 +18,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists). At most 5 per address and 30 per client network\nper hour; requests beyond that are answered the same but send nothing.",
+        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists, neither by the answer nor by its timing: the mail\nis prepared by a queued job). At most 5 per address and 30 per client\nnetwork per hour; requests beyond that are answered the same but send\nnothing.",
         "operationId": "resendVerification",
         "requestBody": {
           "content": {
@@ -493,7 +493,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Emails a password reset link. Always `202`. At most 5 per address and\n30 per client network per hour; requests beyond that are answered the\nsame but send nothing.",
+        "summary": "Emails a password reset link. Always `202`, and the same work for every\naddress (the token and the mail are prepared by a queued job, so the\ntiming does not tell whether the account exists). At most 5 per\naddress and 30 per client network per hour; requests beyond that are\nanswered the same but send nothing.",
         "operationId": "forgotPassword",
         "requestBody": {
           "content": {
@@ -3333,7 +3333,7 @@
         "tags": [
           "databases"
         ],
-        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port. A refused deploy (one in\nflight, a freeze window, policy, quota) leaves the exposure unchanged;\nin a protected environment the change is stored with the deployment\nrequest that applies it.",
+        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nA public database serves TLS with a certificate from Kubeify's CA\n(`connection.tls`); Redis and Valkey publish a TLS-only listener, the\nother engines offer TLS without being able to refuse plain connections\non their shared port (see the warning).\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port. A refused deploy (one in\nflight, a freeze window, policy, quota) leaves the exposure unchanged;\nin a protected environment the change is stored with the deployment\nrequest that applies it.",
         "operationId": "setDatabaseExposure",
         "parameters": [
           {
@@ -3400,6 +3400,59 @@
           },
           "422": {
             "description": "Missing confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/databases/{resource_id}/tls/renew": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Renews a public database's certificate now (`resource:operate`;\naudited as `database.tls_renew_request`, and `database.tls_renew` by\nthe system when it runs). Normally\nnot needed: certificates renew 30 days before expiry, when the\nserver's address or the linked domain changes, and when Kubeify's\nintermediate CA rotates.",
+        "operationId": "renewDatabaseCertificate",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Database (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TlsRenewal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The database is not public (`reason`: `database_private`) or a renewal reached it less than a minute ago (`renewed_recently`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4778,6 +4831,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EnvironmentBuildSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing project:read on the environment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -6942,6 +7005,16 @@
               }
             }
           },
+          "408": {
+            "description": "The body did not arrive within 15 seconds.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Body too large.",
             "content": {
@@ -6963,7 +7036,7 @@
             }
           },
           "429": {
-            "description": "Too many deliveries from this address or for this app.",
+            "description": "Too many deliveries from this address or for this app, or two from this address still being read after 10 seconds of waiting.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6973,7 +7046,7 @@
             }
           },
           "503": {
-            "description": "Too many deliveries being read; retry.",
+            "description": "Too many deliveries being read (no read slot within 10 seconds); retry.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -15690,7 +15763,7 @@
         "tags": [
           "notifications"
         ],
-        "summary": "Replaces a project's rules (`notification:manage` or `project:update`\non the project). For each channel listed, the project rule replaces\nthe org default for this project's events; an empty `events` list\nmutes the channel for the project.",
+        "summary": "Replaces a project's rules (`notification:manage` or `project:update`\non the project). For each channel listed, the project rule replaces\nthe org default for this project's events; an empty `events` list\nmutes the channel for the project. Muting or narrowing an org default\n(fewer events or a higher severity than the default) needs\n`notification:manage`; a narrowing rule already stored may be kept\nunchanged.",
         "operationId": "setProjectNotificationRules",
         "parameters": [
           {
@@ -15726,7 +15799,7 @@
             }
           },
           "403": {
-            "description": "Missing notification:manage / project:update.",
+            "description": "Missing notification:manage / project:update, or notification:manage to mute or narrow an org default.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17629,7 +17702,7 @@
         "tags": [
           "kubernetes"
         ],
-        "summary": "The YAML Kubeify generates for the resource's current release (with\nits override patches applied; Secret values redacted). Before the\nfirst deploy: what the saved spec would render, without variables\n(`resource:read`).",
+        "summary": "The YAML Kubeify generates for the resource's current release (with\nits override patches applied; Secret values redacted, and the values\nof the ConfigMaps holding variables too unless the caller has\n`env:read`). Before the first deploy: what the saved spec would\nrender, without variables (`resource:read`).",
         "operationId": "getKubernetesManifests",
         "parameters": [
           {
@@ -24392,7 +24465,7 @@
       },
       "BackupHook": {
         "type": "object",
-        "description": "How Phase 7 backs a database up: a logical dump run inside the database\ncontainer (`docker exec`), streamed to the backup destinations, and the\nmatching restore. Nothing runs it yet; the API shows it as\n`backup.method` so the UI can explain what a backup will be.",
+        "description": "How a database is backed up: a logical dump run inside the database\ncontainer (`docker exec` / `kubectl exec`), streamed to the backup\ndestinations, and the matching restore. The API shows it as `backup`;\nthese are the commands the backup runner executes ([`dump_command`],\n[`restore_command`]).",
         "required": [
           "method",
           "dump",
@@ -24420,7 +24493,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Restore command reading the dump from stdin."
+            "description": "Restore command reading the dump from stdin (empty: Redis/Valkey\nare restored through their stopped data volume)."
           }
         }
       },
@@ -26265,11 +26338,22 @@
               "string",
               "null"
             ],
-            "description": "Public connection string while exposed (masked unless revealed)."
+            "description": "Public connection string while exposed (masked unless revealed):\nTLS with the certificate verified against `tls.ca_certificate`, or\nagainst the system's public roots while the linked domain's public\ncertificate is installed (`tls.issuer = \"public\"`; the host is then\nthe domain)."
           },
           "reference": {
             "type": "string",
             "description": "How other resources reference it."
+          },
+          "tls": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TlsInfo",
+                "description": "TLS of the public listener while exposed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "url": {
             "type": "string",
@@ -26586,7 +26670,7 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits",
-            "description": "CPU and memory limits."
+            "description": "CPU and memory limits. Without `memory_mb` the database gets the\nengine's default (1024 MiB; Redis/Valkey 512 MiB)."
           },
           "name": {
             "type": "string",
@@ -30490,7 +30574,7 @@
               "string",
               "null"
             ],
-            "description": "Shown when public."
+            "description": "Shown when public (says whether the public port requires TLS)."
           }
         }
       },
@@ -34005,6 +34089,15 @@
             ],
             "format": "int32",
             "description": "Memory limit per replica in MiB.",
+            "minimum": 0
+          },
+          "pids": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Docker mode: the most processes/threads a replica may run\n(unset: [`DEFAULT_PIDS_LIMIT`]). Kubernetes sets this per node, not\nper pod, so it is ignored there.",
             "minimum": 0
           }
         },
@@ -43020,6 +43113,99 @@
           "synchronized",
           "not_synchronized",
           "unknown"
+        ]
+      },
+      "TlsInfo": {
+        "type": "object",
+        "description": "TLS of a public database: the server presents a certificate issued by\nKubeify's internal CA for the server's public address (its linked\ndomain and its slug), or, once issued, the public (Let's Encrypt)\ncertificate of its linked domain.",
+        "required": [
+          "required",
+          "issuer",
+          "roots",
+          "ca_certificate"
+        ],
+        "properties": {
+          "ca_certificate": {
+            "type": "string",
+            "description": "Kubeify's root CA certificate(s), PEM: what clients verify the\nserver certificate against while `issuer` is `kubeify` (not a\nsecret)."
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The linked domain (`POST /resources/{id}/domains`), if any."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the server certificate expires (renewed automatically 30 days\nahead, without a deploy; set when the database has been deployed\npublic)."
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Who issued the server certificate: `kubeify` (the internal CA;\nverify against `ca_certificate`) or `public` (the linked domain's\ncertificate, verified against the system's roots)."
+          },
+          "last_delivery": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the last renewal reached the running database: `reload` (live,\nno restart), `redeploy`, `approval` (a deployment request waits)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last renewal or delivery failure (retried automatically)."
+          },
+          "public_pending": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the linked domain's public certificate is not in use yet\n(issuing, waiting for the order, failed); the internal certificate\nserves meanwhile."
+          },
+          "renewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the certificate was last renewed (stored)."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "The public listener refuses connections without TLS (Redis, Valkey:\na separate TLS-only listener). `false`: the server offers TLS on its\none port, which the environment's resources share, and also accepts\nunencrypted connections — clients must require TLS themselves (the\npublic connection string does)."
+          },
+          "roots": {
+            "$ref": "#/components/schemas/TlsRoots",
+            "description": "What clients verify against: `kubeify` or `system`."
+          }
+        }
+      },
+      "TlsRenewal": {
+        "type": "object",
+        "description": "Queued renewal.",
+        "required": [
+          "queued"
+        ],
+        "properties": {
+          "queued": {
+            "type": "boolean",
+            "description": "The check runs in the background: a new certificate (the linked\ndomain's public one when usable, else one from Kubeify's CA) is\ndelivered to the running database by a live reload where the engine\nsupports it, else by a redeploy of the running release with only\nthe certificate files swapped (subject to freeze windows; changes\nsaved but not deployed stay staged). `connection.tls` shows the\noutcome."
+          }
+        }
+      },
+      "TlsRoots": {
+        "type": "string",
+        "description": "What a public client verifies the server certificate against.",
+        "enum": [
+          "kubeify",
+          "system"
         ]
       },
       "TokenRequest": {

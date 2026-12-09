@@ -529,6 +529,7 @@ mod tests {
                 mesh: Mesh::Wireguard,
                 port: 8443,
                 database: Database::Bundled,
+                database_allow_insecure_tls: false,
             },
         );
         let rem = plan(&r, &f);

@@ -116,8 +116,57 @@ pub struct ConnectionInfo {
     pub public_host: Option<String>,
     /// Public port while exposed.
     pub public_port: Option<i32>,
-    /// Public connection string while exposed (masked unless revealed).
+    /// Public connection string while exposed (masked unless revealed):
+    /// TLS with the certificate verified against `tls.ca_certificate`, or
+    /// against the system's public roots while the linked domain's public
+    /// certificate is installed (`tls.issuer = "public"`; the host is then
+    /// the domain).
     pub public_url: Option<String>,
+    /// TLS of the public listener while exposed.
+    pub tls: Option<TlsInfo>,
+}
+
+/// TLS of a public database: the server presents a certificate issued by
+/// Kubeify's internal CA for the server's public address (its linked
+/// domain and its slug), or, once issued, the public (Let's Encrypt)
+/// certificate of its linked domain.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TlsInfo {
+    /// The public listener refuses connections without TLS (Redis, Valkey:
+    /// a separate TLS-only listener). `false`: the server offers TLS on its
+    /// one port, which the environment's resources share, and also accepts
+    /// unencrypted connections — clients must require TLS themselves (the
+    /// public connection string does).
+    pub required: bool,
+    /// Who issued the server certificate: `kubeify` (the internal CA;
+    /// verify against `ca_certificate`) or `public` (the linked domain's
+    /// certificate, verified against the system's roots).
+    pub issuer: String,
+    /// What clients verify against: `kubeify` or `system`.
+    pub roots: catalogue::TlsRoots,
+    /// Kubeify's root CA certificate(s), PEM: what clients verify the
+    /// server certificate against while `issuer` is `kubeify` (not a
+    /// secret).
+    pub ca_certificate: String,
+    /// When the server certificate expires (renewed automatically 30 days
+    /// ahead, without a deploy; set when the database has been deployed
+    /// public).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    /// The linked domain (`POST /resources/{id}/domains`), if any.
+    pub domain: Option<String>,
+    /// Why the linked domain's public certificate is not in use yet
+    /// (issuing, waiting for the order, failed); the internal certificate
+    /// serves meanwhile.
+    pub public_pending: Option<String>,
+    /// When the certificate was last renewed (stored).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub renewed_at: Option<OffsetDateTime>,
+    /// How the last renewal reached the running database: `reload` (live,
+    /// no restart), `redeploy`, `approval` (a deployment request waits).
+    pub last_delivery: Option<String>,
+    /// The last renewal or delivery failure (retried automatically).
+    pub last_error: Option<String>,
 }
 
 /// Backups (Phase 7).
@@ -180,6 +229,20 @@ pub struct DeployRefusal {
 /// The loud warning shown when a database is published.
 pub const PUBLIC_WARNING: &str = "This database now accepts connections from the internet on the server's public address. Anyone who learns the password can read and change its data. Use a strong password, restrict the firewall to known addresses if you can, and turn public access off when you no longer need it.";
 
+/// [`PUBLIC_WARNING`] with what the engine's TLS does.
+#[must_use]
+pub fn public_warning(engine: Engine) -> String {
+    let tls = if engine.public_tls_required() {
+        "Its public port accepts only TLS connections, with a certificate from Kubeify's CA (verify it with the CA certificate shown with the connection details).".to_owned()
+    } else {
+        format!(
+            "{} offers TLS on its public port with a certificate from Kubeify's CA, but it cannot refuse unencrypted connections there: a client that does not require TLS sends the password and data unencrypted. Use the public connection string (it requires TLS and verifies the certificate) with the CA certificate shown with the connection details.",
+            engine.label()
+        )
+    };
+    format!("{PUBLIC_WARNING} {tls}")
+}
+
 async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseView, ApiError> {
     let (s, engine) = dbs::settings(state, r).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {
@@ -204,22 +267,57 @@ async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseVi
     let ports = ddb::resource_ports(&state.pool, r.id).await?;
     let public_port = ports
         .iter()
-        .find(|p| p.container_port == i32::from(port))
+        .find(|p| p.container_port == i32::from(engine.public_port()))
         .map(|p| p.host_port);
-    let (public_host, public_url) = match (s.public, public_port, r.server_id) {
-        (true, Some(hp), Some(server)) => {
-            let addr = dbs::server_address(state, server).await;
+    let row = db::get_database_tls(&state.pool, r.id.as_uuid()).await?;
+    let endpoint = if s.public {
+        crate::ops::database_tls::public_host(state, r, row.as_ref()).await?
+    } else {
+        None
+    };
+    let (public_host, public_url) = match (public_port, &endpoint) {
+        (Some(hp), Some((host, roots))) => {
             let p = u16::try_from(hp).unwrap_or(0);
             let u = if reveal {
-                catalogue::connection_url(engine, &addr, p, &creds)
+                catalogue::public_url_for(engine, host, p, &creds, *roots)
             } else {
-                catalogue::masked_url(engine, &addr, p, &creds)
+                catalogue::masked_public_url_for(engine, host, p, &creds, *roots)
             };
-            (Some(addr), Some(u))
+            (Some(host.clone()), Some(u))
         }
         _ => (None, None),
     };
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).unwrap_or_default();
+    let tls = if s.public && catalogue::tls_enabled(&spec) {
+        let stored = dbs::tls_state(state, r).await?;
+        let ca_certificate = match (&stored, state.agents.as_ref()) {
+            (Some(t), _) => t.ca_pem.clone(),
+            (None, Some(hub)) => hub.ca().trust_bundle_pem(),
+            (None, None) => String::new(),
+        };
+        let public = row.as_ref().is_some_and(|t| t.issuer == "public");
+        let domain = kubeify_db::routing::list_for_resource(&state.pool, r.id)
+            .await?
+            .into_iter()
+            .next()
+            .map(|d| d.hostname);
+        Some(TlsInfo {
+            required: engine.public_tls_required(),
+            issuer: if public { "public" } else { "kubeify" }.to_owned(),
+            roots: endpoint
+                .as_ref()
+                .map_or(catalogue::TlsRoots::Kubeify, |e| e.1),
+            ca_certificate,
+            expires_at: stored.map(|t| t.not_after),
+            domain,
+            public_pending: row.as_ref().and_then(|t| t.public_pending.clone()),
+            renewed_at: row.as_ref().and_then(|t| t.renewed_at),
+            last_delivery: row.as_ref().and_then(|t| t.last_delivery.clone()),
+            last_error: row.as_ref().and_then(|t| t.last_error.clone()),
+        })
+    } else {
+        None
+    };
     Ok(DatabaseView {
         id: r.id.as_uuid(),
         environment_id: r.environment_id.as_uuid(),
@@ -246,6 +344,7 @@ async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseVi
             public_host,
             public_port: if s.public { public_port } else { None },
             public_url,
+            tls,
         },
         backup: BackupInfo {
             available: false,
@@ -273,7 +372,8 @@ pub struct CreateDatabaseRequest {
     /// Placement (default: automatic).
     #[serde(default)]
     pub placement: Placement,
-    /// CPU and memory limits.
+    /// CPU and memory limits. Without `memory_mb` the database gets the
+    /// engine's default (1024 MiB; Redis/Valkey 512 MiB).
     #[serde(default)]
     pub limits: Limits,
     /// Deploy right away (default true).
@@ -348,7 +448,15 @@ pub async fn create_database(
     if let Err(e) = kubeify_core::node::validate_labels(&req.placement.labels) {
         fields.push("placement/labels", "label_invalid", e.to_string());
     }
-    let spec = version.map(|v| catalogue::spec(v, req.limits, None));
+    // A memory limit unless the request sets one (`limits.memory_mb`).
+    let limits = Limits {
+        memory_mb: req
+            .limits
+            .memory_mb
+            .or(Some(catalogue::default_memory_mb(req.engine))),
+        ..req.limits
+    };
+    let spec = version.map(|v| catalogue::spec(v, limits, None));
     if let Some(s) = &spec {
         for e in s.validate(ResourceKind::Database, "spec") {
             let field = if e.field.starts_with("spec/limits") {
@@ -413,8 +521,8 @@ pub async fn create_database(
         version.version,
     )
     .await?;
-    let creds = dbs::credentials(req.engine, slug.as_str());
-    let vars = catalogue::variables(req.engine, slug.as_str(), &creds);
+    let (creds, admin_password) = dbs::credentials(req.engine, slug.as_str());
+    let vars = catalogue::variables(req.engine, slug.as_str(), &creds, &admin_password);
     dbs::store_variables(&state, m.conn(), &r, &vars, caller.user_id(), &caller.label).await?;
     m.commit(
         AuditEntry::new("database.create", resource_audit(&r)).metadata(json!({
@@ -601,11 +709,13 @@ pub struct ExposureResult {
     pub deployment_id: Option<Uuid>,
     /// Protected environment: the deployment request waiting for approval.
     pub deployment_request_id: Option<Uuid>,
-    /// Shown when public.
+    /// Shown when public (says whether the public port requires TLS).
     pub warning: Option<String>,
 }
 
-/// The spec of a database with its engine port published (or not).
+/// The spec of a database made public (published, serving TLS) or
+/// private again ([`catalogue::set_public`]); limits, storage and
+/// Kubernetes settings are kept.
 fn exposed_spec(
     spec: &serde_json::Value,
     engine: Engine,
@@ -613,13 +723,7 @@ fn exposed_spec(
 ) -> Result<ResourceSpec, ApiError> {
     let mut spec: ResourceSpec =
         serde_json::from_value(spec.clone()).map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    for p in &mut spec.ports {
-        if p.container_port == engine.port() {
-            p.publish = e.public.then_some(kubeify_core::deploy::spec::Publish {
-                host_port: e.host_port,
-            });
-        }
-    }
+    catalogue::set_public(&mut spec, engine, e.public.then_some(e.host_port));
     Ok(spec)
 }
 
@@ -646,23 +750,28 @@ pub(crate) async fn apply_exposure(
     ddb::set_spec(&mut *conn, r.id, &spec_json).await?;
     placement::sync_ports(&mut *conn, r.id, r.server_id, &spec).await?;
     db::update_database(&mut *conn, r.id.as_uuid(), &s.version, e.public).await?;
-    // The public connection string follows the allocation.
+    if !e.public {
+        dbs::drop_tls(&mut *conn, r).await?;
+    }
+    // The public connection string follows the allocation (and the
+    // linked domain while its public certificate is installed).
     let public_url = if e.public {
         let ports = ddb::resource_ports(&mut *conn, r.id).await?;
+        let row = db::get_database_tls(&mut *conn, r.id.as_uuid()).await?;
         match (
             ports
                 .iter()
-                .find(|p| p.container_port == i32::from(engine.port())),
-            r.server_id,
+                .find(|p| p.container_port == i32::from(engine.public_port())),
+            crate::ops::database_tls::public_host(state, r, row.as_ref()).await?,
         ) {
-            (Some(p), Some(server)) => {
+            (Some(p), Some((host, roots))) => {
                 let creds = dbs::current_credentials(state, engine, r.id).await?;
-                let addr = dbs::server_address(state, server).await;
-                Some(catalogue::connection_url(
+                Some(catalogue::public_url_for(
                     engine,
-                    &addr,
+                    &host,
                     u16::try_from(p.host_port).unwrap_or(0),
                     &creds,
+                    roots,
                 ))
             }
             _ => None,
@@ -696,6 +805,10 @@ pub(crate) fn exposure_audit(
 
 /// Publishes the database on its server's public address (or takes it off
 /// again) — `resource:update` and `deploy:create`; audited. Off by default.
+/// A public database serves TLS with a certificate from Kubeify's CA
+/// (`connection.tls`); Redis and Valkey publish a TLS-only listener, the
+/// other engines offer TLS without being able to refuse plain connections
+/// on their shared port (see the warning).
 /// Publishing needs the slug in `confirm` and answers with a warning. The
 /// change redeploys the database (it restarts: stop, then start) and the
 /// host firewall follows the published port. A refused deploy (one in
@@ -734,6 +847,7 @@ pub async fn set_exposure(
     let exposure = deploy_ops::Exposure {
         public: req.public,
         host_port: req.host_port,
+        tls_upgrade: false,
     };
     // The deploy is built from the spec the change gives; the change itself
     // is stored in the deploy's transaction (resource row locked, no
@@ -790,6 +904,81 @@ pub async fn set_exposure(
         database: view(&state, &r, false).await?,
         deployment_id,
         deployment_request_id,
-        warning: req.public.then(|| PUBLIC_WARNING.to_owned()),
+        warning: req.public.then(|| public_warning(engine)),
     }))
+}
+
+/// Queued renewal.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TlsRenewal {
+    /// The check runs in the background: a new certificate (the linked
+    /// domain's public one when usable, else one from Kubeify's CA) is
+    /// delivered to the running database by a live reload where the engine
+    /// supports it, else by a redeploy of the running release with only
+    /// the certificate files swapped (subject to freeze windows; changes
+    /// saved but not deployed stay staged). `connection.tls` shows the
+    /// outcome.
+    pub queued: bool,
+}
+
+/// Renews a public database's certificate now (`resource:operate`;
+/// audited as `database.tls_renew_request`, and `database.tls_renew` by
+/// the system when it runs). Normally
+/// not needed: certificates renew 30 days before expiry, when the
+/// server's address or the linked domain changes, and when Kubeify's
+/// intermediate CA rotates.
+#[utoipa::path(
+    post, path = "/api/v1/databases/{resource_id}/tls/renew", tag = "databases", operation_id = "renewDatabaseCertificate",
+    params(("resource_id" = Uuid, Path, description = "Database (resource) ID")),
+    responses(
+        (status = 202, description = "Queued.", body = TlsRenewal),
+        (status = 403, description = "Missing resource:operate.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The database is not public (`reason`: `database_private`) or a renewal reached it less than a minute ago (`renewed_recently`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn renew_certificate(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<(StatusCode, Json<TlsRenewal>), ApiError> {
+    let r = load_database(&state, &caller, resource_id, Permission::ResourceOperate).await?;
+    let (s, _) = dbs::settings(&state, &r).await?.ok_or_else(|| {
+        ApiError::from(CoreError::NotFound {
+            kind: "database",
+            id: r.id.to_string(),
+        })
+    })?;
+    let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).unwrap_or_default();
+    if !s.public || !catalogue::tls_enabled(&spec) {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict("the database is not public: it serves no certificate".into()),
+            "database_private",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    if db::get_database_tls(&state.pool, r.id.as_uuid())
+        .await?
+        .and_then(|t| t.attempted_at)
+        .is_some_and(|t| now - t < time::Duration::minutes(1))
+    {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict("renewed less than a minute ago".into()),
+            "renewed_recently",
+        ));
+    }
+    Mutation::begin(&state.pool, &caller)
+        .await?
+        .commit(AuditEntry::new(
+            "database.tls_renew_request",
+            resource_audit(&r),
+        ))
+        .await?;
+    crate::ops::database_tls::enqueue(
+        &state,
+        r.id.as_uuid(),
+        &format!("renew:{}", now.unix_timestamp_nanos()),
+        true,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(TlsRenewal { queued: true })))
 }

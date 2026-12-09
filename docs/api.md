@@ -404,7 +404,8 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   invite addressed to the email allows sign-up in every registration mode,
   including `disabled`. Without an invite the address is always verified
   first, so every mode (`open` too) needs mail. Errors: `403 reason:
-  registration_closed`; `412 reason: mail_not_configured`.
+  registration_closed`; `412 reason: mail_not_configured`. New and existing
+  addresses also take the same time to answer.
 - Email links: `/verify-email#token=kbv_...` → `POST /auth/email/verify
   {token}` → `200 {status: "verified"}` or `412 reason: token_invalid`.
   `/reset-password#token=kbr_...` → `POST /auth/password/reset {token,
@@ -412,7 +413,10 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   in the URL fragment: read `location.hash`, never send it in a query.
 - `POST /auth/password/forgot {email}` and `POST /auth/email/resend
   {email}` → always `202` (mail is throttled per address and per network;
-  the answer never changes). A reset revokes the user's API tokens.
+  the answer never changes). The mail is prepared by a queued job
+  (`auth.account_mail`), so it may arrive a moment after the answer, and
+  the answer takes as long for unknown addresses. A reset revokes the
+  user's API tokens.
 - Invites: `/invite#token=kbi_...` → signed in: `POST /me/invites/accept
   {token}`; signed out: sign up with `invite_token` (or sign in, then
   accept).
@@ -581,16 +585,16 @@ audited.
 | Route | Permission | Notes |
 |---|---|---|
 | `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `files [{path, content}]` |
-| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; DELETE needs `{"confirm": "<slug>"}` |
+| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; a file mount whose `secret` changes from true to false needs new content in `files` (`file_content_required` at `spec/files/{i}/secret`, 422); false to true seals the stored content. `spec.limits` takes `cpu_millicores`, `memory_mb` and, Docker mode only, `pids` (16–4194304; default 4096 processes per container). A database's spec may change only in `limits`, `storage_mb` and `kubernetes`, and takes no `files`: anything else is `422 database_managed` at `spec/<field>`; publish it with `PUT /databases/{id}/exposure`. DELETE needs `{"confirm": "<slug>"}` |
 | `PUT/DELETE /resources/{id}/registry-credentials` | `resource:update` | password write-only |
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
 | `POST /resources/{id}/deploy` · `/redeploy` | `deploy:create` | body optional: `{"idempotency_key"}`; `202` + deployment |
-| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release whose images are kept (`rollback_available` on deployments; `409` otherwise) |
+| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release whose images are kept (`rollback_available` on deployments; `409` otherwise). A database rolls back with its current exposure: the target's command, ports and TLS files are replaced by what the database has now (the host port allocated now, the certificate stored now), so a rollback never publishes a private database again; the same holds for its redeploy, restart, start, stop and scale. Exposure changes only through `PUT /databases/{id}/exposure` |
 | `POST /resources/{id}/restart` · `/stop` · `/start` · `/scale` | `resource:operate` | scale: `{"replicas"}` |
 | `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release; inline compose files add `diff.compose`: per service `{name, change: added/removed/changed, fields: {image, ports, env, volumes, command, entrypoint}}` |
 | `GET /resources/{id}/deployments` | `resource:read` | newest first; `?before=&limit=` |
-| `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read` |
+| `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read`; a variable made secret later shows `value: null` in every earlier snapshot too (as does any variable that embedded its value) |
 | `GET /deployments/{id}/logs?after=` | `log:read` | |
 | `POST /deployments/{id}/cancel` | `deploy:cancel` | |
 | `GET /deployments/{id}/events` (WebSocket) | `resource:read` | `snapshot`, `progress`, `logs` messages |
@@ -599,7 +603,7 @@ audited.
 | `PATCH/DELETE /variables/{id}`, `POST …/reveal` | `env:write` / `env:read_secret` | reveal audited |
 | `GET /resources/{id}/variables/resolved` | `env:read` | effective set with sources + errors |
 | `GET/POST /orgs/{id}/variable-groups`, `GET/PATCH/DELETE /variable-groups/{id}` | `env:read` / `env:write` at the group's level | DELETE needs `confirm` |
-| `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids` |
+| `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids`; each newly attached group needs `env:read` on it, and `env:read_secret` too when it holds a secret variable (`group_forbidden`, 422); groups already attached stay |
 | `GET /servers/{id}/ports`, `PUT …/port-range` | pool read / `instance:servers` | owners named only when visible |
 
 ### Builds (Phase 3): routes
@@ -612,7 +616,7 @@ audited.
 | `DELETE /resources/{id}/git/credentials` | `resource:update` | |
 | `POST /resources/{id}/git/check` | `resource:update` | resolves the ref on a build server now: `{ok, code?, message?, commit?, host_key_fingerprints[], host_keys_recorded, server_id?}`; records host keys on first use; audited |
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
-| `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
+| `GET/PUT /environments/{id}/build-settings` | `project:read` on the environment / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
 | `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?, app_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice; `app_server_id` (where the resource will run, the create flow's Server fold) is only a hint, as for the build: build servers first, then that server, and ignored when the environment requires a build server. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
 | `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
@@ -652,7 +656,7 @@ GitHub App installation ([GitHub](#github-phase-4-routes)). Errors: `git_url_*`,
 |---|---|
 | `${{ NAME }}` | `NAME` in the effective set of the resource being deployed (falls back to the defining group/environment) |
 | `${{ environment.NAME }}` | the environment-level `NAME` |
-| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read is refused (`reference_group_forbidden`) |
+| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read, or to a secret variable of a group without `env:read_secret` on it, is refused (`reference_group_forbidden`) |
 | `${{ RESOURCE.NAME }}` (access) | needs `env:read` on that resource, plus `env:read_secret` when the value is secret: refused when written (`reference_resource_forbidden`), and at deploy time unless the variable's last writer or the deploy initiator still has that access; built-ins need none |
 | `${{ RESOURCE.NAME }}` | `NAME` of another resource in the environment, e.g. `${{ api.PORT }}`, `${{ api.KUBEIFY_HOSTNAME }}` |
 | `$${{` | a literal `${{` |
@@ -741,7 +745,8 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
   menu, not separate pages. Show `warnings` after writes.
 - **Settings tab**: placement, limits, restart policy, health check,
   volumes, file mounts (secret toggle; contents of secrets are write-only
-  in forms, reveal on demand), labels, hooks, drain/stop grace, rollback
+  in forms, reveal on demand; unticking "Secret" on a stored secret file
+  requires typing new contents), labels, hooks, drain/stop grace, rollback
   window, registry credentials (write-only password), and the type-the-
   slug delete. The policy-gated fields (privileged, host network, host
   mounts) belong in an "Advanced" disclosure and fail the deploy with
@@ -815,10 +820,11 @@ All authenticated, authorized through the central policy, validated and
 | `PUT …/files/content?path=` | write a file (raw body ≤ 1 MiB, parents created) [`volume:write`] |
 | `DELETE …/files?path=`, `POST …/directories?path=` | delete (recursive) / create a directory [`volume:write`] |
 | `GET /databases/catalogue` | engines and versions (images pinned by digest) |
-| `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy` default `true`) [`resource:read` / `resource:create`, + `deploy:create` with `deploy`]. A deploy refused by a deploy control still creates the database: `201` with `deploy_refused: {code, message}` |
-| `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`] |
+| `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits` — without `memory_mb` the engine's default memory limit: 1024 MiB, Redis/Valkey 512 MiB —, `deploy` default `true`) [`resource:read` / `resource:create`, + `deploy:create` with `deploy`]. A deploy refused by a deploy control still creates the database: `201` with `deploy_refused: {code, message}`. PostgreSQL and MongoDB databases get an administrator for Kubeify (`POSTGRES_USER=postgres` / `MONGO_INITDB_ROOT_USERNAME=admin`) and an app user (`KUBEIFY_APP_USER=app`) that owns only the app database; the connection fields and `DATABASE_URL` are the app user's |
+| `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), `backup` (`method`, and the `dump`/`restore` commands backups actually run in the container, `content_type`) [`resource:read`]. While public: `public_host`, `public_port`, `public_url` (verified TLS: `sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`, `tls=true`, `rediss://`) and `tls`: `required` (`true` for Redis/Valkey, whose public listener is TLS-only; `false` for the others, which also accept unencrypted connections), `issuer` (`kubeify`: the internal CA; `public`: the linked domain's certificate), `roots` (`kubeify` / `system`: what clients verify against), `ca_certificate` (Kubeify's root CA, PEM, to verify the server certificate while `issuer` is `kubeify`), `expires_at`, `domain`, `public_pending` (why the domain's public certificate is not in use yet), `renewed_at`, `last_delivery` (`reload`, `redeploy`, `approval`) and `last_error`. With the public certificate, `public_host` is the domain and `public_url` verifies against the system's roots (`sslmode=verify-full&sslrootcert=system`) |
 | `POST /databases/{id}/connection/reveal` | the same with password and URLs in clear [`env:read_secret`; audited `secret.read`] |
-| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning; a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged [`resource:update` + `deploy:create`] |
+| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning (saying whether the engine requires TLS on its public port); a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged. Public turns on TLS with a certificate from Kubeify's CA (renewed 30 days ahead without a deploy, see below); private removes it and takes the database's domain out of the routing (the domain is kept). A database published before 1.2 (no TLS) is switched to TLS on the same host port by its next `POST /resources/{id}/deploy`, applied with that deployment (or its deployment request) like an exposure change, so a refused deploy leaves it unswitched; a database made private (or published on another port) before that deploy starts is not published again: the deploy is refused (`409`, or its request fails with `error_code` `exposure_changed`); audited `database.tls_enable` [`resource:update` + `deploy:create`] |
+| `POST /databases/{id}/tls/renew` | renew the certificate now (`202 {queued: true}`); the background job installs the linked domain's public certificate when usable, else a new one from Kubeify's CA, and delivers it by a live reload (PostgreSQL, MariaDB, MongoDB, Redis, Valkey in Docker mode) or a redeploy of the running release with only the certificate files swapped (MySQL, Kubernetes, failed reload; freeze windows apply; changes saved but not deployed are not shipped). Automatic renewal: 30 days before expiry, on a new server address or domain, and after an intermediate CA rotation. `409` `database_private`, `renewed_recently` (a renewal reached it within a minute). Audited `database.tls_renew_request` (caller), `database.tls_renew` / `database.tls_deliver` / `database.tls_renew_failed` (system) [`resource:operate`] |
 | `GET`/`POST /resources/{id}/cron-jobs` | scheduled jobs of an app/service [`resource:read` / `resource:update`] |
 | `GET`/`PATCH`/`DELETE /cron-jobs/{id}` | one job [`resource:read` / `resource:update`] |
 | `POST /cron-jobs/{id}/run` | run now (`202`, the run) [`resource:operate`] |
@@ -903,7 +909,7 @@ container table, server Workloads and Terminal tabs).
 
 | Route | Who | Notes |
 |---|---|---|
-| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery` or a signed body seen before (90 days), `200 {"result":"pong"}` for `ping`; `422 delivery_stale` for a `push`/`pull_request` older than 90 days; bodies up to 25 MB (`413` beyond); `429` past 600/min per client address or per app; `503` while too many deliveries are being read |
+| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery` or a signed body seen before (90 days), `200 {"result":"pong"}` for `ping`; `422 delivery_stale` for a `push`/`pull_request` older than 90 days; bodies up to 25 MB (`413` beyond), sent within 15 s (`408` after); `429` past 600/min per client address or per app, or when two deliveries from the same address are still being read after 10 s of waiting (a burst from one address waits its turn); `503` when no shared read slot frees within those 10 s |
 | `GET /orgs/{org_id}/github/apps` · `GET /github/apps/{id}` | members | `state` `pending`/`active`, `webhook_url`, `install_url`; never credentials |
 | `POST /orgs/{org_id}/github/apps/manifest` | `provider:manage` | `{name?, organization?, web_url?, api_url?}` → `201 {app, post_url, manifest, state, expires_at}`; `409` without `server.public_base_url` |
 | `POST /github/apps/manifest/complete` | `provider:manage` | `{state, code}` from the redirect → the active app; `404` unknown/expired/used state; `503` GitHub refused the code |
@@ -1082,6 +1088,7 @@ edge).
 |---|---|
 | `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing, generated_available, generated_unavailable, auto_domains}`: the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`), whether `POST …/domains/generate` would succeed now (an app or service on a server, with a TCP port, not compose, and a base for its org and server) and, when not, the `reason` it would give (`generated_unavailable`), and whether its environment generates names automatically. An app without domains is private (n56): other resources of its environment reach it at `<slug>:<port>` (the resource's `slug` and `spec.ports`). |
 | `POST /resources/{id}/domains/generate` | Decision [n55](decisions.md#n55): gives this app or service its generated name now (`<resource>-<environment>-<project>` under the org's or instance's wildcard base, else an sslip.io-style name when turned on), whatever the environment's setting, routing the first TCP port, and clears an earlier removal. `201` + `DomainView` (audited `domain.generate` by the caller); `200` with the existing one when it already has a generated or preview name. `409` with `reason`: `no_generated_base`, `no_port`, `not_placed`, `compose`, `kind_not_routed` (databases, volumes, cron jobs), `name_taken`. |
+| `POST /resources/{id}/domains` on a database | Decision [n58](decisions.md#n58): a public database (Docker mode) may have one custom domain naming its public port: only `hostname` (no wildcard; path, headers, redirects, basic auth, rate limit, allow-list are `422 database_domain`). `409` with `reason`: `database_private`, `database_domain_exists`, `database_domain_unsupported` (Kubernetes environments); the first two are checked again under the database's resource row lock when the domain is written, so concurrent requests store at most one. Kubeify orders a Let's Encrypt certificate for it and installs it in the database (see `GET /databases/{id}` `connection.tls`). |
 | `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it). `201` + `DomainView`; `409` name/path taken (also by another org's domain, a www alias, the panel domain or the public base URL's host), a wildcard covering another org's name (or the panel domain, the public base URL's host or the instance's wildcard base), a name under another org's wildcard or wildcard base, a name directly under the instance's wildcard base, or a wildcard base itself (the instance's or another org's); header values may not contain `{`, `}` or backticks (`header_value_invalid`); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
 | `GET/PUT/DELETE /domains/{id}` | One domain; PUT replaces it (same body as POST); a `generated` or `preview` domain keeps its host name (`422 generated_hostname` on `hostname`; its other options change). DELETE `204`; deleting a `generated` or `preview` name opts the resource out of automatic names until one is generated on request (n55). Views never contain password hashes (`basic_auth_users` only); `url` is the domain's URL, `www_alias` the name that redirects to it, `kind` `custom`/`generated`/`preview`. |
 | `GET /domains/{id}/dns` | DNS hint: `{hostname, resolved, expected, status, message}` with `status` `ok` / `proxied` (only Cloudflare edge addresses, which hide the origin) / `mismatch` / `unresolved` / `unknown`. A hint only; nothing blocks on it. Wildcards are probed with `kubeify-dns-check.<base>`. |
@@ -1221,7 +1228,7 @@ target needs the matching limit), `quantity_invalid`, `label_key_invalid`,
 | Method and path | Permission | What |
 |---|---|---|
 | `GET /resources/{id}/kubernetes` | `resource:read` | mode (`kubernetes`/`docker`), cluster, namespace, strategy, serving color, release, replicas, drift corrections, last apply and error, observed status (`summary`, `level`, `ready`, `pods`, `restarts`, `node_pressure`, `warnings`) |
-| `GET /resources/{id}/kubernetes/manifests` | `resource:read` | every object as YAML (`scope`: `environment`/`resource`, `target` = `Kind/name`), Secret values redacted |
+| `GET /resources/{id}/kubernetes/manifests` | `resource:read` | every object as YAML (`scope`: `environment`/`resource`, `target` = `Kind/name`), Secret values redacted; without `env:read` also the values of the ConfigMaps that become environment variables (`<redacted: needs env:read>`; the override validation's YAML likewise) |
 | `GET`, `PUT /resources/{id}/kubernetes/overrides` | read / `resource:update` | override patches `[{target, type: json|merge, patch}]` limited to an allow-list of fields per kind (annotations and labels without reserved prefixes; workloads: container `resources`, probe timing, `terminationGracePeriodSeconds`, `affinity`, `topologySpreadConstraints`, `tolerations`, rollout and history settings; HPA `metrics`/`behavior`; claim storage increases — the table in `security.md`); `PUT` validates (422 with `patches/<i>/…` errors: `target_unknown`, `target_secret`, `target_namespace`, `target_not_patchable`, `field_not_patchable` (the message names the JSON pointer), `annotation_reserved`, `label_reserved`, `toleration_refused`, `affinity_refused`, `metric_refused`, `storage_shrink`, `policy_violation`, `patch_failed`, `server_rejected`) then saves; effective at the next deploy |
 | `POST /resources/{id}/kubernetes/overrides/validate` | `resource:update` | the same validation, no save; returns the patched objects and whether the cluster checked them (`server_validated`) |
 | `GET /resources/{id}/kubernetes/pods` | `resource:read` | pods with plain-language state, ready, restarts, node, release, role (`app`, `hook`, `cron`, `files`) |
@@ -1366,7 +1373,7 @@ All under `/api/v1`, tag `backups`, authenticated; every change is audited.
 | `GET/POST /orgs/{org}/backup-destinations` | `backup:read` / `provider:manage` (+ `instance:servers` for `local`/`mesh`) | list / create (`{name, server_id?, config: {kind: s3\|sftp\|local\|mesh, ...}}`). `local` and `mesh` store files on a server of the shared pool (servers are not owned by orgs), so creating one — or changing its `config` — also needs the instance permission `instance:servers`. `local` paths refuse system directories and sensitive roots (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/lib/postgresql`, other services' data); the agent also refuses a path with a symlink or a world-writable directory on the way |
 | `GET/POST /instance/backup-destinations` | `instance:settings` | instance-scope destinations (self-backups) |
 | `GET/PATCH/DELETE /backup-destinations/{id}` | read / `provider:manage` | `config` shows no secrets (`secret_access_key_set`, `password_set`, `private_key_set`, `token_set`); `usage {policies, stored_backups, schedules [{id, name, resource_id, resource_name}] (≤ 50), self_backups}` for the delete confirmation; PATCH keeps omitted secrets; DELETE needs `?confirm=<name>` |
-| `POST /backup-destinations/{id}/test` | `provider:manage` (org-scope local/mesh: also `instance:servers`, as for create, change and delete) | write/read/delete probe → `{ok, message, observed_host_key?, observed_host_key_fingerprint?, latency_ms}` |
+| `POST /backup-destinations/{id}/test` | `provider:manage` (org-scope local/mesh: also `instance:servers`, as for create, change and delete) | write/read/delete probe → `{ok, message, observed_host_key?, observed_host_key_fingerprint?, latency_ms}`. S3/SFTP endpoints on the control-plane hosts' own addresses, the mesh or the stack's networks fail (`ok: false`, "this server's own address or one of Kubeify's private networks") unless private backup endpoints are allowed |
 | `GET /orgs/{org}/backup-policies` | `backup:read` (filtered) | every schedule in the org the caller may read, by resource then name (each with `resource_name` and `last_backup`) |
 | `GET/POST /resources/{id}/backup-policies` | `backup:read` / `backup:manage` | schedules: `{name, source: database\|volume, volume?, method?: archive\|snapshot, schedule: "0 3 * * *"\|null, timezone, enabled, retention: {keep_last, keep_daily, keep_weekly, keep_monthly}, restore_test, missed_after_seconds, destination_ids}` (`snapshot`: Kubernetes-mode volumes with a CSI VolumeSnapshotClass, no destinations, no restore test; `422` `method` `snapshot_unavailable` with the reason otherwise) |
 | `GET/PATCH/DELETE /backup-policies/{id}` | read / `backup:manage` | (`schedule: null` = on demand only) |
@@ -1375,7 +1382,7 @@ All under `/api/v1`, tag `backups`, authenticated; every change is audited.
 | `GET /orgs/{org}/backups` | `backup:read` (filtered) | org-wide history (the sidebar page) |
 | `GET/DELETE /backups/{id}` | read / `backup:manage` | details: `policy_name` (the schedule's name), `method` (`archive`\|`snapshot`), `kubernetes` (`{cluster_id, namespace, claim, snapshot, snapshot_class, restore_size}`, Kubernetes mode), copies, artifacts with both SHA-256s, key holders, restore test; DELETE removes it from every destination, or deletes the VolumeSnapshot (`?confirm=<resource slug>`); `409` while a restore or restore test of it is queued or running, or while retention is deleting it |
 | `POST /backups/{id}/restore-test` | `backup:create` | restore into a throwaway container (Kubernetes mode: a pod in a throwaway namespace) now; `409` for snapshots and for a backup retention is removing |
-| `POST /backups/{id}/restore` | `backup:restore` on the target; for `other` and `new` also `backup:restore` on the backup's own resource (or environment once it was deleted) | `{mode: same\|new\|other, confirm?, target_resource_id?, new?: {environment_id, name, server_id?}, destination_id?, safety_backup?, confirm_no_safety_backup?, target_volume?}` → `202` restore. `safety_backup: false` for a volume or Redis/Valkey backup over live data needs `confirm_no_safety_backup: "no safety backup"` (`422` otherwise). `new`: a database of the same engine, or for volume backups a new `volume` resource with its own claim (Kubernetes environments only). Snapshots restore within their own environment (`422` `snapshot_other_namespace`). `target_volume` (volume backups; default: the backed-up volume's name; a `volume` resource has only its own): exactly one of the target's own volumes, resolved and stored on the restore before anything runs (`422 target_volume volume_unknown` / `not_a_volume_backup`); the safety backup and the write both use it, and the `confirm` error names it. In Kubernetes environments its claim must carry the target's `kubeify.dev/resource-id` label (else the restore fails before its safety backup: "belongs to another resource"); in Docker mode the agent checks the volume's labels before it reads or writes. `409` while a backup or restore of the target is active (also: a backup is refused while a restore into its resource is). Copying a backup elsewhere discloses its data there, so a Viewer of production who administers staging cannot restore production data into staging. `409` while retention is removing the backup |
+| `POST /backups/{id}/restore` | `backup:restore` on the target (for `new`: on the target environment, checked before the database or volume is created, so a `403` leaves nothing behind); for `other` and `new` also `backup:restore` on the backup's own resource (or environment once it was deleted) | `{mode: same\|new\|other, confirm?, target_resource_id?, new?: {environment_id, name, server_id?}, destination_id?, safety_backup?, confirm_no_safety_backup?, target_volume?}` → `202` restore. `safety_backup: false` for a volume or Redis/Valkey backup over live data needs `confirm_no_safety_backup: "no safety backup"` (`422` otherwise). `new`: a database of the same engine, or for volume backups a new `volume` resource with its own claim (Kubernetes environments only). Snapshots restore within their own environment (`422` `snapshot_other_namespace`). `target_volume` (volume backups; default: the backed-up volume's name; a `volume` resource has only its own): exactly one of the target's own volumes, resolved and stored on the restore before anything runs (`422 target_volume volume_unknown` / `not_a_volume_backup`); the safety backup and the write both use it, and the `confirm` error names it. In Kubernetes environments its claim must carry the target's `kubeify.dev/resource-id` label (else the restore fails before its safety backup: "belongs to another resource"); in Docker mode the agent checks the volume's labels before it reads or writes. `409` while a backup or restore of the target is active (also: a backup is refused while a restore into its resource is). Copying a backup elsewhere discloses its data there, so a Viewer of production who administers staging cannot restore production data into staging. `409` while retention is removing the backup |
 | `POST /backups/{id}/cancel` | `backup:create` | cancel a queued or running backup → `202` backup (`cancelled` at once when queued; a running one stops on the agent); `409` when finished |
 | `POST /backup-restores/{id}/cancel` | `backup:restore` on the target | cancel a restore → `202` restore. Queued: `cancelled` at once. Running: stops only while it downloads and verifies; once it writes to the target it finishes, and the result says which. `409` when finished |
 | `GET /backups/{id}/restores`, `GET /resources/{id}/restores`, `GET /backup-restores/{id}` | `backup:read` | restore history and state: also `job_id` (progress: `GET /jobs/{id}`), `agent_command_id`, and `steps [{key: prepare\|safety_backup\|restore, title, state: pending\|running\|succeeded\|failed\|skipped\|cancelled}]` |
@@ -1635,7 +1642,7 @@ Credentials are write-only. Every change is audited.
 | `POST /notification-channels/{id}/test` | Sends a test message now (also on a channel that is off) → `{ok, message}` with the receiver's answer. |
 | `GET /notification-channels/{id}/deliveries`, `GET /orgs/{id}/notification-deliveries` | The delivery log, newest first: `?limit=` (1–200, default 50), `?before=` (`next_before` of the previous page: an opaque cursor of creation time and ID, since one event's deliveries share a creation time; an RFC 3339 time is accepted too and means strictly before it), `?status=` (`pending`, `sent`, `failed`, `suppressed`, `skipped`). Each row: delivery `id` (the webhook's `X-Kubeify-Delivery`), channel, `status`, `attempts`, `last_error`, `coalesced`, times, and the event (`kind`, `severity`, `title`, `link`, `occurred_at`). |
 | `GET/PUT /orgs/{id}/notification-rules` | Org defaults: `{rules: [{channel_id, events, min_severity}]}`, one rule per channel. `events`: kinds (`deploy.failed`), groups (`deploy.*`) or `*`; `min_severity` `info` (default), `warning`, `error`, `critical`. `422` `unknown_event`, `duplicate`, `required`, channel `not_found`. |
-| `GET/PUT /projects/{id}/notification-rules` | A project's rules (`project:read` / `notification:manage` or `project:update`), with the `org_defaults` they replace and `can_edit`. A project rule replaces the org default of that channel for the project's events; `events: []` mutes the channel for the project. |
+| `GET/PUT /projects/{id}/notification-rules` | A project's rules (`project:read` / `notification:manage` or `project:update`), with the `org_defaults` they replace and `can_edit`. A project rule replaces the org default of that channel for the project's events; `events: []` mutes the channel for the project. Muting or narrowing an org default (fewer events, a higher `min_severity`) needs `notification:manage` (`403` with `project:update` alone; a narrowing rule already stored may be resubmitted unchanged). |
 | `GET/PUT /me/notifications` | Your settings: `{email, email_events, min_severity, muted_projects, defaults, mail_configured}`; `PUT {email_events, min_severity?, muted_projects?}`. Defaults until saved: `approval.requested`, `notification.channel_disabled`. Security kinds are refused (`always_on`). You only ever get events about things you may read. |
 | `GET /me/notification-deliveries` | Your own emails (same shape and paging as the delivery log). |
 
@@ -1825,6 +1832,16 @@ permission_denied`. A handshake that carries the session cookie must send
 handshakes). Non-browser clients without a cookie send no `Origin` and are
 unaffected.
 
+Live logs, deployment events, terminals and host shells re-check the
+caller every `server.stream_recheck_interval` (30 s by default): once the
+session or API token that opened the stream is revoked or expired, the
+user is disabled, or the stream's permission (`log:read`,
+`resource:read`, `terminal:open`, host-shell access) is removed, the
+server closes it with `1008` and a reason starting `signed out:` or
+`access revoked:` (terminals send a `closed` message first). Clients
+should not reconnect automatically after a `1008`. A deployment event
+stream that loses only `log:read` keeps going without `logs` messages.
+
 Every WebSocket message type is a documented component of the OpenAPI
 document (for generated client types): `JobStreamMessage`,
 `DeploymentStreamMessage` (log lines: `DeploymentLogLine`),
@@ -1844,8 +1861,8 @@ Text frames, JSON `LogStreamMessage`:
 - `{"type": "gap", "skipped": N}` — reserved for when the server could not
   keep up.
 
-The server pings every 30 s; client messages are ignored (close to
-stop). Lines are filtered like the search; secret values of the
+The server pings every 30 s (`server.stream_recheck_interval`, when the
+caller is re-checked); client messages are ignored (close to stop). Lines are filtered like the search; secret values of the
 resource's releases are already replaced by `[redacted]`.
 
 ### Terminals (`GET /resources/{id}/terminal`, `GET /servers/{id}/host-shell`)
@@ -1865,8 +1882,9 @@ resource's releases are already replaced by `[redacted]`.
   opened or failed.
 
 The session closes after 15 minutes without input, after 8 hours, when the
-client disconnects (the PTY is closed), or when the server's agent
-disconnects. Output is throttled (1 MiB/s; 256 KiB/s when the agent is
+client disconnects (the PTY is closed), when the server's agent
+disconnects, or when the caller's access ends (`closed` with
+`exit_code: -1` and the reason, then close code `1008`; see above). Output is throttled (1 MiB/s; 256 KiB/s when the agent is
 connected to another control-plane instance and traffic is relayed).
 
 ## Health, readiness and metrics

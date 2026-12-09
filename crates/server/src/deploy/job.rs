@@ -550,14 +550,24 @@ impl DeployHandler {
         // org since the deployment was queued. Stopping stays possible.
         if trigger != Trigger::Stop {
             let server = k8s_target.is_none().then_some(d.server_id);
-            match super::dedication::foreign_dedication(
+            let mut refused = super::dedication::foreign_dedication(
                 &state.pool,
                 resource.org_id,
                 resource.environment_id,
                 server,
             )
-            .await
-            {
+            .await;
+            // Kubernetes mode: the server that resolves (or built) the
+            // release's image receives the org's registry credentials.
+            if k8s_target.is_some() && trigger.creates_release() && matches!(refused, Ok(None)) {
+                refused = super::dedication::anchor_dedicated_elsewhere(
+                    &state.pool,
+                    resource.org_id,
+                    d.server_id,
+                )
+                .await;
+            }
+            match refused {
                 Ok(None) => {}
                 Ok(Some(msg)) => {
                     return finish(
@@ -724,17 +734,10 @@ impl DeployHandler {
             Err(e) => return Err(JobError::retryable(e.to_string())),
         };
 
-        // The pre-start runtime policy check (authoritative).
-        if let Err(e) = super::policy::enforce(
-            &state.pool,
-            resource.org_id,
-            resource.project_id,
-            resource.environment_id,
-            resource.server_id,
-            &spec,
-        )
-        .await
-        {
+        // The pre-start runtime policy check (authoritative), with the
+        // same per-kind exemptions as the entry check (one-click databases
+        // running their curated image).
+        if let Err(e) = super::policy::enforce_resource(&state.pool, &resource, &spec).await {
             let (code, msg) = match &e {
                 kubeify_core::Error::PolicyViolation { rule, message } => {
                     (format!("policy_violation:{rule}"), message.clone())

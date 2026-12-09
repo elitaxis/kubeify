@@ -283,6 +283,8 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
             ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
+            // Open terminals re-check their caller every second.
+            ("KUBEIFY_SERVER_STREAM_RECHECK_INTERVAL", "1s"),
         ],
     )
     .await;
@@ -681,6 +683,70 @@ async fn operations_end_to_end() {
         "{audit}"
     );
 
+    // A terminal closes once its user loses `terminal:open` (membership
+    // removed), within a re-check interval.
+    let member = common::user(&ctx._db, "terminal-member@example.com").await;
+    let joined = common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": member.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
+    let mut term = ws(
+        &api,
+        &member.id.to_string(),
+        &format!("/api/v1/resources/{app_id}/terminal?cols=80&rows=24"),
+    )
+    .await;
+    let mut out = String::new();
+    read_until(&mut term, &mut out, "\"opened\"").await;
+    term.send(Message::Binary(b"echo still-$((20+1))\n".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut term, &mut out, "still-21").await;
+    expect(
+        &api.delete(
+            &format!("/api/v1/memberships/{}", joined["id"].as_str().unwrap()),
+            None,
+        )
+        .await,
+        204,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let close = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "terminal stayed open: {out}"
+        );
+        match tokio::time::timeout(Duration::from_secs(5), term.next()).await {
+            Ok(Some(Ok(Message::Close(f)))) => break f,
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("terminal ended without a close frame: {out}"),
+        }
+    };
+    let close = close.expect("a close frame");
+    assert_eq!(u16::from(close.code), 1008, "{close:?}");
+    assert!(close.reason.contains("revoked"), "{close:?}");
+    assert!(out.contains("access revoked"), "closed message: {out}");
+    wait_for(
+        "revoked terminal recorded",
+        Duration::from_secs(20),
+        || async {
+            let reason: Option<String> = sqlx::query_scalar(
+            "SELECT close_reason FROM terminal_sessions WHERE user_id = $1 AND state = 'closed'",
+        )
+        .bind(member.id.as_uuid())
+        .fetch_optional(&ctx._db.pool)
+        .await
+        .unwrap()
+        .flatten();
+            reason.is_some_and(|r| r.contains("revoked"))
+        },
+    )
+    .await;
+
     // ------------------------------------------------- file browser
     let vols = expect(
         &api.get(&format!("/api/v1/resources/{app_id}/volumes"))
@@ -776,7 +842,7 @@ async fn operations_end_to_end() {
                 "name": "Check deps",
                 "schedule": "* * * * *",
                 "timezone": "Europe/Berlin",
-                "command": ["sh", "-c", format!("psql \"$DATABASE_URL\" -tAc 'select 40+2' && printf 'AUTH %s\\r\\nPING\\r\\n' \"$REDIS_PW\" | nc -w 3 {cache_slug} 6379; echo token=$API_TOKEN")],
+                "command": ["sh", "-c", format!("psql \"$DATABASE_URL\" -tAc \"select 40+2, (select 'super=' || rolsuper from pg_roles where rolname = current_user), 'owner=' || pg_get_userbyid(datdba) from pg_database where datname = current_database()\" && printf 'AUTH %s\\r\\nPING\\r\\n' \"$REDIS_PW\" | nc -w 3 {cache_slug} 6379; echo token=$API_TOKEN")],
                 "timeout_seconds": 60
             }),
         )
@@ -810,8 +876,10 @@ async fn operations_end_to_end() {
     assert_eq!(done["state"], "succeeded", "{done}\n{logs}");
     assert_eq!(done["exit_code"], 0);
     assert!(done["duration_ms"].as_i64().unwrap() > 0);
-    // Postgres and Redis answered the app's job by name.
-    assert!(logs.contains("42"), "{logs}");
+    // Postgres and Redis answered the app's job by name; the app's
+    // DATABASE_URL is the app user, not the superuser, and owns its
+    // database.
+    assert!(logs.contains("42|super=false|owner=app"), "{logs}");
     assert!(logs.contains("+PONG"), "{logs}");
     assert!(
         logs.contains("token=[redacted]") && !logs.contains(SECRET),
@@ -1132,8 +1200,9 @@ async fn other_database_engines_accept_connections_by_name() {
         ),
         (
             "mongodb",
-            "mongosh \"$URL\" --quiet --eval 'db.runCommand({ping: 1}).ok + 41'",
-            "42",
+            // The app user: dbOwner on its own database, nothing else.
+            "mongosh \"$URL\" --quiet --eval 'const r = db.runCommand({connectionStatus: 1}).authInfo.authenticatedUserRoles.map(x => x.role + \"@\" + x.db).join(\",\"); print((db.runCommand({ping: 1}).ok + 41) + \" roles=\" + r)'",
+            "42 roles=dbOwner@",
         ),
         (
             "valkey",
@@ -1401,5 +1470,362 @@ async fn host_shell_needs_reauth_and_is_recorded() {
     ] {
         assert!(audit.iter().any(|x| x == a), "{a} missing: {audit:?}");
     }
+
+    // An open host shell closes when its browser session ends (signed
+    // out), within a re-check interval.
+    let t = b
+        .post(&tickets, json!({"current_password": PW}))
+        .await
+        .expect(201);
+    let shell_session = t["session_id"].as_str().unwrap().to_owned();
+    let (mut sh, _) = open(t["ticket"].as_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    let mut out = String::new();
+    sh.send(Message::Binary(b"echo open-$((3+4))\n".to_vec().into()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !out.contains("open-7") {
+        assert!(tokio::time::Instant::now() < deadline, "{out}");
+        match tokio::time::timeout(Duration::from_secs(5), sh.next()).await {
+            Ok(Some(Ok(Message::Binary(d)))) => out.push_str(&String::from_utf8_lossy(&d)),
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("host shell ended early: {out}"),
+        }
+    }
+    b.post("/api/v1/auth/logout", json!({})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let close = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host shell stayed open: {out}"
+        );
+        match tokio::time::timeout(Duration::from_secs(5), sh.next()).await {
+            Ok(Some(Ok(Message::Close(f)))) => break f,
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("host shell ended without a close frame: {out}"),
+        }
+    };
+    let close = close.expect("a close frame");
+    assert_eq!(u16::from(close.code), 1008, "{close:?}");
+    assert!(close.reason.contains("signed out"), "{close:?}");
+    wait_for(
+        "signed-out host shell recorded",
+        Duration::from_secs(20),
+        || async {
+            let reason: Option<String> = sqlx::query_scalar(
+            "SELECT close_reason FROM terminal_sessions WHERE id = $1::uuid AND state = 'closed'",
+        )
+        .bind(&shell_session)
+        .fetch_optional(&ctx._db.pool)
+        .await
+        .unwrap()
+        .flatten();
+            reason.is_some_and(|r| r.contains("signed out"))
+        },
+    )
+    .await;
     ctx.finish().await;
+}
+
+/// A TLS client that trusts only `ca_pem` (Kubeify's CA), over `tcp`.
+async fn tls_to(
+    tcp: tokio::net::TcpStream,
+    name: &str,
+    ca_pem: &str,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots
+            .add(c.map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Security review (secfix-a #1, #2): under `block_root_user` one-click
+/// databases still deploy — the deploy job applies the same per-kind
+/// exemption as the entry check — and public databases serve TLS with a
+/// certificate from Kubeify's CA: a public Valkey only on a TLS listener
+/// (plain connections to its public port get nothing), a public Postgres
+/// answers `SSLRequest` and completes a verified handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn public_databases_serve_tls_under_a_strict_policy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some((ctx, _guard)) = setup().await else {
+        return;
+    };
+    let api = ctx.api.clone();
+    let env_id = ctx.env_id.clone();
+    let server_id = ctx.server_id.clone();
+    let suffix: String = format!("{:x}", free_port()).chars().take(4).collect();
+    let policy = format!("/api/v1/orgs/{}/runtime-policy", ctx.org);
+    let mut strict = expect(&api.get(&policy).await, 200);
+    strict["block_root_user"] = json!(true);
+    expect(&api.put(&policy, strict).await, 200);
+    let mut dbs = Vec::new();
+    for engine in ["valkey", "postgres"] {
+        let slug = format!("{}{suffix}", &engine[..2]);
+        let d = expect(
+            &api.post(
+                &format!("/api/v1/environments/{env_id}/databases"),
+                json!({"name": engine, "slug": slug, "engine": engine,
+                       "placement": {"server_id": server_id}}),
+            )
+            .await,
+            201,
+        );
+        assert!(d["deploy_refused"].is_null(), "{d}");
+        let id = d["id"].as_str().unwrap().to_owned();
+        ctx.created.lock().unwrap().push(id.clone());
+        let dep = latest_deployment(&api, &id).await;
+        let dep = wait_deployment(&api, &dep).await;
+        assert_eq!(
+            dep["state"], "succeeded",
+            "{engine} under block_root_user: {dep}"
+        );
+        let exposed = expect(
+            &api.put(
+                &format!("/api/v1/databases/{id}/exposure"),
+                json!({"public": true, "confirm": slug}),
+            )
+            .await,
+            200,
+        );
+        let dep = wait_deployment(&api, exposed["deployment_id"].as_str().unwrap()).await;
+        assert_eq!(dep["state"], "succeeded", "{engine} public: {dep}");
+        let view = expect(
+            &api.post(
+                &format!("/api/v1/databases/{id}/connection/reveal"),
+                json!({}),
+            )
+            .await,
+            200,
+        );
+        dbs.push((engine, slug, view));
+    }
+    for (engine, slug, view) in &dbs {
+        let c = &view["connection"];
+        let port = u16::try_from(c["public_port"].as_i64().unwrap()).unwrap();
+        let ca = c["tls"]["ca_certificate"].as_str().unwrap().to_owned();
+        let password = c["password"].as_str().unwrap().to_owned();
+        wait_for(
+            "public port accepts connections",
+            Duration::from_secs(60),
+            || async {
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_ok()
+            },
+        )
+        .await;
+        if *engine == "valkey" {
+            assert_eq!(c["tls"]["required"], true);
+            // TLS, verified against Kubeify's CA (the slug is a SAN).
+            let mut last = String::new();
+            let mut ok = false;
+            for _ in 0..20 {
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                match tls_to(tcp, slug, &ca).await {
+                    Ok(mut s) => {
+                        s.write_all(format!("AUTH {password}\r\nPING\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let mut buf = vec![0u8; 64];
+                        let mut got = String::new();
+                        while !got.contains("+PONG") {
+                            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+                                .await
+                                .map_or(0, |r| r.unwrap_or(0));
+                            if n == 0 {
+                                break;
+                            }
+                            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                        if got.contains("+OK") && got.contains("+PONG") {
+                            ok = true;
+                            break;
+                        }
+                        last = got;
+                    }
+                    Err(e) => last = e,
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(ok, "valkey over TLS: {last}");
+            // Plain to the public port: no answer from the server.
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let _ = tcp
+                .write_all(format!("AUTH {password}\r\nPING\r\n").as_bytes())
+                .await;
+            let mut buf = vec![0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+                .await
+                .map_or(0, |r| r.unwrap_or(0));
+            let got = String::from_utf8_lossy(&buf[..n]);
+            assert!(!got.contains("PONG") && !got.contains("+OK"), "{got}");
+        } else {
+            assert_eq!(c["tls"]["required"], false);
+            assert!(
+                c["public_url"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("sslmode=verify-full")
+            );
+            let mut last = String::new();
+            let mut ok = false;
+            for _ in 0..20 {
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                // SSLRequest: length 8, code 80877103.
+                tcp.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+                    .await
+                    .unwrap();
+                let mut b = [0u8; 1];
+                let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut b))
+                    .await
+                    .map_or(0, |r| r.unwrap_or(0));
+                if n == 1 && b[0] == b'S' {
+                    match tls_to(tcp, slug, &ca).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                } else {
+                    last = format!("answer {:?}", &b[..n]);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(ok, "postgres over TLS: {last}");
+        }
+    }
+    // Renewal without a deploy (secfix-d #1): a renewal issues a new
+    // certificate, the agent replaces the mounted files in place and the
+    // engine reloads them. No deployment, no restart.
+    for (engine, slug, view) in &dbs {
+        let id = view["id"].as_str().unwrap().to_owned();
+        let c = &view["connection"];
+        let port = u16::try_from(c["public_port"].as_i64().unwrap()).unwrap();
+        let ca = c["tls"]["ca_certificate"].as_str().unwrap().to_owned();
+        let before = served_leaf(engine, port, slug, &ca).await.unwrap();
+        let count = |v: &Value| v["items"].as_array().map_or(0, Vec::len);
+        let deployments = count(&expect(
+            &api.get(&format!("/api/v1/resources/{id}/deployments"))
+                .await,
+            200,
+        ));
+        let started = container_started_at(&id);
+        let r = api
+            .post(&format!("/api/v1/databases/{id}/tls/renew"), json!({}))
+            .await;
+        expect(&r, 202);
+        let engine: &str = engine;
+        wait_for(
+            "the renewed certificate is served",
+            Duration::from_secs(180),
+            || {
+                let (slug, ca, before) = (slug.clone(), ca.clone(), before.clone());
+                async move {
+                    served_leaf(engine, port, &slug, &ca)
+                        .await
+                        .is_ok_and(|l| l != before)
+                }
+            },
+        )
+        .await;
+        let v = expect(&api.get(&format!("/api/v1/databases/{id}")).await, 200);
+        let tls = &v["connection"]["tls"];
+        assert_eq!(tls["last_delivery"], "reload", "{engine}: {tls}");
+        assert_eq!(tls["issuer"], "kubeify", "{engine}: {tls}");
+        assert!(tls["last_error"].is_null(), "{engine}: {tls}");
+        assert_eq!(
+            count(&expect(
+                &api.get(&format!("/api/v1/resources/{id}/deployments"))
+                    .await,
+                200,
+            )),
+            deployments,
+            "{engine}: no deployment"
+        );
+        assert_eq!(container_started_at(&id), started, "{engine}: no restart");
+        // Renewing again right away is refused.
+        let again = api
+            .post(&format!("/api/v1/databases/{id}/tls/renew"), json!({}))
+            .await;
+        assert_eq!(again.0, 409, "{}", again.1);
+    }
+    ctx.finish().await;
+}
+
+/// When the database container of `resource` started (Docker).
+fn container_started_at(resource: &str) -> String {
+    let out = std::process::Command::new("docker")
+        .args([
+            "ps",
+            "-q",
+            "--filter",
+            &format!("label=kubeify.resource={resource}"),
+        ])
+        .output()
+        .unwrap();
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(!id.is_empty() && !id.contains('\n'), "one container: {id}");
+    let out = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.StartedAt}}", &id])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The leaf certificate (DER) a public database presents, verified against
+/// `ca` for `name` (Postgres after its `SSLRequest`).
+async fn served_leaf(engine: &str, port: u16, name: &str, ca: &str) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    if engine == "postgres" {
+        tcp.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut b = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut b))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if b[0] != b'S' {
+            return Err(format!("answer {b:?}"));
+        }
+    }
+    let s = tls_to(tcp, name, ca).await?;
+    s.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| "no certificate".to_owned())
 }

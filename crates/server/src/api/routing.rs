@@ -300,7 +300,9 @@ pub async fn generate_domain(
         return Err(not_found("resource", r.id));
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    db::set_generated_declined(m.conn(), r.id, false).await?;
+    // Named first, then the resource row: naming a preview's resource
+    // updates the preview's row, and closing a preview locks the preview
+    // before its resources (`github::preview::close_previews`).
     let Some(g) = crate::routing::insert_generated(&state, m.conn(), &c, &base, port).await? else {
         drop(m);
         if let Some(d) = db::list_for_resource(&state.pool, r.id)
@@ -318,6 +320,7 @@ pub async fn generate_domain(
             ),
         ));
     };
+    db::set_generated_declined(m.conn(), r.id, false).await?;
     let d = db::get(&mut *m.conn(), g.id)
         .await?
         .ok_or_else(|| not_found("domain", g.id))?;
@@ -333,6 +336,7 @@ pub async fn generate_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
@@ -364,6 +368,7 @@ pub async fn create_domain(
     let id = Uuid::now_v7();
     let w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::lock_database_domain(m.conn(), &r, id).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, id, &w, public_host.as_deref()).await?;
     db::insert(
@@ -392,7 +397,23 @@ pub async fn create_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// A database's domain changed: its certificate is checked now (names,
+/// the domain's public certificate) instead of at the next hourly pass.
+async fn database_domain_changed(state: &AppState, r: &kubeify_db::deploy::Resource) {
+    if r.kind != "database" {
+        return;
+    }
+    let key = format!(
+        "domain:{}",
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    if let Err(e) = crate::ops::database_tls::enqueue(state, r.id.as_uuid(), &key, false).await {
+        tracing::warn!(resource = %r.id, error = %e, "queueing a database certificate check");
+    }
 }
 
 /// Loads a domain and authorizes `permission` on its resource.
@@ -464,6 +485,7 @@ pub async fn update_domain(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::lock_database_domain(m.conn(), &r, before.id).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     db::update(m.conn(), before.id, &w)
@@ -487,6 +509,7 @@ pub async fn update_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok(Json(view))
 }
 
@@ -513,9 +536,12 @@ pub async fn delete_domain(
     // a preview's app could not be taken offline). The preview's URL must
     // not keep naming the removed host: it moves to the environment's next
     // generated name, or is cleared.
+    //
+    // The preview row before the resource row: closing a preview locks
+    // them in that order (`github::preview::close_previews`).
     if d.kind != "custom" {
-        db::set_generated_declined(m.conn(), r.id, true).await?;
         db::repoint_preview_url(m.conn(), d.environment_id, &d.hostname).await?;
+        db::set_generated_declined(m.conn(), r.id, true).await?;
     }
     m.commit(
         AuditEntry::new("domain.delete", domain_audit(&d))
@@ -525,6 +551,7 @@ pub async fn delete_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -58,6 +58,7 @@ fn app_spec() -> ResourceSpec {
         limits: Limits {
             cpu_millicores: Some(500),
             memory_mb: Some(256),
+            pids: None,
         },
         health_check: Some(HealthCheck {
             probe: Probe::Http {
@@ -274,6 +275,7 @@ fn pod(d: &Value) -> &Value {
 fn environment_objects() {
     let mut c = cluster();
     c.egress_blocked.push("10.213.128.0/17".into());
+    c.egress_blocked.push("fd7a:115c:a1e0::/48".into());
     let objs = environment(&EnvironmentInput {
         org: ORG,
         project: PROJECT,
@@ -343,9 +345,27 @@ fn environment_objects() {
             "{blocked}: {v4}"
         );
     }
+    // LAN and VPC addresses stay reachable, Docker's pools included (the
+    // host firewall keeps pods and Docker workloads on a node apart).
+    for open in [
+        "172.16.0.0/12",
+        "172.31.0.0/16",
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+    ] {
+        assert!(
+            !v4["except"].as_array().unwrap().iter().any(|x| x == open),
+            "{open}: {v4}"
+        );
+    }
     let v6 = &rules[2]["to"][1]["ipBlock"];
     assert_eq!(v6["cidr"], "::/0");
-    for blocked in ["fd00:ec2::254/128", "fd20:ce::/48", "fe80::/10"] {
+    for blocked in [
+        "fd00:ec2::254/128",
+        "fd20:ce::/48",
+        "fe80::/10",
+        "fd7a:115c:a1e0::/48",
+    ] {
         assert!(
             v6["except"]
                 .as_array()

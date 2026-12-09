@@ -19,6 +19,14 @@
 //!   `forward` (and out of the mesh interface), before the bridges are
 //!   trusted. Kubeify's labelled system build network reaches the overlay
 //!   only on the managed registry's port (BuildKit pushes there);
+//! - **pods and Docker workloads never meet on a node**: on a k3s node,
+//!   new connections between the pod interfaces and the bridges of
+//!   Kubeify's workload and build networks are dropped in both directions
+//!   (Docker before 28 routes to unpublished container addresses), except
+//!   DNATed connections to public ports (reachable from the internet
+//!   anyway); and those bridges never reach the cluster's Service network
+//!   (kube-proxy DNATs `10.43.0.1:443` to the API server on the mesh, past
+//!   the mesh guard's original-destination match);
 //! - **Docker coexistence**: Docker-published container ports are DNATed in
 //!   `prerouting` and never traverse `input`, so a `forward` chain (priority
 //!   before Docker's own chains; a drop in any base chain is final) drops
@@ -177,6 +185,10 @@ pub struct Policy {
     /// (node addresses are mesh addresses).
     #[serde(default)]
     pub cluster_mesh_ports: BTreeSet<u16>,
+    /// The cluster's Service network(s) (`10.43.0.0/16`) on a k3s node:
+    /// Docker workloads and builds never reach them.
+    #[serde(default)]
+    pub cluster_service_cidrs: BTreeSet<String>,
 }
 
 /// Default port of the managed registry on the mesh.
@@ -266,6 +278,8 @@ impl Policy {
         }
         self.cluster_bridges.retain(|b| safe_ifname(b));
         self.cluster_mesh_ports.remove(&0);
+        self.cluster_service_cidrs
+            .retain(|c| valid_cidr(c).is_some());
         // Pods are containers: trusted towards the host like Docker's
         // bridges (after the mesh guard).
         let cluster = self.cluster_bridges.clone();
@@ -345,6 +359,61 @@ impl Policy {
         }
     }
 
+    /// Kubeify's Docker-side bridges (workload and build networks), which
+    /// pods and the cluster's Services are kept apart from.
+    fn docker_side(&self) -> BTreeSet<String> {
+        self.workload_bridges
+            .union(&self.build_bridges)
+            .cloned()
+            .collect()
+    }
+
+    /// Drops that keep Kubeify's Docker workloads and a k3s node's pods
+    /// apart (rendered after the mesh guard, before the bridges are
+    /// trusted): the Docker side never reaches the cluster's Service
+    /// network (by original destination, so kube-proxy's DNAT to the API
+    /// server on the mesh or to a pod does not slip past), and new
+    /// connections between the pod interfaces and the Docker side are
+    /// dropped both ways (`forward`), except DNATed connections to public
+    /// ports.
+    fn cluster_guard(&self, out: &mut String, forward: bool) {
+        let docker = self.docker_side();
+        if docker.is_empty() {
+            return;
+        }
+        let dset = Self::set_of(&docker);
+        for c in &self.cluster_service_cidrs {
+            let Some(v4) = valid_cidr(c) else { continue };
+            let _ = writeln!(
+                out,
+                "\t\tiifname {dset} ct original {} daddr {c} drop comment \"kubeify: workloads never reach the cluster's Services\"",
+                if v4 { "ip" } else { "ip6" }
+            );
+        }
+        if !forward || self.cluster_bridges.is_empty() {
+            return;
+        }
+        let cset = Self::set_of(&self.cluster_bridges);
+        for (from, to, what) in [
+            (&dset, &cset, "workloads never reach pods"),
+            (&cset, &dset, "pods never reach workloads"),
+        ] {
+            for (proto, ports_set) in [("tcp", &self.public_tcp), ("udp", &self.public_udp)] {
+                if !ports_set.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "\t\tiifname {from} oifname {to} ct status dnat meta l4proto {proto} ct original proto-dst {{ {} }} accept comment \"kubeify: public ports\"",
+                        ports(ports_set)
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "\t\tiifname {from} oifname {to} drop comment \"kubeify: {what}\""
+            );
+        }
+    }
+
     /// Drops that keep containers and pods (every bridge, Docker and k3s
     /// alike) away from cloud instance metadata: link-local IPv4 (AWS, GCP,
     /// Azure IMDS, OpenStack, DigitalOcean, Hetzner…), Alibaba Cloud's
@@ -395,6 +464,7 @@ impl Policy {
         }
         self.mesh_guard(out, true);
         self.metadata_guard(out);
+        self.cluster_guard(out, true);
         let _ = writeln!(
             out,
             "\t\tiifname {} accept comment \"kubeify: from containers\"",
@@ -468,6 +538,7 @@ impl Policy {
             let _ = writeln!(o, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
         }
         self.mesh_guard(&mut o, false);
+        self.cluster_guard(&mut o, false);
         let _ = writeln!(
             o,
             "\t\tiifname {} accept comment \"kubeify: containers to host\"",
@@ -519,6 +590,7 @@ impl Policy {
         let _ = writeln!(o, "table inet {TABLE} {{");
         let mut guard = String::new();
         self.mesh_guard(&mut guard, false);
+        self.cluster_guard(&mut guard, false);
         if !guard.is_empty() {
             let _ = writeln!(o, "\tchain input {{");
             let _ = writeln!(
@@ -1005,6 +1077,97 @@ mod tests {
         }
         // ufw/firewalld: the forward table carries the same guard.
         assert!(p.nft_forward_table().contains(deny));
+    }
+
+    /// Security review: on a k3s node, pods and Kubeify's Docker
+    /// workloads (and builds) never open connections to each other (Docker
+    /// before 28 routes to unpublished container addresses), except
+    /// DNATed ones to public ports; the Docker side never reaches the
+    /// cluster's Service network (`10.43.0.1:443` is DNATed to the API
+    /// server on the mesh, past the mesh guard). All before the bridges
+    /// are trusted, on every backend.
+    #[test]
+    fn pods_and_docker_workloads_never_meet() {
+        let mut p = policy();
+        p.mesh.overlay = vec!["10.213.128.0/17".into()];
+        p.workload_bridges = ["br-0123456789ab".to_owned()].into();
+        p.build_bridges = ["br-bbbbbbbbbbbb".to_owned()].into();
+        p.cluster_bridges = ["cni0".to_owned(), "flannel.1".to_owned()].into();
+        p.cluster_mesh_ports = [6443, 10250].into();
+        p.public_udp = [31053].into();
+        p.cluster_service_cidrs = [
+            "10.43.0.0/16".to_owned(),
+            "fd00:43::/112".to_owned(),
+            "bad".to_owned(),
+        ]
+        .into();
+        let p = p.normalized();
+        assert!(!p.cluster_service_cidrs.contains("bad"));
+        let docker = "{ \"br-0123456789ab\", \"br-bbbbbbbbbbbb\" }";
+        let pods = "{ \"cni0\", \"flannel.1\" }";
+        let svc4 = format!("iifname {docker} ct original ip daddr 10.43.0.0/16 drop");
+        let svc6 = format!("iifname {docker} ct original ip6 daddr fd00:43::/112 drop");
+        for table in [p.nft_table(), p.nft_forward_table()] {
+            let input = &table[table
+                .find("chain input")
+                .unwrap_or_else(|| panic!("{table}"))
+                ..table.find("chain forward").unwrap()];
+            let forward = &table[table.find("chain forward").unwrap()..];
+            // The Service network, in input (a local API server) and
+            // forward.
+            for chain in [input, forward] {
+                assert!(chain.contains(&svc4), "{chain}");
+                assert!(chain.contains(&svc6), "{chain}");
+            }
+            assert!(!input.contains("oifname"), "{input}");
+            let trust = forward
+                .find("accept comment \"kubeify: from containers\"")
+                .unwrap();
+            for (from, to, what) in [
+                (docker, pods, "workloads never reach pods"),
+                (pods, docker, "pods never reach workloads"),
+            ] {
+                let tcp = forward
+                    .find(&format!(
+                        "iifname {from} oifname {to} ct status dnat meta l4proto tcp ct original proto-dst {{ 80, 443, 8443 }} accept"
+                    ))
+                    .unwrap_or_else(|| panic!("{forward}"));
+                assert!(forward.contains(&format!(
+                    "iifname {from} oifname {to} ct status dnat meta l4proto udp ct original proto-dst {{ 31053 }} accept"
+                )));
+                let drop = forward
+                    .find(&format!(
+                        "iifname {from} oifname {to} drop comment \"kubeify: {what}\""
+                    ))
+                    .unwrap_or_else(|| panic!("{forward}"));
+                assert!(tcp < drop && drop < trust, "{forward}");
+            }
+            // The Service drop comes before the public-port exception
+            // (ClusterIP:80 is DNATed with a public original port).
+            assert!(forward.find(&svc4).unwrap() < forward.find("ct status dnat meta").unwrap());
+            // Established connections still pass first.
+            assert!(
+                forward.find("ct state established,related accept").unwrap()
+                    < forward.find(&svc4).unwrap()
+            );
+        }
+        // Without k3s nothing changes for Docker-only hosts.
+        let mut plain = policy();
+        plain.workload_bridges = ["br-0123456789ab".to_owned()].into();
+        let t = plain.normalized().nft_table();
+        assert!(
+            !t.contains("Services") && !t.contains("never reach pods"),
+            "{t}"
+        );
+        // A k3s node without Kubeify workloads: no Docker-side rules.
+        let mut pods_only = policy();
+        pods_only.cluster_bridges = ["cni0".to_owned()].into();
+        pods_only.cluster_service_cidrs = ["10.43.0.0/16".to_owned()].into();
+        let t = pods_only.normalized().nft_table();
+        assert!(
+            !t.contains("10.43.0.0/16") && !t.contains("never reach"),
+            "{t}"
+        );
     }
 
     #[test]

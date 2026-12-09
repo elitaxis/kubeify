@@ -165,6 +165,9 @@ pub fn check_pod(pod: &Value, base: &str, policy: &RuntimePolicy) -> Vec<Violati
             ));
         }
     }
+    if policy.block_privileged {
+        check_pod_privileges(pod, base, &mut out);
+    }
     let pod_non_root = is_true(pod, "/securityContext/runAsNonRoot");
     for list in ["initContainers", "containers", "ephemeralContainers"] {
         let Some(cs) = pod.get(list).and_then(Value::as_array) else {
@@ -189,7 +192,13 @@ pub fn check_pod(pod: &Value, base: &str, policy: &RuntimePolicy) -> Vec<Violati
 ///   files, pull credentials): never another Secret of the namespace;
 /// - Services keep a plain type (`ClusterIP`, `NodePort`, `LoadBalancer`)
 ///   and never carry `externalIPs`, an `externalName`, a requested load
-///   balancer address or source ranges (CVE-2020-8554).
+///   balancer address or source ranges (CVE-2020-8554);
+/// - pods are scheduled by the tenant rules of the spec and overrides
+///   ([`scheduling_refusals`]): no `nodeName`, no node selector or
+///   required node affinity on node identities, nothing on control-plane
+///   roles, no tolerations of every taint or of control-plane,
+///   critical-addon, cordoned or Kubeify taints, no pod affinity across
+///   namespaces.
 #[must_use]
 pub fn check_rendered(
     objects: &[super::render::Object],
@@ -252,6 +261,9 @@ pub fn check_rendered(
                 }
             }
         }
+        for why in scheduling_refusals(pod) {
+            out.push(format!("{}: {why}", o.key()));
+        }
         for name in secret_refs(pod) {
             if !secrets.contains(&name.as_str()) {
                 out.push(format!(
@@ -260,6 +272,35 @@ pub fn check_rendered(
                 ));
             }
         }
+    }
+    out
+}
+
+/// Why a final pod spec's scheduling is refused (the rules of
+/// [`kubeify_core::deploy::kubernetes::refused_node_key`] and
+/// [`kubeify_core::deploy::kubernetes::refused_toleration`], applied
+/// again after rendering and patching).
+#[must_use]
+pub fn scheduling_refusals(pod: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if pod.get("nodeName").is_some_and(|v| !v.is_null()) {
+        out.push("pods never set nodeName".to_owned());
+    }
+    for k in pod
+        .get("nodeSelector")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        if let Some(why) = kubeify_core::deploy::kubernetes::refused_node_key(k, true) {
+            out.push(format!("node selector: {why}"));
+        }
+    }
+    if let Some(why) = super::overrides::check_affinity(pod.get("affinity")) {
+        out.push(why);
+    }
+    if let Some(why) = super::overrides::check_tolerations(pod.get("tolerations")) {
+        out.push(why);
     }
     out
 }
@@ -290,8 +331,73 @@ pub fn images_of(objects: &[super::render::Object]) -> Vec<String> {
     out
 }
 
+/// Sysctls the Pod Security baseline allows (namespaced, safe).
+const SAFE_SYSCTLS: &[&str] = &[
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+];
+
+/// Pod-level privileges `block_privileged` refuses (defense in depth next
+/// to Pod Security Admission): an unconfined seccomp or AppArmor profile
+/// for every container, sysctls outside the baseline's safe set, and
+/// Windows host-process pods.
+fn check_pod_privileges(pod: &Value, base: &str, out: &mut Vec<Violation>) {
+    if pod
+        .pointer("/securityContext/seccompProfile/type")
+        .and_then(Value::as_str)
+        == Some("Unconfined")
+    {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/seccompProfile"),
+            "an unconfined seccomp profile is blocked by the runtime policy",
+        ));
+    }
+    if pod
+        .pointer("/securityContext/appArmorProfile/type")
+        .and_then(Value::as_str)
+        == Some("Unconfined")
+    {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/appArmorProfile"),
+            "an unconfined AppArmor profile is blocked by the runtime policy",
+        ));
+    }
+    if let Some(sysctls) = pod
+        .pointer("/securityContext/sysctls")
+        .and_then(Value::as_array)
+    {
+        for (i, s) in sysctls.iter().enumerate() {
+            let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !SAFE_SYSCTLS.contains(&name) {
+                out.push(v(
+                    "block_privileged",
+                    format!("{base}/securityContext/sysctls/{i}"),
+                    &format!("the sysctl {name} is blocked by the runtime policy"),
+                ));
+            }
+        }
+    }
+    if is_true(pod, "/securityContext/windowsOptions/hostProcess") {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/windowsOptions/hostProcess"),
+            "host-process pods are blocked by the runtime policy",
+        ));
+    }
+}
+
 /// Names of the Secrets a pod spec references (volumes, projected
-/// volumes, environment, pull secrets).
+/// volumes, volume plugins' credentials, environment, pull secrets).
 fn secret_refs(pod: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |v: Option<&Value>| {
@@ -306,6 +412,20 @@ fn secret_refs(pod: &Value) -> Vec<String> {
         .flatten()
     {
         push(v.pointer("/secret/secretName"));
+        // Volume plugins that read credentials from a Secret of the
+        // namespace.
+        for ptr in [
+            "/csi/nodePublishSecretRef/name",
+            "/cephfs/secretRef/name",
+            "/rbd/secretRef/name",
+            "/flexVolume/secretRef/name",
+            "/iscsi/secretRef/name",
+            "/scaleIO/secretRef/name",
+            "/storageos/secretRef/name",
+            "/azureFile/secretName",
+        ] {
+            push(v.pointer(ptr));
+        }
         for s in v
             .pointer("/projected/sources")
             .and_then(Value::as_array)
@@ -394,6 +514,23 @@ fn check_container(
                 "block_privileged",
                 format!("{base}/securityContext/seccompProfile"),
                 "an unconfined seccomp profile is blocked by the runtime policy",
+            ));
+        }
+        if c.pointer("/securityContext/appArmorProfile/type")
+            .and_then(Value::as_str)
+            == Some("Unconfined")
+        {
+            out.push(v(
+                "block_privileged",
+                format!("{base}/securityContext/appArmorProfile"),
+                "an unconfined AppArmor profile is blocked by the runtime policy",
+            ));
+        }
+        if is_true(c, "/securityContext/windowsOptions/hostProcess") {
+            out.push(v(
+                "block_privileged",
+                format!("{base}/securityContext/windowsOptions/hostProcess"),
+                "host-process containers are blocked by the runtime policy",
             ));
         }
     }
@@ -556,6 +693,63 @@ mod tests {
         assert!(check_object("Service", &cron, &strict).is_empty());
     }
 
+    /// Security review (info): pod-level privileges are refused like the
+    /// container-level ones (defense in depth next to Pod Security).
+    #[test]
+    fn pod_level_privileges() {
+        let obj = json!({"spec": {"template": {"spec": {
+            "securityContext": {
+                "seccompProfile": {"type": "Unconfined"},
+                "appArmorProfile": {"type": "Unconfined"},
+                "sysctls": [
+                    {"name": "net.ipv4.tcp_syncookies", "value": "1"},
+                    {"name": "kernel.msgmax", "value": "65536"}
+                ],
+                "windowsOptions": {"hostProcess": true}
+            },
+            "containers": [{"name": "app", "securityContext": {
+                "appArmorProfile": {"type": "Unconfined"},
+                "windowsOptions": {"hostProcess": true}
+            }}]
+        }}}});
+        let r = rules(&check_object("Deployment", &obj, &RuntimePolicy::default()));
+        let p = "block_privileged@/spec/template/spec";
+        for want in [
+            format!("{p}/securityContext/seccompProfile"),
+            format!("{p}/securityContext/appArmorProfile"),
+            format!("{p}/securityContext/sysctls/1"),
+            format!("{p}/securityContext/windowsOptions/hostProcess"),
+            format!("{p}/containers/0/securityContext/appArmorProfile"),
+            format!("{p}/containers/0/securityContext/windowsOptions/hostProcess"),
+        ] {
+            assert!(r.contains(&want), "missing {want} in {r:?}");
+        }
+        // The safe sysctl passes.
+        assert!(!r.iter().any(|x| x.ends_with("sysctls/0")), "{r:?}");
+        // Runtime-default profiles pass.
+        let ok = json!({"spec": {"template": {"spec": {
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"},
+                                "appArmorProfile": {"type": "RuntimeDefault"}},
+            "containers": [{"name": "app"}]
+        }}}});
+        assert!(check_object("Deployment", &ok, &RuntimePolicy::default()).is_empty());
+    }
+
+    /// Security review (info): Secrets named by volume plugins (CSI
+    /// `nodePublishSecretRef` and the in-tree plugins) count as references.
+    #[test]
+    fn volume_plugin_secrets_are_references() {
+        let pod = json!({"volumes": [
+            {"name": "a", "csi": {"driver": "x", "nodePublishSecretRef": {"name": "other-csi"}}},
+            {"name": "b", "cephfs": {"monitors": [], "secretRef": {"name": "other-ceph"}}},
+            {"name": "c", "azureFile": {"secretName": "other-azure", "shareName": "s"}}
+        ], "containers": [{"name": "app"}]});
+        let refs = secret_refs(&pod);
+        for n in ["other-csi", "other-ceph", "other-azure"] {
+            assert!(refs.contains(&n.to_owned()), "{n} in {refs:?}");
+        }
+    }
+
     /// Final checks: foreign images, unpinned images, foreign Secrets and
     /// Service addresses are caught whatever produced them.
     #[test]
@@ -615,6 +809,83 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("pinned"))
         );
+    }
+
+    /// Scheduling is checked again on the final pod specs, whatever
+    /// produced them (a spec saved before the rules, a patch).
+    #[test]
+    fn rendered_scheduling_checks() {
+        use crate::k8s::render::{Kind, Object};
+        let deployment = |pod: Value| {
+            let mut pod = pod;
+            pod["containers"] = json!([{"name": "app", "image": "r/a@sha256:aa"}]);
+            vec![Object {
+                kind: Kind::Deployment,
+                name: "web".into(),
+                namespace: Some("ns".into()),
+                body: json!({"spec": {"template": {"spec": pod}}}),
+                sensitive: false,
+            }]
+        };
+        let ok = deployment(json!({
+            "nodeSelector": {"disktype": "ssd"},
+            "tolerations": [{"key": "dedicated", "operator": "Exists"}],
+            "affinity": {
+                "nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                    {"weight": 50, "preference": {"matchExpressions": [
+                        {"key": "kubernetes.io/hostname", "operator": "In", "values": ["n1"]}]}}]},
+                "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                    {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname",
+                        "labelSelector": {"matchLabels": {"a": "b"}}}}]}}
+        }));
+        assert!(check_rendered(&ok, &["r/a@sha256:aa"], true).is_empty());
+        for (pod, want) in [
+            (json!({"nodeName": "cp-1"}), "never set nodeName"),
+            (
+                json!({"nodeSelector": {"kubernetes.io/hostname": "cp-1"}}),
+                "kubernetes.io/hostname",
+            ),
+            (
+                json!({"nodeSelector": {"kubeify.dev/server-id": "x"}}),
+                "kubeify.dev/server-id",
+            ),
+            (
+                json!({"nodeSelector": {"node-role.kubernetes.io/control-plane": "true"}}),
+                "control-plane placement",
+            ),
+            (
+                json!({"tolerations": [{"operator": "Exists"}]}),
+                "every taint",
+            ),
+            (
+                json!({"tolerations": [{"key": "node-role.kubernetes.io/control-plane",
+                                        "operator": "Exists", "effect": "NoSchedule"}]}),
+                "tolerating node-role.kubernetes.io/control-plane",
+            ),
+            (
+                json!({"tolerations": [{"key": "CriticalAddonsOnly", "operator": "Exists"}]}),
+                "tolerating CriticalAddonsOnly",
+            ),
+            (
+                json!({"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution":
+                    {"nodeSelectorTerms": [{"matchExpressions": [
+                        {"key": "k3s.io/internal-ip", "operator": "In", "values": ["10.0.0.1"]}]}]}}}}),
+                "k3s.io/internal-ip",
+            ),
+            (
+                json!({"affinity": {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+                    {"topologyKey": "kubernetes.io/hostname", "namespaces": ["other"],
+                     "labelSelector": {}}]}}}),
+                "own namespace",
+            ),
+        ] {
+            let v = check_rendered(&deployment(pod.clone()), &["r/a@sha256:aa"], true);
+            assert!(
+                v.iter()
+                    .any(|m| m.starts_with("Deployment/web: ") && m.contains(want)),
+                "{pod}: {want} missing in {v:?}"
+            );
+        }
     }
 
     #[test]

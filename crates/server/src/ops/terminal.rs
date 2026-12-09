@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::channels::{self, Event, Input};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
+use crate::auth::live::{REVOKED_CLOSE_CODE, StreamAuth, recheck_interval};
 use crate::secrets::SecretContext;
 use crate::state::AppState;
 use kubeify_proto::agent::v1 as pb;
@@ -200,6 +201,10 @@ pub struct Bridge {
     /// A channel opened elsewhere (Kubernetes pod exec); `None`: open
     /// `open` on `server` through its agent.
     pub preopened: Option<channels::Channel>,
+    /// Re-checked every 30 s: the session closes once the caller's
+    /// session or token ends, the user is disabled, or the permission is
+    /// removed.
+    pub auth: StreamAuth,
 }
 
 async fn send_json(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
@@ -247,6 +252,7 @@ pub async fn run(mut socket: WebSocket, mut b: Bridge) {
     };
     let (mut bytes_in, mut bytes_out) = (0_i64, 0_i64);
     let mut exit_code: Option<i64> = None;
+    let mut revoked: Option<&'static str> = None;
     let reason: String = match ch {
         Err(e) => {
             let _ = send_json(&mut socket, &ServerMessage::Error { message: e.clone() }).await;
@@ -264,7 +270,9 @@ pub async fn run(mut socket: WebSocket, mut b: Bridge) {
             )
             .await;
             let deadline = tokio::time::Instant::now() + MAX_SESSION;
-            let mut touch = tokio::time::interval(Duration::from_secs(30));
+            // Touches the row (stale sessions close after 3 minutes) and re-checks
+            // the caller (`server.stream_recheck_interval`, at most 60 s).
+            let mut touch = tokio::time::interval(recheck_interval(&state));
             touch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut client_gone = false;
             let mut closing_since: Option<Instant> = None;
@@ -285,6 +293,14 @@ pub async fn run(mut socket: WebSocket, mut b: Bridge) {
                         let _ = db::touch_terminal_session(&state.pool, b.session_id, bytes_in, bytes_out).await;
                         if let Some(r) = recorder.as_mut() {
                             r.flush(&state, false).await;
+                        }
+                        if let Err(why) = b.auth.recheck(&state).await {
+                            let _ = ch.input.send(Input { close: true, ..Default::default() }).await;
+                            if !client_gone {
+                                let _ = send_json(&mut socket, &ServerMessage::Closed { exit_code: -1, reason: why.into() }).await;
+                            }
+                            revoked = Some(why);
+                            break why.into();
                         }
                     }
                     m = socket.recv(), if !client_gone => match m {
@@ -403,10 +419,14 @@ pub async fn run(mut socket: WebSocket, mut b: Bridge) {
             Err(e) => tracing::warn!(error = ?e, "cannot audit the end of a terminal session"),
         }
     }
+    let (code, why) = match revoked {
+        Some(why) => (REVOKED_CLOSE_CODE, why),
+        None => (1000, "terminal closed"),
+    };
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
-            code: 1000,
-            reason: "terminal closed".into(),
+            code,
+            reason: why.into(),
         })))
         .await;
 }

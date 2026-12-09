@@ -9,8 +9,8 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, StatusCode};
-use kubeify_core::authz::{self, Permission};
-use kubeify_core::deploy::spec::ResourceSpec;
+use kubeify_core::authz::{self, Permission, Target};
+use kubeify_core::deploy::spec::{ResourceKind, ResourceSpec};
 use kubeify_core::deploy::{DeploymentState, Trigger};
 use kubeify_core::{DeploymentId, Error as CoreError, ResourceId};
 use kubeify_db::deploy::{self as db, Deployment, Resource};
@@ -26,6 +26,7 @@ use super::deploy_controls::DeploymentRequestView;
 use super::resources::{load_authorized, load_resource, resource_target};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditExempt, Mutation};
+use crate::auth::live::{Need, REVOKED_CLOSE_CODE, StreamAuth, recheck_interval};
 use crate::deploy::ops::{self, Request, resource_audit};
 use crate::deploy::snapshot;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
@@ -505,6 +506,11 @@ pub async fn scale_resource(
     .await?;
     let mut spec: ResourceSpec = serde_json::from_value(r.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    // One-click databases run a single server (one data directory), also
+    // when the replicas are stored for a stopped database.
+    if r.kind == ResourceKind::Database.as_str() && req.replicas > 1 {
+        return Err(CoreError::Conflict("databases run a single replica".into()).into());
+    }
     if spec.host_network && req.replicas > 1 {
         return Err(ApiError::invalid_field(
             "replicas",
@@ -1150,8 +1156,23 @@ pub async fn deployment_events(
     }
     let ws = ws.map_err(|r| ApiError::http(r.status(), Some(r.body_text())))?;
     let (d, r) = load_deployment(&state, &caller, deployment_id, Permission::ResourceRead).await?;
-    let logs = authz::authorize(&caller.actor, Permission::LogRead, &resource_target(&r)).is_ok();
-    Ok(ws.on_upgrade(move |socket| stream(socket, state, d.id, r.current_deployment_id, logs)))
+    let target = resource_target(&r);
+    let logs = authz::authorize(&caller.actor, Permission::LogRead, &target).is_ok();
+    let auth = StreamAuth::new(
+        &caller,
+        session.as_ref().map(|s| s.id),
+        Need::Permission(Permission::ResourceRead, target),
+    );
+    Ok(ws.on_upgrade(move |socket| {
+        stream(
+            socket,
+            state,
+            d.id,
+            r.current_deployment_id,
+            logs.then_some(target),
+            auth,
+        )
+    }))
 }
 
 async fn send(socket: &mut WebSocket, msg: &DeploymentStreamMessage) -> bool {
@@ -1166,13 +1187,17 @@ async fn stream(
     state: AppState,
     id: DeploymentId,
     current: Option<DeploymentId>,
-    logs: bool,
+    mut logs: Option<Target>,
+    mut auth: StreamAuth,
 ) {
     let _open = state.metrics.websocket();
     let mut events = state.events.subscribe();
     let mut after = 0;
     let mut last: Option<(String, Value)> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut recheck = tokio::time::interval(recheck_interval(&state));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.reset();
     loop {
         let Ok(Some(d)) = db::get_deployment(&state.pool, id).await else {
             break;
@@ -1192,7 +1217,7 @@ async fn stream(
                 return;
             }
         }
-        if logs
+        if logs.is_some()
             && let Ok(lines) = db::logs_after(&state.pool, id, after, 500).await
             && !lines.is_empty()
         {
@@ -1234,6 +1259,28 @@ async fn stream(
                 Err(RecvError::Closed) => break,
             },
             _ = tick.tick() => {}
+            _ = recheck.tick() => {
+                match auth.recheck_actor(&state).await {
+                    Err(why) => {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: REVOKED_CLOSE_CODE,
+                                reason: why.into(),
+                            })))
+                            .await;
+                        return;
+                    }
+                    // Log lines stop (the stream stays) once `log:read` is gone.
+                    Ok(Some(actor)) => {
+                        if logs.as_ref().is_some_and(|t| {
+                            authz::authorize(&actor, Permission::LogRead, t).is_err()
+                        }) {
+                            logs = None;
+                        }
+                    }
+                    Ok(None) => {}
+                }
+            }
         }
     }
     let _ = socket

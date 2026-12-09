@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.resource_id AS \"resource_id!\", r.org_id AS \"org_id!\",\n                  (SELECT dm.hostname FROM domains dm WHERE dm.resource_id = r.id\n                   ORDER BY dm.created_at, dm.id LIMIT 1) AS domain\n           FROM database_settings d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE d.public AND r.deleted_at IS NULL AND en.deleted_at IS NULL\n             AND p.deleted_at IS NULL\n           ORDER BY d.created_at, d.resource_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "database_settings",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "domain",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "9e023144d7b203cb8aebe81d7ff1c0d5372856a9c7da84febf12b0ea213bf535"
+}

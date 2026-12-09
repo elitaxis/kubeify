@@ -74,6 +74,36 @@ struct StoreConfig {
     bind_address: String,
     port: u16,
     namespaces: HashMap<String, String>,
+    /// Namespace → identity URIs it is served to (missing: any node).
+    #[serde(default)]
+    allowed: HashMap<String, Vec<String>>,
+    /// Identity URIs of removed servers.
+    #[serde(default)]
+    revoked: Vec<String>,
+}
+
+impl StoreConfig {
+    fn access(&self) -> kubeify_backup::destination::mesh::StoreAccess {
+        kubeify_backup::destination::mesh::StoreAccess {
+            tokens: self.namespaces.clone(),
+            allowed: self
+                .allowed
+                .iter()
+                .map(|(ns, uris)| (ns.clone(), uris.iter().cloned().collect()))
+                .collect(),
+            revoked: self.revoked.iter().cloned().collect(),
+        }
+    }
+}
+
+/// The node identity as the mesh store and clients use it.
+fn mesh_tls_of(paths: &Paths) -> Option<MeshTls> {
+    let id = crate::identity::Identity::load(paths).ok()?;
+    Some(MeshTls {
+        ca: id.ca.iter().map(|c| c.as_ref().to_vec()).collect(),
+        chain: id.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
+        key: zeroize::Zeroizing::new(id.key_der.clone()),
+    })
 }
 
 impl BackupAgent {
@@ -101,12 +131,7 @@ impl BackupAgent {
     }
 
     fn mesh_tls(&self) -> Option<MeshTls> {
-        let id = crate::identity::Identity::load(&self.paths).ok()?;
-        Some(MeshTls {
-            ca: id.ca.iter().map(|c| c.as_ref().to_vec()).collect(),
-            chain: id.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
-            key: zeroize::Zeroizing::new(id.key_der.clone()),
-        })
+        mesh_tls_of(&self.paths)
     }
 
     fn context(&self, allow_private: bool) -> OpenContext {
@@ -114,6 +139,9 @@ impl BackupAgent {
             allow_private_endpoints: allow_private,
             mesh_tls: self.mesh_tls(),
             read_only: false,
+            // The agent runs on the host: `local_addresses` sees its own
+            // addresses.
+            refused_networks: Vec::new(),
         }
     }
 
@@ -140,7 +168,7 @@ impl BackupAgent {
             if let Some(h) = cur.as_ref()
                 && h.listening == addr
             {
-                h.store.set_namespaces(cfg.namespaces.clone());
+                h.store.set_access(cfg.access());
                 return Ok(pb::BackupStoreStatus {
                     listening: addr,
                     namespaces: h.store.namespaces(),
@@ -156,10 +184,19 @@ impl BackupAgent {
         if addr.is_empty() {
             return Ok(pb::BackupStoreStatus::default());
         }
-        let tls = self.mesh_tls().ok_or_else(|| {
-            RuntimeError::new("identity_missing", "the agent has no node identity")
-        })?;
-        let server_tls = kubeify_backup::destination::mesh::server_tls(&tls)
+        if self.mesh_tls().is_none() {
+            return Err(RuntimeError::new(
+                "identity_missing",
+                "the agent has no node identity",
+            ));
+        }
+        // The certificate is re-read as it is renewed (every ~14 days),
+        // without restarting the listener.
+        let paths = self.paths.clone();
+        let server_tls =
+            kubeify_backup::destination::mesh::server_tls_reloading(Arc::new(move || {
+                mesh_tls_of(&paths)
+            }))
             .map_err(|e| RuntimeError::new("store_failed", e.to_string()))?;
         let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
             RuntimeError::new("store_failed", format!("cannot listen on {addr}: {e}"))
@@ -169,7 +206,7 @@ impl BackupAgent {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| addr.clone());
         let store = Arc::new(MeshStore::new(self.paths.state_dir.join(STORE_DIR)));
-        store.set_namespaces(cfg.namespaces.clone());
+        store.set_access(cfg.access());
         let stop = self.stop.child_token();
         let s2 = stop.clone();
         tokio::spawn(
@@ -207,6 +244,12 @@ impl BackupAgent {
             bind_address: c.bind_address.clone(),
             port: u16::try_from(c.port).unwrap_or(kubeify_backup::destination::mesh::DEFAULT_PORT),
             namespaces: c.namespaces.clone(),
+            allowed: c
+                .allowed
+                .iter()
+                .map(|(ns, ids)| (ns.clone(), ids.uris.clone()))
+                .collect(),
+            revoked: c.revoked.clone(),
         };
         let status = self.apply_store(&cfg).await?;
         let path = self.paths.state_dir.join(STORE_CONFIG);

@@ -94,8 +94,22 @@ pub const COMPONENTS: [&str; 3] = ["postgres", "server", "traefik"];
 /// the new server answers (the release's `web` image is no longer used).
 pub const LEGACY_WEB: &str = "web";
 
-/// Database name and role.
+/// Database name, and the bundled Postgres's bootstrap superuser
+/// (`POSTGRES_USER`): only the installer uses it.
 const DB_NAME: &str = "kubeify";
+/// The non-superuser role `kubeify-server` logs in as (owner of the
+/// database and everything in it; [`kubeify_core::dbrole`]).
+pub const SERVER_ROLE: &str = kubeify_core::dbrole::SERVER_ROLE;
+/// File holding [`SERVER_ROLE`]'s password, in both the Postgres secrets
+/// directory (uid 70, read by [`SERVER_ROLE_SQL_FILE`]) and the server
+/// secrets directory (uid 65532).
+pub const SERVER_ROLE_PASSWORD_FILE: &str = "server-role-password";
+/// psql script in the Postgres secrets directory that creates
+/// [`SERVER_ROLE`] and hands it the database ([`server_role_script`]).
+pub const SERVER_ROLE_SQL_FILE: &str = "server-role.sql";
+/// The server secrets file of installs before [`SERVER_ROLE`]: a copy of
+/// the superuser password. Removed once the server runs as the role.
+pub const LEGACY_SERVER_DB_PASSWORD_FILE: &str = "database-password";
 /// Where secret files are mounted in containers.
 pub const SECRETS_MOUNT: &str = "/run/secrets/kubeify";
 
@@ -217,6 +231,9 @@ pub struct StackConfig {
     pub jobs_class_kinds: Vec<String>,
     /// The master key is wrapped by Vault/OpenBao Transit (no key file).
     pub vault_transit: Option<crate::kms::VaultTransitState>,
+    /// External database: the operator accepted a URL that may connect in
+    /// plaintext to a public host (`database.allow_insecure_tls`).
+    pub database_allow_insecure_tls: bool,
 }
 
 /// Mesh part of the stack configuration.
@@ -383,6 +400,56 @@ pub fn postgres_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
     }
 }
 
+/// The psql script (run as the bootstrap superuser inside the Postgres
+/// container) that creates [`SERVER_ROLE`] without superuser rights, makes
+/// it the owner of the database and every object in it, and sets its
+/// password from [`SERVER_ROLE_PASSWORD_FILE`] (read by psql itself, so the
+/// password never appears in an argument). Idempotent.
+#[must_use]
+pub fn server_role_script() -> String {
+    format!(
+        "\\set ON_ERROR_STOP on\n\\set QUIET on\nBEGIN;\n{}\\set pw `cat {SECRETS_MOUNT}/{SERVER_ROLE_PASSWORD_FILE}`\n\
+         ALTER ROLE {SERVER_ROLE} PASSWORD :'pw';\n\\unset pw\nCOMMIT;\n",
+        kubeify_core::dbrole::take_ownership_sql(SERVER_ROLE, DB_NAME)
+    )
+}
+
+/// The command that runs [`server_role_script`] in the Postgres container.
+#[must_use]
+pub fn server_role_argv() -> Vec<String> {
+    [
+        "psql",
+        "-X",
+        "-q",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        DB_NAME,
+        "-d",
+        DB_NAME,
+        "-f",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([format!("{SECRETS_MOUNT}/{SERVER_ROLE_SQL_FILE}")])
+    .collect()
+}
+
+/// Creates or repairs [`SERVER_ROLE`] in the running bundled Postgres
+/// (`<prefix>-postgres`) before the server starts.
+pub async fn ensure_server_role(docker: &dyn crate::docker::DockerApi, prefix: &str) -> Result<()> {
+    let container = Names::new(prefix).container("postgres");
+    let out = docker.exec(&container, &server_role_argv()).await?;
+    if out.exit_code != 0 {
+        return Err(crate::error::Error::Conflict(format!(
+            "setting up the database role {SERVER_ROLE} failed (exit {}): {}",
+            out.exit_code,
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 /// The control-plane API container.
 #[must_use]
 pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
@@ -486,18 +553,23 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         (n.edge_network(), vec![]),
     ];
     match cfg.database {
+        // Not the superuser: the server owns its database and nothing more
+        // (`ensure_server_role` runs before the server starts).
         DatabaseMode::Bundled => env.extend([
             "KUBEIFY_DATABASE_HOST=postgres".to_owned(),
             "KUBEIFY_DATABASE_PORT=5432".to_owned(),
-            format!("KUBEIFY_DATABASE_USER={DB_NAME}"),
+            format!("KUBEIFY_DATABASE_USER={SERVER_ROLE}"),
             format!("KUBEIFY_DATABASE_NAME={DB_NAME}"),
-            format!("KUBEIFY_DATABASE_PASSWORD_FILE={SECRETS_MOUNT}/database-password"),
+            format!("KUBEIFY_DATABASE_PASSWORD_FILE={SECRETS_MOUNT}/{SERVER_ROLE_PASSWORD_FILE}"),
             "KUBEIFY_DATABASE_SSLMODE=disable".to_owned(),
         ]),
         DatabaseMode::External => {
             env.push(format!(
                 "KUBEIFY_DATABASE_URL_FILE={SECRETS_MOUNT}/{DATABASE_URL_FILE}"
             ));
+            if cfg.database_allow_insecure_tls {
+                env.push("KUBEIFY_DATABASE_ALLOW_INSECURE_TLS=true".to_owned());
+            }
         }
     }
     env.sort();
@@ -711,6 +783,7 @@ pub(crate) mod tests {
             jobs_classes: Vec::new(),
             jobs_class_kinds: Vec::new(),
             vault_transit: None,
+            database_allow_insecure_tls: false,
         }
     }
 
