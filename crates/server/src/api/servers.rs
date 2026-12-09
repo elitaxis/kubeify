@@ -744,6 +744,17 @@ pub async fn remove_server(
     .await?;
     if let Some(hub) = &state.agents {
         hub.revoke(id);
+        // Mesh backup stores: new tokens for the namespaces it was handed,
+        // and the removal pushed to every store (it refuses the server's
+        // certificate from now on).
+        let state = state.clone();
+        tokio::spawn(async move {
+            for store in crate::backup::destinations::rotate_after_removal(&state, id).await {
+                if let Err(e) = crate::backup::destinations::sync_store(&state, store).await {
+                    tracing::warn!(store = %store, error = %e, "cannot update a mesh backup store after a server removal");
+                }
+            }
+        });
     }
     Ok(StatusCode::NO_CONTENT)
 }

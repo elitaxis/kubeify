@@ -292,6 +292,64 @@ async fn new_restores_authorize_the_target_before_creating_it() {
     c.s.shutdown().await;
 }
 
+/// Security review (low): S3 and SFTP endpoints run in the control plane,
+/// whose container cannot see the host's addresses. A test against a
+/// control-plane host's address (as its agent reports it) is refused like
+/// one against the server's own address, and nothing is sent there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destination_tests_refuse_the_control_plane_hosts_addresses() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, is_control_plane, facts)
+         VALUES ($1, 'cp-host', 'online', true,
+                 jsonb_build_object('host_addresses', '[\"198.51.100.20\", \"2001:db8:1::9\"]'::jsonb))",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let url = format!("/api/v1/orgs/{org}/backup-destinations");
+    for (name, config) in [
+        (
+            "s3 v4",
+            json!({"kind": "s3", "endpoint": "https://198.51.100.20:9000", "path_style": true,
+                   "region": "us-east-1", "bucket": "backups", "access_key_id": "a",
+                   "secret_access_key": "s"}),
+        ),
+        (
+            "s3 mapped",
+            json!({"kind": "s3", "endpoint": "https://[::ffff:198.51.100.20]:9000",
+                   "path_style": true, "region": "us-east-1", "bucket": "backups",
+                   "access_key_id": "a", "secret_access_key": "s"}),
+        ),
+        (
+            "sftp v6",
+            json!({"kind": "sftp", "host": "2001:db8:1::9", "port": 22, "username": "u",
+                   "password": "p", "path": "/b"}),
+        ),
+    ] {
+        let d = expect(
+            &owner
+                .post(&url, json!({"name": name, "config": config}))
+                .await,
+            201,
+        );
+        let id = d["id"].as_str().unwrap();
+        let out = expect(
+            &owner
+                .post(&format!("/api/v1/backup-destinations/{id}/test"), json!({}))
+                .await,
+            200,
+        );
+        assert_eq!(out["ok"], false, "{name}: {out}");
+        let msg = out["message"].as_str().unwrap();
+        assert!(msg.contains("own address"), "{name}: {msg}");
+    }
+    c.s.shutdown().await;
+}
+
 /// L5: org admins create local/mesh destinations (files on a pool server)
 /// only with `instance:servers`; sensitive and system roots are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

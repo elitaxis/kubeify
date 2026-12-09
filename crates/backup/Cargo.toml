@@ -43,6 +43,7 @@ tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 url.workspace = true
 x509-parser.workspace = true
+rustix.workspace = true
 percent-encoding = "2.3.2"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2"] }
 russh-sftp = "4.0.0"
@@ -56,6 +57,7 @@ test-local-roots = []
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

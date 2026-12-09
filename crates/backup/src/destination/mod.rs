@@ -206,6 +206,12 @@ pub struct OpenContext {
     /// Only reading a copy (disaster recovery): local roots get the basic
     /// path rules, not those of destinations Kubeify writes to.
     pub read_only: bool,
+    /// More networks (CIDRs) S3 and SFTP endpoints must not resolve to
+    /// unless private endpoints are allowed, beyond this machine's own
+    /// addresses: in the control plane, the control-plane hosts'
+    /// interface addresses (the server runs in a container and cannot see
+    /// them), the mesh overlay and the stack's Docker networks.
+    pub refused_networks: Vec<String>,
 }
 
 /// Opens a destination.

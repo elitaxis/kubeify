@@ -233,6 +233,86 @@ pub async fn mesh_destinations_on<'e>(
     Ok(rows.into_iter().map(|r| destination_from!(r)).collect())
 }
 
+/// Records that `server` was handed mesh destination `id`'s token (its
+/// store serves the namespace to it from now on).
+pub async fn record_destination_holder<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    server: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO backup_destination_holders (destination_id, server_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+        id,
+        server
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The servers (not removed) that were handed destination `id`'s token.
+pub async fn destination_holders<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT h.server_id FROM backup_destination_holders h
+           JOIN servers s ON s.id = h.server_id
+          WHERE h.destination_id = $1 AND s.removed_at IS NULL
+          ORDER BY h.server_id",
+        id
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Mesh destinations whose token `server` was handed.
+pub async fn mesh_destinations_held_by<'e>(
+    e: impl PgExecutor<'e>,
+    server: Uuid,
+) -> Result<Vec<Destination>, DbError> {
+    let rows = sqlx::query!(
+        "SELECT d.id, d.org_id, d.name, d.kind, d.server_id, d.config_ciphertext, d.public_config,
+                d.last_test_at, d.last_test_ok, d.last_test_message, d.created_by, d.created_at,
+                d.updated_at
+           FROM backup_destinations d
+           JOIN backup_destination_holders h ON h.destination_id = d.id
+          WHERE d.kind = 'mesh' AND h.server_id = $1",
+        server
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| destination_from!(r)).collect())
+}
+
+/// Servers storing at least one mesh destination (running a store).
+pub async fn mesh_store_servers<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT server_id AS "server_id!" FROM backup_destinations
+            WHERE kind = 'mesh' AND server_id IS NOT NULL"#
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Replaces a destination's sealed configuration (a rotated token),
+/// keeping its name and test state.
+pub async fn set_destination_config<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    config_ciphertext: &[u8],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backup_destinations SET config_ciphertext = $2, updated_at = now() WHERE id = $1",
+        id,
+        config_ciphertext
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
 /// Deletes a destination (its copies and policy links go with it).
 pub async fn delete_destination<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
     sqlx::query!("DELETE FROM backup_destinations WHERE id = $1", id)

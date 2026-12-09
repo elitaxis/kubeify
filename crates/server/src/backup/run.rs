@@ -253,13 +253,7 @@ pub async fn dispatch_backup(
             });
             continue;
         }
-        if let (destinations::Site::Agent(store), "mesh") =
-            (destinations::site(&d), d.kind.as_str())
-            && let Err(e) = destinations::sync_store(state, store).await
-        {
-            tracing::warn!(destination = %d.id, error = %e, "cannot configure the mesh backup store");
-        }
-        specs.push(destinations::spec(state, &d).await?);
+        specs.push(destinations::synced_spec(state, &d, plan.server_id).await?);
     }
     if specs.is_empty() {
         return Err(CoreError::Conflict(format!(
@@ -408,8 +402,13 @@ pub async fn prune_on_agent(
             destinations::Site::Agent(s) => s,
             destinations::Site::ControlPlane => server,
         };
-        let r = prune_on_agent_spec(state, at, destinations::synced_spec(state, &d).await?, dirs)
-            .await?;
+        let r = prune_on_agent_spec(
+            state,
+            at,
+            destinations::synced_spec(state, &d, at).await?,
+            dirs,
+        )
+        .await?;
         errors.extend(
             r.errors
                 .into_iter()

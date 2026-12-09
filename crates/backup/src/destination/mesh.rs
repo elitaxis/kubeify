@@ -6,7 +6,8 @@
 //!  agent A (pipeline) ──TLS 1.3, mTLS over the mesh──▶ agent B :8449 (MeshStore)
 //!     client cert: A's node certificate                  server cert: B's node certificate
 //!     checks: chain → Kubeify CA, URI SAN = B            checks: chain → Kubeify CA
-//!     sends: namespace + token per request               checks: token of the namespace
+//!     sends: namespace + token per request               checks: token of the namespace,
+//!                                                          A allowed for it, A not removed
 //!                                                        stores: <root>/<namespace>/<key>
 //! ```
 //!
@@ -17,6 +18,15 @@
 //!   control plane hands the token's SHA-256 to the store and the token
 //!   itself (sealed) to pipelines using the destination. A node certificate
 //!   alone opens nothing.
+//! - The control plane also tells the store which nodes may use each
+//!   namespace (the storing server and the servers it handed the token)
+//!   and which servers were removed: a request from another node, or from
+//!   a removed one, is refused even with the right token.
+//! - The store's certificate and CA bundle are re-read from the node
+//!   identity as they are renewed ([`ReloadingIdentity`]).
+//! - At most [`MAX_CONNECTIONS`] connections at once, [`MAX_PER_PEER`] per
+//!   address; a request line must arrive within [`HEADER_TIMEOUT`] and a
+//!   connection that makes no progress for [`IDLE_TIMEOUT`] is closed.
 //! - Objects are the already-encrypted artifact objects; the store never
 //!   sees keys.
 //!
@@ -25,17 +35,18 @@
 //! bytes; a zero length ends the body). Each response is one JSON line
 //! ([`Response`]), `get` followed by body frames the same way.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::server::WebPkiClientVerifier;
-use rustls::server::danger::ClientCertVerifier;
-use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +67,17 @@ pub const SERVER_NAME: &str = "backup-store.kubeify.internal";
 const MAX_FRAME: usize = 1024 * 1024;
 /// Largest request/response line.
 const MAX_LINE: usize = 4 * 1024 * 1024;
+/// Connections a store serves at once.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Connections a store serves at once from one address.
+pub const MAX_PER_PEER: usize = 8;
+/// Time for a client to send its request line after the handshake.
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that makes no progress (no byte read or written) for this
+/// long is closed.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the store re-reads its node identity (renewals, CA changes).
+const IDENTITY_RELOAD: Duration = Duration::from_secs(60);
 
 /// Configuration of a mesh destination.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,19 +293,185 @@ pub fn client_tls(
     Ok(cfg)
 }
 
-/// Server TLS configuration of a store (requires client certificates from
-/// the same CA).
+/// Server TLS configuration of a store with a fixed identity (requires
+/// client certificates from the same CA). Agents use
+/// [`server_tls_reloading`].
 pub fn server_tls(tls: &MeshTls) -> Result<rustls::ServerConfig, DestinationError> {
-    let p = provider();
-    let verifier = WebPkiClientVerifier::builder_with_provider(roots(&tls.ca)?, p.clone())
-        .build()
-        .map_err(|e| DestinationError::Config(format!("TLS: {e}")))?;
-    rustls::ServerConfig::builder_with_provider(p)
+    let tls = tls.clone();
+    server_tls_reloading(Arc::new(move || Some(tls.clone())))
+}
+
+/// Loads the node identity (`None`: unavailable; the last one is kept).
+pub type IdentityLoader = Arc<dyn Fn() -> Option<MeshTls> + Send + Sync>;
+
+/// Server TLS configuration of a store whose certificate and CA bundle
+/// follow the node identity `load` returns, re-read every minute: node
+/// certificates are renewed about every two weeks, and a store started
+/// once must not keep serving (and trusting) the old ones.
+pub fn server_tls_reloading(
+    load: IdentityLoader,
+) -> Result<rustls::ServerConfig, DestinationError> {
+    let identity = Arc::new(ReloadingIdentity::new(load)?);
+    Ok(rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| DestinationError::Config(format!("TLS: {e}")))?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(chain(tls), key(tls)?)
-        .map_err(|e| DestinationError::Config(format!("server certificate: {e}")))
+        .with_client_cert_verifier(identity.clone())
+        .with_cert_resolver(identity))
+}
+
+struct Loaded {
+    key: Arc<CertifiedKey>,
+    verifier: Arc<dyn ClientCertVerifier>,
+    chain: Vec<Vec<u8>>,
+    ca: Vec<Vec<u8>>,
+    at: Instant,
+}
+
+/// The store's certificate (a [`ResolvesServerCert`]) and client
+/// verifier (chain → the Kubeify CA bundle), both from the node identity,
+/// re-read at most every [`IDENTITY_RELOAD`]. A failed reload keeps the
+/// current identity.
+pub struct ReloadingIdentity {
+    load: IdentityLoader,
+    current: RwLock<Loaded>,
+}
+
+impl std::fmt::Debug for ReloadingIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingIdentity").finish_non_exhaustive()
+    }
+}
+
+impl ReloadingIdentity {
+    /// Loads the identity once (`Err` when it cannot be loaded now).
+    pub fn new(load: IdentityLoader) -> Result<Self, DestinationError> {
+        let tls = load()
+            .ok_or_else(|| DestinationError::Config("the node identity cannot be loaded".into()))?;
+        Ok(Self {
+            current: RwLock::new(Self::build(&tls)?),
+            load,
+        })
+    }
+
+    fn build(tls: &MeshTls) -> Result<Loaded, DestinationError> {
+        let p = provider();
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots(&tls.ca)?, p.clone())
+            .build()
+            .map_err(|e| DestinationError::Config(format!("TLS: {e}")))?;
+        let key = CertifiedKey::from_der(chain(tls), key(tls)?, &p)
+            .map_err(|e| DestinationError::Config(format!("server certificate: {e}")))?;
+        Ok(Loaded {
+            key: Arc::new(key),
+            verifier,
+            chain: tls.chain.clone(),
+            ca: tls.ca.clone(),
+            at: Instant::now(),
+        })
+    }
+
+    /// Re-reads the identity when the last read is older than
+    /// [`IDENTITY_RELOAD`].
+    fn refresh(&self) {
+        let stale = self
+            .current
+            .read()
+            .map_or(true, |c| c.at.elapsed() >= IDENTITY_RELOAD);
+        if stale {
+            self.reload();
+        }
+    }
+
+    /// Re-reads the identity now.
+    pub fn reload(&self) {
+        let fresh = (self.load)();
+        let Ok(mut cur) = self.current.write() else {
+            return;
+        };
+        cur.at = Instant::now();
+        let Some(tls) = fresh else {
+            return;
+        };
+        if tls.chain == cur.chain && tls.ca == cur.ca {
+            return;
+        }
+        match Self::build(&tls) {
+            Ok(next) => *cur = next,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot use the renewed node identity for the backup store")
+            }
+        }
+    }
+
+    fn verifier(&self) -> Option<Arc<dyn ClientCertVerifier>> {
+        self.current.read().ok().map(|c| c.verifier.clone())
+    }
+
+    /// The leaf certificate served now (DER).
+    #[must_use]
+    pub fn leaf(&self) -> Option<Vec<u8>> {
+        self.current
+            .read()
+            .ok()
+            .and_then(|c| c.chain.first().cloned())
+    }
+}
+
+impl ResolvesServerCert for ReloadingIdentity {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.refresh();
+        self.current.read().ok().map(|c| c.key.clone())
+    }
+}
+
+impl ClientCertVerifier for ReloadingIdentity {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        // Hints are optional; node certificates are the only client
+        // certificates there are.
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.verifier()
+            .ok_or_else(|| rustls::Error::General("verifier unavailable".into()))?
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier()
+            .ok_or_else(|| rustls::Error::General("verifier unavailable".into()))?
+            .verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier()
+            .ok_or_else(|| rustls::Error::General("verifier unavailable".into()))?
+            .verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
 }
 
 /// A request line.
@@ -574,11 +762,64 @@ impl Destination for MeshClient {
     }
 }
 
+/// Who may use the store's namespaces.
+#[derive(Debug, Clone, Default)]
+pub struct StoreAccess {
+    /// Namespace → SHA-256 hex of its token.
+    pub tokens: HashMap<String, String>,
+    /// Namespace → identity URIs of the nodes it is served to. A namespace
+    /// without an entry (configured by an older control plane) is served
+    /// to every node with the token.
+    pub allowed: HashMap<String, HashSet<String>>,
+    /// Identity URIs of removed servers (refused always).
+    pub revoked: HashSet<String>,
+}
+
 /// The store side: namespaces under a root directory, each with a token.
 #[derive(Debug)]
 pub struct MeshStore {
     root: PathBuf,
-    tokens: RwLock<HashMap<String, String>>,
+    access: RwLock<StoreAccess>,
+    connections: Arc<tokio::sync::Semaphore>,
+    per_peer: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// One of a peer's [`MAX_PER_PEER`] connection slots (released on drop).
+struct PeerSlot {
+    peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl PeerSlot {
+    fn take(peers: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+        let mut m = peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            peers: peers.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut m = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl MeshStore {
@@ -588,33 +829,54 @@ impl MeshStore {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            tokens: RwLock::new(HashMap::new()),
+            access: RwLock::new(StoreAccess::default()),
+            connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            per_peer: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Replaces the namespace → token hash map.
+    /// Replaces the namespace → token hash map (every node with a token
+    /// may use its namespace; nothing is revoked).
     pub fn set_namespaces(&self, ns: HashMap<String, String>) {
-        if let Ok(mut t) = self.tokens.write() {
-            *t = ns;
+        self.set_access(StoreAccess {
+            tokens: ns,
+            ..StoreAccess::default()
+        });
+    }
+
+    /// Replaces who may use the namespaces.
+    pub fn set_access(&self, access: StoreAccess) {
+        if let Ok(mut a) = self.access.write() {
+            *a = access;
         }
     }
 
     /// The namespaces currently served.
     #[must_use]
     pub fn namespaces(&self) -> Vec<String> {
-        self.tokens
+        self.access
             .read()
-            .map(|t| t.keys().cloned().collect())
+            .map(|a| a.tokens.keys().cloned().collect())
             .unwrap_or_default()
     }
 
-    fn authorize(&self, ns: &str, token: &str) -> bool {
+    /// Whether a node presenting `peer` (its certificate's identity URIs)
+    /// may use namespace `ns` with `token`.
+    fn authorize(&self, ns: &str, token: &str, peer: &[String]) -> bool {
         if !valid_namespace(ns) {
             return false;
         }
         let presented = token_hash(token);
-        self.tokens.read().is_ok_and(|t| {
-            t.get(ns).is_some_and(|h| {
+        self.access.read().is_ok_and(|a| {
+            if peer.iter().any(|u| a.revoked.contains(u)) {
+                return false;
+            }
+            if let Some(allowed) = a.allowed.get(ns)
+                && !peer.iter().any(|u| allowed.contains(u))
+            {
+                return false;
+            }
+            a.tokens.get(ns).is_some_and(|h| {
                 // Equal-length hex strings; compare without early exit.
                 h.len() == presented.len()
                     && h.bytes()
@@ -636,7 +898,10 @@ impl MeshStore {
         Ok(Local::at(self.root.join(ns)))
     }
 
-    /// Serves connections until `stop` resolves.
+    /// Serves connections until `stop` resolves: at most
+    /// [`MAX_CONNECTIONS`] at once and [`MAX_PER_PEER`] per address (more
+    /// are closed at once), each closed after [`IDLE_TIMEOUT`] without
+    /// progress.
     pub async fn serve(
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
@@ -657,11 +922,23 @@ impl MeshStore {
                     }
                 },
             };
+            let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+                tracing::debug!(%peer, "backup store busy; connection closed");
+                continue;
+            };
+            let Some(slot) = PeerSlot::take(&self.per_peer, peer.ip()) else {
+                tracing::debug!(%peer, "too many backup store connections from this address");
+                continue;
+            };
             let store = self.clone();
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let tls = match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp))
-                    .await
+                let _held = (permit, slot);
+                let tls = match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    acceptor.accept(IdleTimeout::new(tcp, IDLE_TIMEOUT)),
+                )
+                .await
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
@@ -670,7 +947,14 @@ impl MeshStore {
                     }
                     Err(_) => return,
                 };
-                if let Err(e) = store.handle(tls).await {
+                let identities: Vec<String> = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|leaf| uri_sans(leaf.as_ref()))
+                    .unwrap_or_default();
+                if let Err(e) = store.handle(tls, &identities).await {
                     tracing::debug!(%peer, error = %e, "backup store request failed");
                 }
             });
@@ -680,16 +964,24 @@ impl MeshStore {
     async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &self,
         stream: S,
+        peer: &[String],
     ) -> std::io::Result<()> {
         let mut s = BufReader::new(stream);
-        let line = read_line(&mut s).await?;
+        let line = tokio::time::timeout(HEADER_TIMEOUT, read_line(&mut s))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "no request line in time")
+            })??;
         let Ok(req) = serde_json::from_str::<Request>(&line) else {
             return write_line(s.get_mut(), &fail("invalid", "malformed request")).await;
         };
-        if !self.authorize(&req.namespace, &req.token) {
+        if !self.authorize(&req.namespace, &req.token, peer) {
             return write_line(
                 s.get_mut(),
-                &fail("forbidden", "unknown namespace or wrong token"),
+                &fail(
+                    "forbidden",
+                    "unknown namespace, wrong token, or this server may not use it",
+                ),
             )
             .await;
         }
@@ -771,6 +1063,98 @@ impl MeshStore {
     }
 }
 
+/// A stream that fails once it has made no progress (no byte read or
+/// written) for `idle`.
+struct IdleTimeout<S> {
+    inner: S,
+    idle: Duration,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> IdleTimeout<S> {
+    fn new(inner: S, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            deadline: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+
+    fn progressed(&mut self) {
+        let at = tokio::time::Instant::now() + self.idle;
+        self.deadline.as_mut().reset(at);
+    }
+
+    fn expired(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        std::future::Future::poll(self.deadline.as_mut(), cx).is_ready()
+    }
+}
+
+fn idle_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the connection made no progress",
+    )
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(r) => {
+                this.progressed();
+                Poll::Ready(r)
+            }
+            Poll::Pending if this.expired(cx) => Poll::Ready(Err(idle_error())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(r) => {
+                this.progressed();
+                Poll::Ready(r)
+            }
+            Poll::Pending if this.expired(cx) => Poll::Ready(Err(idle_error())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(r) => Poll::Ready(r),
+            Poll::Pending if this.expired(cx) => Poll::Ready(Err(idle_error())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 fn fail(code: &str, error: &str) -> Response {
     Response {
         ok: false,
@@ -844,10 +1228,11 @@ mod tests {
         let store = Arc::new(MeshStore::new(tmp.path().join("store")));
         let token = "t".repeat(43);
         store.set_namespaces(HashMap::from([("dest-1".to_owned(), token_hash(&token))]));
-        assert!(store.authorize("dest-1", &token));
-        assert!(!store.authorize("dest-1", "wrong"));
-        assert!(!store.authorize("dest-2", &token));
-        assert!(!store.authorize("../x", &token));
+        let me = ["spiffe://k/server/a".to_owned()];
+        assert!(store.authorize("dest-1", &token, &me));
+        assert!(!store.authorize("dest-1", "wrong", &me));
+        assert!(!store.authorize("dest-2", &token, &me));
+        assert!(!store.authorize("../x", &token, &me));
 
         // A put over an in-memory stream, then a get.
         let req = |op: &str, key: &str, tok: &str| {
@@ -863,7 +1248,8 @@ mod tests {
         };
         let (mut c, srv) = tokio::io::duplex(1 << 20);
         let st = store.clone();
-        let h = tokio::spawn(async move { st.handle(srv).await });
+        let h =
+            tokio::spawn(async move { st.handle(srv, &["spiffe://k/server/a".to_owned()]).await });
         c.write_all(&req("put", "a/b.kbk", &token)).await.unwrap();
         send_frames(&mut std::io::Cursor::new(b"hello".to_vec()), &mut c)
             .await
@@ -880,12 +1266,136 @@ mod tests {
 
         let (mut c, srv) = tokio::io::duplex(1 << 20);
         let st = store.clone();
-        let h = tokio::spawn(async move { st.handle(srv).await });
+        let h =
+            tokio::spawn(async move { st.handle(srv, &["spiffe://k/server/a".to_owned()]).await });
         c.write_all(&req("get", "a/b.kbk", "bad")).await.unwrap();
         let mut r = BufReader::new(c);
         let resp: Response = serde_json::from_str(&read_line(&mut r).await.unwrap()).unwrap();
         assert!(!resp.ok);
         assert_eq!(resp.code, "forbidden");
         h.await.unwrap().unwrap();
+    }
+
+    /// Security review (low): a namespace is served only to the nodes the
+    /// control plane names for it, and never to a removed server, whatever
+    /// token they present.
+    #[test]
+    fn store_checks_the_peer_identity() {
+        let store = MeshStore::new(PathBuf::from("/nonexistent"));
+        let token = "t".repeat(43);
+        let a = "spiffe://k/server/a".to_owned();
+        let b = "spiffe://k/server/b".to_owned();
+        let gone = "spiffe://k/server/gone".to_owned();
+        store.set_access(StoreAccess {
+            tokens: HashMap::from([
+                ("dest-1".to_owned(), token_hash(&token)),
+                ("legacy".to_owned(), token_hash(&token)),
+            ]),
+            allowed: HashMap::from([(
+                "dest-1".to_owned(),
+                HashSet::from([a.clone(), gone.clone()]),
+            )]),
+            revoked: HashSet::from([gone.clone()]),
+        });
+        assert!(store.authorize("dest-1", &token, std::slice::from_ref(&a)));
+        // Not a holder.
+        assert!(!store.authorize("dest-1", &token, std::slice::from_ref(&b)));
+        // No identity at all.
+        assert!(!store.authorize("dest-1", &token, &[]));
+        // Removed (even when still listed as a holder).
+        assert!(!store.authorize("dest-1", &token, std::slice::from_ref(&gone)));
+        // A namespace without an allowed list (an older control plane) is
+        // served to every node with the token, but never a removed one.
+        assert!(store.authorize("legacy", &token, std::slice::from_ref(&b)));
+        assert!(!store.authorize("legacy", &token, std::slice::from_ref(&gone)));
+    }
+
+    /// Security review (low): one address cannot take more than its
+    /// share of the store's connections.
+    #[test]
+    fn peer_slots_are_capped_and_released() {
+        let peers = Arc::new(Mutex::new(HashMap::new()));
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let held: Vec<PeerSlot> = (0..MAX_PER_PEER)
+            .map(|_| PeerSlot::take(&peers, ip).unwrap())
+            .collect();
+        assert!(PeerSlot::take(&peers, ip).is_none());
+        assert!(PeerSlot::take(&peers, "10.0.0.2".parse().unwrap()).is_some());
+        drop(held);
+        assert!(PeerSlot::take(&peers, ip).is_some());
+        assert!(peers.lock().unwrap().is_empty());
+    }
+
+    /// Security review (low): a client that stops sending is cut off.
+    #[tokio::test(start_paused = true)]
+    async fn silent_clients_are_closed() {
+        let store = Arc::new(MeshStore::new(PathBuf::from("/nonexistent")));
+        // Header: nothing arrives.
+        let (_c, srv) = tokio::io::duplex(1024);
+        let st = store.clone();
+        let h = tokio::spawn(async move { st.handle(srv, &[]).await });
+        tokio::time::advance(HEADER_TIMEOUT + Duration::from_secs(1)).await;
+        let e = h.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        // A body that stalls mid-way.
+        let (c, srv) = tokio::io::duplex(1024);
+        let mut idle = IdleTimeout::new(srv, IDLE_TIMEOUT);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0_u8; 16];
+            idle.read(&mut buf).await
+        });
+        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        let e = reader.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        drop(c);
+    }
+
+    /// A throwaway CA and a node identity for `uri`.
+    fn test_identity(uri: &str) -> MeshTls {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca, &ca_key);
+        let key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf.subject_alt_names = vec![SanType::URI(
+            rcgen::string::Ia5String::try_from(uri.to_owned()).unwrap(),
+        )];
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        MeshTls {
+            ca: vec![ca_cert.der().to_vec()],
+            chain: vec![cert.der().to_vec()],
+            key: Zeroizing::new(key.serialize_der()),
+        }
+    }
+
+    /// Security review (low): the store's certificate follows the node
+    /// identity as it is renewed.
+    #[test]
+    fn store_identity_reloads() {
+        let current = Arc::new(Mutex::new(test_identity("spiffe://k/server/a")));
+        let c2 = current.clone();
+        let id =
+            ReloadingIdentity::new(Arc::new(move || c2.lock().ok().map(|t| t.clone()))).unwrap();
+        let first = id.leaf().unwrap();
+        *current.lock().unwrap() = test_identity("spiffe://k/server/a");
+        id.reload();
+        let second = id.leaf().unwrap();
+        assert_ne!(first, second, "the renewed certificate is served");
+        // An identity that cannot be loaded keeps the current one.
+        let broken = ReloadingIdentity::new(Arc::new({
+            let c = current.clone();
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            move || {
+                (n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+                    .then(|| c.lock().unwrap().clone())
+            }
+        }))
+        .unwrap();
+        let before = broken.leaf();
+        broken.reload();
+        assert_eq!(broken.leaf(), before);
     }
 }
