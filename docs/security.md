@@ -1460,9 +1460,18 @@ Reveals (`POST /variables/{id}/reveal`, `POST
 /resources/{id}/files/reveal`, `GET …/variables/export?reveal=true`) need
 `env:read_secret` and record a `secret.read` audit event before returning
 anything. Variable history and audit entries never contain secret values;
-when a variable becomes secret its earlier history values are scrubbed.
-(Audit entries written while it was not secret keep the value: the audit
-log is append-only.) Registry passwords are write-only. A secret
+when a variable becomes secret its earlier history values are scrubbed, and
+so are the values stored in deployment snapshots (`GET
+/deployments/{id}`, deploy requests and their diffs, which show non-secret
+values to `env:read`): in every resource of every environment where the
+variable resolves (an environment's, a resource's, or — for a shared group
+— each environment of a resource it is attached to), the entry of that
+name, and any entry whose value contains the old value (a variable that
+embedded it through `${{ … }}`; matched when the old value has at least 4
+characters), lose their value. Rollbacks are unaffected: they use the
+encrypted runtime environment, not these display copies. (Audit entries
+written while it was not secret keep the value: the audit log is
+append-only.) Registry passwords are write-only. A secret
 variable or secret file becomes non-secret only with a new value or new
 content (`required` / `file_content_required`, 422): the stored secret is
 never unsealed into a value that `env:read` or `resource:read` shows. A

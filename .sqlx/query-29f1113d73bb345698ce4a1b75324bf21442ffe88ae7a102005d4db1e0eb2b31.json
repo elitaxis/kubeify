@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH hit AS (\n               SELECT r.id,\n                      (SELECT jsonb_agg(CASE WHEN v->>'value' IS NOT NULL\n                                              AND (v->>'name' = ANY($2)\n                                                   OR ($3::text IS NOT NULL AND strpos(v->>'value', $3) > 0))\n                                             THEN jsonb_set(v, '{value}', 'null'::jsonb) ELSE v END\n                                        ORDER BY ord)\n                       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.config->'variables') = 'array'\n                                                      THEN r.config->'variables' ELSE '[]'::jsonb END)\n                            WITH ORDINALITY AS e(v, ord)) AS vars,\n                      (SELECT jsonb_agg(CASE WHEN (jsonb_exists(v, 'before') OR jsonb_exists(v, 'after'))\n                                              AND (v->>'name' = ANY($2)\n                                                   OR ($3::text IS NOT NULL\n                                                       AND (strpos(COALESCE(v->>'before', ''), $3) > 0\n                                                            OR strpos(COALESCE(v->>'after', ''), $3) > 0)))\n                                             THEN v || '{\"before\": null, \"after\": null, \"secret\": true}'::jsonb\n                                             ELSE v END\n                                        ORDER BY ord)\n                       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.diff->'variables') = 'array'\n                                                      THEN r.diff->'variables' ELSE '[]'::jsonb END)\n                            WITH ORDINALITY AS e(v, ord)) AS diff_vars\n               FROM deployment_requests r\n               WHERE r.environment_id = ANY($1)\n           )\n           UPDATE deployment_requests r\n           SET config = CASE WHEN hit.vars IS NULL THEN r.config\n                             ELSE jsonb_set(r.config, '{variables}', hit.vars) END,\n               diff = CASE WHEN hit.diff_vars IS NULL THEN r.diff\n                           ELSE jsonb_set(r.diff, '{variables}', hit.diff_vars) END\n           FROM hit\n           WHERE r.id = hit.id\n             AND (r.config->'variables' IS DISTINCT FROM COALESCE(hit.vars, r.config->'variables')\n                  OR r.diff->'variables' IS DISTINCT FROM COALESCE(hit.diff_vars, r.diff->'variables'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29f1113d73bb345698ce4a1b75324bf21442ffe88ae7a102005d4db1e0eb2b31"
+}

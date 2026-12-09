@@ -590,7 +590,7 @@ audited.
 | `POST /resources/{id}/restart` · `/stop` · `/start` · `/scale` | `resource:operate` | scale: `{"replicas"}` |
 | `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release; inline compose files add `diff.compose`: per service `{name, change: added/removed/changed, fields: {image, ports, env, volumes, command, entrypoint}}` |
 | `GET /resources/{id}/deployments` | `resource:read` | newest first; `?before=&limit=` |
-| `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read` |
+| `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read`; a variable made secret later shows `value: null` in every earlier snapshot too (as does any variable that embedded its value) |
 | `GET /deployments/{id}/logs?after=` | `log:read` | |
 | `POST /deployments/{id}/cancel` | `deploy:cancel` | |
 | `GET /deployments/{id}/events` (WebSocket) | `resource:read` | `snapshot`, `progress`, `logs` messages |

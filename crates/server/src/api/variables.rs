@@ -861,8 +861,15 @@ async fn import_impl(
             Some(&value),
         )
         .await?;
-        if secret && current.as_ref().is_some_and(|c| !c.secret) {
+        if let Some(c) = current.as_ref().filter(|c| secret && !c.secret) {
             db::redact_variable_history(m.conn(), o.owner, &name).await?;
+            redact_snapshots(
+                m.conn(),
+                &o,
+                std::slice::from_ref(&name),
+                c.value.as_deref(),
+            )
+            .await?;
         }
         entries.push(variable_audit(
             &format!("variable.{action}"),
@@ -1351,6 +1358,13 @@ pub async fn update_variable(
     if secret && !v.secret {
         db::redact_variable_history(m.conn(), o.owner, &v.name).await?;
         db::redact_variable_history(m.conn(), o.owner, &updated.name).await?;
+        redact_snapshots(
+            m.conn(),
+            &o,
+            &[v.name.clone(), updated.name.clone()],
+            Some(current.as_str()),
+        )
+        .await?;
     }
     m.commit(variable_audit(
         "variable.update",
@@ -1364,6 +1378,20 @@ pub async fn update_variable(
         items: vec![view(&updated)],
         warnings,
     }))
+}
+
+/// A variable became secret: its old plaintext value leaves the stored
+/// deployment snapshots of every resource it resolves for (and of
+/// variables that embedded it), like it leaves the variable history.
+async fn redact_snapshots(
+    conn: &mut sqlx::PgConnection,
+    o: &Owner,
+    names: &[String],
+    old_value: Option<&str>,
+) -> Result<(), ApiError> {
+    let environments: Vec<Uuid> = o.environments.iter().map(|e| e.as_uuid()).collect();
+    db::redact_snapshot_values(conn, &environments, names, old_value).await?;
+    Ok(())
 }
 
 /// Deletes a variable (`env:write`).
