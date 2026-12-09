@@ -116,6 +116,7 @@ fn pick<'a>(
     Ok(d)
 }
 
+#[cfg(test)]
 fn sha_hex(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
