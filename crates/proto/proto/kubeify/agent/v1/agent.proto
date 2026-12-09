@@ -1155,6 +1155,11 @@ message BuildImageSpec {
   // Railpack overrides of the detected commands ("" = detected).
   string build_command = 8;
   string start_command = 9;
+  // Railpack's `secrets-hash`: a fingerprint of the build variables'
+  // revisions (kubeify_core::deploy::railpack::secrets_hash), never of
+  // their values. Empty from older control planes: the agent then uses a
+  // random value (no cached layers that read variables, no leak).
+  string secrets_hash = 10;
 }
 
 // A pinned tool archive (`.tar.gz` holding one binary).

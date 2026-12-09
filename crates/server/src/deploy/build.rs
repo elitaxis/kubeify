@@ -375,6 +375,42 @@ pub fn inject_port(bundle: &mut SecretBundle, spec: &ResourceSpec) -> bool {
 #[allow(clippy::too_many_lines)]
 /// Whether a deployment's snapshot names a pull request from a fork as
 /// its origin.
+/// Railpack's `secrets-hash` of an image built from `args` and the
+/// `secrets` build variables: each variable contributes its revision
+/// fingerprint from the snapshot (`config.variables[].fingerprint`, new on
+/// every write), literal build arguments their (non-secret) value. No
+/// variable's value goes into it.
+fn railpack_secrets_hash(
+    config: &Value,
+    args: &BTreeMap<String, String>,
+    secrets: &[String],
+) -> String {
+    use kubeify_core::deploy::railpack::{literal_token, secrets_hash, variable_token};
+    let fingerprints: BTreeMap<&str, &str> = config["variables"]
+        .as_array()
+        .map(|vars| {
+            vars.iter()
+                .filter_map(|v| Some((v["name"].as_str()?, v["fingerprint"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut tokens = BTreeMap::new();
+    for (k, v) in args {
+        let token = match fingerprints.get(k.as_str()) {
+            Some(f) => variable_token(f),
+            None => literal_token(v),
+        };
+        tokens.insert(k.clone(), token);
+    }
+    for k in secrets {
+        tokens.insert(
+            k.clone(),
+            variable_token(fingerprints.get(k.as_str()).copied().unwrap_or("unknown")),
+        );
+    }
+    secrets_hash(&tokens)
+}
+
 fn origin_is_fork(config: &Value) -> bool {
     serde_json::from_value::<kubeify_core::deploy::DeployOrigin>(config["origin"].clone())
         .is_ok_and(|o| o.kind == kubeify_core::deploy::OriginKind::PullRequest && o.fork)
@@ -768,6 +804,11 @@ pub async fn run(
                     },
                     build_command: b.build_command.clone(),
                     start_command: b.start_command.clone(),
+                    secrets_hash: if b.builder.is_dockerfile() {
+                        String::new()
+                    } else {
+                        railpack_secrets_hash(&d.config, &b.args, &bundle.build_secret)
+                    },
                 })
                 .collect(),
             secrets: bundle
@@ -1698,6 +1739,40 @@ mod tests {
         assert!(!origin_is_fork(&origin("push", true)));
         assert!(!origin_is_fork(&serde_json::json!({"origin": null})));
         assert!(!origin_is_fork(&serde_json::json!({})));
+    }
+
+    /// Railpack's secrets-hash follows variable revisions, never values.
+    #[test]
+    fn railpack_secrets_hash_uses_revisions_not_values() {
+        let config = |fp: &str| {
+            serde_json::json!({"variables": [
+                {"name": "NPM_TOKEN", "secret": true, "value": null, "fingerprint": fp},
+                {"name": "NODE_ENV", "secret": false, "value": "production", "fingerprint": "f-env"}
+            ]})
+        };
+        let args = |env: &str| {
+            BTreeMap::from([
+                ("NODE_ENV".to_owned(), env.to_owned()),
+                ("LITERAL".to_owned(), "1".to_owned()),
+            ])
+        };
+        let secrets = vec!["NPM_TOKEN".to_owned()];
+        let a = railpack_secrets_hash(&config("f1"), &args("production"), &secrets);
+        assert_eq!(a.len(), 64);
+        // Same revisions: same hash whatever the values are.
+        assert_eq!(
+            a,
+            railpack_secrets_hash(&config("f1"), &args("staging"), &secrets)
+        );
+        // A new revision of the secret (its value changed): a new hash.
+        assert_ne!(
+            a,
+            railpack_secrets_hash(&config("f2"), &args("production"), &secrets)
+        );
+        // A literal build argument counts by its value.
+        let mut changed = args("production");
+        changed.insert("LITERAL".into(), "2".into());
+        assert_ne!(a, railpack_secrets_hash(&config("f1"), &changed, &secrets));
     }
 
     #[test]

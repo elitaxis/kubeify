@@ -476,20 +476,40 @@ pub fn summarize(
     }
 }
 
-/// The SHA-256 (lowercase hex) of the `KEY=VALUE` lines of `vars`, sorted
-/// by key: Railpack's `secrets-hash`, which invalidates cached layers when
-/// a build variable's value changes.
+/// Railpack's `secrets-hash` build argument, which invalidates cached
+/// layers when a build variable changes: the SHA-256 (lowercase hex) of the
+/// sorted `NAME=TOKEN` lines of `tokens`. A token must change whenever the
+/// variable's value does **without being derived from the value** (the
+/// hash is on the `buildctl` command line and in the image's build
+/// metadata, where an unsalted hash of a secret could be brute-forced):
+/// the control plane passes each variable's revision fingerprint
+/// ([`variable_token`]), and literal build arguments from the spec as they
+/// are ([`literal_token`]).
 #[must_use]
-pub fn secrets_hash(vars: &BTreeMap<String, String>) -> String {
+pub fn secrets_hash(tokens: &BTreeMap<String, String>) -> String {
     use sha2::Digest as _;
     let mut h = sha2::Sha256::new();
-    for (k, v) in vars {
+    for (k, v) in tokens {
         h.update(k.as_bytes());
         h.update(b"=");
         h.update(v.as_bytes());
         h.update(b"\n");
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The [`secrets_hash`] token of a variable: its revision fingerprint (new
+/// on every write, random, unrelated to the value).
+#[must_use]
+pub fn variable_token(fingerprint: &str) -> String {
+    format!("rev:{fingerprint}")
+}
+
+/// The [`secrets_hash`] token of a literal build argument from the spec or
+/// a compose file (not secret: it is stored in plain text there).
+#[must_use]
+pub fn literal_token(value: &str) -> String {
+    format!("val:{value}")
 }
 
 /// The first TCP port a Dockerfile's `EXPOSE` names in the stage that is

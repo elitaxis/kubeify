@@ -1677,7 +1677,15 @@ and registry credentials) on the agent before it leaves the build server
 (`kubeify_core::deploy::build::Scrubber`; values under four characters are
 not masked). Non-secret build variables become build arguments, which are
 visible in the image's history by design. The integration test checks the
-secret is neither in the logs nor in `docker history`/`inspect`.
+secret is neither in the logs nor in `docker history`/`inspect`. Railpack
+builds mount every build variable as a BuildKit secret and pass Railpack's
+`secrets-hash` build argument (it invalidates cached layers when a variable
+changes) on the `buildctl` command line, where it also lands in the build
+metadata: it is a SHA-256 over each variable's *revision fingerprint*
+(random, new on every write) and literal spec build arguments, never over
+a value, so it cannot be brute-forced back into a low-entropy secret.
+Agents given none by an older control plane use a random one (no cache for
+the layers that read variables, nothing derived from a value).
 
 **BuildKit: one daemon per org.** Each org builds on its own daemon,
 `kubeify-buildkitd-<org>`, with its own state volume: the layer cache and
