@@ -2865,7 +2865,14 @@ async fn public_databases_serve_tls_from_the_internal_ca() {
     assert!(tls_files(&pg).await.is_empty());
     let r = expect(&owner.get(&format!("/api/v1/resources/{pg}")).await, 200);
     assert!(r["spec"]["files"].as_array().unwrap().is_empty(), "{r}");
-    assert!(r["spec"]["command"].is_null(), "{r}");
+    // The private command: the app-user init (secfix-e) and no TLS.
+    let command = r["spec"]["command"][2].as_str().unwrap();
+    assert!(
+        command.contains("50-kubeify-app-user.sh")
+            && command.ends_with("exec docker-entrypoint.sh postgres")
+            && !command.contains("ssl"),
+        "{r}"
+    );
     finish_deployments(&c.db, &pg).await;
 
     // Redis: the published listener is the TLS-only one.
