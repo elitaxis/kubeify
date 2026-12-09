@@ -1124,11 +1124,16 @@ async fn collect_mesh(hub: &AgentHub, handle: &SessionHandle) {
     }
 }
 
+/// How often a metrics sample includes Docker disk usage (`docker system
+/// df` is slow and heavy on the host). The first sample after the agent
+/// connects always does.
+pub const DOCKER_DISK_INTERVAL: Duration = Duration::from_secs(3600);
+
 /// The facts and metrics loop of [`collect`]; ends when the agent is gone.
 async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     let cfg = hub.config().clone();
     let docker_every =
-        (Duration::from_secs(900).as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
+        (DOCKER_DISK_INTERVAL.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
     let facts_every = (cfg.facts_interval.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
     let mut tick = tokio::time::interval(cfg.metrics_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

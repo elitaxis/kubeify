@@ -428,7 +428,7 @@ explicitly long-running kinds needs a timeout (at most one hour). Removal is bro
 re-reads the removed set every minute).
 
 **Health.** While connected, the holding instance samples metrics every
-`agent.metrics_interval` (Docker disk usage every 15 minutes) into
+`agent.metrics_interval` (Docker disk usage on connect and hourly: `docker system df` is heavy) into
 `server_metrics` and refreshes host facts every `agent.facts_interval` into
 `servers.facts`. `server_events` records `enrolled`, `online`, `offline`,
 `cert_renewed`, `cert_expiring`, `removed`; Phase 9 turns them into
