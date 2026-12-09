@@ -563,25 +563,19 @@ pub const EGRESS_ALWAYS_BLOCKED: [&str; 6] = [
     "fd20:ce::/48",
 ];
 
-/// Docker's default bridge and address pools (`172.17.0.0/16` …
-/// `172.31.0.0/16`, `192.168.0.0/16` in /20s): Kubeify's Docker-mode
-/// workloads and stacks on a node live there, and Docker before 28 routes
-/// to unpublished container addresses. Pods never reach them (the host
-/// firewall also drops pod ↔ workload-bridge traffic on the node itself).
-pub const EGRESS_DOCKER_POOLS: [&str; 2] = ["172.16.0.0/12", "192.168.0.0/16"];
-
 /// The namespace's egress policy: pods may open connections to pods of
 /// their own namespace, to the cluster DNS (`kube-system`, `k8s-app:
 /// kube-dns`, port 53) and to anywhere else **except** the cluster's pod and
 /// Service networks (so other namespaces — other tenants, Longhorn's API,
 /// the ingress controller's pods), Kubeify's mesh (the nodes' API server,
-/// kubelets and agents), Docker's address pools ([`EGRESS_DOCKER_POOLS`])
-/// and cloud metadata ([`EGRESS_ALWAYS_BLOCKED`]).
+/// kubelets and agents) and cloud metadata ([`EGRESS_ALWAYS_BLOCKED`]).
+/// LAN and VPC addresses stay reachable, Docker's address pools included:
+/// pods and Docker-mode workloads on one node are kept apart by the host
+/// firewall, not by this policy.
 fn egress_policy(labels: &BTreeMap<String, String>, ns: Option<&str>, c: &ClusterTarget) -> Object {
     let (mut v4, mut v6): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for cidr in EGRESS_ALWAYS_BLOCKED
         .iter()
-        .chain(EGRESS_DOCKER_POOLS.iter())
         .map(|s| (*s).to_owned())
         .chain(c.egress_blocked.iter().cloned())
     {

@@ -334,9 +334,6 @@ fn environment_objects() {
         "169.254.0.0/16",
         "168.63.129.16/32",
         "100.100.100.200/32",
-        // Docker's address pools (Docker-mode workloads on the nodes).
-        "172.16.0.0/12",
-        "192.168.0.0/16",
     ] {
         assert!(
             v4["except"]
@@ -345,6 +342,19 @@ fn environment_objects() {
                 .iter()
                 .any(|x| x == blocked),
             "{blocked}: {v4}"
+        );
+    }
+    // LAN and VPC addresses stay reachable, Docker's pools included (the
+    // host firewall keeps pods and Docker workloads on a node apart).
+    for open in [
+        "172.16.0.0/12",
+        "172.31.0.0/16",
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+    ] {
+        assert!(
+            !v4["except"].as_array().unwrap().iter().any(|x| x == open),
+            "{open}: {v4}"
         );
     }
     let v6 = &rules[2]["to"][1]["ipBlock"];

@@ -2266,11 +2266,13 @@ namespace, to the cluster DNS (`kube-system`, `k8s-app: kube-dns`, port
 the ingress controller's pods), Kubeify's mesh (the nodes' API server,
 kubelets, agents and relay) and cloud metadata (`169.254.0.0/16`,
 `100.100.100.200`, `168.63.129.16`, `fe80::/10`, `fd00:ec2::254`,
-`fd20:ce::/48`) and Docker's default address pools (`172.16.0.0/12`,
-`192.168.0.0/16`: Docker-mode workloads on the nodes; see "Pods and
-Docker workloads on one node"). What stays reachable: the internet, the
-nodes' own public and LAN addresses outside those pools (and what listens
-there), and other machines of the LAN outside them. Residual: k3s's policy controller (kube-router) programs a new
+`fd20:ce::/48`), plus Tailscale's ranges (`100.64.0.0/10`,
+`fd7a:115c:a1e0::/48`) on a Tailscale mesh. What stays reachable: the
+internet, the nodes' own public and LAN addresses (and what listens
+there), and other machines of the LAN or VPC, Docker's default address
+pools (`172.16.0.0/12`, `192.168.0.0/16`) included: pods and Docker-mode
+workloads on one node are kept apart by the host firewall (see "Pods and
+Docker workloads on one node"), not by the egress policy. Residual: k3s's policy controller (kube-router) programs a new
 pod's rules a few seconds after the pod starts, so a pod's first seconds
 are not yet filtered (the host firewall's mesh and metadata rules apply
 throughout). Longhorn is installed with its chart's own NetworkPolicies
@@ -2459,14 +2461,14 @@ public ports (reachable from the internet anyway); and in `input` and
 `forward` it drops those bridges' connections whose original destination
 is the cluster's **Service network** (recorded at install, k3s's
 `10.43.0.0/16` when an older install did not record it). Established
-connections are unaffected. The namespaces' egress policies also exclude
-Docker's default address pools (`172.16.0.0/12`, `192.168.0.0/16`), so
-pods anywhere in the cluster do not reach container addresses there,
-and, on a Tailscale mesh, its IPv6 range `fd7a:115c:a1e0::/48` as well as
-`100.64.0.0/10`. The cost: pods no longer reach LAN or VPC machines in
-those private ranges (e.g. AWS's default VPC `172.31.0.0/16`, a home LAN
-in `192.168.0.0/16`); put such services on other addresses, or reach
-them from Docker mode.
+connections are unaffected. These rules are what isolates pods from
+Docker-mode workloads: the namespaces' egress policies do not exclude
+Docker's address pools (`172.16.0.0/12`, `192.168.0.0/16`), so pods keep
+reaching LAN and VPC machines in those ranges (e.g. AWS's default VPC
+`172.31.0.0/16`, a home LAN in `192.168.0.0/16`). Residual: a container
+address on *another* host is not covered by these rules; it is reachable
+from a pod only if the network routes those ranges to that host, as it
+would be from any machine there.
 
 **Host firewall.** A k3s node's pod interfaces (`cni0`, `flannel.1`) are
 trusted like container bridges (pods reach the host and leave through
@@ -3102,8 +3104,8 @@ you apply on your installation.
   own check enforces non-root per workload). ([n10](decisions.md#n10), [n23](decisions.md#n23))
 - **Kubernetes isolation.** Egress NetworkPolicies still allow the
   internet, the nodes' public and LAN addresses and other LAN machines
-  (outside Docker's default pools, `172.16.0.0/12` and `192.168.0.0/16`,
-  which they exclude); a
+  (Docker's default pools included: pods and Docker workloads on one node
+  are kept apart by the host firewall); a
   new pod's first seconds are unfiltered until kube-router programs it.
   Traefik reads all Secrets of every namespace (it serves every
   namespace's TLS and basic-auth Secrets, but a Traefik compromise also

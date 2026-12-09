@@ -466,7 +466,13 @@ provider later is refused):
   `inet kubeify` / ufw / firewalld, Docker-published ports governed by a
   `forward` chain, revert timer, drift; applied by the agent after the
   installer/join asked. `kubeify-network.service` restores mesh and
-  firewall at boot before Docker.
+  firewall at boot before Docker. On a k3s node it also keeps pods and
+  Kubeify's Docker workloads apart (`Policy::cluster_guard`: new
+  connections between the pod interfaces and the workload, stack and
+  build bridges are dropped both ways, except DNATed public ports, and
+  those bridges never reach the cluster's Service network); the
+  namespaces' egress policies leave LAN and VPC ranges, Docker's pools
+  included, reachable.
 
 See `docs/security.md` (mesh trust model, relay, firewall) and
 `docs/install.md` (flags, prompts).
