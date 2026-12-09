@@ -116,8 +116,30 @@ pub struct ConnectionInfo {
     pub public_host: Option<String>,
     /// Public port while exposed.
     pub public_port: Option<i32>,
-    /// Public connection string while exposed (masked unless revealed).
+    /// Public connection string while exposed (masked unless revealed):
+    /// TLS with the certificate verified against `tls.ca_certificate`.
     pub public_url: Option<String>,
+    /// TLS of the public listener while exposed.
+    pub tls: Option<TlsInfo>,
+}
+
+/// TLS of a public database: the server presents a certificate issued by
+/// Kubeify's internal CA for the server's public address (and the slug).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TlsInfo {
+    /// The public listener refuses connections without TLS (Redis, Valkey:
+    /// a separate TLS-only listener). `false`: the server offers TLS on its
+    /// one port, which the environment's resources share, and also accepts
+    /// unencrypted connections — clients must require TLS themselves (the
+    /// public connection string does).
+    pub required: bool,
+    /// Kubeify's root CA certificate(s), PEM: what clients verify the
+    /// server certificate against (not a secret).
+    pub ca_certificate: String,
+    /// When the server certificate expires (a deploy renews it 30 days
+    /// ahead; set when the database has been deployed public).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Backups (Phase 7).
@@ -180,6 +202,20 @@ pub struct DeployRefusal {
 /// The loud warning shown when a database is published.
 pub const PUBLIC_WARNING: &str = "This database now accepts connections from the internet on the server's public address. Anyone who learns the password can read and change its data. Use a strong password, restrict the firewall to known addresses if you can, and turn public access off when you no longer need it.";
 
+/// [`PUBLIC_WARNING`] with what the engine's TLS does.
+#[must_use]
+pub fn public_warning(engine: Engine) -> String {
+    let tls = if engine.public_tls_required() {
+        "Its public port accepts only TLS connections, with a certificate from Kubeify's CA (verify it with the CA certificate shown with the connection details).".to_owned()
+    } else {
+        format!(
+            "{} offers TLS on its public port with a certificate from Kubeify's CA, but it cannot refuse unencrypted connections there: a client that does not require TLS sends the password and data unencrypted. Use the public connection string (it requires TLS and verifies the certificate) with the CA certificate shown with the connection details.",
+            engine.label()
+        )
+    };
+    format!("{PUBLIC_WARNING} {tls}")
+}
+
 async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseView, ApiError> {
     let (s, engine) = dbs::settings(state, r).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {
@@ -204,22 +240,37 @@ async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseVi
     let ports = ddb::resource_ports(&state.pool, r.id).await?;
     let public_port = ports
         .iter()
-        .find(|p| p.container_port == i32::from(port))
+        .find(|p| p.container_port == i32::from(engine.public_port()))
         .map(|p| p.host_port);
     let (public_host, public_url) = match (s.public, public_port, r.server_id) {
         (true, Some(hp), Some(server)) => {
             let addr = dbs::server_address(state, server).await;
             let p = u16::try_from(hp).unwrap_or(0);
             let u = if reveal {
-                catalogue::connection_url(engine, &addr, p, &creds)
+                catalogue::public_connection_url(engine, &addr, p, &creds)
             } else {
-                catalogue::masked_url(engine, &addr, p, &creds)
+                catalogue::masked_public_url(engine, &addr, p, &creds)
             };
             (Some(addr), Some(u))
         }
         _ => (None, None),
     };
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).unwrap_or_default();
+    let tls = if s.public && catalogue::tls_enabled(&spec) {
+        let stored = dbs::tls_state(state, r).await?;
+        let ca_certificate = match (&stored, state.agents.as_ref()) {
+            (Some(t), _) => t.ca_pem.clone(),
+            (None, Some(hub)) => hub.ca().trust_bundle_pem(),
+            (None, None) => String::new(),
+        };
+        Some(TlsInfo {
+            required: engine.public_tls_required(),
+            ca_certificate,
+            expires_at: stored.map(|t| t.not_after),
+        })
+    } else {
+        None
+    };
     Ok(DatabaseView {
         id: r.id.as_uuid(),
         environment_id: r.environment_id.as_uuid(),
@@ -246,6 +297,7 @@ async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseVi
             public_host,
             public_port: if s.public { public_port } else { None },
             public_url,
+            tls,
         },
         backup: BackupInfo {
             available: false,
@@ -601,11 +653,13 @@ pub struct ExposureResult {
     pub deployment_id: Option<Uuid>,
     /// Protected environment: the deployment request waiting for approval.
     pub deployment_request_id: Option<Uuid>,
-    /// Shown when public.
+    /// Shown when public (says whether the public port requires TLS).
     pub warning: Option<String>,
 }
 
-/// The spec of a database with its engine port published (or not).
+/// The spec of a database made public (published, serving TLS) or
+/// private again ([`catalogue::set_public`]); limits, storage and
+/// Kubernetes settings are kept.
 fn exposed_spec(
     spec: &serde_json::Value,
     engine: Engine,
@@ -613,13 +667,7 @@ fn exposed_spec(
 ) -> Result<ResourceSpec, ApiError> {
     let mut spec: ResourceSpec =
         serde_json::from_value(spec.clone()).map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    for p in &mut spec.ports {
-        if p.container_port == engine.port() {
-            p.publish = e.public.then_some(kubeify_core::deploy::spec::Publish {
-                host_port: e.host_port,
-            });
-        }
-    }
+    catalogue::set_public(&mut spec, engine, e.public.then_some(e.host_port));
     Ok(spec)
 }
 
@@ -646,19 +694,22 @@ pub(crate) async fn apply_exposure(
     ddb::set_spec(&mut *conn, r.id, &spec_json).await?;
     placement::sync_ports(&mut *conn, r.id, r.server_id, &spec).await?;
     db::update_database(&mut *conn, r.id.as_uuid(), &s.version, e.public).await?;
+    if !e.public {
+        dbs::drop_tls(&mut *conn, r).await?;
+    }
     // The public connection string follows the allocation.
     let public_url = if e.public {
         let ports = ddb::resource_ports(&mut *conn, r.id).await?;
         match (
             ports
                 .iter()
-                .find(|p| p.container_port == i32::from(engine.port())),
+                .find(|p| p.container_port == i32::from(engine.public_port())),
             r.server_id,
         ) {
             (Some(p), Some(server)) => {
                 let creds = dbs::current_credentials(state, engine, r.id).await?;
                 let addr = dbs::server_address(state, server).await;
-                Some(catalogue::connection_url(
+                Some(catalogue::public_connection_url(
                     engine,
                     &addr,
                     u16::try_from(p.host_port).unwrap_or(0),
@@ -696,6 +747,10 @@ pub(crate) fn exposure_audit(
 
 /// Publishes the database on its server's public address (or takes it off
 /// again) — `resource:update` and `deploy:create`; audited. Off by default.
+/// A public database serves TLS with a certificate from Kubeify's CA
+/// (`connection.tls`); Redis and Valkey publish a TLS-only listener, the
+/// other engines offer TLS without being able to refuse plain connections
+/// on their shared port (see the warning).
 /// Publishing needs the slug in `confirm` and answers with a warning. The
 /// change redeploys the database (it restarts: stop, then start) and the
 /// host firewall follows the published port. A refused deploy (one in
@@ -790,6 +845,6 @@ pub async fn set_exposure(
         database: view(&state, &r, false).await?,
         deployment_id,
         deployment_request_id,
-        warning: req.public.then(|| PUBLIC_WARNING.to_owned()),
+        warning: req.public.then(|| public_warning(engine)),
     }))
 }

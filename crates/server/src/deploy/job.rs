@@ -718,17 +718,10 @@ impl DeployHandler {
             Err(e) => return Err(JobError::retryable(e.to_string())),
         };
 
-        // The pre-start runtime policy check (authoritative).
-        if let Err(e) = super::policy::enforce(
-            &state.pool,
-            resource.org_id,
-            resource.project_id,
-            resource.environment_id,
-            resource.server_id,
-            &spec,
-        )
-        .await
-        {
+        // The pre-start runtime policy check (authoritative), with the
+        // same per-kind exemptions as the entry check (one-click databases
+        // running their curated image).
+        if let Err(e) = super::policy::enforce_resource(&state.pool, &resource, &spec).await {
             let (code, msg) = match &e {
                 kubeify_core::Error::PolicyViolation { rule, message } => {
                     (format!("policy_violation:{rule}"), message.clone())

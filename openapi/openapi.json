@@ -3333,7 +3333,7 @@
         "tags": [
           "databases"
         ],
-        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port. A refused deploy (one in\nflight, a freeze window, policy, quota) leaves the exposure unchanged;\nin a protected environment the change is stored with the deployment\nrequest that applies it.",
+        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nA public database serves TLS with a certificate from Kubeify's CA\n(`connection.tls`); Redis and Valkey publish a TLS-only listener, the\nother engines offer TLS without being able to refuse plain connections\non their shared port (see the warning).\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port. A refused deploy (one in\nflight, a freeze window, policy, quota) leaves the exposure unchanged;\nin a protected environment the change is stored with the deployment\nrequest that applies it.",
         "operationId": "setDatabaseExposure",
         "parameters": [
           {
@@ -26265,11 +26265,22 @@
               "string",
               "null"
             ],
-            "description": "Public connection string while exposed (masked unless revealed)."
+            "description": "Public connection string while exposed (masked unless revealed):\nTLS with the certificate verified against `tls.ca_certificate`."
           },
           "reference": {
             "type": "string",
             "description": "How other resources reference it."
+          },
+          "tls": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TlsInfo",
+                "description": "TLS of the public listener while exposed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "url": {
             "type": "string",
@@ -30490,7 +30501,7 @@
               "string",
               "null"
             ],
-            "description": "Shown when public."
+            "description": "Shown when public (says whether the public port requires TLS)."
           }
         }
       },
@@ -43021,6 +43032,32 @@
           "not_synchronized",
           "unknown"
         ]
+      },
+      "TlsInfo": {
+        "type": "object",
+        "description": "TLS of a public database: the server presents a certificate issued by\nKubeify's internal CA for the server's public address (and the slug).",
+        "required": [
+          "required",
+          "ca_certificate"
+        ],
+        "properties": {
+          "ca_certificate": {
+            "type": "string",
+            "description": "Kubeify's root CA certificate(s), PEM: what clients verify the\nserver certificate against (not a secret)."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the server certificate expires (a deploy renews it 30 days\nahead; set when the database has been deployed public)."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "The public listener refuses connections without TLS (Redis, Valkey:\na separate TLS-only listener). `false`: the server offers TLS on its\none port, which the environment's resources share, and also accepts\nunencrypted connections — clients must require TLS themselves (the\npublic connection string does)."
+          }
+        }
       },
       "TokenRequest": {
         "type": "object",

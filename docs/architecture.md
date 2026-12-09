@@ -737,7 +737,12 @@ twice: once **per org** as `kubeify-buildkitd-<org>` (the daemon, with
 the org's own state volume — layer cache and `RUN --mount=type=cache`
 mounts never cross orgs; its unix socket is shared with that org's build
 containers through the org's own volume — never a TCP port, because RUN
-steps share the daemon's network) and once per build as
+steps share the daemon's network), plus a second daemon per org for
+untrusted builds (pull requests from forks and fork preview
+environments), `kubeify-buildkitd-<org>-untrusted`, with its own state,
+socket volume and `kubeify-build-<org>-untrusted` network (labelled
+`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`),
+and once per build as
 `kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
 workspace volume and a tmpfs for credentials. A daemon starts on its org's
 first build and stops after 15 minutes idle (the agent's builder sweeper
@@ -952,6 +957,19 @@ secure. Compression is left to Postgres (TOAST for long lines).
   router with a host port from the allocator; the host firewall follows
   the edge routes (the agent refreshes it after every rollout); turning it
   off releases the port and closes the firewall again.
+- A public database serves TLS (`ops::database::set_public`): the control
+  plane issues a server certificate from the internal CA (SANs: the
+  server's public address and the slug) and stores chain, sealed key and
+  CA certificate as the resource's files under `/etc/kubeify-tls`
+  (`ops::databases::ensure_tls`, run by every deploy, renewing 30 days
+  ahead); the container copies the key to a private directory owned by the
+  server's user and starts the engine with TLS. Redis/Valkey publish a
+  TLS-only listener (container port 6380) and keep 6379 plain and
+  unpublished; Postgres, MySQL, MariaDB and MongoDB publish their one port
+  with TLS offered but not required (the edge forwards public clients over
+  the environment network, so the engine cannot tell them apart from
+  internal ones). The resource edit cannot change a database's managed
+  spec (`api::resources::check_database_spec`).
 - Backups: `backup_hook(engine)` (pg_dump, mysqldump, mariadb-dump,
   mongodump, RDB) is the Phase 7 interface; nothing runs yet.
 

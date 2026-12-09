@@ -94,6 +94,40 @@ pub fn buildkit_socket_volume(org: Uuid) -> String {
     format!("kubeify-buildkit-run-{}", org.simple())
 }
 
+/// Label marking a BuildKit daemon, its volumes and network, and the build
+/// containers using it as serving untrusted builds (value
+/// [`BUILD_TRUST_UNTRUSTED`]); absent on an org's trusted daemon.
+pub const LABEL_BUILD_TRUST: &str = "kubeify.build-trust";
+/// [`LABEL_BUILD_TRUST`] value of untrusted builds.
+pub const BUILD_TRUST_UNTRUSTED: &str = "untrusted";
+
+/// The BuildKit daemon of one org's **untrusted** builds (pull requests
+/// from forks): its own daemon, state volume (layer cache and
+/// `RUN --mount=type=cache` store), socket and network, so nothing an
+/// untrusted build writes is ever reused by a trusted one.
+#[must_use]
+pub fn untrusted_buildkit_container(org: Uuid) -> String {
+    format!("{}-untrusted", buildkit_container(org))
+}
+
+/// The state volume of an org's untrusted daemon.
+#[must_use]
+pub fn untrusted_buildkit_state_volume(org: Uuid) -> String {
+    format!("{}-untrusted", buildkit_state_volume(org))
+}
+
+/// The socket volume of an org's untrusted daemon.
+#[must_use]
+pub fn untrusted_buildkit_socket_volume(org: Uuid) -> String {
+    format!("{}-untrusted", buildkit_socket_volume(org))
+}
+
+/// The build network of an org's untrusted daemon and builds.
+#[must_use]
+pub fn untrusted_build_network(org: Uuid) -> String {
+    format!("{}-untrusted", build_network(org))
+}
+
 /// The build cache exports of one resource (per branch inside; only this
 /// volume is mounted into the resource's build containers).
 #[must_use]

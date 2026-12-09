@@ -246,3 +246,276 @@ pub async fn settings(
 pub fn org_of(r: &Resource) -> OrgId {
     r.org_id
 }
+
+/// Lifetime of a public database's server certificate (at most the
+/// intermediate CA's remaining lifetime).
+pub const TLS_VALIDITY: time::Duration = time::Duration::days(397);
+/// A deploy renews the certificate when less than this remains.
+pub const TLS_RENEW_BEFORE: time::Duration = time::Duration::days(30);
+
+/// The names a database's certificate is issued for: its server's public
+/// address (what public clients connect to; an IP or DNS SAN) and its
+/// slug (its host name in the environment).
+pub async fn tls_names(state: &AppState, r: &Resource) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(server) = r.server_id {
+        let addr = server_address(state, server).await;
+        // Not a placeholder ("<server address>") or a bracketed IPv6.
+        let addr = addr.trim_matches(|c| c == '[' || c == ']').to_owned();
+        let host_name = !addr.is_empty()
+            && addr.len() <= 253
+            && addr
+                .split('.')
+                .all(|l| kubeify_core::deploy::kubernetes::is_dns_label(&l.to_ascii_lowercase()));
+        if addr.parse::<std::net::IpAddr>().is_ok() || host_name {
+            names.push(addr);
+        }
+    }
+    names.push(r.slug.clone());
+    names
+}
+
+/// The validity end and SANs (as strings) of the first certificate in
+/// `pem`.
+fn cert_facts(pem: &[u8]) -> Option<(time::OffsetDateTime, Vec<String>)> {
+    let (_, block) = x509_parser::pem::parse_x509_pem(pem).ok()?;
+    let cert = block.parse_x509().ok()?;
+    let not_after =
+        time::OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp()).ok()?;
+    let mut names = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for n in &san.value.general_names {
+            match n {
+                x509_parser::extensions::GeneralName::DNSName(d) => names.push((*d).to_owned()),
+                x509_parser::extensions::GeneralName::IPAddress(b) => {
+                    let ip = match b.len() {
+                        4 => <[u8; 4]>::try_from(*b).ok().map(std::net::IpAddr::from),
+                        16 => <[u8; 16]>::try_from(*b).ok().map(std::net::IpAddr::from),
+                        _ => None,
+                    };
+                    if let Some(ip) = ip {
+                        names.push(ip.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((not_after, names))
+}
+
+/// What a database's stored certificate says (`None`: none stored).
+#[derive(Debug, Clone)]
+pub struct TlsState {
+    /// Kubeify's root CA certificate(s) clients verify against, PEM.
+    pub ca_pem: String,
+    /// The server certificate's validity end.
+    pub not_after: time::OffsetDateTime,
+}
+
+/// The stored TLS material of a public database, if any.
+pub async fn tls_state(state: &AppState, r: &Resource) -> Result<Option<TlsState>, ApiError> {
+    let files = ddb::list_files(&state.pool, r.id).await?;
+    let get = |p: &str| {
+        files
+            .iter()
+            .find(|f| f.path == p)
+            .map(|f| f.content.clone())
+    };
+    let (Some(cert), Some(ca)) = (get(catalogue::TLS_CERT_PATH), get(catalogue::TLS_CA_PATH))
+    else {
+        return Ok(None);
+    };
+    Ok(cert_facts(&cert).map(|(not_after, _)| TlsState {
+        ca_pem: String::from_utf8_lossy(&ca).into_owned(),
+        not_after,
+    }))
+}
+
+/// Makes sure a database whose spec serves TLS has a server certificate
+/// from Kubeify's internal CA that covers its current names
+/// ([`tls_names`]) and stays valid for [`TLS_RENEW_BEFORE`], and the
+/// current CA certificate; issues a new certificate and key otherwise. The
+/// key is stored sealed like any secret file (never in plain text at rest)
+/// and reaches the container only through the deployment's sealed
+/// snapshot. Returns whether anything was written.
+pub async fn ensure_tls(state: &AppState, r: &Resource) -> Result<bool, ApiError> {
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        ApiError::from(kubeify_core::Error::Conflict(
+            "a public database needs Kubeify's certificate authority, which runs with the agent listeners (disabled on this control plane)".into(),
+        ))
+    })?;
+    let names = tls_names(state, r).await;
+    let ca_pem = hub.ca().trust_bundle_pem();
+    let now = time::OffsetDateTime::now_utc();
+    let files = ddb::list_files(&state.pool, r.id).await?;
+    let get = |p: &str| files.iter().find(|f| f.path == p);
+    let current = get(catalogue::TLS_CERT_PATH).and_then(|f| cert_facts(&f.content));
+    let cert_ok = get(catalogue::TLS_KEY_PATH).is_some_and(|k| k.secret)
+        && current.as_ref().is_some_and(|(not_after, have)| {
+            *not_after - now > TLS_RENEW_BEFORE && names.iter().all(|n| have.contains(n))
+        });
+    let ca_ok = get(catalogue::TLS_CA_PATH).is_some_and(|f| f.content == ca_pem.as_bytes());
+    if cert_ok && ca_ok {
+        return Ok(false);
+    }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    if !cert_ok {
+        let cert = hub
+            .ca()
+            .issue_service(
+                &format!("kubeify database {}", r.slug),
+                &names,
+                TLS_VALIDITY,
+                now,
+            )
+            .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
+        let key = state
+            .keyring
+            .encrypt(
+                &snapshot::file_context(r.org_id, r.id, catalogue::TLS_KEY_PATH),
+                cert.key_pem.as_bytes(),
+            )
+            .await
+            .map_err(|e| ApiError::from(kubeify_core::Error::from(e)))?;
+        ddb::put_file(
+            &mut tx,
+            r.id,
+            &ddb::StoredFile {
+                path: catalogue::TLS_KEY_PATH.to_owned(),
+                secret: true,
+                content: key,
+            },
+        )
+        .await?;
+        ddb::put_file(
+            &mut tx,
+            r.id,
+            &ddb::StoredFile {
+                path: catalogue::TLS_CERT_PATH.to_owned(),
+                secret: false,
+                content: cert.chain_pem.into_bytes(),
+            },
+        )
+        .await?;
+    }
+    ddb::put_file(
+        &mut tx,
+        r.id,
+        &ddb::StoredFile {
+            path: catalogue::TLS_CA_PATH.to_owned(),
+            secret: false,
+            content: ca_pem.into_bytes(),
+        },
+    )
+    .await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(true)
+}
+
+/// Drops a database's TLS files (public access turned off).
+pub async fn drop_tls(conn: &mut sqlx::PgConnection, r: &Resource) -> Result<(), ApiError> {
+    let keep: Vec<String> = ddb::list_files(&mut *conn, r.id)
+        .await?
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| !p.starts_with(catalogue::TLS_DIR))
+        .collect();
+    ddb::retain_files(conn, r.id, &keep).await?;
+    Ok(())
+}
+
+/// Before a deploy of a database builds its snapshot: a database published
+/// before public databases served TLS is switched to TLS (same host port,
+/// audited as `database.tls_enable`), and a TLS database gets a current
+/// certificate ([`ensure_tls`]). Returns the resource as it now stands
+/// when its spec changed.
+pub async fn prepare_deploy(
+    state: &AppState,
+    caller: &crate::actor::Caller,
+    r: &Resource,
+) -> Result<Option<Resource>, ApiError> {
+    use kubeify_core::deploy::spec::ResourceSpec;
+    let Some((_, engine)) = settings(state, r).await? else {
+        return Ok(None);
+    };
+    let spec: ResourceSpec = serde_json::from_value(r.spec.clone())
+        .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
+    let mut upgraded = None;
+    if !catalogue::tls_enabled(&spec) && spec.ports.iter().any(|p| p.publish.is_some()) {
+        // The host port it has (or asked for) stays its public port.
+        let host_port = ddb::resource_ports(&state.pool, r.id)
+            .await?
+            .iter()
+            .find(|p| p.container_port == i32::from(engine.port()))
+            .and_then(|p| u16::try_from(p.host_port).ok())
+            .or_else(|| {
+                spec.ports
+                    .iter()
+                    .find(|p| p.container_port == engine.port())
+                    .and_then(|p| p.publish.as_ref())
+                    .and_then(|p| p.host_port)
+            });
+        let mut next = spec.clone();
+        catalogue::set_public(&mut next, engine, Some(host_port));
+        let value = serde_json::to_value(&next)
+            .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
+        let mut m = crate::audit::Mutation::begin(&state.pool, caller).await?;
+        ddb::set_spec(m.conn(), r.id, &value).await?;
+        crate::deploy::placement::sync_ports(m.conn(), r.id, r.server_id, &next).await?;
+        let allocated = ddb::resource_ports(m.conn(), r.id)
+            .await?
+            .iter()
+            .find(|p| p.container_port == i32::from(engine.public_port()))
+            .and_then(|p| u16::try_from(p.host_port).ok());
+        let public_url = match (r.server_id, allocated) {
+            (Some(server), Some(p)) => {
+                let creds = current_credentials(state, engine, r.id).await?;
+                let addr = server_address(state, server).await;
+                Some(catalogue::public_connection_url(engine, &addr, p, &creds))
+            }
+            _ => None,
+        };
+        set_public_url(state, m.conn(), r, public_url.as_deref()).await?;
+        m.commit(
+            crate::audit::AuditEntry::new(
+                "database.tls_enable",
+                crate::deploy::ops::resource_audit(r),
+            )
+            .metadata(json!({"engine": engine, "host_port": host_port})),
+        )
+        .await?;
+        let mut fresh = r.clone();
+        fresh.spec = value;
+        upgraded = Some(fresh);
+    }
+    let current = upgraded.as_ref().unwrap_or(r);
+    let spec: ResourceSpec = serde_json::from_value(current.spec.clone())
+        .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
+    if catalogue::tls_enabled(&spec) {
+        ensure_tls(state, current).await?;
+    }
+    Ok(upgraded)
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::cert_facts;
+
+    #[test]
+    fn reads_validity_and_names() {
+        let mut p = rcgen::CertificateParams::new(vec!["db.example".to_owned()]).unwrap();
+        p.subject_alt_names
+            .push(rcgen::SanType::IpAddress("203.0.113.7".parse().unwrap()));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        let (not_after, names) = cert_facts(cert.pem().as_bytes()).unwrap();
+        assert!(not_after > time::OffsetDateTime::now_utc());
+        assert_eq!(names, vec!["db.example", "203.0.113.7"]);
+        assert!(cert_facts(b"nope").is_none());
+    }
+}

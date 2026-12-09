@@ -10,7 +10,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, StatusCode};
 use kubeify_core::authz::{self, Permission, Target};
-use kubeify_core::deploy::spec::ResourceSpec;
+use kubeify_core::deploy::spec::{ResourceKind, ResourceSpec};
 use kubeify_core::deploy::{DeploymentState, Trigger};
 use kubeify_core::{DeploymentId, Error as CoreError, ResourceId};
 use kubeify_db::deploy::{self as db, Deployment, Resource};
@@ -506,6 +506,11 @@ pub async fn scale_resource(
     .await?;
     let mut spec: ResourceSpec = serde_json::from_value(r.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    // One-click databases run a single server (one data directory), also
+    // when the replicas are stored for a stopped database.
+    if r.kind == ResourceKind::Database.as_str() && req.replicas > 1 {
+        return Err(CoreError::Conflict("databases run a single replica".into()).into());
+    }
     if spec.host_network && req.replicas > 1 {
         return Err(ApiError::invalid_field(
             "replicas",
