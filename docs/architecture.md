@@ -82,7 +82,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `tenancy` | first-owner bootstrap and invite acceptance (called by authentication), invite tokens, purges |
 | `jobs` | job handler registry (every kind, wrapped for spans and metrics) and the concurrency classes |
 | `events` | one `LISTEN` connection per instance fanned out to WebSocket subscribers |
-| `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
+| `maintenance` | leader-only periodic task: every `jobs.maintenance_interval` (60 s) reap expired leases and the time-sensitive deployment housekeeping (deleted scopes, deployment requests, interrupted deployments); every `jobs.prune_interval` (15 min) prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention, GitHub retention and deployment history (newest 20 per resource plus everything current, in flight or still a rollback target; logs of older kept ones after 90 days) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
@@ -406,8 +406,9 @@ re-attaches the in-flight commands the agent reports (also requeued ones)
 and fails `running` ones the agent no longer has (`agent_lost_command`);
 results the agent finished while disconnected arrive from its outbox and
 are still recorded. Each instance heartbeats its `control_plane_instances`
-row every 5 s; the `agents` leader marks servers offline whose holder
-stopped heartbeating or that went silent, fails commands nobody can
+row every 15 s; the `agents` leader (every 30 s) marks servers offline whose holder
+stopped heartbeating or that went silent (a stream records the agent's heartbeat in
+`servers.last_seen_at` every sixth heartbeat), fails commands nobody can
 deliver (`agent_unavailable`), whose holder died, or whose stream ended
 and that the agent did not re-attach within 150 s (`agent_disconnected`),
 and times out commands past their deadline. A command whose agent reported
@@ -954,7 +955,8 @@ secure. Compression is left to Postgres (TOAST for long lines).
   app's **current release** (pinned image, resolved environment, secret
   files, volumes, environment network) on the app's server, so deploying
   the app updates what its jobs run.
-- **Scheduling**: the `scheduler` leader ticks every 5 s, locks due jobs
+- **Scheduling**: the `scheduler` leader sleeps until the earliest
+  `next_run_at` (at most 60 s; a cron job change on the instance wakes it), locks due jobs
   (`FOR UPDATE SKIP LOCKED`), applies the missed-run policy (after downtime
   only the latest missed slot runs, and only if at most
   `starting_deadline_seconds` late; the rest is recorded as one `skipped`
@@ -1130,7 +1132,8 @@ them.
                  pull_request   ─▶ previews (below)
  builds          git::secrets() ─▶ installation token scoped to the repository (contents: read)
                  ─▶ the existing sealed HTTPS credential helper on the build server
- reporter loop   every 2 s per instance (rows claimed FOR UPDATE SKIP LOCKED):
+ reporter loop   every 15 s per instance and soon after any job event, at most every 2 s;
+                 idle while no GitHub App is installed (rows claimed FOR UPDATE SKIP LOCKED):
                  commit statuses, PR comments; every minute: preview TTL, retention
 ```
 
@@ -1192,8 +1195,10 @@ day after expiry.
  API: domains (per resource / compose service), instance settings (panel domain,
       bootstrap port, generated names), org base, environment auto-domains
    └─ validated, conflict-checked under a per-name advisory lock, audited ─▶ kick(server)
- `routing` leader (every 15 s): generated + preview domains, preview URLs,
-                                sync_server(every server that routes)
+ `routing` leader (every 15 s): generated + preview domains, preview URLs (kick the servers they touch);
+                  (every 3 min, a backstop): sync_server(every server that routes)
+ every instance: an agent (re)connecting ─▶ kick(server); mesh change or
+                 `admin open-bootstrap` ─▶ sync every server
  sync_server: lock server_routing row ─ build ServerRouting (kubeify_core::routing)
               ─ revision += 1 when its hash changed ─ certs::hosts::set_routed_hosts
               ─ commit ─ EdgeApplyRouting (sealed agent command, tag 70) ─ record result
@@ -2424,7 +2429,8 @@ time (a second is refused, a due slot is reported missed).
 `backup_policies`: source (`database` or a `volume`), cron expression in
 an IANA time zone (or none: on demand), destinations, retention, restore
 test flag and `missed_after_seconds`. The `backups` leader
-(`crate::backup::schedule`) wakes every 10 s, locks due policies and
+(`crate::backup::schedule`) wakes at the earliest due slot (at least every 30 s,
+and when a policy changes), locks due policies and
 applies the cron missed-run policy with `missed_after_seconds` as the
 deadline: the latest slot runs if it is late by at most that much; every
 other slot is reported as `backup.missed` (with the count and reason),
@@ -2701,7 +2707,8 @@ Parsers and version ordering are pure code in
 the exact versions confirmed, the drain plan that was shown, per-step state
 and a capped log. At most one unfinished run per server (unique index).
 
-- **Scheduling** (leader role `host_maintenance`, every 10 s): `scheduled`
+- **Scheduling** (leader role `host_maintenance`, every 60 s and when a run is
+  requested or ends): `scheduled`
   runs (timing `window`) become `queued` while one of the server's windows
   is open (its own windows, else its cluster's) and go back to `scheduled`
   for the next occurrence when it closes before they start; `queued` runs
