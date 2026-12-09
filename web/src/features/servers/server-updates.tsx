@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type ComponentProps } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -288,6 +288,12 @@ function HistorySection({ runs, onOpen }: { runs: ReturnType<typeof useApi<HostU
   )
 }
 
+// The run's log, split into lines only when the text changes (it's polled every few seconds while running).
+function RunLog({ text, ...props }: { text: string } & Omit<ComponentProps<typeof LogViewer>, "lines">) {
+  const lines = useMemo(() => logLines(text), [text])
+  return <LogViewer {...props} lines={lines} />
+}
+
 function logLines(text: string): LogLine[] {
   return text
     .split("\n")
@@ -343,7 +349,7 @@ function RunPanel({ server, runId, onClose }: { server: Server; runId: string | 
               Stopped and restarted: {r.plan.stop_order.map((x) => x.slug).join(", ")}
             </p>
           ) : null}
-          <LogViewer label="Run log" lines={logLines(r.log ?? "")} height="22rem" status={runActive(r) ? "Live" : formatDateTime(r.finished_at ?? r.created_at)} live={runActive(r)} fileName={`update-${r.id}`} />
+          <RunLog text={r.log ?? ""} label="Run log" height="22rem" status={runActive(r) ? "Live" : formatDateTime(r.finished_at ?? r.created_at)} live={runActive(r)} fileName={`update-${r.id}`} />
         </div>
       )}
     </SidePanel>

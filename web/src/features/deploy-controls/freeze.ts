@@ -21,7 +21,10 @@ export function useFreezeStatus(environmentIds: readonly string[]): Record<strin
           }
         }),
       )
-      if (!cancelled) setByEnv(Object.fromEntries(entries.filter((entry): entry is readonly [string, FreezeStatus] => entry[1] !== null)))
+      if (cancelled) return
+      const next = Object.fromEntries(entries.filter((entry): entry is readonly [string, FreezeStatus] => entry[1] !== null))
+      // Unchanged (the usual minute): keep the same object, so the canvas doesn't re-render for nothing.
+      setByEnv((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next))
     }
     const first = window.setTimeout(load, 0)
     const timer = window.setInterval(() => {

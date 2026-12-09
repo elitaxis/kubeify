@@ -125,6 +125,12 @@ pub const KEYS: &[Key] = &[
         "External URL of the dashboard/API (e.g. https://panel.example.com).",
     ),
     key(
+        "server.web_root",
+        Kind::Str,
+        crate::http::ui::DEFAULT_WEB_ROOT,
+        "Directory of the dashboard's static build (web/out), served on the API's origin for every path outside /api. Empty: API only. The server image ships it at the default; a missing directory also means API only.",
+    ),
+    key(
         "server.instance_id",
         Kind::Str,
         "",
@@ -1045,6 +1051,8 @@ pub struct ServerConfig {
     pub dev_endpoints: bool,
     /// Rate limiting.
     pub rate_limit: RateLimitConfig,
+    /// The dashboard's static build (`None`: API only).
+    pub web_root: Option<PathBuf>,
 }
 
 /// Rate limiting settings.
@@ -3196,6 +3204,12 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
         ),
         shutdown_timeout: r.duration("server.shutdown_timeout", secs(30), Duration::ZERO),
         dev_endpoints: r.bool("server.dev_endpoints", false),
+        // Unset: the image's copy; set but empty: API only.
+        web_root: match r.text("server.web_root", Kind::Str) {
+            None => Some(PathBuf::from(crate::http::ui::DEFAULT_WEB_ROOT)),
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(PathBuf::from(s.trim())),
+        },
         rate_limit: RateLimitConfig {
             enabled: r.bool("server.rate_limit.enabled", true),
             per_second: r.int("server.rate_limit.per_second", 20_u32, 1, 1_000_000),

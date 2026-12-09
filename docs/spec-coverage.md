@@ -131,7 +131,7 @@ They are on the [owner checklist](owner-checklist.md).
 
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
-| Images `kubeify-server`, `kubeify-agent`, `kubeify-web`, multi-arch | Deviation | server and web images for amd64/arm64; no agent image | D5 |
+| Images `kubeify-server`, `kubeify-agent`, `kubeify-web`, multi-arch | Deviation | one server image (API and dashboard) for amd64/arm64; no agent or web image | D5, [n57](decisions.md#n57) |
 | Minimal images, non-root, cosign keyless, SBOM and provenance | Done | `deploy/docker/*.Dockerfile` (distroless, nonroot); `release.yml` `publish-images` | D6 |
 | Immutable semver tags plus moving `stable`/`beta`; always deploy by digest | Done | `release.yml` (channel tags move only for the channel head); installer and updater pull by digest | — |
 | CLI binary on GitHub Releases with checksums and signatures | Done | `release.yml` `release` job | D6 |
@@ -325,7 +325,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Next.js App Router, TypeScript strict, UI SDK for interactive components | Done | `web/`, `@ui-sdk/react` | — |
 | impeccable skill and Vercel Web Interface Guidelines | Deviation | audited in Phase 9 (`docs/audit/phase-9-ui-audit.md`); sentence case kept over Title Case | [n36](decisions.md#n36) |
 | Frontend only, session cookie, no server actions with business data | Done | `web/src/proxy.ts` (headers only) | D13 |
-| Standalone build in a container reachable only through Traefik | Done | `deploy/docker/web.Dockerfile`, installer | D13 |
+| Standalone build in a container reachable only through Traefik | Deviation | a static export served by `kubeify-server` behind Traefik (no Node.js container): `crates/server/src/http/ui.rs`, `deploy/docker/server.Dockerfile` | D13, [n57](decisions.md#n57) |
 | Calm look, one accent, one type scale, borders, reduced motion | Done | `docs/design.md` (01 Swiss monochrome) | — |
 | Light, dark, system themes without flash; AA in both | Done | theme boot script; CI `pnpm check:contrast`; axe in both themes in e2e | — |
 | Every action in one place, no duplicates | Done | Phase 9 audit removed duplicates | [n36](decisions.md#n36) |

@@ -100,8 +100,9 @@ export function OverviewView({
   reportedAt?: string | null
 }) {
   const { resource, deployments, database, perms } = useResource()
-  const now = useNow(1000)
   const active = deployments.find((item) => inFlight(item.state))
+  // Seconds matter only while a deploy runs; otherwise relative times age every 30 s.
+  const now = useNow(active ? 1000 : 30_000)
   const current = deployments.find((item) => item.current)
 
   if (resource.kind === "volume") {

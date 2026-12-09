@@ -21,7 +21,8 @@ use crate::state::AppState;
 /// One image of the release, pinned by digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PlanImage {
-    /// `server`, `web`, `postgres`, `traefik`.
+    /// `server`, `postgres`, `traefik` (and `web` for a release up to 1.1,
+    /// which ran the dashboard as its own image).
     pub name: String,
     /// `repository@sha256:…` (after the registry mirror, if any).
     pub reference: String,
@@ -162,9 +163,13 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
     }
     let mirror = super::registry_mirror(state).await;
     let mut images = Vec::new();
+    let server = m.image(IMAGE_SERVER).ok();
+    // Releases since the server serves the dashboard repeat the server image
+    // as `web` (for 1.1's manifest checks): listed once.
+    let web = m.image(IMAGE_WEB).ok().filter(|w| Some(*w) != server);
     for (name, r) in [
-        (IMAGE_SERVER, m.image(IMAGE_SERVER).ok()),
-        (IMAGE_WEB, m.image(IMAGE_WEB).ok()),
+        (IMAGE_SERVER, server),
+        (IMAGE_WEB, web),
         (DEP_POSTGRES, m.dependency(DEP_POSTGRES).ok()),
         (DEP_TRAEFIK, m.dependency(DEP_TRAEFIK).ok()),
     ] {

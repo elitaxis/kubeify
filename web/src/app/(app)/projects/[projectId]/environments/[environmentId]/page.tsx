@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { EnvironmentSettingsScreen } from "@/features/deploy-controls/environment-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Environment settings" }
+export const generateStaticParams = placeholderParams("projectId", "environmentId")
 
-export default async function Page({ params }: PageProps<"/projects/[projectId]/environments/[environmentId]">) {
-  const { projectId, environmentId } = await params
-  return <EnvironmentSettingsScreen projectId={projectId} environmentId={environmentId} />
+export default function Page() {
+  return <Screen />
 }

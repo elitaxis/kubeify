@@ -268,7 +268,6 @@ fn plan_text(from: &Manifest, to: &Manifest, applied: &[i64], registry: Option<&
     if let (Some(a), Some(b)) = (a, b) {
         for (name, x, y) in [
             ("server", a.server, b.server),
-            ("web", a.web, b.web),
             ("traefik", a.traefik, b.traefik),
             ("postgres", a.postgres, b.postgres),
         ] {
@@ -1054,12 +1053,7 @@ pub async fn stage(cli: &Cli, args: &UpdateStageArgs) -> Result<ExitCode> {
             let (m, _, _) = manifest_from_dir(dir, &key, Some(&own))?;
             let images = Images::from_manifest(&m, st.registry.as_deref())?;
             let (engine, _) = super::connect_docker().await?;
-            for img in [
-                &images.server,
-                &images.web,
-                &images.traefik,
-                &images.postgres,
-            ] {
+            for img in [&images.server, &images.traefik, &images.postgres] {
                 if engine.image_present(img).await? {
                     ui::detail(&format!("present: {img}"));
                 } else {
@@ -1128,7 +1122,10 @@ mod tests {
         let text = plan_text(&a, &b, &[1], None);
         assert!(text.contains("1.0.0 -> 1.1.0"), "{text}");
         assert!(text.contains("~ server"), "{text}");
-        assert!(text.contains("= web"), "{text}");
+        assert!(
+            text.contains("= traefik") && !text.contains("web"),
+            "{text}"
+        );
         assert!(
             text.contains("2 add probe") && !text.contains("1 old"),
             "{text}"

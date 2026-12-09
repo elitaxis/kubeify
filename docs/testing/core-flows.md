@@ -83,8 +83,9 @@ destinations, the database's backups and a backup.
 
 ## Isolation and clean-up
 
-- Ports: `E2E_PORT` (dashboard, default 3300), `E2E_WEB_INTERNAL_PORT`
-  (default `E2E_PORT + 1`), `E2E_API_PORT` (default 18280); the agent
+- Ports: `E2E_PORT` (dashboard, default 3300: a proxy in front of the
+  server, like Traefik), `E2E_API_PORT` (default 18280; the server serves
+  the API and the static build in `web/out`); the agent
   listeners, the edge ports, Postgres and MinIO use free ports picked per
   run. State lives in `$TMPDIR/kubeify-core-flows`, results in
   `web/test-results/core-flows/`. Set `TMPDIR` and the three ports to run

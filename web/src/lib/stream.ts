@@ -11,6 +11,30 @@ export function socketUrl(path: string, query?: ApiRequestInit["query"]): string
   return `${protocol === "https:" ? "wss" : "ws"}://${host}${apiUrl(path, query)}`
 }
 
+// How long a hidden tab keeps a stream it can pause (a quick tab switch shouldn't drop and replay it).
+const HIDDEN_PAUSE_MS = 30_000
+
+// Whether the document has been hidden for a while: a stream that can catch up on its own (a log's live
+// tail, which reconnects with its last lines) closes while nobody can see it.
+export function useHiddenAWhile(delayMs = HIDDEN_PAUSE_MS): boolean {
+  const [hidden, setHidden] = useState(false)
+  useEffect(() => {
+    let timer: number | undefined
+    const update = () => {
+      window.clearTimeout(timer)
+      if (document.visibilityState === "hidden") timer = window.setTimeout(() => setHidden(true), delayMs)
+      else setHidden(false)
+    }
+    update()
+    document.addEventListener("visibilitychange", update)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener("visibilitychange", update)
+    }
+  }, [delayMs])
+  return hidden
+}
+
 export interface JsonStreamOptions {
   // Reconnect after an unexpected drop (not after a normal 1000 close), backing off up to 15 s.
   reconnect?: boolean

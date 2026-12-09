@@ -21,8 +21,12 @@ interface Entry {
   stale: boolean
   updatedAt?: number
   promise?: Promise<void>
+  // The load in flight is a background refresh (polling): it doesn't publish `loading` over data on screen.
+  quiet?: boolean
   listeners: Set<() => void>
   snapshot: Snapshot<unknown>
+  // When the last reader left (ms since epoch), for eviction; undefined while someone reads it.
+  idleSince?: number
 }
 
 export interface Snapshot<T> {
@@ -36,30 +40,105 @@ export interface Snapshot<T> {
 const cache = new Map<string, Entry>()
 const idle: Snapshot<never> = { data: undefined, error: undefined, loading: false }
 
+// Entries nobody reads are dropped this long after the last reader left, and beyond this many the oldest go
+// first: keys that change per visit (a time range, a pod's log) would otherwise pile up for the whole session.
+const EVICT_AFTER_MS = 5 * 60_000
+const MAX_IDLE_ENTRIES = 200
+let sweepTimer: number | undefined
+
+const unread = (entry: Entry) => entry.listeners.size === 0 && entry.owners.size === 0 && !entry.promise
+
+function sweep() {
+  sweepTimer = undefined
+  const cutoff = Date.now() - EVICT_AFTER_MS
+  const idleEntries: [string, Entry][] = []
+  for (const [key, entry] of cache) {
+    if (!unread(entry)) continue
+    if ((entry.idleSince ?? 0) <= cutoff) cache.delete(key)
+    else idleEntries.push([key, entry])
+  }
+  if (idleEntries.length > MAX_IDLE_ENTRIES) {
+    idleEntries.sort((a, b) => (a[1].idleSince ?? 0) - (b[1].idleSince ?? 0))
+    for (const [key] of idleEntries.slice(0, idleEntries.length - MAX_IDLE_ENTRIES)) cache.delete(key)
+  }
+  if (idleEntries.length > 0) scheduleSweep()
+}
+
+function scheduleSweep() {
+  if (sweepTimer === undefined && typeof window !== "undefined") sweepTimer = window.setTimeout(sweep, EVICT_AFTER_MS / 5)
+}
+
+// A reader left: once nobody reads the entry, start its eviction clock.
+function released(entry: Entry) {
+  if (entry.listeners.size === 0 && entry.owners.size === 0) {
+    entry.idleSince = Date.now()
+    scheduleSweep()
+  }
+}
+
+// Structural equality for JSON values, to keep the cached object when a refetch returns the same answer.
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let index = 0; index < a.length; index += 1) if (!sameJson(a[index], b[index])) return false
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  if (keys.length !== Object.keys(right).length) return false
+  for (const key of keys) if (!Object.hasOwn(right, key) || !sameJson(left[key], right[key])) return false
+  return true
+}
+
 function entryFor(key: string): Entry {
   let entry = cache.get(key)
   if (!entry) {
-    entry = { owners: new Set(), loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true } }
+    // Idle until someone subscribes (a key only invalidated or set has no reader yet).
+    entry = { owners: new Set(), loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true }, idleSince: Date.now() }
     cache.set(key, entry)
+    scheduleSweep()
   }
   return entry
 }
 
 function publish(entry: Entry) {
-  entry.snapshot = { data: entry.data, error: entry.error, loading: entry.loading, updatedAt: entry.updatedAt }
+  // `loading` shows only while there's nothing to show yet or someone asked for fresh data (a reload, an
+  // invalidate); a background poll over data on screen stays quiet.
+  const loading = entry.loading && !(entry.quiet && entry.data !== undefined)
+  const previous = entry.snapshot
+  if (previous.data === entry.data && previous.error === entry.error && previous.loading === loading) {
+    // Nothing a reader renders from changed (a poll got the same answer): keep the snapshot, so nothing
+    // re-renders. Its "updated … ago" time is refreshed in place; screens showing it re-render on their clock.
+    previous.updatedAt = entry.updatedAt
+    return
+  }
+  entry.snapshot = { data: entry.data, error: entry.error, loading, updatedAt: entry.updatedAt }
   for (const listener of entry.listeners) listener()
 }
 
-function load(key: string, signal?: AbortSignal): Promise<void> {
+function load(key: string, signal?: AbortSignal, quiet = false): Promise<void> {
   const entry = entryFor(key)
-  if (entry.promise) return entry.promise
+  if (entry.promise) {
+    // A reload asked for while a background poll runs: that poll is the fetch, but say it's loading.
+    if (!quiet && entry.quiet) {
+      entry.quiet = false
+      publish(entry)
+    }
+    return entry.promise
+  }
   entry.loading = true
+  entry.quiet = quiet
   entry.stale = false
   publish(entry)
   entry.promise = apiFetch<unknown>(key, signal ? { signal } : undefined)
     .then(
       (data) => {
-        entry.data = data
+        // The same answer as before keeps the same object, so memos over it don't rebuild.
+        if (!sameJson(entry.data, data)) entry.data = data
         entry.error = undefined
         entry.updatedAt = Date.now()
       },
@@ -74,8 +153,10 @@ function load(key: string, signal?: AbortSignal): Promise<void> {
     )
     .finally(() => {
       entry.loading = false
+      entry.quiet = false
       entry.promise = undefined
       publish(entry)
+      if (unread(entry)) released(entry)
       // Still stale (changed while loading, or cancelled): ask again, through the owning batch if there is one.
       if (entry.stale && entry.listeners.size > 0) void request(key)
     })
@@ -92,11 +173,11 @@ function liveOwner(entry: Entry): Batch | undefined {
 // A request means "fetch now": the entry is marked stale first, so a key whose last load failed (which
 // leaves it fresh, with its error) is fetched again, directly or in its batch's slot. A request already in
 // flight is the fetch, so the key isn't marked again (and isn't fetched twice).
-function request(key: string): Promise<void> {
+function request(key: string, quiet = false): Promise<void> {
   const entry = entryFor(key)
   if (!entry.promise) entry.stale = true
   const owner = liveOwner(entry)
-  return owner ? owner.enqueue(key) : load(key)
+  return owner ? owner.enqueue(key) : load(key, undefined, quiet)
 }
 
 function createBatch(signal: AbortSignal, concurrency: number): Batch {
@@ -162,7 +243,11 @@ export function useApi<T>(key: string | null): Snapshot<T> & { reload: () => Pro
       if (!key) return () => {}
       const entry = entryFor(key)
       entry.listeners.add(listener)
-      return () => entry.listeners.delete(listener)
+      entry.idleSince = undefined
+      return () => {
+        entry.listeners.delete(listener)
+        released(entry)
+      }
     },
     [key],
   )
@@ -195,6 +280,7 @@ export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { co
     for (const entry of entries) {
       entry.listeners.add(bump)
       entry.owners.add(batch)
+      entry.idleSince = undefined
     }
     // Stale keys queue for the batch's slots; later requests for them (invalidations) queue the same way.
     list.forEach((key, index) => {
@@ -204,6 +290,7 @@ export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { co
       for (const entry of entries) {
         entry.listeners.delete(bump)
         entry.owners.delete(batch)
+        released(entry)
       }
       controller.abort()
       // Keys this batch had queued but not started are dropped with it. Anyone still reading one (the open
@@ -245,27 +332,84 @@ export function setCached<T>(key: string, data: T): void {
   publish(entry)
 }
 
+// Polling, one timer per key however many screens poll it: the shortest interval asked for wins, a tick is
+// skipped when the key was fetched recently anyway (a reload, another reader), and failures back off.
+const POLL_BACKOFF_MAX_MS = 60_000
+
+interface Poller {
+  intervals: Map<symbol, number>
+  timer?: number
+  failures: number
+  // When the last poll was started (ms since epoch).
+  lastPoll: number
+  onVisible: () => void
+}
+
+const pollers = new Map<string, Poller>()
+
+function pollDelay(poller: Poller): number {
+  const base = Math.min(...poller.intervals.values())
+  return poller.failures ? Math.max(base, Math.min(POLL_BACKOFF_MAX_MS, base * 2 ** poller.failures)) : base
+}
+
+function lastFetched(key: string, poller: Poller): number {
+  return Math.max(poller.lastPoll, cache.get(key)?.updatedAt ?? 0)
+}
+
+async function poll(key: string, poller: Poller) {
+  poller.timer = undefined
+  if (pollers.get(key) !== poller) return
+  const base = Math.min(...poller.intervals.values())
+  const recent = Date.now() - lastFetched(key, poller) < base * 0.9
+  if (document.visibilityState === "visible" && !(recent && !cache.get(key)?.error)) {
+    poller.lastPoll = Date.now()
+    await request(key, true)
+    poller.failures = cache.get(key)?.error ? poller.failures + 1 : 0
+  }
+  schedulePoll(key, poller)
+}
+
+function schedulePoll(key: string, poller: Poller) {
+  if (pollers.get(key) !== poller) return
+  window.clearTimeout(poller.timer)
+  const wait = Math.max(0, pollDelay(poller) - (Date.now() - lastFetched(key, poller)))
+  poller.timer = window.setTimeout(() => void poll(key, poller), wait)
+}
+
 // Refetches `key` every `intervalMs` while the page is visible, and right away when it becomes visible again.
 // For state the API doesn't push (server heartbeats); the cached data stays on screen between requests.
 export function usePolling(key: string | null, intervalMs: number): void {
   useEffect(() => {
     if (!key) return
-    let timer: number | undefined
-    const tick = () => {
-      window.clearTimeout(timer)
-      timer = window.setTimeout(async () => {
-        if (document.visibilityState === "visible") await request(key)
-        tick()
-      }, intervalMs)
+    let poller = pollers.get(key)
+    if (!poller) {
+      const created: Poller = {
+        intervals: new Map(),
+        failures: 0,
+        lastPoll: Date.now(),
+        onVisible: () => {
+          if (document.visibilityState !== "visible") return
+          created.lastPoll = Date.now()
+          void request(key, true)
+        },
+      }
+      poller = created
+      pollers.set(key, created)
+      document.addEventListener("visibilitychange", created.onVisible)
     }
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void request(key)
-    }
-    tick()
-    document.addEventListener("visibilitychange", onVisible)
+    const id = Symbol(key)
+    const current = poller
+    current.intervals.set(id, intervalMs)
+    schedulePoll(key, current)
     return () => {
-      window.clearTimeout(timer)
-      document.removeEventListener("visibilitychange", onVisible)
+      current.intervals.delete(id)
+      if (current.intervals.size > 0) {
+        schedulePoll(key, current)
+        return
+      }
+      window.clearTimeout(current.timer)
+      document.removeEventListener("visibilitychange", current.onVisible)
+      pollers.delete(key)
     }
   }, [key, intervalMs])
 }

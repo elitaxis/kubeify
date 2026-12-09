@@ -3,7 +3,7 @@
 import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import type { Route } from "next"
 import Link from "next/link"
-import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import styles from "./resource-tabs.module.css"
 
 export interface ResourceTab {
@@ -35,8 +35,9 @@ export interface ResourceTabsProps {
   variant?: "page" | "panel"
 }
 
-// Scrolls only the tab strip (never the page) so the selected tab is in view, after every render and resize.
-function useSelectedTabInView(list: RefObject<HTMLDivElement | null>) {
+// Scrolls only the tab strip (never the page) so the selected tab is in view, when the selection or the tabs
+// change and on resize (not on every render: each pass measures layout and sets up an observer).
+function useSelectedTabInView(list: RefObject<HTMLDivElement | null>, selected: string | undefined, tabsKey: string) {
   useLayoutEffect(() => {
     const strip = list.current
     if (!strip) return
@@ -52,17 +53,21 @@ function useSelectedTabInView(list: RefObject<HTMLDivElement | null>) {
     const observer = new ResizeObserver(reveal)
     observer.observe(strip)
     return () => observer.disconnect()
-  })
+  }, [list, selected, tabsKey])
 }
 
 export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children, variant = "page" }: ResourceTabsProps) {
   const list = useRef<HTMLDivElement>(null)
-  useSelectedTabInView(list)
+  // Uncontrolled tabs: follow the selection here too, so the strip scrolls when it changes.
+  const [chosen, setChosen] = useState(defaultValue ?? tabs[0]?.value)
+  useSelectedTabInView(list, value ?? chosen, tabs.map((tab) => `${tab.value}:${tab.count ?? ""}`).join("|"))
   return (
     <Tabs
       {...(value === undefined ? { defaultValue: defaultValue ?? tabs[0]?.value } : { value })}
       onValueChange={(next) => {
-        if (typeof next === "string") onValueChange?.(next)
+        if (typeof next !== "string") return
+        setChosen(next)
+        onValueChange?.(next)
       }}
       className={styles.tabs}
       data-variant={variant}

@@ -1,14 +1,15 @@
 import type { Metadata } from "next"
 import { Suspense } from "react"
-import { ResourceBackupsScreen } from "@/features/backups/resource-backups"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Resource backups" }
+export const generateStaticParams = placeholderParams("resourceId")
 
-export default async function Page({ params }: PageProps<"/backups/resources/[resourceId]">) {
-  const { resourceId } = await params
+export default function Page() {
   return (
     <Suspense>
-      <ResourceBackupsScreen resourceId={resourceId} />
+      <Screen />
     </Suspense>
   )
 }

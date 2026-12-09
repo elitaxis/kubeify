@@ -108,9 +108,12 @@ pub(crate) struct ManifestArgs {
     /// Server image `repository@sha256:...` (multi-arch index digest).
     #[arg(long)]
     pub(crate) server_image: String,
-    /// Web image `repository@sha256:...`.
+    /// The manifest's `web` image [default: the server image]. Since the
+    /// server serves the dashboard there is no web image; releases still
+    /// list one because 1.1 and older require it when they read a manifest
+    /// (their update check, `kubeify update`). Newer installers ignore it.
     #[arg(long)]
-    pub(crate) web_image: String,
+    pub(crate) web_image: Option<String>,
     /// Base URL of the release downloads.
     #[arg(long, default_value = kubeify_cli::trust::OFFICIAL_DOWNLOAD_URL)]
     pub(crate) download_base: String,
@@ -241,7 +244,10 @@ pub(crate) fn build_manifest(a: &ManifestArgs, config_path: &Path) -> XResult<Ma
         binaries,
         images: BTreeMap::from([
             (IMAGE_SERVER.to_owned(), image(&a.server_image, &tag)?),
-            (IMAGE_WEB.to_owned(), image(&a.web_image, &tag)?),
+            (
+                IMAGE_WEB.to_owned(),
+                image(a.web_image.as_deref().unwrap_or(&a.server_image), &tag)?,
+            ),
         ]),
         dependencies: config.dependencies,
         migrations: read_migrations(&workspace_root().join(MIGRATIONS_DIR))?,
@@ -439,7 +445,7 @@ mod tests {
             version: Some("1.0.0-beta.1".parse().unwrap()),
             dist: dir.path().to_path_buf(),
             server_image: format!("ghcr.io/elitaxis/kubeify-server@sha256:{}", "a".repeat(64)),
-            web_image: format!("ghcr.io/elitaxis/kubeify-web@sha256:{}", "b".repeat(64)),
+            web_image: None,
             download_base: "https://github.com/elitaxis/kubeify/releases/".into(),
             commit: "deadbeef".into(),
             allow_missing: false,
@@ -458,6 +464,9 @@ mod tests {
             hex::encode(Sha256::digest(b"kubeifyaarch64-unknown-linux-musl"))
         );
         assert!(m.dependency(DEP_POSTGRES).unwrap().tag.starts_with("16"));
+        // No web image any more: `web` repeats the server image, for 1.1's
+        // manifest checks.
+        assert_eq!(m.image(IMAGE_WEB).unwrap(), m.image(IMAGE_SERVER).unwrap());
 
         assert!(!m.migrations.is_empty());
         assert!(m.migrations.windows(2).all(|w| w[0].version < w[1].version));

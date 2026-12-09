@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { BackupScreen } from "@/features/backups/backup-detail"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Backup" }
+export const generateStaticParams = placeholderParams("backupId")
 
-export default async function Page({ params }: PageProps<"/backups/[backupId]">) {
-  const { backupId } = await params
-  return <BackupScreen id={backupId} />
+export default function Page() {
+  return <Screen />
 }

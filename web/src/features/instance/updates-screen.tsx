@@ -1,7 +1,7 @@
 "use client"
 
 import type { Route } from "next"
-import { useState } from "react"
+import { useMemo, useState, type ComponentProps } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DeployStages, type DeployStage } from "@/components/ui/deploy-stages"
@@ -123,7 +123,14 @@ function stepTone(state: string): DeployStage["tone"] {
   }
 }
 
-function logLines(step: UpdateStepView): LogLine[] {
+// A step's output in a log viewer, split into lines only when the text changes (it's polled every few seconds).
+function StepLog({ step, ...props }: { step: UpdateStepView } & Omit<ComponentProps<typeof LogViewer>, "lines">) {
+  const { log, key, started_at } = step
+  const lines = useMemo(() => logLines({ log, key, started_at }), [log, key, started_at])
+  return <LogViewer {...props} lines={lines} />
+}
+
+function logLines(step: Pick<UpdateStepView, "log" | "key" | "started_at">): LogLine[] {
   const base = step.started_at ? Date.parse(step.started_at) : Date.now()
   return step.log
     .split("\n")
@@ -390,7 +397,7 @@ function ActiveRun({ id }: { id: string }) {
           label="Update steps"
           stages={r.steps.map((s) => ({ name: s.title, tone: stepTone(s.state) }))}
         />
-        {current && current.log ? <LogViewer label={`${current.title} output`} lines={logLines(current)} height="16rem" live status={current.title} fileName="kubeify-update" /> : null}
+        {current && current.log ? <StepLog step={current} label={`${current.title} output`} height="16rem" live status={current.title} fileName="kubeify-update" /> : null}
         {!r.cancellable ? <p className={styles.note}>A control-plane host is being replaced: the update can no longer be cancelled. Failed health checks roll it back.</p> : null}
       </div>
       <ConfirmDialog
@@ -740,7 +747,7 @@ function RunPanel({ id, onClose }: { id: string; onClose: () => void }) {
             {r.steps.map((s) => (
               <li key={s.key} className={u.step}>
                 <Status tone={stepTone(s.state) === "success" && s.state === "skipped" ? "idle" : stepTone(s.state)} label={s.title} detail={s.detail || s.state} />
-                {s.log ? <LogViewer label={`${s.title} output`} lines={logLines(s)} height="12rem" fileName={`kubeify-update-${s.key}`} /> : null}
+                {s.log ? <StepLog step={s} label={`${s.title} output`} height="12rem" fileName={`kubeify-update-${s.key}`} /> : null}
               </li>
             ))}
           </ol>
