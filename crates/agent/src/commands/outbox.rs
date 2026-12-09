@@ -1,17 +1,21 @@
 //! The command outbox: frames for the control plane, held while the stream
 //! is down or slow, sent in order.
 //!
-//! Two lanes share one sequence so a command's frames keep their order:
+//! Two lanes share one sequence so a command's frames keep their order (a
+//! frame is never sent ahead of one the same command queued before it):
 //!
 //! - the priority lane (results, progress, write reports) is never dropped.
-//!   It stays small on its own: a queued progress report is updated in place
-//!   by the next one for the same command, so it holds about one progress
-//!   frame and one result per command;
+//!   It stays small on its own: a new progress report supersedes the queued
+//!   one of the same command (updated in place when nothing of that command
+//!   was queued after it, otherwise removed and the new one queued last),
+//!   so it holds about one progress frame and one result per command;
 //! - the output lane (`LogChunk`: build output, job logs, terminal output)
 //!   has a byte budget ([`OUTPUT_BUDGET`]). Over it, the oldest output is
 //!   dropped and the command gets a system line saying how much, ahead of
-//!   its next frame. Consecutive chunks of one command's stream that queue
-//!   up are merged into one frame (up to [`MAX_MERGED_CHUNK`]).
+//!   its next frame (or as soon as the queue runs empty, so a command that
+//!   sends nothing more still learns of it and no count is kept forever).
+//!   Consecutive chunks of one command's stream that queue up are merged
+//!   into one frame (up to [`MAX_MERGED_CHUNK`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -81,27 +85,43 @@ impl Queue {
     }
 
     fn push_priority(&mut self, mut env: pb::Envelope) {
-        // A queued progress report of the same command takes the new one's
-        // place: only the latest counts, and `write_started` stays latched.
+        // A queued progress report of the same command is superseded by the
+        // new one: only the latest counts, and `write_started` stays latched.
         // Bare write reports (no progress of their own) only replace each
         // other, so at most two progress frames per command are queued.
         if let Some(Payload::Progress(new)) = &mut env.payload {
             let bare = |p: &pb::Progress| p.percent.is_none() && p.message.is_empty();
             let new_bare = bare(new);
-            let queued = self.priority.iter_mut().find_map(|(_, e)| {
-                if e.request_id != env.request_id {
-                    return None;
-                }
-                match &mut e.payload {
-                    Some(Payload::Progress(p)) if bare(p) == new_bare => Some(p),
-                    _ => None,
-                }
+            let queued = self.priority.iter().position(|(_, e)| {
+                e.request_id == env.request_id
+                    && matches!(&e.payload, Some(Payload::Progress(p)) if bare(p) == new_bare)
             });
-            if let Some(old) = queued {
-                old.percent = new.percent;
-                old.message = std::mem::take(&mut new.message);
-                old.write_started |= new.write_started;
-                return;
+            if let Some(i) = queued {
+                let old_seq = self.priority[i].0;
+                // Anything of this command queued after the old report must
+                // not be overtaken by the new one.
+                let later = self
+                    .priority
+                    .iter()
+                    .chain(self.output.iter())
+                    .any(|(s, e)| *s > old_seq && e.request_id == env.request_id);
+                let Some((_, old_env)) = (if later {
+                    self.priority.remove(i)
+                } else {
+                    self.priority
+                        .get_mut(i)
+                        .map(|(s, e)| (*s, std::mem::take(e)))
+                }) else {
+                    return;
+                };
+                if let Some(Payload::Progress(old)) = &old_env.payload {
+                    new.write_started |= old.write_started;
+                }
+                if !later {
+                    // Updated in place.
+                    self.priority[i].1 = env;
+                    return;
+                }
             }
         }
         self.seq += 1;
@@ -145,10 +165,19 @@ impl Queue {
     }
 
     /// The next frame to send, oldest first; a command with dropped output
-    /// gets its notice before its next output or result.
+    /// gets its notice before its next output or result, or once nothing
+    /// else is queued.
     fn pop(&mut self) -> Option<pb::Envelope> {
         let from_output = match (self.priority.front(), self.output.front()) {
-            (None, None) => return None,
+            (None, None) => {
+                // Nothing of these commands is queued any more (their
+                // remaining output was dropped, or they went quiet): report
+                // now rather than keep the count until a frame that may
+                // never come.
+                let id = self.dropped.keys().next()?.clone();
+                let d = self.dropped.remove(&id)?;
+                return Some(dropped_notice(&id, d));
+            }
             (Some(_), None) => false,
             (None, Some(_)) => true,
             (Some((p, _)), Some((o, _))) => o < p,
@@ -418,10 +447,13 @@ mod tests {
         q.push(progress("a", None, "", true));
         let out = drain(&mut q);
         assert_eq!(out.len(), 3);
-        let Some(Payload::Progress(p)) = &out[0].payload else {
-            panic!("progress first")
+        // `a`'s reports moved behind its write report (queued after the
+        // first of them), which in turn moved behind the latest progress.
+        assert_eq!(out[0].request_id, "b");
+        let Some(Payload::Progress(p)) = &out[1].payload else {
+            panic!("progress")
         };
-        assert_eq!(out[0].request_id, "a");
+        assert_eq!(out[1].request_id, "a");
         assert_eq!((p.percent, p.message.as_str()), (Some(60), "more"));
         assert!(p.write_started);
         let Some(Payload::Progress(p)) = &out[2].payload else {
@@ -429,6 +461,60 @@ mod tests {
         };
         assert_eq!(out[2].request_id, "a");
         assert!(p.write_started && p.percent.is_none() && p.message.is_empty());
+
+        // Nothing else of the command queued after it: updated in place,
+        // keeping its place among other commands' frames.
+        let mut q = Queue::default();
+        q.push(progress("a", Some(1), "one", true));
+        q.push(log("b", b"b\n"));
+        q.push(progress("a", Some(2), "two", false));
+        let out = drain(&mut q);
+        assert_eq!(out.len(), 2);
+        let Some(Payload::Progress(p)) = &out[0].payload else {
+            panic!("progress first")
+        };
+        assert_eq!((p.percent, p.message.as_str()), (Some(2), "two"));
+        assert!(p.write_started);
+    }
+
+    /// A new progress report never overtakes output its command queued
+    /// after the report it supersedes.
+    #[test]
+    fn progress_never_overtakes_earlier_output() {
+        let mut q = Queue::default();
+        q.push(progress("a", Some(10), "building", false));
+        q.push(log("a", b"step 1\n"));
+        q.push(progress("a", Some(90), "pushing", false));
+        let out = drain(&mut q);
+        assert_eq!(out.len(), 2);
+        assert_eq!(chunk(&out[0]).unwrap().data, b"step 1\n");
+        let Some(Payload::Progress(p)) = &out[1].payload else {
+            panic!("progress last")
+        };
+        assert_eq!((p.percent, p.message.as_str()), (Some(90), "pushing"));
+    }
+
+    /// A command whose queued output was all dropped and that sends nothing
+    /// more still gets its notice once the queue runs empty, and no count
+    /// is left behind.
+    #[test]
+    fn dropped_counts_of_quiet_commands_are_reported_and_cleared() {
+        let mut q = Queue::default();
+        q.push(log("quiet", b"lost\n"));
+        let line = vec![b'y'; 64 * 1024];
+        for i in 0..(OUTPUT_BUDGET / line.len() + 1) {
+            // Alternate streams so nothing merges past the budget check.
+            let id = if i % 2 == 0 { "busy" } else { "busy2" };
+            q.push(log(id, &line));
+        }
+        assert!(q.dropped.contains_key("quiet"));
+        let out = drain(&mut q);
+        assert!(q.dropped.is_empty());
+        let last = out.last().unwrap();
+        assert_eq!(last.request_id, "quiet");
+        let c = chunk(last).unwrap();
+        assert_eq!(c.stream, i32::from(pb::log_chunk::Stream::System));
+        assert!(String::from_utf8_lossy(&c.data).contains("1 line(s), 5 byte(s)"));
     }
 
     /// The task holds frames while there is no stream and sends them, in
