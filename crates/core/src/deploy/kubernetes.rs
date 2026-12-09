@@ -622,6 +622,60 @@ fn check_labels(map: &BTreeMap<String, String>, field: &str, p: &mut Problems) {
     }
 }
 
+/// Node labels that name one node: a required selection on them pins pods
+/// to a host (e.g. a control-plane server), like `nodeName`.
+pub const NODE_IDENTITY_KEYS: [&str; 5] = [
+    "kubernetes.io/hostname",
+    "k3s.io/hostname",
+    "k3s.io/internal-ip",
+    "k3s.io/external-ip",
+    crate::cluster::SERVER_ID_LABEL,
+];
+
+/// Why a tenant may not tolerate a taint (`None`: it may), for the
+/// resource spec and override patches alike (decision n34). `key` empty
+/// with `exists` tolerates every taint; control-plane, critical-addon,
+/// cordoned and Kubeify taints keep their nodes to what they are for.
+#[must_use]
+pub fn refused_toleration(key: &str, exists: bool) -> Option<String> {
+    if key.is_empty() {
+        return exists.then(|| "a toleration of every taint is not allowed".to_owned());
+    }
+    let lower = key.to_ascii_lowercase();
+    (lower.starts_with("node-role.kubernetes.io/")
+        || lower == "criticaladdonsonly"
+        || lower == "node.kubernetes.io/unschedulable"
+        || lower.contains("kubeify"))
+    .then(|| {
+        format!(
+            "tolerating {key} is not allowed (control-plane, critical-addon, cordoned and \
+             Kubeify taints)"
+        )
+    })
+}
+
+/// Why a tenant may not select nodes by label `key` (`None`: it may), for
+/// the resource spec and override patches alike (decision n34):
+/// control-plane roles never, and node-identity keys
+/// ([`NODE_IDENTITY_KEYS`]) not when the selection is `required` (a
+/// node selector or required node affinity pins pods to one host; a
+/// preferred one only leans).
+#[must_use]
+pub fn refused_node_key(key: &str, required: bool) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    if lower.starts_with("node-role.kubernetes.io/") || lower == "node-role.kubernetes.io" {
+        return Some(format!(
+            "selecting nodes by {key} (control-plane placement) is not allowed"
+        ));
+    }
+    (required && NODE_IDENTITY_KEYS.contains(&lower.as_str())).then(|| {
+        format!(
+            "a required selection on {key} pins pods to particular nodes and is not allowed \
+             (a preferred one is)"
+        )
+    })
+}
+
 fn check_scheduling(s: &Scheduling, p: &mut Problems) {
     check_labels(&s.node_selector, "kubernetes/scheduling/node_selector", p);
     check_labels(
@@ -629,6 +683,20 @@ fn check_scheduling(s: &Scheduling, p: &mut Problems) {
         "kubernetes/scheduling/preferred_node_labels",
         p,
     );
+    for (map, field, required) in [
+        (&s.node_selector, "node_selector", true),
+        (&s.preferred_node_labels, "preferred_node_labels", false),
+    ] {
+        for k in map.keys() {
+            if let Some(why) = refused_node_key(k, required) {
+                p.push(
+                    &format!("kubernetes/scheduling/{field}/{k}"),
+                    "node_key_refused",
+                    why,
+                );
+            }
+        }
+    }
     if s.tolerations.len() > MAX_SCHEDULING_ENTRIES {
         p.push(
             "kubernetes/scheduling/tolerations",
@@ -638,6 +706,9 @@ fn check_scheduling(s: &Scheduling, p: &mut Problems) {
     }
     for (i, t) in s.tolerations.iter().enumerate() {
         let field = format!("kubernetes/scheduling/tolerations/{i}");
+        if let Some(why) = refused_toleration(&t.key, t.operator == TolerationOperator::Exists) {
+            p.push(&field, "toleration_refused", why);
+        }
         if !t.key.is_empty() && !is_label_key(&t.key) {
             p.push(
                 &format!("{field}/key"),
@@ -945,6 +1016,124 @@ mod tests {
             c.contains(&"spec/kubernetes/scheduling/tolerations/1/value:value_with_exists".into())
         );
         assert!(c.contains(&"spec/kubernetes/storage_class:storage_class_invalid".into()));
+    }
+
+    fn scheduling_codes(s: Scheduling) -> Vec<String> {
+        codes(
+            &spec_with(KubernetesSettings {
+                scheduling: s,
+                ..KubernetesSettings::default()
+            }),
+            ResourceKind::App,
+        )
+    }
+
+    fn toleration(key: &str, operator: TolerationOperator) -> Toleration {
+        Toleration {
+            key: key.into(),
+            operator,
+            value: String::new(),
+            effect: None,
+            toleration_seconds: None,
+        }
+    }
+
+    #[test]
+    fn scheduling_refuses_escapes() {
+        // Every taint, control-plane, critical-addon, cordoned and Kubeify
+        // taints (any case) are never tolerated.
+        for (key, op) in [
+            ("", TolerationOperator::Exists),
+            (
+                "node-role.kubernetes.io/control-plane",
+                TolerationOperator::Exists,
+            ),
+            ("node-role.kubernetes.io/master", TolerationOperator::Equal),
+            ("CriticalAddonsOnly", TolerationOperator::Exists),
+            (
+                "node.kubernetes.io/unschedulable",
+                TolerationOperator::Exists,
+            ),
+            ("kubeify.dev/build", TolerationOperator::Exists),
+            ("Node-Role.Kubernetes.io/etcd", TolerationOperator::Exists),
+        ] {
+            let c = scheduling_codes(Scheduling {
+                tolerations: vec![toleration(key, op)],
+                ..Scheduling::default()
+            });
+            assert!(
+                c.contains(&"spec/kubernetes/scheduling/tolerations/0:toleration_refused".into()),
+                "{key}: {c:?}"
+            );
+        }
+        // Node selectors (required) on control-plane roles and node
+        // identities are refused.
+        for key in [
+            "node-role.kubernetes.io/control-plane",
+            "kubernetes.io/hostname",
+            "k3s.io/hostname",
+            "k3s.io/internal-ip",
+            "k3s.io/external-ip",
+            "kubeify.dev/server-id",
+        ] {
+            let c = scheduling_codes(Scheduling {
+                node_selector: [(key.to_owned(), "x".to_owned())].into_iter().collect(),
+                ..Scheduling::default()
+            });
+            assert!(
+                c.contains(&format!(
+                    "spec/kubernetes/scheduling/node_selector/{key}:node_key_refused"
+                )),
+                "{key}: {c:?}"
+            );
+        }
+        // Preferred labels: control-plane roles are refused, identities
+        // only lean and are allowed.
+        let c = scheduling_codes(Scheduling {
+            preferred_node_labels: [
+                (
+                    "node-role.kubernetes.io/master".to_owned(),
+                    "true".to_owned(),
+                ),
+                ("kubernetes.io/hostname".to_owned(), "n1".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Scheduling::default()
+        });
+        assert_eq!(
+            c,
+            vec![
+                "spec/kubernetes/scheduling/preferred_node_labels/node-role.kubernetes.io/master:node_key_refused".to_owned()
+            ]
+        );
+        // Ordinary scheduling passes.
+        let c = scheduling_codes(Scheduling {
+            node_selector: [("disktype".to_owned(), "ssd".to_owned())]
+                .into_iter()
+                .collect(),
+            tolerations: vec![
+                toleration("dedicated", TolerationOperator::Exists),
+                Toleration {
+                    value: "gpu".into(),
+                    ..toleration("pool", TolerationOperator::Equal)
+                },
+            ],
+            ..Scheduling::default()
+        });
+        assert!(c.is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn scheduling_rules_are_shared() {
+        assert!(
+            refused_toleration("", false).is_none(),
+            "Equal with no key is a shape error"
+        );
+        assert!(refused_toleration("", true).is_some());
+        assert!(refused_node_key("kubernetes.io/hostname", false).is_none());
+        assert!(refused_node_key("Kubernetes.io/Hostname", true).is_some());
+        assert!(refused_node_key("topology.kubernetes.io/zone", true).is_none());
     }
 
     #[test]
