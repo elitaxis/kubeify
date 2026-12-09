@@ -1006,6 +1006,17 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
         .execute(&db.pool)
         .await
         .unwrap();
+    // The name resolves to the server before it is linked, as it must in
+    // production: linking kicks routing for the server, and once the
+    // agent confirms that revision the reconciler orders the certificate
+    // at once, whatever this test does next.
+    let added = reqwest::Client::new()
+        .post(format!("{chall_mgmt}/add-a"))
+        .json(&json!({"host": "db.kp5c-test.net.", "addresses": [traefik_ip]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(added.status().is_success(), "{}", added.status());
     // Only the name: HTTP routing options are refused.
     let http = api
         .post(
@@ -1057,12 +1068,6 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
         },
     )
     .await;
-    reqwest::Client::new()
-        .post(format!("{chall_mgmt}/add-a"))
-        .json(&json!({"host": "db.kp5c-test.net.", "addresses": [traefik_ip]}))
-        .send()
-        .await
-        .unwrap();
     // The test plays routing (as `routing::document` would list it).
     let rev = route(vec!["db.kp5c-test.net"]).await;
     confirm(rev).await;
