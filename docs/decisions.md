@@ -156,7 +156,19 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   there is no environment-level attachment, so environment variables that
   reference a group resolve for the resources that attach it. Accepted
   consequence: whoever controls a resource can read the groups attached to
-  it (through its own variables or the running container).
+  it (through its own variables or the running container). *Amended
+  2026-12-08 (security review):* attaching a group that holds any secret
+  variable also needs `env:read_secret` on the group, and a reference to
+  a secret variable of a group needs it too (`group_forbidden` /
+  `reference_group_forbidden`) — an org Viewer who maintains one project
+  could otherwise attach an org group of secrets to their app and read it
+  from the container. Attachments are checked when made, not again: a
+  secret written later into an already-attached group reaches those
+  resources (the write's response warns how many), and groups already
+  attached stay when the list is edited. Re-checking at deploy time would
+  need the attacher's identity on every attachment and would break
+  deploys silently when a secret is added; the group's writers already
+  decide what the group holds.
 - <a id="n8"></a>**2026-12-02 (after the Phase 3 backend review): deviations kept.**
   (1) Git and registry host checks resolve names on the build server right
   before use; git and BuildKit resolve again themselves, so DNS rebinding
