@@ -2944,3 +2944,208 @@ async fn public_databases_serve_tls_from_the_internal_ca() {
     );
     c.s.shutdown().await;
 }
+
+/// The latest deployment of a resource: ID and snapshot.
+async fn latest_config(db: &TestDatabase, resource: &str) -> (Uuid, Value) {
+    sqlx::query_as(
+        "SELECT id, config FROM deployments WHERE resource_id = $1
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(resource).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// The TLS file paths a deployment's snapshot and its sealed bundle carry.
+async fn snapshot_tls(c: &Ctx, resource: &str, deployment: Uuid) -> (Vec<String>, Vec<String>) {
+    let (config, sealed): (Value, Vec<u8>) =
+        sqlx::query_as("SELECT config, secrets_ciphertext FROM deployments WHERE id = $1")
+            .bind(deployment)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    let tls = |p: &str| p.starts_with("/etc/kubeify-tls/");
+    let listed = config["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .filter(|p| tls(p))
+        .map(str::to_owned)
+        .collect();
+    let bundle = kubeify_server::deploy::snapshot::open_bundle(
+        &c.s.state().keyring,
+        OrgId::from_uuid(c.org),
+        ResourceId::from_uuid(Uuid::parse_str(resource).unwrap()),
+        &sealed,
+    )
+    .await
+    .unwrap();
+    let sealed = bundle
+        .files
+        .iter()
+        .filter(|f| tls(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    (listed, sealed)
+}
+
+/// A reused database release runs with the database's current exposure
+/// (council round 4 #1): rolling back to a release from when it was
+/// public, after making it private, publishes nothing and carries no TLS
+/// material; rolling back to the private release while it is public again
+/// publishes the port allocated now with the certificate stored now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn database_rollback_keeps_the_current_exposure() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Rollback").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    let exposure = format!("/api/v1/databases/{pg}/exposure");
+    let host_ports = |cfg: &Value| -> Vec<i64> {
+        cfg["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["host_port"].as_i64())
+            .filter(|h| *h > 0)
+            .collect()
+    };
+    let published = |cfg: &Value| {
+        cfg["spec"]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| !p["publish"].is_null())
+    };
+    let ssl = |cfg: &Value| {
+        cfg["spec"]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("ssl=on")
+    };
+    let allocations = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT host_port FROM port_allocations WHERE resource_id = $1",
+        )
+        .bind(pg_uuid)
+        .fetch_all(&c.db.pool)
+        .await
+        .unwrap()
+    };
+
+    // Release A: public (TLS, a host port).
+    expect(
+        &owner
+            .put(&exposure, json!({"public": true, "confirm": "main"}))
+            .await,
+        200,
+    );
+    let a = succeed_latest(&c.db, &pg).await;
+    let (_, a_cfg) = latest_config(&c.db, &pg).await;
+    let a_port = host_ports(&a_cfg);
+    assert_eq!(a_port.len(), 1, "{a_cfg}");
+    assert!(published(&a_cfg) && ssl(&a_cfg), "{a_cfg}");
+    // Release B: private again (the port freed, the TLS material dropped).
+    expect(&owner.put(&exposure, json!({"public": false})).await, 200);
+    let b = succeed_latest(&c.db, &pg).await;
+    assert!(allocations().await.is_empty());
+
+    // Rolling back to A keeps the database private.
+    let before = audit_count(&c.db, "database.expose").await;
+    let d = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/rollback"),
+                json!({"deployment_id": a}),
+            )
+            .await,
+        202,
+    );
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    assert_eq!(d["id"].as_str().unwrap(), id.to_string());
+    assert!(host_ports(&cfg).is_empty(), "nothing published: {cfg}");
+    assert!(!published(&cfg), "{cfg}");
+    assert!(!ssl(&cfg), "the private command: {cfg}");
+    assert_eq!(
+        snapshot_tls(&c, &pg, id).await,
+        (Vec::new(), Vec::new()),
+        "no TLS material in the snapshot or its bundle"
+    );
+    // What the release ran otherwise is A's.
+    assert_eq!(cfg["image"], a_cfg["image"]);
+    assert_eq!(cfg["variables"], a_cfg["variables"]);
+    let view = expect(&owner.get(&format!("/api/v1/databases/{pg}")).await, 200);
+    assert_eq!(view["public"], false, "{view}");
+    assert!(view["connection"]["public_url"].is_null(), "{view}");
+    assert!(allocations().await.is_empty(), "no port taken again");
+    assert_eq!(audit_count(&c.db, "database.expose").await, before);
+    let r = expect(&owner.get(&format!("/api/v1/resources/{pg}")).await, 200);
+    assert!(r["spec"]["files"].as_array().unwrap().is_empty(), "{r}");
+    finish_deployments(&c.db, &pg).await;
+
+    // Public again (release C), then roll back to the private B: it
+    // publishes the port allocated now, with the certificate stored now.
+    expect(
+        &owner
+            .put(&exposure, json!({"public": true, "confirm": "main"}))
+            .await,
+        200,
+    );
+    succeed_latest(&c.db, &pg).await;
+    let (_, c_cfg) = latest_config(&c.db, &pg).await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/rollback"),
+                json!({"deployment_id": b}),
+            )
+            .await,
+        202,
+    );
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    assert_eq!(host_ports(&cfg), host_ports(&c_cfg), "{cfg}");
+    assert_eq!(
+        host_ports(&cfg)
+            .iter()
+            .map(|p| i32::try_from(*p).unwrap())
+            .collect::<Vec<_>>(),
+        allocations().await
+    );
+    assert!(published(&cfg) && ssl(&cfg), "{cfg}");
+    let tls_paths = vec![
+        "/etc/kubeify-tls/server.crt".to_owned(),
+        "/etc/kubeify-tls/server.key".to_owned(),
+        "/etc/kubeify-tls/ca.crt".to_owned(),
+    ];
+    assert_eq!(
+        snapshot_tls(&c, &pg, id).await,
+        (tls_paths.clone(), tls_paths)
+    );
+    let print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    assert_eq!(print(&cfg), print(&c_cfg), "the certificate stored now");
+    assert!(print(&cfg).is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty())));
+    c.s.shutdown().await;
+}

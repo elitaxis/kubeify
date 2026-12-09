@@ -590,7 +590,7 @@ audited.
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
 | `POST /resources/{id}/deploy` · `/redeploy` | `deploy:create` | body optional: `{"idempotency_key"}`; `202` + deployment |
-| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release whose images are kept (`rollback_available` on deployments; `409` otherwise) |
+| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release whose images are kept (`rollback_available` on deployments; `409` otherwise). A database rolls back with its current exposure: the target's command, ports and TLS files are replaced by what the database has now (the host port allocated now, the certificate stored now), so a rollback never publishes a private database again; the same holds for its redeploy, restart, start, stop and scale. Exposure changes only through `PUT /databases/{id}/exposure` |
 | `POST /resources/{id}/restart` · `/stop` · `/start` · `/scale` | `resource:operate` | scale: `{"replicas"}` |
 | `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release; inline compose files add `diff.compose`: per service `{name, change: added/removed/changed, fields: {image, ports, env, volumes, command, entrypoint}}` |
 | `GET /resources/{id}/deployments` | `resource:read` | newest first; `?before=&limit=` |

@@ -479,6 +479,50 @@ pub async fn ports_of<'e>(
     ))
 }
 
+/// A file mount as a snapshot records it: its `config["files"]` entry
+/// (content fingerprint: SHA-256 of the stored content, first 12 bytes)
+/// and its bundle file (content unsealed; empty when nothing is stored).
+pub async fn file_entry(
+    state: &AppState,
+    resource: &Resource,
+    f: &kubeify_core::deploy::spec::FileMount,
+    stored: &[db::StoredFile],
+) -> Result<(Value, BundleFile), ApiError> {
+    let (content, print) = match stored.iter().find(|s| s.path == f.path) {
+        Some(r) if r.secret => {
+            let plain = state
+                .keyring
+                .decrypt(
+                    &file_context(resource.org_id, resource.id, &r.path),
+                    &r.content,
+                )
+                .await
+                .map_err(|e| ApiError::from(CoreError::from(e)))?;
+            (
+                plain.expose().to_vec(),
+                hex::encode(&Sha256::digest(&r.content)[..12]),
+            )
+        }
+        Some(r) => (
+            r.content.clone(),
+            hex::encode(&Sha256::digest(&r.content)[..12]),
+        ),
+        None => (Vec::new(), String::new()),
+    };
+    Ok((
+        json!({"path": f.path, "secret": f.secret, "mode": f.effective_mode(),
+               "uid": f.uid, "gid": f.gid, "fingerprint": print}),
+        BundleFile {
+            path: f.path.clone(),
+            content,
+            mode: f.effective_mode(),
+            uid: f.uid,
+            gid: f.gid,
+            secret: f.secret,
+        },
+    ))
+}
+
 /// Builds the snapshot of `resource` as configured now.
 pub async fn build(
     state: &AppState,
@@ -583,40 +627,9 @@ pub async fn build(
     let stored = db::list_files(&state.pool, resource.id).await?;
     let mut files = Vec::new();
     for f in &spec.files {
-        let row = stored.iter().find(|s| s.path == f.path);
-        let (content, print) = match row {
-            Some(r) if r.secret => {
-                let plain = state
-                    .keyring
-                    .decrypt(
-                        &file_context(resource.org_id, resource.id, &r.path),
-                        &r.content,
-                    )
-                    .await
-                    .map_err(|e| ApiError::from(CoreError::from(e)))?;
-                (
-                    plain.expose().to_vec(),
-                    hex::encode(&Sha256::digest(&r.content)[..12]),
-                )
-            }
-            Some(r) => (
-                r.content.clone(),
-                hex::encode(&Sha256::digest(&r.content)[..12]),
-            ),
-            None => (Vec::new(), String::new()),
-        };
-        files.push(
-            json!({"path": f.path, "secret": f.secret, "mode": f.effective_mode(),
-                          "uid": f.uid, "gid": f.gid, "fingerprint": print}),
-        );
-        bundle.files.push(BundleFile {
-            path: f.path.clone(),
-            content,
-            mode: f.effective_mode(),
-            uid: f.uid,
-            gid: f.gid,
-            secret: f.secret,
-        });
+        let (entry, file) = file_entry(state, resource, f, &stored).await?;
+        files.push(entry);
+        bundle.files.push(file);
     }
     // Volumes: private ones per resource, shared ones by volume resource.
     let mut volumes = Vec::new();

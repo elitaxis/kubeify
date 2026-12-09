@@ -782,6 +782,13 @@ async fn try_dispatch(
         None => false,
     };
     let mut source = source;
+    // A database rollback runs with the exposure and TLS material the
+    // database has now (it may have changed while the request waited).
+    if trigger != Trigger::Deploy {
+        crate::ops::databases::rebase_release(state, &mut *conn, &locked, &mut source)
+            .await
+            .map_err(api_fail)?;
+    }
     if let Some(e) = exposure {
         crate::api::databases::apply_exposure(state, &mut *conn, &locked, e)
             .await

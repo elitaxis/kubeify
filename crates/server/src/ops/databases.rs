@@ -386,6 +386,79 @@ pub async fn drop_tls(conn: &mut sqlx::PgConnection, r: &Resource) -> Result<(),
     Ok(())
 }
 
+/// Makes a stored release that is deployed again (redeploy, rollback,
+/// restart, start, stop, scale, a certificate renewal's redeploy) run with
+/// the database's *current* exposure, read in `conn` (the resource row
+/// locked by the caller's transaction, or about to be): the command,
+/// ports and TLS file mounts of its current spec (what
+/// [`catalogue::set_public`] decides), the host ports allocated now
+/// ([`snapshot::ports_of`]) and the TLS material stored now. Everything
+/// else (image, variables, other files, limits) stays the release's.
+///
+/// Without this, a rollback to a release from before the database was made
+/// private would publish the old host port again (freed, maybe another
+/// resource's by now; plaintext, or with a certificate no longer renewed)
+/// while the database reads private; a renewal redeploy would carry the
+/// old certificate. Does nothing for other resources.
+pub(crate) async fn rebase_release(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    r: &Resource,
+    source: &mut crate::deploy::ops::Source,
+) -> Result<(), ApiError> {
+    use kubeify_core::deploy::ResourceKind;
+    use kubeify_core::deploy::spec::ResourceSpec;
+    if r.kind != ResourceKind::Database.as_str()
+        || db::get_database(&mut *conn, r.id.as_uuid())
+            .await?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let internal = |e: kubeify_core::Error| ApiError::from(e);
+    let current: ResourceSpec = serde_json::from_value(r.spec.clone())
+        .map_err(|e| internal(kubeify_core::Error::internal(e)))?;
+    let mut run = snapshot::spec_of(&source.config).map_err(internal)?;
+    let tls_file = |p: &str| p.starts_with(catalogue::TLS_DIR);
+    // The command differs only by whether it serves TLS.
+    if catalogue::tls_enabled(&run) != catalogue::tls_enabled(&current) {
+        run.command.clone_from(&current.command);
+    }
+    run.ports.clone_from(&current.ports);
+    run.files.retain(|f| !tls_file(&f.path));
+    let tls_mounts: Vec<_> = current
+        .files
+        .iter()
+        .filter(|f| tls_file(&f.path))
+        .cloned()
+        .collect();
+    run.files.extend(tls_mounts.iter().cloned());
+    let mut bundle = snapshot::open_bundle(&state.keyring, r.org_id, r.id, &source.secrets)
+        .await
+        .map_err(internal)?;
+    bundle.files.retain(|f| !tls_file(&f.path));
+    let mut entries = source.config["files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    entries.retain(|f| !f["path"].as_str().is_some_and(tls_file));
+    let stored = ddb::list_files(&mut *conn, r.id).await?;
+    for f in &tls_mounts {
+        let (entry, file) = snapshot::file_entry(state, r, f, &stored).await?;
+        entries.push(entry);
+        bundle.files.push(file);
+    }
+    source.config["spec"] =
+        serde_json::to_value(&run).map_err(|e| internal(kubeify_core::Error::internal(e)))?;
+    source.config["files"] = serde_json::Value::Array(entries);
+    source.config["ports"] = snapshot::ports_of(&mut *conn, r.id).await?;
+    source.config_hash = snapshot::hash_config(&source.config);
+    source.secrets = snapshot::seal_bundle(&state.keyring, r.org_id, r.id, &bundle)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
 /// Before a deploy of a database builds its snapshot: a database published
 /// before public databases served TLS is switched to TLS (same host port,
 /// audited as `database.tls_enable`), and a TLS database gets a current

@@ -1058,7 +1058,12 @@ secure. Compression is left to Postgres (TOAST for long lines).
   MySQL, Kubernetes mode and failed reloads, a system redeploy through
   `deploy::ops::start`. What runs is tracked in `database_tls` (migration
   `20280108120000_database_tls.sql`) against the current deployment's
-  snapshot fingerprints. A public database may have one domain
+  snapshot fingerprints. Deployments that reuse a stored release
+  (redeploy, rollback, restart, start, stop, scale; approved rollbacks at
+  dispatch) go through `ops::databases::rebase_release`, which swaps in
+  the current spec's command, ports and TLS mounts, the current port
+  allocations and the stored TLS material (bundle resealed), so the
+  exposure a database runs with is always the one it shows. A public database may have one domain
   ([n58](decisions.md#n58)): routing lists it as a TLS name only (no
   HTTP route), the certificates leader issues its Let's Encrypt
   certificate, and `ensure` installs it (the org's own certificates

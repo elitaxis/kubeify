@@ -504,6 +504,17 @@ async fn start_fresh(
             from_release(&need_release()?, i32::try_from(n).unwrap_or(1), false)?
         }
     };
+    // A database's reused release runs with its current exposure and TLS
+    // material (checked again under the resource lock below).
+    let rebase = req.trigger != Trigger::Deploy && kind == ResourceKind::Database;
+    if rebase {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::ops::databases::rebase_release(state, &mut conn, resource, &mut source).await?;
+    }
     // The workload this deployment would run.
     let run_spec = if req.trigger == Trigger::Deploy {
         spec.clone()
@@ -580,6 +591,9 @@ async fn start_fresh(
     // been lowered since it started).
     if req.trigger != Trigger::Stop {
         controls::quota::enforce(m.conn(), &locked, &quota_spec, true).await?;
+    }
+    if rebase {
+        crate::ops::databases::rebase_release(state, m.conn(), &locked, &mut source).await?;
     }
     let mut entries = Vec::new();
     if let Some(e) = req.exposure {

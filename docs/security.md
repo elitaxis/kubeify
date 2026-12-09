@@ -1984,6 +1984,20 @@ after three in a row or within 21/7/3/1 days of expiry, notify through
 `certificate.expiring`. The API shows `connection.tls.expires_at`,
 `renewed_at`, `last_delivery` and `last_error`.
 Turning public access off removes the files and the TLS state.
+Every deployment that reuses a stored release of a database (redeploy,
+rollback, restart, start, stop, scale, and an approved rollback when it is
+dispatched) runs with the database's **current** exposure
+(`ops::databases::rebase_release`, under the resource row lock): the
+release's command, ports and TLS file mounts are replaced by those of the
+current spec, its host ports by the allocations now, its TLS files (and
+the sealed bundle) by the material stored now. A rollback to a release
+from when the database was public therefore publishes nothing once it is
+private (before, it published the old, freed host port again, without
+TLS or with a certificate no longer renewed, while the database read
+private), and a rollback to a private release of a public database
+publishes its current port with its current certificate. Exposure
+changes only through `PUT /databases/{id}/exposure` (typed slug,
+audited).
 
 *Public certificates for a database's domain.* A public database in a
 Docker environment may have one custom domain (`POST
