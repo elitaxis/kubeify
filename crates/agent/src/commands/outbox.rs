@@ -199,21 +199,27 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    async fn next(&self) -> pb::Envelope {
+    /// The next frame; `None` once the executor is gone (its sink sender
+    /// dropped) and nothing is left to send.
+    async fn next(&self, sink: &mut watch::Receiver<Option<Sink>>) -> Option<pb::Envelope> {
         loop {
             let notified = self.ready.notified();
             if let Some(env) = self.queue.lock().ok().and_then(|mut q| q.pop()) {
-                return env;
+                return Some(env);
             }
-            notified.await;
+            tokio::select! {
+                () = notified => {}
+                r = sink.changed() => if r.is_err() {
+                    return None;
+                },
+            }
         }
     }
 
     /// Forwards frames to the current sink in order, holding them while
     /// there is none.
     async fn run(self, mut sink: watch::Receiver<Option<Sink>>) {
-        loop {
-            let mut env = self.next().await;
+        while let Some(mut env) = self.next(&mut sink).await {
             loop {
                 let current = sink.borrow_and_update().clone();
                 if let Some(s) = current {
