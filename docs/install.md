@@ -29,11 +29,18 @@ curl -fsSL <url> | sh -s -- --uninstall           # or: uninstall, preflight, st
 The script is short POSIX `sh`; all logic lives in the `kubeify` binary.
 
 1. Checks for Linux on `x86_64` or `aarch64` and root.
-2. Downloads `kubeify-<arch>-unknown-linux-musl` and `SHA256SUMS` from the
-   release (latest, or `--version` / `KUBEIFY_VERSION`).
-3. Verifies the SHA-256 checksum. If `cosign` is installed, it also verifies the
-   binary's keyless signature, which must come from this repository's release
-   workflow.
+2. Downloads `kubeify-<arch>-unknown-linux-musl`, `SHA256SUMS` and
+   `SHA256SUMS.minisig` from the release (latest, or `--version` /
+   `KUBEIFY_VERSION`).
+3. Verifies that `SHA256SUMS` is signed by the Kubeify release key (its
+   public key is written into the script; checked with `minisign` when it is
+   installed, otherwise with OpenSSL 3, which current distributions ship)
+   and, for `--version`, that the signature names that release; then the
+   binary's SHA-256 against it. If `cosign` is installed, it also verifies
+   the binary's keyless signature, which must come from this repository's
+   release workflow. Without minisign or OpenSSL 3 (or for a release before
+   1.2 without the signature) the GitHub source falls back to HTTPS and the
+   checksum with a warning; a mirror then needs cosign.
 4. Installs the binary to `/usr/local/bin/kubeify` and runs
    `kubeify install <your flags>`.
 
@@ -229,7 +236,8 @@ Environment variables for `install.sh`: `KUBEIFY_VERSION`,
 `KUBEIFY_DOWNLOAD_URL`, `KUBEIFY_NO_COSIGN=1` (skip cosign even when it is
 installed) and `KUBEIFY_ALLOW_INSECURE_HTTP=1` (permit a plain `http://`
 mirror; by default `install.sh` only downloads over `https://`, or `file://`
-with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
+with curl; with wget it follows redirects one by one and refuses any to
+`http://`, which needs GNU wget — BusyBox wget is refused, install curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 `kubeify install`.
 
 ## What gets installed
@@ -1533,8 +1541,9 @@ installer's values, so a disaster recovery restores them. Raise
   `beta.json` for update checks). Then set `KUBEIFY_DOWNLOAD_URL=<base>`. `https://`, `http://`
   and `file:///path` all work for `kubeify install`: the manifest is
   signature-checked, so the transport is not the trust anchor. `install.sh`
-  is stricter, because it verifies the CLI binary only against `SHA256SUMS`
-  from the same source (plus cosign when installed): it refuses `http://`
+  checks `SHA256SUMS.minisig` against the release key too, so copy it
+  along; a mirror without it (or a host with neither minisign nor OpenSSL
+  3) is refused unless cosign is installed. It still refuses `http://`
   unless `KUBEIFY_ALLOW_INSECURE_HTTP=1` is set.
 - **Images**: mirror `ghcr.io/elitaxis/kubeify-server`,
   `ghcr.io/elitaxis/kubeify-web`, `docker.io/library/postgres` and

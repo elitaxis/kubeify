@@ -12,7 +12,7 @@ tag is pushed. Nothing is signed or published from a developer machine.
 | `install.sh` | GitHub Release | cosign keyless and SLSA provenance |
 | `manifest.json`: version, channel, date, binary URLs + SHA-256, images by digest, `min_compatible_version`, every database migration with its expand/contract phase, release notes URL | GitHub Release | **minisign** (`manifest.json.minisig`, decision D6), cosign keyless |
 | `stable.json` / `beta.json`: the channel pointer (newest version on the channel) | the fixed `channel` pre-release (replaced on each channel-head release) | not signed (see "Releases that self-update cleanly") |
-| `SHA256SUMS` (every file above) | GitHub Release | cosign keyless (`SHA256SUMS.sigstore.json`) |
+| `SHA256SUMS` (every file above) | GitHub Release | **minisign** (`SHA256SUMS.minisig`, trusted comment `kubeify-release-sums version=<v>`; `install.sh` checks it with the key written into the script), cosign keyless (`SHA256SUMS.sigstore.json`) |
 | `sbom-server.spdx.json`, `sbom-web.spdx.json` | GitHub Release | (also attached to the images) |
 | `ghcr.io/elitaxis/kubeify-server`, `ghcr.io/elitaxis/kubeify-web` (`linux/amd64` + `linux/arm64`) | ghcr.io: immutable `X.Y.Z` tag, moving `stable` or `beta` tag | cosign keyless signature, SPDX SBOM attestation (syft), SLSA provenance (GitHub attestations, also pushed to the registry) |
 
@@ -76,7 +76,11 @@ release build starts from a clean runner.
      signature is checked against the committed public key before anything is
      published.
    - cosign `sign-blob` signs the release files, then `SHA256SUMS` is written
-     and signed.
+     and signed with cosign and, by `cargo xtask sign-sums`, with the minisign
+     release key (checked against the committed public key before anything
+     is published). `install.sh` embeds that public key; a test
+     (`install_sh_embeds_the_release_key`) keeps the two equal, so a new
+     release key means updating `RELEASE_PUBKEY` in `install.sh` too.
    - The GitHub Release is created and, if it is the newest on its channel,
      marked "latest" (stable only) and the `stable`/`beta` image tags move.
    - Then (channel head only) `cargo xtask channel-pointer` writes
@@ -207,9 +211,11 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER" SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
 
-# 2. The release manifest, with the minisign public key from the repository
+# 2. The release manifest and the checksums, with the minisign public key from the repository
 curl -fsSLO https://raw.githubusercontent.com/elitaxis/kubeify/main/deploy/release/minisign.pub
+curl -fsSLO "$BASE/SHA256SUMS.minisig"
 minisign -Vm manifest.json -p minisign.pub    # trusted comment: kubeify-release-manifest version=… channel=…
+minisign -Vm SHA256SUMS -p minisign.pub       # trusted comment: kubeify-release-sums version=…
 
 # 3. Images: signature, SBOM attestation, provenance
 IMG=$(jq -r '.images.server | "\(.repository)@\(.digest)"' manifest.json)

@@ -158,7 +158,12 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
   mounted only with `server.dev_endpoints=true`, for instance admins.
 - **Mail** is queued in the caller's transaction (`mail.send`, retried with
   backoff, 8 attempts); the payload is encrypted with the instance data
-  key so single-use links never sit in `jobs` in plaintext.
+  key so single-use links never sit in `jobs` in plaintext. Password reset
+  and verification mails that anonymous clients request go through
+  `auth.account_mail` first (payload: the address and the client's
+  address and user agent, no token): the request does the same work for
+  every address and the job looks the account up, issues the token and
+  queues `mail.send`.
 - **Agents**: see [Servers and agents](#servers-and-agents-phase-2).
 
 ### Job concurrency classes (Phase 10)
@@ -172,7 +177,7 @@ certificate renewals, mail and notifications behind them.
 
 | Class | Kinds | Slots per instance | Per-key cap (cluster-wide) |
 |---|---|---|---|
-| `control` | `mail.send`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
+| `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
 | `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
@@ -1281,6 +1286,14 @@ Per domain `d`: routers `d-<id>-tls` (`websecure`, `tls: {}`) and
 as HTTPS when the redirect is off), alias routers for the www name, and the
 middleware chain **IP allowlist → rate limit → basic auth → strip prefix →
 headers** (denied clients spend no rate budget and cannot guess passwords).
+A domain with an IP allowlist gets its routers' rule extended with
+`&& !ClientIP(<local ranges>)` and a twin router `d-<id>-tls-local` (and
+`-web-local` without the redirect) with `&& ClientIP(<local ranges>)`, the
+same priority, the `kubeify-deny-all` middleware (403) and
+`noop@internal`: the agent lists the subnets of every Docker bridge network
+on the server (plus loopback) when it renders the routing file, keeps them
+in `<state>/edge/internal.json`, and re-renders the routing file at a
+rollout when they changed (a new environment network).
 Services `h-<key>-<port>` list the current replicas; without replicas the
 list is empty and Traefik answers 503. A compose service's key
 (`<resource>_<service>`) also carries a short hash of the full key
@@ -2449,7 +2462,20 @@ credentials and a `pods/exec` token); with none the run fails.
   address), TLS 1.3 with
   both sides' node certificates; the client pins the store's identity URI.
   The store is re-configured on destination changes and resumes from its
-  file after an agent restart.
+  file after an agent restart. `BackupStoreConfigure` also carries, per
+  namespace, the identity URIs it is served to (the storing server and
+  every server the control plane handed the token, recorded in
+  `backup_destination_holders` when a backup run, restore or prune is
+  dispatched) and the URIs of removed servers; the store refuses any other
+  peer whatever token it brings. Removing a server rotates the token of
+  every mesh destination it held and re-syncs every store. The store
+  re-reads the node identity (certificate and CA bundle) at most every
+  minute, so renewals need no restart, and serves at most 64 connections
+  (8 per address) with a 30 s request-line and 120 s idle timeout.
+- **Local** roots are opened again on every operation by walking from `/`
+  with `openat(O_NOFOLLOW)`, refusing a directory on the way that is a
+  link, not root's, world-writable or writable by a group other than
+  root's; keys below the root are walked the same way (links refused).
 
 ### Backups, copies and status
 
