@@ -13,12 +13,12 @@ import { apiFetch, api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ContainerList, LogStreamMessage, LogUsage, ResourceLogPage } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { socketUrl, useJsonStream } from "@/lib/stream"
+import { MAX_LOG_LINES, useFrameBatch } from "@/lib/frame-batch"
+import { socketUrl, useHiddenAWhile, useJsonStream } from "@/lib/stream"
 import { agentConnected, formatBytes, resourceLogLine } from "./model"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
-const MAX_LINES = 10_000
 
 const ranges = [
   { value: "live", label: "Live" },
@@ -180,25 +180,33 @@ function LiveLogs({ filters, showReplica, onFeed }: { filters: Filters; showRepl
   const [lines, setLines] = useState<LogLine[]>([])
   const [skipped, setSkipped] = useState(0)
   const url = useMemo(() => socketUrl(`/resources/${resource.id}/logs/live`, { tail: 200, ...filterQuery(filters) }), [resource.id, filters])
+  // Lines land once a frame, not once a message: each landing copies up to MAX_LOG_LINES lines.
+  const append = useFrameBatch<LogLine>(
+    useCallback((incoming: LogLine[]) => {
+      setLines((current) => {
+        // A reconnect replays the last lines (its tail): skip the ones already shown.
+        const seen = new Set(current.slice(-incoming.length - 200).map((line) => line.id))
+        const next = current.concat(incoming.filter((line) => !seen.has(line.id)))
+        return next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next
+      })
+    }, []),
+  )
+  // Hidden for a while: close the stream (it reconnects with its tail when the tab is back).
+  const paused = useHiddenAWhile()
   const state = useJsonStream<LogStreamMessage>(
-    url,
+    paused ? null : url,
     (message) => {
       if (message.type === "gap") {
         setSkipped((current) => current + message.skipped)
         return
       }
-      const incoming = message.lines.map((line) => resourceLogLine(line, showReplica))
-      setLines((current) => {
-        const seen = new Set(current.slice(-incoming.length - 200).map((line) => line.id))
-        const next = [...current, ...incoming.filter((line) => !seen.has(line.id))]
-        return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next
-      })
+      append(message.lines.map((line) => resourceLogLine(line, showReplica)))
     },
     { reconnect: true },
   )
   useEffect(() => {
-    onFeed({ lines, live: state === "open", status: state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…" })
-  }, [lines, state, onFeed])
+    onFeed({ lines, live: state === "open", status: paused ? "Paused while the tab is hidden" : state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…" })
+  }, [lines, state, paused, onFeed])
   return skipped > 0 ? (
     <Notice tone="warning" title={`Some lines were skipped (${skipped.toLocaleString("en-US")})`}>
       The stream couldn’t keep up. Pick a time range to search the history.

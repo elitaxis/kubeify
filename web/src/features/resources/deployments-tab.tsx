@@ -26,6 +26,7 @@ import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { CommitStatusList, DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
+import { MAX_LOG_LINES, useFrameBatch } from "@/lib/frame-batch"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { useDeploymentEvents } from "@/lib/stream"
 import { ConfigDiff } from "./config-diff"
@@ -247,23 +248,61 @@ function focusRow(wrap: HTMLElement, key: string) {
   requestAnimationFrame(step)
 }
 
+const deploySeq = (line: LogLine) => Number(line.id.slice(1))
+
+// Adds lines to a deployment's log, in sequence order, without duplicates, keeping the newest MAX_LOG_LINES.
+// Stored pages and streamed lines can arrive in either order (a stream joined late replays what it already
+// had); the usual case, lines after the last one, is a plain append without looking at the rest.
+function mergeDeployLog(current: readonly LogLine[], incoming: readonly LogLine[]): LogLine[] {
+  if (!incoming.length) return current as LogLine[]
+  const last = current.length ? deploySeq(current[current.length - 1]!) : -Infinity
+  let after = last
+  let ordered = true
+  for (const line of incoming) {
+    const seq = deploySeq(line)
+    if (!(seq > after)) {
+      ordered = false
+      break
+    }
+    after = seq
+  }
+  let next: LogLine[]
+  if (ordered) {
+    next = current.concat(incoming)
+  } else {
+    // Current is sorted: binary-search each older line instead of building a set of every id.
+    const has = (seq: number) => {
+      let low = 0
+      let high = current.length - 1
+      while (low <= high) {
+        const mid = (low + high) >> 1
+        const at = deploySeq(current[mid]!)
+        if (at === seq) return true
+        if (at < seq) low = mid + 1
+        else high = mid - 1
+      }
+      return false
+    }
+    const seen = new Set<number>()
+    const fresh = incoming.filter((line) => {
+      const seq = deploySeq(line)
+      if (seen.has(seq) || (seq <= last && has(seq))) return false
+      seen.add(seq)
+      return true
+    })
+    if (!fresh.length) return current as LogLine[]
+    next = current.concat(fresh).sort((a, b) => deploySeq(a) - deploySeq(b))
+  }
+  return next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next
+}
+
 // Collects a deployment's log: the stored lines first, then the live stream until it finishes.
 function useDeploymentLog(deploymentId: string, live: boolean, canRead: boolean) {
   const [lines, setLines] = useState<LogLine[]>([])
   const [after, setAfter] = useState<number | null>(null)
   const [error, setError] = useState<unknown>(null)
-  const append = useCallback((incoming: LogLine[]) => {
-    setLines((current) => {
-      const seen = new Set(current.map((line) => line.id))
-      const fresh = incoming.filter((line) => !seen.has(line.id))
-      if (!fresh.length) return current
-      // Stored pages and streamed lines can arrive in either order (a stream joined late replays what it
-      // already had): keep them in line-number order.
-      const merged = [...current, ...fresh]
-      const seq = (line: LogLine) => Number(String(line.id).replace(/^\D+/, ""))
-      return merged.every((line, index) => index === 0 || seq(merged[index - 1]!) < seq(line)) ? merged : merged.sort((a, b) => seq(a) - seq(b))
-    })
-  }, [])
+  // Stored pages and streamed lines land at most once a frame, merged by sequence (see mergeDeployLog).
+  const append = useFrameBatch<LogLine>(useCallback((incoming: LogLine[]) => setLines((current) => mergeDeployLog(current, incoming)), []))
 
   useEffect(() => {
     if (!canRead) return
@@ -461,11 +500,12 @@ export function DeploymentView({
 }) {
   const { resource, environment, perms, deployments } = useResource()
   const [dialog, setDialog] = useState<"cancel" | "rollback" | null>(null)
-  const now = useNow(1000)
+  const live = inFlight(deployment.state)
+  // Elapsed time ticks every second only while the deploy runs.
+  const now = useNow(live ? 1000 : 30_000)
   const actor = useActorName(resource.org_id)
   const forward = isForward(deployment, deployments)
   const status = deploymentStatus(deployment)
-  const live = inFlight(deployment.state)
   const elapsed = formatDuration(deploymentDuration(deployment, now))
   const commit = shortCommit(deployment.commit)
   const fetched = useApi<DeploymentDiff>(sampleDiff ? null : `/deployments/${deployment.id}/diff`)

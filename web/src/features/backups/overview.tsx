@@ -34,6 +34,7 @@ const statusFilters = [
   { value: "running", label: "Running" },
 ]
 
+const HOUR = 3_600_000
 const WEEK = 7 * 86_400_000
 
 export function BackupsOverviewScreen() {
@@ -49,7 +50,8 @@ export function BackupsOverviewScreen() {
   const listKey = org ? apiKey(`/orgs/${org.id}/backups`, { limit: 50, status: status || undefined }) : null
   const list = useApi<BackupList>(status ? listKey : null)
   const canAudit = permissions.can("audit:read")
-  const [weekAgo] = useState(() => new Date(Date.now() - WEEK).toISOString())
+  // Rounded to the hour, so revisits share one cached answer instead of a new key per mount.
+  const [weekAgo] = useState(() => new Date(Math.floor((Date.now() - WEEK) / HOUR) * HOUR).toISOString())
   const missed = useApi<AuditPage>(org && canAudit ? apiKey(`/orgs/${org.id}/audit`, { action: "backup.missed", limit: 20, since: weekAgo }) : null)
   const busy = recent.data?.items.some((item) => running(item.status)) ?? false
   usePolling(recentKey, busy ? 5000 : 60_000)
