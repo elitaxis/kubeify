@@ -93,6 +93,53 @@ fn write_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Replaces one container's file mounts with new contents, all or nothing.
+///
+/// Each file mount is a single-file bind mount, which pins the inode the
+/// host path had when the container started: writing a sibling and
+/// renaming it over the path (the usual atomic replace) would change the
+/// host's directory entry but never what the container sees. So the files
+/// are rewritten in place ([`write_in_place`]), which is not atomic per
+/// file; what keeps a certificate and its key consistent instead:
+/// - engines read the files only when they start and when the reload
+///   command runs, which happens after every file was written;
+/// - everything that can be checked before a mount is touched is: each
+///   target is a regular file (no symlink) and its current content is read;
+/// - files are written in the order the command lists them: the control
+///   plane sends the CA bundle first (new trust anchors only add trust, the
+///   running chain still verifies), then the certificate chain and the key
+///   last, back to back;
+/// - a failed write puts the old content back into every file already
+///   replaced (and the one that failed), so the container keeps its old,
+///   matching certificate and key, and the next attempt starts over.
+fn replace_all(targets: &[(PathBuf, &Vec<u8>)]) -> std::io::Result<()> {
+    replace_all_with(targets, write_in_place)
+}
+
+fn replace_all_with(
+    targets: &[(PathBuf, &Vec<u8>)],
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut old = Vec::with_capacity(targets.len());
+    for (path, _) in targets {
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        old.push(std::fs::read(path)?);
+    }
+    for (i, (path, content)) in targets.iter().enumerate() {
+        if let Err(e) = write(path, content) {
+            for ((p, _), before) in targets.iter().zip(&old).take(i + 1) {
+                if let Err(re) = write(p, before) {
+                    tracing::warn!(path = %p.display(), error = %re, "cannot restore a file mount after a failed reload");
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Runs a [`pb::DockerReloadFiles`].
 pub async fn run(
     rt: &Runtime,
@@ -150,11 +197,9 @@ pub async fn run(
             };
             targets.push((src, &f.content));
         }
-        for (src, content) in targets {
-            write_in_place(&src, content).map_err(|e| {
-                RuntimeError::new("files_failed", format!("replacing a file mount: {e}"))
-            })?;
-        }
+        replace_all(&targets).map_err(|e| {
+            RuntimeError::new("files_failed", format!("replacing a file mount: {e}"))
+        })?;
         if !cmd.reload.is_empty() {
             let r = super::exec_as(docker, &name, cmd.reload.clone(), Some("0"), timeout).await?;
             let tail: String = r
@@ -268,6 +313,47 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_failed_write_restores_the_files_already_replaced() {
+        let dir =
+            std::env::temp_dir().join(format!("kubeify-reload-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca, crt, key) = (dir.join("0"), dir.join("1"), dir.join("2"));
+        for (p, c) in [(&ca, "old ca"), (&crt, "old crt"), (&key, "old key")] {
+            std::fs::write(p, c).unwrap();
+        }
+        let new = [b"new ca".to_vec(), b"new crt".to_vec(), b"new key".to_vec()];
+        let targets: Vec<(PathBuf, &Vec<u8>)> = [&ca, &crt, &key]
+            .into_iter()
+            .cloned()
+            .zip(new.iter())
+            .collect();
+        // The key's write fails: CA and chain go back to their old content.
+        let failing = |p: &Path, c: &[u8]| {
+            if p == key.as_path() && c.starts_with(b"new") {
+                return Err(std::io::Error::other("disk full"));
+            }
+            write_in_place(p, c)
+        };
+        assert!(replace_all_with(&targets, failing).is_err());
+        for (p, c) in [(&ca, "old ca"), (&crt, "old crt"), (&key, "old key")] {
+            assert_eq!(std::fs::read(p).unwrap(), c.as_bytes(), "{}", p.display());
+        }
+        // A symlink among the targets: refused before anything is written.
+        let link = dir.join("3");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        let mut with_link = targets.clone();
+        with_link.push((link, &new[2]));
+        assert!(replace_all(&with_link).is_err());
+        assert_eq!(std::fs::read(&ca).unwrap(), b"old ca");
+        // All writable: every file replaced.
+        replace_all(&targets).unwrap();
+        for (p, c) in [(&ca, "new ca"), (&crt, "new crt"), (&key, "new key")] {
+            assert_eq!(std::fs::read(p).unwrap(), c.as_bytes());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

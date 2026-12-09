@@ -682,7 +682,13 @@ async fn reload_live(
         .map_err(|e| e.to_string())?;
     let cmd = pb::DockerReloadFiles {
         resource_id: r.id.to_string(),
+        // In the order the agent writes them (see its reload module): the
+        // CA bundle first, then the chain, the key last.
         files: vec![
+            pb::ReloadFile {
+                path: catalogue::TLS_CA_PATH.to_owned(),
+                content: ca.to_vec(),
+            },
             pb::ReloadFile {
                 path: catalogue::TLS_CERT_PATH.to_owned(),
                 content: chain.to_vec(),
@@ -690,10 +696,6 @@ async fn reload_live(
             pb::ReloadFile {
                 path: catalogue::TLS_KEY_PATH.to_owned(),
                 content: key_plain.expose().to_vec(),
-            },
-            pb::ReloadFile {
-                path: catalogue::TLS_CA_PATH.to_owned(),
-                content: ca.to_vec(),
             },
         ],
         reload,
