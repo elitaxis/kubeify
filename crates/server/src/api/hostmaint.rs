@@ -557,7 +557,7 @@ async fn insert_run(
         "window_start": window_start.map(|t| t.unix_timestamp()),
     })))
     .await?;
-    crate::hostmaint::scheduler::wake();
+    crate::wake::changed(&state, crate::wake::Scheduler::HostMaint);
     let run = db::run(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("update run", id))?;

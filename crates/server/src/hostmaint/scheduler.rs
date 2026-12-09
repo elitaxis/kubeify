@@ -17,7 +17,7 @@ use super::{effective_windows, events, membership, scan, weekly, window};
 use crate::state::AppState;
 
 /// How often waiting runs are looked at (a run requested or finished on
-/// this instance wakes the leader at once).
+/// any instance wakes the leader at once, [`crate::wake`]).
 pub const TICK: Duration = Duration::from_secs(60);
 /// How often updates are detected.
 const DETECT_EVERY: Duration = Duration::from_secs(60);

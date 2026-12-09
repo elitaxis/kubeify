@@ -77,6 +77,7 @@ pub mod server;
 pub mod state;
 pub mod telemetry;
 pub mod tenancy;
+pub mod wake;
 
 // The `test-auth` feature lets integration tests authenticate with a plain
 // header. It must never end up in a shipped binary: refuse optimized builds.

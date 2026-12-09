@@ -46,8 +46,8 @@ use crate::deploy::snapshot;
 use crate::state::AppState;
 
 /// Longest the scheduler sleeps between passes: it wakes at the earliest
-/// `next_run_at` and when a cron job changes on this instance (a change
-/// made on another instance is seen within this).
+/// `next_run_at` and when a cron job changes on any instance
+/// ([`crate::wake`]; a lost notification is seen within this).
 pub const TICK: Duration = Duration::from_secs(60);
 /// Shortest pause between two passes.
 const MIN_TICK: Duration = Duration::from_secs(1);

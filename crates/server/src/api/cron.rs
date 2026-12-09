@@ -369,7 +369,7 @@ pub async fn create_cron_job(
         ),
     )
     .await?;
-    crate::ops::cron::wake_scheduler();
+    crate::wake::changed(&state, crate::wake::Scheduler::Cron);
     let j = db::get_cron_job(&state.pool, job.id)
         .await?
         .ok_or_else(|| {
@@ -478,7 +478,7 @@ pub async fn update_cron_job(
             .metadata(json!({"cron_job_id": job.id})),
     )
     .await?;
-    crate::ops::cron::wake_scheduler();
+    crate::wake::changed(&state, crate::wake::Scheduler::Cron);
     let j = db::get_cron_job(&state.pool, id).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {
             kind: "cron job",
@@ -511,7 +511,7 @@ pub async fn delete_cron_job(
             .metadata(json!({"cron_job_id": id, "slug": j.slug})),
     )
     .await?;
-    crate::ops::cron::wake_scheduler();
+    crate::wake::changed(&state, crate::wake::Scheduler::Cron);
     Ok(StatusCode::NO_CONTENT)
 }
 

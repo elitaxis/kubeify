@@ -350,8 +350,9 @@ async fn finish(
     if !changed {
         return Ok(());
     }
-    // The group's slot is free: the next waiting run may start.
-    super::scheduler::wake();
+    // The group's slot is free: the next waiting run may start (the
+    // leader may run on another instance).
+    crate::wake::changed(state, crate::wake::Scheduler::HostMaint);
     let action = match f.state {
         "succeeded" => "update.succeeded",
         "cancelled" => return Ok(()),

@@ -35,8 +35,8 @@ use crate::ops::cron::{next_run, time_zone};
 use crate::state::AppState;
 
 /// Longest the scheduler sleeps: it wakes at the earliest due slot and
-/// when a policy changes on this instance (a change made on another
-/// instance is seen within this; policies allow at least 60 s of delay
+/// when a policy changes on any instance ([`crate::wake`]; a lost
+/// notification is seen within this; policies allow at least 60 s of delay
 /// before a slot counts as missed).
 pub const TICK: Duration = Duration::from_secs(30);
 /// Shortest pause between two passes.
