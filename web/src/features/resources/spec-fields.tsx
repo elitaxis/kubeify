@@ -237,6 +237,17 @@ export interface FileDraft extends FileMount {
   content: string
   // Secret files that already exist keep their stored content unless a new one is typed.
   stored?: boolean
+  // Stored as a secret: unticking `secret` needs new contents (the stored ones are never unsealed).
+  storedSecret?: boolean
+}
+
+// Files that were stored as secrets and are now unticked with no new contents.
+export function unsealedWithoutContent(files: FileDraft[]): FieldErrors {
+  const out: FieldErrors = {}
+  files.forEach((file, index) => {
+    if (file.storedSecret && !file.secret && file.content === "") out[`files/${index}/content`] = "Type the new contents: a secret file’s stored contents stay sealed when it stops being secret."
+  })
+  return out
 }
 
 export function FilesEditor({ value, onChange, errors = {} }: { value: FileDraft[]; onChange: (next: FileDraft[]) => void; errors?: FieldErrors }) {
@@ -250,7 +261,7 @@ export function FilesEditor({ value, onChange, errors = {} }: { value: FileDraft
               <TextInput mono value={file.path} onValueChange={(next: string) => update(index, { path: next })} spellCheck={false} placeholder="/etc/app/config.toml" />
             </FormField>
             <CheckboxField label="Secret" description="Encrypted, delivered through memory, never shown again." checked={Boolean(file.secret)} onCheckedChange={(checked) => update(index, { secret: checked })} />
-            <FormField label="Contents" description={file.secret && file.stored ? "Leave empty to keep the stored contents." : undefined} error={errorAt(errors, `files/${index}/content`)}>
+            <FormField label="Contents" description={file.secret && file.stored ? "Leave empty to keep the stored contents." : file.storedSecret ? "Required: the stored secret contents aren’t carried over to a non-secret file." : undefined} error={errorAt(errors, `files/${index}/content`) ?? errorAt(errors, `files/${index}/secret`)}>
               <textarea className={styles.code} value={file.content} onChange={(event) => update(index, { content: event.target.value })} spellCheck={false} name={`file-${index}`} />
             </FormField>
           </div>
