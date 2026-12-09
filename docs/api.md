@@ -581,7 +581,7 @@ audited.
 | Route | Permission | Notes |
 |---|---|---|
 | `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `files [{path, content}]` |
-| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; DELETE needs `{"confirm": "<slug>"}` |
+| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole (a database's spec may change only in `limits`, `storage_mb` and `kubernetes`, and takes no `files`: anything else is `422 database_managed` at `spec/<field>`; publish it with `PUT /databases/{id}/exposure`); DELETE needs `{"confirm": "<slug>"}` |
 | `PUT/DELETE /resources/{id}/registry-credentials` | `resource:update` | password write-only |
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
@@ -816,9 +816,9 @@ All authenticated, authorized through the central policy, validated and
 | `DELETE …/files?path=`, `POST …/directories?path=` | delete (recursive) / create a directory [`volume:write`] |
 | `GET /databases/catalogue` | engines and versions (images pinned by digest) |
 | `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy` default `true`) [`resource:read` / `resource:create`, + `deploy:create` with `deploy`]. A deploy refused by a deploy control still creates the database: `201` with `deploy_refused: {code, message}` |
-| `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`] |
+| `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`]. While public: `public_host`, `public_port`, `public_url` (verified TLS: `sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`, `tls=true`, `rediss://`) and `tls`: `required` (`true` for Redis/Valkey, whose public listener is TLS-only; `false` for the others, which also accept unencrypted connections), `ca_certificate` (Kubeify's root CA, PEM, to verify the server certificate) and `expires_at` |
 | `POST /databases/{id}/connection/reveal` | the same with password and URLs in clear [`env:read_secret`; audited `secret.read`] |
-| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning; a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged [`resource:update` + `deploy:create`] |
+| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning (saying whether the engine requires TLS on its public port); a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged. Public turns on TLS with a certificate from Kubeify's CA (renewed by deploys 30 days ahead); private removes it [`resource:update` + `deploy:create`] |
 | `GET`/`POST /resources/{id}/cron-jobs` | scheduled jobs of an app/service [`resource:read` / `resource:update`] |
 | `GET`/`PATCH`/`DELETE /cron-jobs/{id}` | one job [`resource:read` / `resource:update`] |
 | `POST /cron-jobs/{id}/run` | run now (`202`, the run) [`resource:operate`] |
