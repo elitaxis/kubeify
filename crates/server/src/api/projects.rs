@@ -450,6 +450,7 @@ pub async fn delete_project(
         ),
     )
     .await?;
+    crate::routing::kick_all(&state);
     Ok(Json(view))
 }
 
@@ -483,6 +484,7 @@ pub async fn restore_project(
     let view = ProjectView::from(restored);
     m.commit(AuditEntry::new("project.restore", project_audit(&view)))
         .await?;
+    crate::routing::kick_all(&state);
     Ok(Json(view))
 }
 
@@ -761,6 +763,7 @@ pub async fn delete_environment(
         environment_audit(&view),
     ))
     .await?;
+    crate::routing::kick_all(&state);
     Ok(Json(view))
 }
 
@@ -813,5 +816,6 @@ pub async fn restore_environment(
         environment_audit(&view),
     ))
     .await?;
+    crate::routing::kick_all(&state);
     Ok(Json(view))
 }
