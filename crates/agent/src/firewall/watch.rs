@@ -13,6 +13,11 @@
 //! - every [`FILES_EVERY`] while the last refresh failed (the previous
 //!   rules stay; the apply is retried) or an unconfirmed apply is pending
 //!   (settled once it outlived its revert timer);
+//! - every [`FILES_EVERY`] when Kubeify's nft table is gone although it
+//!   was applied (`nft flush ruleset`, a firewall service restart): one
+//!   `nft list tables inet` per check, and the unchanged policy is
+//!   re-applied (a plain refresh compares the plan with the last applied
+//!   policy, not with the live rules, so it would not notice);
 //! - and every [`BACKSTOP_EVERY`] regardless (sshd restarted on another
 //!   port without a configuration change, anything missed).
 //!
@@ -176,30 +181,41 @@ pub async fn run(fw: Arc<Manager>, paths: Paths, stop: CancellationToken) {
     let mut failing = false;
     loop {
         let due = BACKSTOP_EVERY.saturating_sub(last_refresh.elapsed());
-        let why = tokio::select! {
+        let (why, force) = tokio::select! {
             () = stop.cancelled() => break,
-            () = tokio::time::sleep(due) => "periodic check",
+            () = tokio::time::sleep(due) => ("periodic check", false),
             Some(()) = kick.recv() => {
                 // Let a burst (compose up, a rollout) settle.
                 tokio::time::sleep(SETTLE).await;
                 while kick.try_recv().is_ok() {}
-                "Docker networks changed"
+                ("Docker networks changed", false)
             }
             _ = poll.tick() => {
                 let now = fingerprint(&files);
-                // An unconfirmed apply is settled by a refresh once it
-                // outlived its revert timer: check as often as before.
-                if now == last_files && !failing && fw.pending().is_none() {
-                    continue;
-                }
                 let changed = now != last_files;
                 last_files = now;
-                if changed { "its inputs changed" } else { "retrying a failed refresh" }
+                // An unconfirmed apply is settled by a refresh once it
+                // outlived its revert timer: check as often as before.
+                if changed {
+                    ("its inputs changed", false)
+                } else if failing || fw.pending().is_some() {
+                    ("retrying a failed refresh", false)
+                } else if fw.table_missing().await {
+                    tracing::warn!("Kubeify's firewall table is gone (flushed or reset outside Kubeify); re-applying it");
+                    ("its nft table is missing", true)
+                } else {
+                    continue;
+                }
             }
         };
         tracing::debug!(reason = why, "refreshing the firewall");
         last_refresh = Instant::now();
-        failing = match fw.refresh().await {
+        let result = if force {
+            fw.heal().await
+        } else {
+            fw.refresh().await
+        };
+        failing = match result {
             Ok(_) => false,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot refresh the firewall");

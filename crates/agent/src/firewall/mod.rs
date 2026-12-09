@@ -1568,6 +1568,12 @@ impl Manager {
     /// A pending apply that outlived its timer is settled first
     /// ([`Self::settle_pending`]), so it can never freeze the firewall.
     pub async fn update_mesh(&self, mesh: &MeshInputs) -> Result<bool, FirewallError> {
+        self.reapply(mesh, false).await
+    }
+
+    /// [`Self::update_mesh`]; with `force`, the policy is applied even when
+    /// it equals the last applied one (the live rules went missing).
+    async fn reapply(&self, mesh: &MeshInputs, force: bool) -> Result<bool, FirewallError> {
         if let Err(e) = self.settle_pending().await {
             let _g = self.lock.lock().await;
             let mut st = self.load();
@@ -1604,7 +1610,8 @@ impl Manager {
             }
         };
         let st = self.load();
-        if st.last_error.is_none()
+        if !force
+            && st.last_error.is_none()
             && st.backend == Some(plan.backend)
             && st.policy.as_ref() == Some(&plan.policy)
         {
@@ -1613,7 +1620,8 @@ impl Manager {
         self.apply(&plan, None).await?;
         tracing::info!(
             backend = plan.backend.as_str(),
-            "re-applied the firewall after a mesh change"
+            forced = force,
+            "re-applied the firewall"
         );
         Ok(true)
     }
@@ -1624,6 +1632,36 @@ impl Manager {
     pub async fn refresh(&self) -> Result<bool, FirewallError> {
         let mesh = self.last_mesh().unwrap_or_default();
         self.update_mesh(&mesh).await
+    }
+
+    /// Whether Kubeify's nft table should be live but is gone (`nft flush
+    /// ruleset`, a firewall service restarting): one `nft list tables
+    /// inet`, no other process. A refresh does not notice that on its own
+    /// (it compares the planned policy with the last applied one, not with
+    /// the live rules). `false` while an unconfirmed apply is pending, when
+    /// nothing was applied, or when `nft` cannot tell.
+    pub async fn table_missing(&self) -> bool {
+        let st = self.load();
+        if !st.table || st.pending.is_some() {
+            return false;
+        }
+        match self
+            .exec
+            .run(&s(&["nft", "list", "tables", "inet"]), None)
+            .await
+        {
+            Ok(out) => !out
+                .lines()
+                .any(|l| l.split_whitespace().eq(["table", "inet", plan::TABLE])),
+            Err(_) => false,
+        }
+    }
+
+    /// Re-applies the last policy although it is unchanged: Kubeify's
+    /// table went missing ([`Self::table_missing`]).
+    pub async fn heal(&self) -> Result<bool, FirewallError> {
+        let mesh = self.last_mesh().unwrap_or_default();
+        self.reapply(&mesh, true).await
     }
 
     /// The mesh inputs of the latest apply attempt (recorded before
@@ -1880,6 +1918,12 @@ impl Exec for FakeExec {
                 }
                 Ok(String::new())
             }
+            ["nft", "list", "tables", "inet"] => Ok(self
+                .table
+                .lock()
+                .ok()
+                .and_then(|t| t.as_ref().map(|_| "table inet kubeify\n".to_owned()))
+                .unwrap_or_default()),
             ["nft", "list", "table", "inet", "kubeify"] => self
                 .table
                 .lock()
@@ -2027,6 +2071,42 @@ mod tests {
             public_tcp: vec![80, 443, 8443],
             ..Settings::default()
         }
+    }
+
+    /// A flushed ruleset (or a firewall service restart) removes Kubeify's
+    /// table: a refresh does not notice (same policy), the presence check
+    /// does, and healing re-applies the unchanged policy.
+    #[tokio::test]
+    async fn a_missing_table_is_detected_and_healed() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            sshd_t: Some("port 22\n".into()),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        assert!(!m.table_missing().await, "nothing applied yet");
+        let plan = m.plan(&mesh()).await.unwrap();
+        m.apply(&plan, None).await.unwrap();
+        let applied = exec.table.lock().unwrap().clone().unwrap();
+        assert!(!m.table_missing().await);
+
+        // `nft flush ruleset`.
+        *exec.table.lock().unwrap() = None;
+        assert!(
+            !m.refresh().await.unwrap(),
+            "a refresh compares policies only"
+        );
+        assert!(m.table_missing().await);
+        assert!(m.heal().await.unwrap());
+        assert_eq!(exec.table.lock().unwrap().clone(), Some(applied));
+        assert!(!m.table_missing().await);
+        assert!(!m.status().await.drift);
+
+        // `nft` failing is not taken for a missing table.
+        exec.fail.lock().unwrap().push("nft list tables".into());
+        *exec.table.lock().unwrap() = None;
+        assert!(!m.table_missing().await);
     }
 
     #[tokio::test]
