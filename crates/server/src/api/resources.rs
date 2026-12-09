@@ -1078,6 +1078,8 @@ pub async fn create_resource(
     let r = db::get_resource(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("resource", id))?;
+    // A placed app may need a generated domain.
+    crate::routing::generated_changed(&state);
     Ok((StatusCode::CREATED, Json(view(&state, r).await?)))
 }
 

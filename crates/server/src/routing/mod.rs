@@ -8,7 +8,9 @@
 //!  agent (re)connects ──▶ kick(server) on the instance holding its stream
 //!  mesh change, mesh status change, `admin open-bootstrap`,
 //!  `kubeify restore` host adoption (NOTIFY, any instance) ──▶ kick_all
-//!  `routing` leader (every 15 s)   ──▶ generated / preview domains, preview
+//!  `routing` leader (on every kick on any instance via `wake`, after a
+//!                   deployment, at least every 60 s)
+//!                                  ──▶ generated / preview domains, preview
 //!                                      URLs (kick the servers they touched)
 //!                   (every 3 min)  ──▶ sync_server(every server that routes)
 //!  sync_server: lock server_routing row, build the document
@@ -57,8 +59,29 @@ use kubeify_db::servers::CommandState;
 
 /// Leader role of the routing reconciler.
 pub const ROLE: &str = "routing";
-/// How often the leader names new generated / preview domains.
-pub const INTERVAL: Duration = Duration::from_secs(15);
+/// Longest the leader waits before naming new generated / preview
+/// domains. Changes that can create candidates (resources created, moved,
+/// restored or deployed, environments restored, routing settings) wake it
+/// on any instance ([`wake_generated`], [`crate::wake`]); this is the
+/// backstop for a lost notification or a change without a wake-up.
+pub const INTERVAL: Duration = Duration::from_secs(60);
+
+fn generated_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's generated-domain pass (when it leads `routing`).
+pub fn wake_generated() {
+    generated_wake().notify_one();
+}
+
+/// Something that may need a generated or preview domain changed (after
+/// commit): wakes the `routing` leader's pass on whichever instance holds
+/// it.
+pub fn generated_changed(state: &AppState) {
+    crate::wake::changed(state, crate::wake::Scheduler::Routing);
+}
 /// How often the leader re-syncs every server (a backstop: changes kick
 /// the servers they affect at once).
 pub const BACKSTOP_INTERVAL: Duration = Duration::from_secs(180);
@@ -528,6 +551,12 @@ pub fn records_status(pushed: i64, applied: u64) -> bool {
 
 /// Syncs a server in the background (after an API change).
 pub fn kick(state: &AppState, server: ServerId) {
+    generated_changed(state);
+    sync_in_background(state, server);
+}
+
+/// Syncs `server` in the background (no generated-domain wake-up).
+fn sync_in_background(state: &AppState, server: ServerId) {
     let s = state.clone();
     tokio::spawn(async move {
         if let Err(e) = sync_server(&s, server).await {
@@ -545,6 +574,7 @@ pub fn kick_after_deploy(
     server: ServerId,
     environment: kubeify_core::EnvironmentId,
 ) {
+    generated_changed(state);
     let s = state.clone();
     tokio::spawn(async move {
         if let Err(e) = sync_server(&s, server).await {
@@ -895,6 +925,7 @@ async fn sync_all(state: &AppState) {
 /// Syncs every server in the background (changes whose servers are not
 /// known at hand: a project or environment deleted or restored).
 pub fn kick_all(state: &AppState) {
+    generated_changed(state);
     let s = state.clone();
     tokio::spawn(async move { sync_all(&s).await });
 }
@@ -909,7 +940,7 @@ async fn run(state: AppState, leadership: Leadership) {
         match ensure_generated(&state).await {
             Ok(touched) => {
                 for server in touched {
-                    kick(&state, server);
+                    sync_in_background(&state, server);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "generated domains"),
@@ -920,6 +951,7 @@ async fn run(state: AppState, leadership: Leadership) {
         }
         tokio::select! {
             () = leadership.lost() => return,
+            () = generated_wake().notified() => {}
             () = tokio::time::sleep(INTERVAL) => {}
         }
     }
@@ -938,7 +970,9 @@ async fn on_events(state: AppState, stop: CancellationToken) {
             ev = events.recv() => ev,
         };
         match ev {
-            Ok(crate::agents::RoutingEvent::Connected(server)) => kick(&state, server),
+            Ok(crate::agents::RoutingEvent::Connected(server)) => {
+                sync_in_background(&state, server);
+            }
             Ok(crate::agents::RoutingEvent::Changed)
             | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Coalesce a burst into one re-sync.

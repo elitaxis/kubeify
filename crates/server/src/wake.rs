@@ -1,6 +1,7 @@
 //! Waking leader-side schedulers on every instance.
 //!
-//! The cron, backup and host-maintenance schedulers run on whichever
+//! The cron, backup and host-maintenance schedulers and the `routing`
+//! leader's generated-domain pass run on whichever
 //! instance holds their leader role and sleep until their next due slot
 //! (or their tick). A change on *this* instance wakes the local scheduler
 //! directly; [`changed`] also sends `NOTIFY kubeify_wake,
@@ -31,10 +32,12 @@ pub enum Scheduler {
     Backups,
     /// Host maintenance runs (`hostmaint::scheduler`).
     HostMaint,
+    /// Generated and preview domains (`routing`).
+    Routing,
 }
 
 impl Scheduler {
-    const ALL: [Self; 3] = [Self::Cron, Self::Backups, Self::HostMaint];
+    const ALL: [Self; 4] = [Self::Cron, Self::Backups, Self::HostMaint, Self::Routing];
 
     /// Name in the payload.
     #[must_use]
@@ -43,6 +46,7 @@ impl Scheduler {
             Self::Cron => "cron",
             Self::Backups => "backups",
             Self::HostMaint => "hostmaint",
+            Self::Routing => "routing",
         }
     }
 
@@ -56,6 +60,7 @@ impl Scheduler {
             Self::Cron => crate::ops::cron::wake_scheduler(),
             Self::Backups => crate::backup::schedule::wake_scheduler(),
             Self::HostMaint => crate::hostmaint::scheduler::wake(),
+            Self::Routing => crate::routing::wake_generated(),
         }
     }
 }
