@@ -2,7 +2,6 @@
 
 use kubeify_core::JobId;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgListener;
 use sqlx::{Executor, PgPool, Postgres};
 
 use super::JobState;
@@ -74,11 +73,11 @@ where
 /// Subscribes to [`JobEvent`]s (e.g. to stream progress to API clients).
 #[derive(Debug)]
 pub struct JobEventListener {
-    listener: PgListener,
+    listener: crate::listen::Listener,
 }
 
 impl JobEventListener {
-    /// Opens a dedicated listening connection.
+    /// Subscribes on the process's shared `LISTEN` connection.
     pub async fn connect(pool: &PgPool) -> Result<Self, DbError> {
         let mut listener = crate::pool::listener(pool).await?;
         listener.listen(CHANNEL_EVENTS).await?;
@@ -87,7 +86,9 @@ impl JobEventListener {
 
     /// Waits for the next event. Malformed payloads are skipped. After a
     /// connection loss the listener reconnects transparently; events sent
-    /// meanwhile are lost.
+    /// meanwhile (or dropped because this subscriber fell more than
+    /// [`SUBSCRIBER_BUFFER`](crate::listen::SUBSCRIBER_BUFFER) behind) are
+    /// lost.
     pub async fn recv(&mut self) -> Result<JobEvent, DbError> {
         loop {
             let n = self.listener.recv().await?;

@@ -246,17 +246,27 @@ certificate renewals, mail and notifications behind them.
   `database.max_connections` comfortably above it (handlers hold a pool
   connection only per query, and heartbeats use their own one-connection
   pool).
-- **Connections outside the pool.** Every `LISTEN` connection (jobs,
+- **Connections outside the pool.** Every `LISTEN` consumer (jobs,
   job events, agents, logs, channels, certificates, notifications, data
-  keys: 8 per instance) has a one-connection pool of its own
-  (`kubeify_db::pool::listener`; clippy forbids
-  `PgListener::connect_with` elsewhere): a listener built on the main pool
-  keeps one of its connections for good, and 8 of them left a 10-connection
-  pool starving (n49). Leader elections use their own connections too (one
-  per role, 12). Postgres therefore needs `max_connections` of at least
-  `database.max_connections` + 8 + 12 + 1 per job worker, about 41 per
-  instance with the defaults (Postgres' default of 100 covers two
-  instances; size an external database for more).
+  keys) subscribes to the process's **one shared `LISTEN` connection**
+  (`kubeify_db::listen`, via `kubeify_db::pool::listener`; clippy forbids
+  `PgListener::connect_with` elsewhere; `application_name`
+  `kubeify-listen`): a listener built on the main pool keeps one of its
+  connections for good, and 8 of them left a 10-connection pool starving
+  (n49). The hub `LISTEN`s on the union of its subscribers' channels
+  (reference-counted, `UNLISTEN`ed when the last subscriber leaves) and
+  fans notifications out through a bounded queue per subscriber
+  (`SUBSCRIBER_BUFFER`, 1024): a slow subscriber never blocks the others;
+  it is told it lagged instead, exactly like after a reconnect
+  (`try_recv` → `Ok(None)`), and catches up the way it does after
+  connecting (re-sweep). All leader roles of an instance share **one
+  leader session** (`kubeify-leader:<instance>`, see "High availability
+  and leader election"). The job worker's heartbeats keep their own
+  one-connection pool (a lease must be renewable while handlers hold the
+  whole main pool). Postgres therefore needs `max_connections` of at least
+  `database.max_connections` + 1 (`LISTEN`) + 1 (leader) + 1 per job
+  worker, about 23 per instance with the defaults (before 2026-12: 41, one
+  connection per listener and per role).
 
 ## Tenancy and authorization (Phase 1)
 
@@ -3086,7 +3096,15 @@ bound to the channel ID (`notify.channel`). Formatting is in
   `self-backup`, `host_maintenance`, `self-update`, `notifications`) runs
   under a named leader role: a session-level
   advisory lock on a dedicated connection, so a crashed leader loses the role
-  as soon as Postgres drops its session. That connection sets
+  as soon as Postgres drops its session. All roles of one instance share
+  that connection (the *leader session*, `kubeify_db::leader`): each role
+  is still its own lock, so instances may split the roles between them, and
+  one role steps down (`pg_advisory_unlock`) without the others. A tick
+  is one statement: while a role is unheld, one campaign for all unheld
+  roles (`pg_try_advisory_lock` per role plus the term bump of each role
+  won) that doubles as the liveness check, otherwise a ping. If the session
+  fails, every role it held is lost at once (each `Leadership` token
+  cancelled) and re-campaigned on a new session. The session sets
   `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
   a vanished host's session ends within `3 × check_interval + op_timeout`
   (20 s by default) and a follower takes over at its next retry. Each acquisition bumps a fencing

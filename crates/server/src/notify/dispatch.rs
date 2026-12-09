@@ -25,7 +25,6 @@ use kubeify_db::{DbError, Leadership};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
-use sqlx::postgres::PgListener;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -280,7 +279,7 @@ pub async fn run(state: AppState, leadership: Leadership) {
         term = leadership.term(),
         "notification dispatcher: starting"
     );
-    let mut listener: Option<PgListener> = None;
+    let mut listener: Option<kubeify_db::listen::Listener> = None;
     let mut tick = tokio::time::interval(state.config.notifications.dispatch_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_prune: Option<tokio::time::Instant> = None;
@@ -312,7 +311,8 @@ pub async fn run(state: AppState, leadership: Leadership) {
                         tracing::warn!(event = %id, error = %e, "notifications: dispatch failed; will retry");
                     }
                 }
-                // Connection lost: reconnect (and sweep) on the next turn.
+                // Reconnected, fell behind, or lost: sweep (and reconnect
+                // if needed) on the next turn.
                 Ok(None) | Err(_) => listener = None,
             },
             _ = tick.tick() => {

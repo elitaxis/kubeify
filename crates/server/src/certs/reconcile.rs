@@ -58,7 +58,8 @@ pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
             _ = tick.tick() => {}
             n = async {
                 match listener.as_mut() {
-                    Some(l) => l.recv().await.map(|_| ()),
+                    // A resync (`Ok(None)`) also runs a pass.
+                    Some(l) => l.try_recv().await.map(|_| ()),
                     None => std::future::pending().await,
                 }
             } => {
