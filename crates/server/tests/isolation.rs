@@ -2107,3 +2107,229 @@ async fn database_spec_is_managed_by_kubeify() {
     assert_eq!(scale.0.as_u16(), 409, "{}", scale.1);
     c.s.shutdown().await;
 }
+
+/// Security review (secfix-a #2): a public database serves TLS with a
+/// server certificate from Kubeify's internal CA (key sealed at rest),
+/// its public connection string requires verified TLS, Redis publishes a
+/// TLS-only listener, and turning public access off drops the material. A
+/// database published before TLS existed is switched to TLS by its next
+/// deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn public_databases_serve_tls_from_the_internal_ca() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Tls").await;
+    let mut ids = Vec::new();
+    for (slug, engine) in [("main", "postgres"), ("cache", "redis"), ("old", "mysql")] {
+        let d = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": engine, "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        );
+        ids.push(d["id"].as_str().unwrap().to_owned());
+    }
+    let (pg, redis, old) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let tls_files = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            sqlx::query_as::<_, (String, bool, Vec<u8>)>(
+                "SELECT path, secret, content FROM resource_files
+                  WHERE resource_id = $1 AND path LIKE '/etc/kubeify-tls/%' ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Postgres: TLS offered (not required) on its one port.
+    let exposed = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let warning = exposed["warning"].as_str().unwrap();
+    assert!(warning.contains("cannot refuse unencrypted"), "{warning}");
+    let view = &exposed["database"];
+    assert_eq!(view["public"], true);
+    let tls = &view["connection"]["tls"];
+    assert_eq!(tls["required"], false, "{view}");
+    let ca = tls["ca_certificate"].as_str().unwrap().to_owned();
+    assert!(ca.starts_with("-----BEGIN CERTIFICATE-----"), "{tls}");
+    assert!(tls["expires_at"].is_string(), "{tls}");
+    let url = view["connection"]["public_url"].as_str().unwrap();
+    assert!(
+        url.starts_with("postgresql://") && url.ends_with("?sslmode=verify-full"),
+        "{url}"
+    );
+    let files = tls_files(&pg).await;
+    let paths: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/etc/kubeify-tls/ca.crt",
+            "/etc/kubeify-tls/server.crt",
+            "/etc/kubeify-tls/server.key"
+        ]
+    );
+    let key = &files[2];
+    assert!(key.1, "the key is a secret file");
+    assert!(
+        !String::from_utf8_lossy(&key.2).contains("PRIVATE KEY"),
+        "sealed at rest"
+    );
+    assert_eq!(String::from_utf8_lossy(&files[0].2), ca);
+    // The certificate chains to the CA the view hands out and names the
+    // database.
+    let chain = x509_parser::pem::Pem::iter_from_buffer(&files[1].2)
+        .map(|p| p.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(chain.len(), 2, "leaf and intermediate");
+    let leaf = chain[0].parse_x509().unwrap();
+    let inter = chain[1].parse_x509().unwrap();
+    let roots = x509_parser::pem::Pem::iter_from_buffer(ca.as_bytes())
+        .map(|p| p.unwrap())
+        .collect::<Vec<_>>();
+    let root = roots[0].parse_x509().unwrap();
+    leaf.verify_signature(Some(inter.public_key())).unwrap();
+    inter.verify_signature(Some(root.public_key())).unwrap();
+    let sans: Vec<String> = leaf
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(sans.iter().any(|n| n.contains("main")), "{sans:?}");
+    // The deployment carries the files (the key only in its sealed
+    // bundle) and the TLS command.
+    let cfg: Value = sqlx::query_scalar(
+        "SELECT config FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&pg).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let cfg_paths: Vec<&str> = cfg["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(cfg_paths.contains(&"/etc/kubeify-tls/server.key"), "{cfg}");
+    assert!(
+        cfg["spec"]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("ssl=on"),
+        "{cfg}"
+    );
+    // A later deploy keeps the certificate (still valid, same names).
+    finish_deployments(&c.db, &pg).await;
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{pg}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(tls_files(&pg).await[1].2, files[1].2, "not reissued");
+    finish_deployments(&c.db, &pg).await;
+    // Private again: no TLS material, nothing published.
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": false}),
+            )
+            .await,
+        200,
+    );
+    assert!(tls_files(&pg).await.is_empty());
+    let r = expect(&owner.get(&format!("/api/v1/resources/{pg}")).await, 200);
+    assert!(r["spec"]["files"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["spec"]["command"].is_null(), "{r}");
+    finish_deployments(&c.db, &pg).await;
+
+    // Redis: the published listener is the TLS-only one.
+    let exposed = expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{redis}/exposure"),
+                json!({"public": true, "confirm": "cache"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(exposed["database"]["connection"]["tls"]["required"], true);
+    assert!(
+        exposed["database"]["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("rediss://")
+    );
+    let booked: Vec<i32> =
+        sqlx::query_scalar("SELECT container_port FROM port_allocations WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&redis).unwrap())
+            .fetch_all(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(booked, vec![6380]);
+    let public_url_var: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM variables WHERE resource_id = $1 AND name = 'DATABASE_PUBLIC_URL'",
+    )
+    .bind(Uuid::parse_str(&redis).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(public_url_var, 1);
+
+    // Published before TLS (as earlier releases stored it): the next deploy
+    // switches it to TLS on the same host port, audited.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', '{\"host_port\": 21234}')
+          WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&old).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+        .bind(Uuid::parse_str(&old).unwrap())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{old}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let r = expect(&owner.get(&format!("/api/v1/resources/{old}")).await, 200);
+    assert_eq!(r["spec"]["ports"][0]["publish"]["host_port"], 21234, "{r}");
+    assert_eq!(tls_files(&old).await.len(), 3);
+    let v = expect(&owner.get(&format!("/api/v1/databases/{old}")).await, 200);
+    assert_eq!(v["connection"]["public_port"], 21234, "{v}");
+    assert!(
+        v["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("?ssl-mode=VERIFY_IDENTITY"),
+        "{v}"
+    );
+    c.s.shutdown().await;
+}

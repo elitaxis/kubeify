@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::deploy::spec::{
-    HealthCheck, Limits, PortConfig, Probe, Publish, ResourceSpec, RestartPolicy, Source,
-    VolumeMount,
+    FileMount, HealthCheck, Limits, PortConfig, Probe, Publish, ResourceSpec, RestartPolicy,
+    Source, VolumeMount,
 };
 
 /// A database engine.
@@ -114,7 +114,55 @@ impl Engine {
     pub const fn has_user(self) -> bool {
         !matches!(self, Self::Redis | Self::Valkey)
     }
+
+    /// The container port a public database is published from: Redis and
+    /// Valkey get a second, TLS-only listener ([`REDIS_TLS_PORT`]) while
+    /// the environment keeps the plain one; the others publish their one
+    /// port, which then accepts TLS and plain connections.
+    #[must_use]
+    pub const fn public_port(self) -> u16 {
+        match self {
+            Self::Redis | Self::Valkey => REDIS_TLS_PORT,
+            _ => self.port(),
+        }
+    }
+
+    /// Whether the published listener refuses connections without TLS.
+    /// Only Redis and Valkey can run a separate TLS-only listener; the
+    /// other engines listen on one port that the environment's resources
+    /// (and the edge router forwarding public connections) share, so they
+    /// offer TLS there without requiring it.
+    #[must_use]
+    pub const fn public_tls_required(self) -> bool {
+        matches!(self, Self::Redis | Self::Valkey)
+    }
+
+    /// The user the server process runs as (owner of its copy of the TLS
+    /// key). Redis and Valkey run as started (root, via `sh`).
+    const fn run_user(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql | Self::Mariadb => "mysql",
+            Self::Mongodb => "mongodb",
+            Self::Redis | Self::Valkey => "root",
+        }
+    }
 }
+
+/// Where a public database's TLS material is mounted (read-only).
+pub const TLS_DIR: &str = "/etc/kubeify-tls";
+/// The server certificate chain (leaf and Kubeify's intermediate CA), PEM.
+pub const TLS_CERT_PATH: &str = "/etc/kubeify-tls/server.crt";
+/// The server key, PEM (a secret file).
+pub const TLS_KEY_PATH: &str = "/etc/kubeify-tls/server.key";
+/// Kubeify's root CA certificate(s), PEM: what clients verify against.
+pub const TLS_CA_PATH: &str = "/etc/kubeify-tls/ca.crt";
+/// The TLS-only listener of a public Redis/Valkey.
+pub const REDIS_TLS_PORT: u16 = 6380;
+/// Where the server's private copy of the key goes at start (owned by the
+/// server's user, mode 0400; engines check the key file's owner and mode,
+/// which a mounted file cannot be relied on to have).
+const TLS_RUN_DIR: &str = "/tmp/kubeify-tls";
 
 /// A version in the catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,31 +368,40 @@ pub fn masked_url(engine: Engine, host: &str, port: u16, c: &Credentials) -> Str
     connection_url(engine, host, port, &masked).replace("PASSWORD", "****")
 }
 
-/// The container spec of a database. `public_port`: publish the server
-/// port on the host (`Some(None)`: any port from the server's range).
+/// The public connection URL: TLS with the server certificate verified
+/// against Kubeify's CA (`sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`,
+/// `tls=true`, `rediss://`). Clients need Kubeify's CA certificate (the
+/// database view's `connection.tls.ca_certificate`): libpq reads
+/// `~/.postgresql/root.crt` or `sslrootcert`, the others a CA file option
+/// of their driver.
+#[must_use]
+pub fn public_connection_url(engine: Engine, host: &str, port: u16, c: &Credentials) -> String {
+    let url = connection_url(engine, host, port, c);
+    match engine {
+        Engine::Postgres => format!("{url}?sslmode=verify-full"),
+        Engine::Mysql | Engine::Mariadb => format!("{url}?ssl-mode=VERIFY_IDENTITY"),
+        Engine::Mongodb => format!("{url}&tls=true"),
+        Engine::Redis | Engine::Valkey => url.replacen("redis://", "rediss://", 1),
+    }
+}
+
+/// [`public_connection_url`] with the password replaced by `****`.
+#[must_use]
+pub fn masked_public_url(engine: Engine, host: &str, port: u16, c: &Credentials) -> String {
+    let masked = Credentials {
+        password: "PASSWORD".into(),
+        ..c.clone()
+    };
+    public_connection_url(engine, host, port, &masked).replace("PASSWORD", "****")
+}
+
+/// The container spec of a database. `public`: publish it on the host
+/// (`Some(None)`: any port from the server's range) with TLS
+/// ([`set_public`]).
 #[must_use]
 pub fn spec(v: &Version, limits: Limits, public: Option<Option<u16>>) -> ResourceSpec {
     let engine = v.engine;
     let port = engine.port();
-    let command = match engine {
-        // Password from a config file, never on the command line (where
-        // every host user could read it in the process list).
-        Engine::Redis => Some(vec![
-            "sh".into(),
-            "-c".into(),
-            "umask 077 && printf 'requirepass %s\\n' \"$REDIS_PASSWORD\" > /tmp/kubeify.conf \
-             && exec redis-server /tmp/kubeify.conf --appendonly yes --dir /data"
-                .into(),
-        ]),
-        Engine::Valkey => Some(vec![
-            "sh".into(),
-            "-c".into(),
-            "umask 077 && printf 'requirepass %s\\n' \"$REDIS_PASSWORD\" > /tmp/kubeify.conf \
-             && exec valkey-server /tmp/kubeify.conf --appendonly yes --dir /data"
-                .into(),
-        ]),
-        _ => None,
-    };
     let probe = match engine {
         // Only reachable over TCP once initialization finished.
         Engine::Postgres => Probe::Command {
@@ -361,17 +418,10 @@ pub fn spec(v: &Version, limits: Limits, public: Option<Option<u16>>) -> Resourc
         // answers once the real server is up.
         _ => Probe::Tcp { port },
     };
-    ResourceSpec {
+    let mut s = ResourceSpec {
         source: Some(Source::Image {
             image: v.image.to_owned(),
         }),
-        command,
-        ports: vec![PortConfig {
-            container_port: port,
-            protocol: "tcp".into(),
-            publish: public.map(|host_port| Publish { host_port }),
-            defaulted: false,
-        }],
         replicas: 1,
         limits,
         restart: RestartPolicy::UnlessStopped,
@@ -396,6 +446,131 @@ pub fn spec(v: &Version, limits: Limits, public: Option<Option<u16>>) -> Resourc
         drain_seconds: 0,
         keep_images: 2,
         ..ResourceSpec::default()
+    };
+    set_public(&mut s, engine, public);
+    s
+}
+
+/// Sets what public access decides in a database's spec — its command,
+/// ports and TLS files — and leaves the rest (limits, storage, Kubernetes
+/// settings) as it is.
+///
+/// Private (`None`): the engine's port, unpublished, no TLS. Public
+/// (`Some(host_port)`, `None` = any port from the server's range): the
+/// server also serves TLS with the certificate mounted under [`TLS_DIR`]
+/// (issued by Kubeify's CA; the files' contents are stored with the
+/// resource). Redis/Valkey publish a separate TLS-only listener
+/// ([`REDIS_TLS_PORT`]) and keep the plain port for the environment;
+/// the other engines publish their one port, which accepts TLS and, for
+/// the environment's resources, plain connections.
+pub fn set_public(spec: &mut ResourceSpec, engine: Engine, public: Option<Option<u16>>) {
+    let port = engine.port();
+    let tls = public.is_some();
+    spec.command = command(engine, tls);
+    spec.ports = vec![PortConfig {
+        container_port: port,
+        protocol: "tcp".into(),
+        publish: public
+            .filter(|_| !engine.public_tls_required())
+            .map(|host_port| Publish { host_port }),
+        defaulted: false,
+    }];
+    if let (Some(host_port), true) = (public, engine.public_tls_required()) {
+        spec.ports.push(PortConfig {
+            container_port: REDIS_TLS_PORT,
+            protocol: "tcp".into(),
+            publish: Some(Publish { host_port }),
+            defaulted: false,
+        });
+    }
+    spec.files.retain(|f| !f.path.starts_with(TLS_DIR));
+    if tls {
+        let plain = |path: &str| FileMount {
+            path: path.to_owned(),
+            mode: Some(0o444),
+            uid: 0,
+            gid: 0,
+            secret: false,
+        };
+        spec.files.push(plain(TLS_CERT_PATH));
+        spec.files.push(FileMount {
+            path: TLS_KEY_PATH.to_owned(),
+            mode: Some(0o400),
+            uid: 0,
+            gid: 0,
+            secret: true,
+        });
+        spec.files.push(plain(TLS_CA_PATH));
+    }
+}
+
+/// Whether a database's spec serves TLS (public databases).
+#[must_use]
+pub fn tls_enabled(spec: &ResourceSpec) -> bool {
+    spec.files.iter().any(|f| f.path == TLS_KEY_PATH)
+}
+
+/// The container command of a database (`None`: the image's default).
+fn command(engine: Engine, tls: bool) -> Option<Vec<String>> {
+    let sh = |script: String| Some(vec!["sh".to_owned(), "-c".to_owned(), script]);
+    // The server's own copy of the key, owned by its user: engines refuse
+    // a key file others can read, and a mounted file's owner is the
+    // host's (Docker) or root (Kubernetes). MongoDB wants key and chain in
+    // one file.
+    let key_copy = |combined: bool| {
+        let user = engine.run_user();
+        let chain = if combined {
+            format!("cat {TLS_CERT_PATH} >> {TLS_RUN_DIR}/server.key; ")
+        } else {
+            String::new()
+        };
+        format!(
+            "set -e; umask 077; mkdir -p {TLS_RUN_DIR}; cp {TLS_KEY_PATH} {TLS_RUN_DIR}/server.key; \
+             {chain}chown -R {user}:{user} {TLS_RUN_DIR}; "
+        )
+    };
+    let key = format!("{TLS_RUN_DIR}/server.key");
+    match (engine, tls) {
+        // Password from a config file, never on the command line (where
+        // every host user could read it in the process list).
+        (Engine::Redis | Engine::Valkey, _) => {
+            let server = if engine == Engine::Redis {
+                "redis-server"
+            } else {
+                "valkey-server"
+            };
+            let listeners = if tls {
+                format!(
+                    " && printf 'port {port}\\ntls-port {REDIS_TLS_PORT}\\ntls-cert-file {TLS_CERT_PATH}\\ntls-key-file {TLS_KEY_PATH}\\ntls-ca-cert-file {TLS_CA_PATH}\\ntls-auth-clients no\\n' >> /tmp/kubeify.conf",
+                    port = engine.port()
+                )
+            } else {
+                String::new()
+            };
+            sh(format!(
+                "umask 077 && printf 'requirepass %s\\n' \"$REDIS_PASSWORD\" > /tmp/kubeify.conf{listeners} \
+                 && exec {server} /tmp/kubeify.conf --appendonly yes --dir /data"
+            ))
+        }
+        (_, false) => None,
+        (Engine::Postgres, true) => sh(format!(
+            "{}exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file={TLS_CERT_PATH} \
+             -c ssl_key_file={key}",
+            key_copy(false)
+        )),
+        (Engine::Mysql, true) => sh(format!(
+            "{}exec docker-entrypoint.sh mysqld --ssl-cert={TLS_CERT_PATH} --ssl-key={key}",
+            key_copy(false)
+        )),
+        (Engine::Mariadb, true) => sh(format!(
+            "{}exec docker-entrypoint.sh mariadbd --ssl-cert={TLS_CERT_PATH} --ssl-key={key}",
+            key_copy(false)
+        )),
+        (Engine::Mongodb, true) => sh(format!(
+            "{}exec docker-entrypoint.sh mongod --tlsMode preferTLS --tlsCertificateKeyFile {key} \
+             --tlsCAFile {TLS_CA_PATH} --tlsAllowConnectionsWithoutCertificates",
+            key_copy(true)
+        )),
     }
 }
 
@@ -565,11 +740,118 @@ mod tests {
             let errs = s.validate(crate::deploy::spec::ResourceKind::Service, "spec");
             assert!(errs.is_empty(), "{}: {errs:?}", v.image);
             assert!(s.ports[0].publish.is_none(), "private by default");
+            assert!(!tls_enabled(&s));
             let p = spec(v, Limits::default(), Some(None));
-            assert!(p.ports[0].publish.is_some());
+            let errs = p.validate(crate::deploy::spec::ResourceKind::Database, "spec");
+            assert!(errs.is_empty(), "{}: {errs:?}", v.image);
+            let published: Vec<u16> = p
+                .ports
+                .iter()
+                .filter(|x| x.publish.is_some())
+                .map(|x| x.container_port)
+                .collect();
+            assert_eq!(published, vec![v.engine.public_port()], "{}", v.image);
+            assert!(tls_enabled(&p));
         }
         assert_eq!(database_name("my-app"), "my_app");
         assert_eq!(backup_hook(Engine::Postgres).method, "pg_dump");
+    }
+
+    /// Public access turns TLS on (and off again) without touching what
+    /// the settings own; the key is a secret file, the internal port stays
+    /// unpublished for Redis/Valkey (their public listener is TLS-only).
+    #[test]
+    fn public_access_serves_tls() {
+        for e in Engine::ALL {
+            let v = lookup(e, None).unwrap();
+            let mut s = spec(
+                v,
+                Limits {
+                    cpu_millicores: Some(500),
+                    memory_mb: Some(256),
+                },
+                None,
+            );
+            s.storage_mb = Some(2048);
+            set_public(&mut s, e, Some(Some(20_001)));
+            assert_eq!(s.limits.memory_mb, Some(256));
+            assert_eq!(s.storage_mb, Some(2048));
+            let key = s.files.iter().find(|f| f.path == TLS_KEY_PATH).unwrap();
+            assert!(key.secret && key.effective_mode() == 0o400);
+            for p in [TLS_CERT_PATH, TLS_CA_PATH] {
+                let f = s.files.iter().find(|f| f.path == p).unwrap();
+                assert!(!f.secret, "{p}");
+            }
+            let script = s.command.clone().unwrap().join(" ");
+            assert!(script.contains(TLS_CERT_PATH), "{e:?}: {script}");
+            let internal = s
+                .ports
+                .iter()
+                .find(|p| p.container_port == e.port())
+                .unwrap();
+            if e.public_tls_required() {
+                assert!(internal.publish.is_none(), "{e:?}");
+                assert!(script.contains("tls-port 6380"), "{script}");
+                assert!(script.contains("port 6379"), "{script}");
+            } else {
+                assert_eq!(internal.publish.as_ref().unwrap().host_port, Some(20_001));
+                assert!(script.contains("exec docker-entrypoint.sh"), "{script}");
+                assert!(script.contains("chown -R"), "{script}");
+            }
+            assert_eq!(
+                s.ports
+                    .iter()
+                    .find(|p| p.container_port == e.public_port())
+                    .and_then(|p| p.publish.as_ref())
+                    .and_then(|p| p.host_port),
+                Some(20_001)
+            );
+            // Private again: no TLS, nothing published, the base command.
+            set_public(&mut s, e, None);
+            assert!(!tls_enabled(&s));
+            assert!(s.files.is_empty());
+            assert!(s.ports.iter().all(|p| p.publish.is_none()));
+            assert_eq!(s, {
+                let mut b = spec(v, s.limits, None);
+                b.storage_mb = Some(2048);
+                b
+            });
+        }
+    }
+
+    #[test]
+    fn public_urls_require_verified_tls() {
+        let c = creds();
+        assert_eq!(
+            public_connection_url(Engine::Postgres, "203.0.113.5", 20001, &c),
+            "postgresql://app:p%40ss%20w%2Frd@203.0.113.5:20001/shop_db?sslmode=verify-full"
+        );
+        assert!(
+            public_connection_url(Engine::Mysql, "h", 1, &c).ends_with("?ssl-mode=VERIFY_IDENTITY")
+        );
+        assert!(
+            public_connection_url(Engine::Mongodb, "h", 1, &c)
+                .ends_with("?authSource=admin&tls=true")
+        );
+        assert!(public_connection_url(Engine::Valkey, "h", 1, &c).starts_with("rediss://"));
+        let m = masked_public_url(Engine::Redis, "h", 1, &c);
+        assert_eq!(m, "rediss://default:****@h:1/0");
+    }
+
+    /// The Redis/Valkey command still keeps the password off the command
+    /// line, with and without TLS.
+    #[test]
+    fn redis_password_stays_in_the_config_file() {
+        for tls in [false, true] {
+            let c = command(Engine::Redis, tls).unwrap();
+            assert!(c[2].contains("requirepass %s"), "{}", c[2]);
+            assert!(
+                c[2].contains("exec redis-server /tmp/kubeify.conf"),
+                "{}",
+                c[2]
+            );
+            assert_eq!(c[2].contains("tls-port"), tls);
+        }
     }
 
     /// The MongoDB hooks hand the password over in a private config file,

@@ -1153,6 +1153,10 @@ export interface paths {
         /**
          * Publishes the database on its server's public address (or takes it off
          *     again) — `resource:update` and `deploy:create`; audited. Off by default.
+         *     A public database serves TLS with a certificate from Kubeify's CA
+         *     (`connection.tls`); Redis and Valkey publish a TLS-only listener, the
+         *     other engines offer TLS without being able to refuse plain connections
+         *     on their shared port (see the warning).
          *     Publishing needs the slug in `confirm` and answers with a warning. The
          *     change redeploys the database (it restarts: stop, then start) and the
          *     host firewall follows the published port. A refused deploy (one in
@@ -7768,10 +7772,14 @@ export interface components {
              * @description Public port while exposed.
              */
             public_port?: number | null;
-            /** @description Public connection string while exposed (masked unless revealed). */
+            /**
+             * @description Public connection string while exposed (masked unless revealed):
+             *     TLS with the certificate verified against `tls.ca_certificate`.
+             */
             public_url?: string | null;
             /** @description How other resources reference it. */
             reference: string;
+            tls?: components["schemas"]["TlsInfo"] | null;
             /** @description Internal connection string (password masked unless revealed). */
             url: string;
             /** @description User (empty for Redis/Valkey). */
@@ -9817,7 +9825,7 @@ export interface components {
              * @description Protected environment: the deployment request waiting for approval.
              */
             deployment_request_id?: string | null;
-            /** @description Shown when public. */
+            /** @description Shown when public (says whether the public port requires TLS). */
             warning?: string | null;
         };
         /** @description OpenAPI schema of [`FieldError`]. */
@@ -15829,6 +15837,31 @@ export interface components {
          * @enum {string}
          */
         TimeSyncState: "synchronized" | "not_synchronized" | "unknown";
+        /**
+         * @description TLS of a public database: the server presents a certificate issued by
+         *     Kubeify's internal CA for the server's public address (and the slug).
+         */
+        TlsInfo: {
+            /**
+             * @description Kubeify's root CA certificate(s), PEM: what clients verify the
+             *     server certificate against (not a secret).
+             */
+            ca_certificate: string;
+            /**
+             * Format: date-time
+             * @description When the server certificate expires (a deploy renews it 30 days
+             *     ahead; set when the database has been deployed public).
+             */
+            expires_at?: string | null;
+            /**
+             * @description The public listener refuses connections without TLS (Redis, Valkey:
+             *     a separate TLS-only listener). `false`: the server offers TLS on its
+             *     one port, which the environment's resources share, and also accepts
+             *     unencrypted connections — clients must require TLS themselves (the
+             *     public connection string does).
+             */
+            required: boolean;
+        };
         /** @description A single-use token from an emailed link. */
         TokenRequest: {
             /**
@@ -17280,6 +17313,7 @@ export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
 export type SchemaTestOutcome = components['schemas']['TestOutcome'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
+export type SchemaTlsInfo = components['schemas']['TlsInfo'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
 export type SchemaToleration = components['schemas']['Toleration'];
 export type SchemaTolerationOperator = components['schemas']['TolerationOperator'];

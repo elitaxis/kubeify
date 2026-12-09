@@ -390,6 +390,20 @@ async fn start_fresh(
             ));
         }
     }
+    // A public database's deploy carries a current TLS certificate (and a
+    // database published before TLS is switched to it).
+    let prepared;
+    let resource = if req.trigger == Trigger::Deploy && kind == ResourceKind::Database {
+        match crate::ops::databases::prepare_deploy(state, caller, resource).await? {
+            Some(r) => {
+                prepared = r;
+                &prepared
+            }
+            None => resource,
+        }
+    } else {
+        resource
+    };
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let server_id = match resource.server_id {

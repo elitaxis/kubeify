@@ -67,6 +67,7 @@ const verbs: Record<string, string | readonly [string, string]> = {
   "database.create": "created the database",
   "database.expose": "opened public access to",
   "database.unexpose": "closed public access to",
+  "database.tls_enable": "turned on TLS for the public access of",
   "cron_job.create": "added the scheduled job",
   "cron_job.update": "changed the scheduled job",
   "cron_job.delete": "deleted the scheduled job",

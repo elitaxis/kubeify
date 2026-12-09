@@ -1402,3 +1402,198 @@ async fn host_shell_needs_reauth_and_is_recorded() {
     }
     ctx.finish().await;
 }
+
+/// A TLS client that trusts only `ca_pem` (Kubeify's CA), over `tcp`.
+async fn tls_to(
+    tcp: tokio::net::TcpStream,
+    name: &str,
+    ca_pem: &str,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots
+            .add(c.map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Security review (secfix-a #1, #2): under `block_root_user` one-click
+/// databases still deploy — the deploy job applies the same per-kind
+/// exemption as the entry check — and public databases serve TLS with a
+/// certificate from Kubeify's CA: a public Valkey only on a TLS listener
+/// (plain connections to its public port get nothing), a public Postgres
+/// answers `SSLRequest` and completes a verified handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn public_databases_serve_tls_under_a_strict_policy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some((ctx, _guard)) = setup().await else {
+        return;
+    };
+    let api = ctx.api.clone();
+    let env_id = ctx.env_id.clone();
+    let server_id = ctx.server_id.clone();
+    let suffix: String = format!("{:x}", free_port()).chars().take(4).collect();
+    let policy = format!("/api/v1/orgs/{}/runtime-policy", ctx.org);
+    let mut strict = expect(&api.get(&policy).await, 200);
+    strict["block_root_user"] = json!(true);
+    expect(&api.put(&policy, strict).await, 200);
+    let mut dbs = Vec::new();
+    for engine in ["valkey", "postgres"] {
+        let slug = format!("{}{suffix}", &engine[..2]);
+        let d = expect(
+            &api.post(
+                &format!("/api/v1/environments/{env_id}/databases"),
+                json!({"name": engine, "slug": slug, "engine": engine,
+                       "placement": {"server_id": server_id}}),
+            )
+            .await,
+            201,
+        );
+        assert!(d["deploy_refused"].is_null(), "{d}");
+        let id = d["id"].as_str().unwrap().to_owned();
+        ctx.created.lock().unwrap().push(id.clone());
+        let dep = latest_deployment(&api, &id).await;
+        let dep = wait_deployment(&api, &dep).await;
+        assert_eq!(
+            dep["state"], "succeeded",
+            "{engine} under block_root_user: {dep}"
+        );
+        let exposed = expect(
+            &api.put(
+                &format!("/api/v1/databases/{id}/exposure"),
+                json!({"public": true, "confirm": slug}),
+            )
+            .await,
+            200,
+        );
+        let dep = wait_deployment(&api, exposed["deployment_id"].as_str().unwrap()).await;
+        assert_eq!(dep["state"], "succeeded", "{engine} public: {dep}");
+        let view = expect(
+            &api.post(
+                &format!("/api/v1/databases/{id}/connection/reveal"),
+                json!({}),
+            )
+            .await,
+            200,
+        );
+        dbs.push((engine, slug, view));
+    }
+    for (engine, slug, view) in &dbs {
+        let c = &view["connection"];
+        let port = u16::try_from(c["public_port"].as_i64().unwrap()).unwrap();
+        let ca = c["tls"]["ca_certificate"].as_str().unwrap().to_owned();
+        let password = c["password"].as_str().unwrap().to_owned();
+        wait_for(
+            "public port accepts connections",
+            Duration::from_secs(60),
+            || async {
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_ok()
+            },
+        )
+        .await;
+        if *engine == "valkey" {
+            assert_eq!(c["tls"]["required"], true);
+            // TLS, verified against Kubeify's CA (the slug is a SAN).
+            let mut last = String::new();
+            let mut ok = false;
+            for _ in 0..20 {
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                match tls_to(tcp, slug, &ca).await {
+                    Ok(mut s) => {
+                        s.write_all(format!("AUTH {password}\r\nPING\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let mut buf = vec![0u8; 64];
+                        let mut got = String::new();
+                        while !got.contains("+PONG") {
+                            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+                                .await
+                                .map_or(0, |r| r.unwrap_or(0));
+                            if n == 0 {
+                                break;
+                            }
+                            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                        if got.contains("+OK") && got.contains("+PONG") {
+                            ok = true;
+                            break;
+                        }
+                        last = got;
+                    }
+                    Err(e) => last = e,
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(ok, "valkey over TLS: {last}");
+            // Plain to the public port: no answer from the server.
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let _ = tcp
+                .write_all(format!("AUTH {password}\r\nPING\r\n").as_bytes())
+                .await;
+            let mut buf = vec![0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+                .await
+                .map_or(0, |r| r.unwrap_or(0));
+            let got = String::from_utf8_lossy(&buf[..n]);
+            assert!(!got.contains("PONG") && !got.contains("+OK"), "{got}");
+        } else {
+            assert_eq!(c["tls"]["required"], false);
+            assert!(
+                c["public_url"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("sslmode=verify-full")
+            );
+            let mut last = String::new();
+            let mut ok = false;
+            for _ in 0..20 {
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                // SSLRequest: length 8, code 80877103.
+                tcp.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+                    .await
+                    .unwrap();
+                let mut b = [0u8; 1];
+                let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut b))
+                    .await
+                    .map_or(0, |r| r.unwrap_or(0));
+                if n == 1 && b[0] == b'S' {
+                    match tls_to(tcp, slug, &ca).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                } else {
+                    last = format!("answer {:?}", &b[..n]);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(ok, "postgres over TLS: {last}");
+        }
+    }
+    ctx.finish().await;
+}
