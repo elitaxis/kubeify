@@ -184,8 +184,10 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
   due, when the earliest lease expires, whether a queued job carries a
   cancellation request) and runs the reaper and a class's claim only when
   that read says they can do something. An idle worker sleeps until the
-  next due job or lease expiry, at most 30 s (`poll_interval` × 6); an
-  enqueue wakes it through `NOTIFY kubeify_jobs_available`. While jobs
+  next due job or lease expiry, at most `reap_interval` (15 s: a job
+  claimed elsewhere after the read and then stranded by a crash is reaped
+  as promptly as while jobs run); an enqueue wakes it through
+  `NOTIFY kubeify_jobs_available`. While jobs
   flow (the previous pass claimed some) passes skip that read, claim in
   every class with free slots and reap every `reap_interval`.
 - **Progress** is persisted on the job row and published with `pg_notify`.
@@ -1254,8 +1256,10 @@ day after expiry.
  API: a resource moved to another server (or to Kubernetes) ─▶ kick(old), kick(new);
       resource / environment / project deleted or restored ─▶ kick(server) / every server
  deployment succeeded ─▶ sync its server (a fresh push when a route waited for its network)
- `routing` leader (on every kick, resource created or deployment, on any instance via
-                  NOTIFY kubeify_wake; at least every 60 s): generated + preview domains,
+ `routing` leader (resource created, moved, restored, given a first port or deployed,
+                  environment restored, preview activated — on any instance via
+                  NOTIFY kubeify_wake, one per 250 ms burst; at least every 60 s):
+                  generated + preview domains,
                   preview URLs (kick the servers they touch);
                   (every 3 min, a backstop): sync_server(every server that routes)
  every instance: an agent (re)connecting ─▶ kick(server); mesh change,
