@@ -86,7 +86,7 @@ pub struct WorkerConfig {
     /// Polling interval while the LISTEN connection is down, or while due
     /// jobs wait for a free slot. While it is up, an idle worker sleeps
     /// until the earliest queued job's `run_at`, at most
-    /// [`IDLE_POLL_FACTOR`] × this (enqueues wake it at once).
+    /// [`IDLE_POLL_FACTOR`] × this and `reap_interval` (enqueues wake it at once).
     pub poll_interval: Duration,
     /// Lease length; a job whose worker stops heartbeating for this long is
     /// recovered by other workers.
@@ -105,9 +105,10 @@ pub struct WorkerConfig {
     /// pool cannot starve them.
     pub heartbeat_interval: Duration,
     /// Longest an idle worker waits before looking for expired leases
-    /// again while any job runs. Every pass reads when the earliest lease
-    /// expires (and reaps only when one has), and an idle worker wakes at
-    /// that expiry; this bounds the wait for leases taken after that read.
+    /// again. Every pass reads when the earliest lease expires (and reaps
+    /// only when one has), and an idle worker wakes at that expiry; this
+    /// bounds the wait for leases taken after that read (by any worker,
+    /// which sends no notification).
     pub reap_interval: Duration,
     /// Retry backoff policy.
     pub backoff: Backoff,
@@ -385,11 +386,9 @@ impl Worker {
                     Err(e) => {
                         tracing::warn!(error = %e, "looking for due jobs failed");
                         db_errors = db_errors.saturating_add(1);
-                        let wait = (self.config.poll_interval * db_errors.min(6))
-                            .min(Duration::from_secs(30));
                         tokio::select! {
                             () = shutdown.cancelled() => {}
-                            () = tokio::time::sleep(wait) => {}
+                            () = tokio::time::sleep(self.error_backoff(db_errors)) => {}
                         }
                         continue;
                     }
@@ -506,7 +505,14 @@ impl Worker {
             }
             busy = claimed_any;
             let Some(outlook) = outlook else {
-                // A busy pass that found nothing: look at the outlook now.
+                // A busy pass that found nothing: look at the outlook now,
+                // after the backoff if its claims failed.
+                if claim_failed {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {}
+                        () = tokio::time::sleep(self.error_backoff(db_errors)) => {}
+                    }
+                }
                 continue;
             };
             if claimed_any {
@@ -514,7 +520,7 @@ impl Worker {
             }
 
             let idle = if db_errors > 0 {
-                (self.config.poll_interval * db_errors.min(6)).min(Duration::from_secs(30))
+                self.error_backoff(db_errors)
             } else if connected.load(Ordering::Acquire) {
                 self.idle_wait(&outlook)
             } else {
@@ -538,27 +544,20 @@ impl Worker {
     /// How long an idle worker with a live listener sleeps (from the
     /// outlook read at the top of the pass): until the earliest queued job
     /// is due (enqueues and finished jobs wake it earlier), until the
-    /// earliest lease expires (to reap it; at most `reap_interval` while
-    /// any job runs), or `poll_interval` × [`IDLE_POLL_FACTOR`]. Due jobs
-    /// left unclaimed (no free slot, per-key limits) and expired leases
-    /// another worker is reaping are looked at again after
+    /// earliest lease expires (to reap it), or `poll_interval` ×
+    /// [`IDLE_POLL_FACTOR`] — always at most `reap_interval`: a job
+    /// claimed after the read (no notification says so) whose worker then
+    /// crashes is reaped within `reap_interval` of its lease expiring. Due
+    /// jobs left unclaimed (no free slot, per-key limits) and expired
+    /// leases another worker is reaping are looked at again after
     /// `poll_interval`.
     fn idle_wait(&self, o: &Outlook) -> Duration {
-        let poll = self.config.poll_interval;
-        let mut wait = poll * IDLE_POLL_FACTOR;
-        if let Some(left) = o.next_run_in {
-            wait = wait.min(if left.is_zero() { poll } else { left });
-        }
-        if let Some(left) = o.lease_expiry_in {
-            // `reap_expired` takes leases strictly past their expiry.
-            let left = if left.is_zero() {
-                poll
-            } else {
-                left + LEASE_SLACK
-            };
-            wait = wait.min(left).min(self.config.reap_interval);
-        }
-        wait.max(Duration::from_millis(10))
+        idle_wait(&self.config, o)
+    }
+
+    /// Backoff after `errors` consecutive failed database passes.
+    fn error_backoff(&self, errors: u32) -> Duration {
+        (self.config.poll_interval * errors.min(6)).min(Duration::from_secs(30))
     }
 
     async fn drain(&self, tasks: &mut JoinSet<()>, inflight: &InFlight) {
@@ -610,6 +609,24 @@ impl Worker {
             }
         }
     }
+}
+
+/// [`Worker::idle_wait`].
+fn idle_wait(config: &WorkerConfig, o: &Outlook) -> Duration {
+    let poll = config.poll_interval;
+    let mut wait = (poll * IDLE_POLL_FACTOR).min(config.reap_interval);
+    if let Some(left) = o.next_run_in {
+        wait = wait.min(if left.is_zero() { poll } else { left });
+    }
+    if let Some(left) = o.lease_expiry_in {
+        // `reap_expired` takes leases strictly past their expiry.
+        wait = wait.min(if left.is_zero() {
+            poll
+        } else {
+            left + LEASE_SLACK
+        });
+    }
+    wait.max(Duration::from_millis(10))
 }
 
 /// Upper bound on how long a starting worker waits for its LISTEN connection
@@ -951,5 +968,42 @@ async fn heartbeat_loop(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outlook(next_run_in: Option<u64>, lease_expiry_in: Option<u64>) -> Outlook {
+        Outlook {
+            due_kinds: Vec::new(),
+            next_run_in: next_run_in.map(Duration::from_secs),
+            lease_expiry_in: lease_expiry_in.map(Duration::from_secs),
+            stray: false,
+        }
+    }
+
+    #[test]
+    fn idle_wait_is_bounded_by_the_reap_interval() {
+        let c = WorkerConfig::new("t");
+        assert!(c.poll_interval * IDLE_POLL_FACTOR > c.reap_interval);
+        // Nothing queued or running: a job claimed elsewhere after this
+        // read and then stranded is still looked at within `reap_interval`.
+        assert_eq!(idle_wait(&c, &outlook(None, None)), c.reap_interval);
+        assert_eq!(idle_wait(&c, &outlook(Some(3600), None)), c.reap_interval);
+        assert_eq!(idle_wait(&c, &outlook(None, Some(3600))), c.reap_interval);
+        // Earlier due job or lease expiry.
+        assert_eq!(
+            idle_wait(&c, &outlook(Some(2), None)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            idle_wait(&c, &outlook(None, Some(2))),
+            Duration::from_secs(2) + LEASE_SLACK
+        );
+        // Due now / expired now (another class or worker has it): poll.
+        assert_eq!(idle_wait(&c, &outlook(Some(0), None)), c.poll_interval);
+        assert_eq!(idle_wait(&c, &outlook(None, Some(0))), c.poll_interval);
     }
 }

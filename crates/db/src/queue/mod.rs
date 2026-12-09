@@ -32,7 +32,8 @@
 //!   lease expiry, queued jobs with a cancellation request) and runs the
 //!   reaper or a class's claim only when that read says it can find
 //!   something. An idle worker sleeps until the next job is due or a lease
-//!   expires, at most `poll_interval` × [`IDLE_POLL_FACTOR`]; enqueues and
+//!   expires, at most `poll_interval` × [`IDLE_POLL_FACTOR`] and
+//!   `reap_interval` (a lease taken after its read); enqueues and
 //!   finished jobs wake it through `NOTIFY`.
 //!
 //! [`CancellationToken`]: tokio_util::sync::CancellationToken
