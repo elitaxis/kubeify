@@ -123,40 +123,81 @@ fn sha_hex(data: &[u8]) -> String {
         .collect()
 }
 
-/// Reads at most [`MAX_ARCHIVE`] bytes.
-fn read_capped(from: impl std::io::Read) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let mut out = Vec::new();
-    from.take(MAX_ARCHIVE + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("download interrupted: {e}"))?;
-    if out.len() as u64 > MAX_ARCHIVE {
-        return Err("the download is larger than any tool archive".into());
+/// Copies at most [`MAX_ARCHIVE`] bytes from `from` to the file `to`,
+/// hashing them (SHA-256, hex); stops early when `stop` is set.
+fn copy_capped(
+    from: impl std::io::Read,
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    use std::io::{Read as _, Write as _};
+    let mut from = from.take(MAX_ARCHIVE + 1);
+    let mut out = std::fs::File::create(to).map_err(|e| format!("cannot write the cache: {e}"))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let n = from
+            .read(&mut buf)
+            .map_err(|e| format!("download interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_ARCHIVE {
+            return Err("the download is larger than any tool archive".into());
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("cannot write the cache: {e}"))?;
     }
-    Ok(out)
+    out.sync_all()
+        .map_err(|e| format!("cannot write the cache: {e}"))?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A pinned archive: from the agent's cache when its checksum still
-/// matches, else downloaded, checked and cached.
+/// SHA-256 (hex) of a file, read in pieces.
+async fn file_sha(path: &Path) -> std::io::Result<String> {
+    let mut f = tokio::fs::File::open(path).await?;
+    super::copy_hashed(&mut f, &mut tokio::io::sink()).await
+}
+
+/// A pinned archive in the agent's cache (`<state>/tools/<sha256>.tar.gz`):
+/// the cached file when its checksum still matches, else downloaded
+/// (streamed to disk while hashed, never held in memory), checked and
+/// cached.
 async fn archive(
     state_dir: &Path,
     d: &pb::ToolDownload,
     what: &str,
     cancel: &CancellationToken,
-) -> Result<Vec<u8>, RuntimeError> {
+) -> Result<std::path::PathBuf, RuntimeError> {
     let dir = state_dir.join("tools");
     let path = dir.join(format!("{}.tar.gz", d.sha256));
-    if let Ok(data) = tokio::fs::read(&path).await {
-        if sha_hex(&data) == d.sha256 {
-            return Ok(data);
+    if let Ok(sha) = file_sha(&path).await {
+        if sha == d.sha256 {
+            return Ok(path);
         }
         let _ = tokio::fs::remove_file(&path).await;
     }
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+        RuntimeError::new(
+            "railpack_unavailable",
+            format!("{what}: cannot create {}: {e}", dir.display()),
+        )
+    })?;
+    // Unique: concurrent builds may fetch the same archive.
+    let tmp = dir.join(format!("{}.tmp-{}", d.sha256, uuid::Uuid::now_v7()));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let url = d.url.clone();
-    let work = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let (to, flag) = (tmp.clone(), stop.clone());
+    let work = tokio::task::spawn_blocking(move || -> Result<String, String> {
         if let Some(p) = url.strip_prefix("file://") {
             let f = std::fs::File::open(p).map_err(|e| format!("cannot open {p}: {e}"))?;
-            return read_capped(f);
+            return copy_capped(f, &to, &flag);
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(600)))
@@ -167,15 +208,33 @@ async fn archive(
             .get(&url)
             .call()
             .map_err(|e| format!("download failed: {e}"))?;
-        read_capped(resp.into_body().into_reader())
+        copy_capped(resp.into_body().into_reader(), &to, &flag)
     });
-    let data = tokio::select! {
-        r = work => r.map_err(|e| RuntimeError::new("railpack_unavailable", e.to_string()))?,
-        () = cancel.cancelled() => return Err(super::cancelled()),
-    }
-    .map_err(|m| RuntimeError::new("railpack_unavailable", format!("{what}: {m}")))?;
-    let got = sha_hex(&data);
+    let got = tokio::select! {
+        r = work => r.map_err(|e| RuntimeError::new("railpack_unavailable", e.to_string())),
+        () = cancel.cancelled() => {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(super::cancelled())
+        }
+    };
+    let got = match got {
+        Ok(Ok(sha)) => sha,
+        Ok(Err(m)) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(RuntimeError::new(
+                "railpack_unavailable",
+                format!("{what}: {m}"),
+            ));
+        }
+        Err(e) => {
+            // (A cancelled copy stops at its next piece; the file is
+            // removed here or, if it is still open, left as a stray tmp.)
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    };
     if got != d.sha256 {
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(RuntimeError::new(
             "railpack_checksum_mismatch",
             format!(
@@ -184,13 +243,13 @@ async fn archive(
             ),
         ));
     }
-    if tokio::fs::create_dir_all(&dir).await.is_ok() {
-        let tmp = dir.join(format!("{}.tmp-{}", d.sha256, std::process::id()));
-        if tokio::fs::write(&tmp, &data).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, &path).await;
-        }
-    }
-    Ok(data)
+    tokio::fs::rename(&tmp, &path).await.map_err(|e| {
+        RuntimeError::new(
+            "railpack_unavailable",
+            format!("{what}: cannot cache {}: {e}", path.display()),
+        )
+    })?;
+    Ok(path)
 }
 
 /// Writes `data` to `path` in the build container (through exec stdin).
@@ -198,7 +257,7 @@ async fn put_file(
     docker: &Docker,
     ws: &Workspace,
     path: &str,
-    data: Vec<u8>,
+    data: super::Stdin,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
     let r = run(
@@ -258,24 +317,18 @@ pub(super) async fn install(
     }
     let rp = pick(&tools.railpack, "Railpack")?;
     let mise = pick(&tools.mise, "mise")?;
-    let rp_data = archive(state_dir, rp, "Railpack", cancel).await?;
-    let mise_data = archive(state_dir, mise, "mise", cancel).await?;
-    put_file(
-        docker,
-        ws,
-        "/opt/kubeify-railpack/railpack.tar.gz",
-        rp_data,
-        cancel,
-    )
-    .await?;
-    put_file(
-        docker,
-        ws,
-        "/opt/kubeify-railpack/mise.tar.gz",
-        mise_data,
-        cancel,
-    )
-    .await?;
+    // Streamed from the cache one at a time (checked again while copied).
+    for (d, what, to) in [
+        (rp, "Railpack", "/opt/kubeify-railpack/railpack.tar.gz"),
+        (mise, "mise", "/opt/kubeify-railpack/mise.tar.gz"),
+    ] {
+        let path = archive(state_dir, d, what, cancel).await?;
+        let data = super::Stdin::File {
+            path,
+            sha256: d.sha256.clone(),
+        };
+        put_file(docker, ws, to, data, cancel).await?;
+    }
     let r = run(
         docker,
         &ws.container,
@@ -642,7 +695,7 @@ pub(super) async fn pin_plan(
         docker,
         ws,
         &format!("{out}/railpack-plan.json"),
-        text,
+        super::Stdin::Bytes(text),
         cancel,
     )
     .await?;
@@ -889,14 +942,15 @@ mod tests {
         };
         let never = CancellationToken::new();
         let state = dir.path().join("state");
+        let read = |p: std::path::PathBuf| std::fs::read(p).unwrap();
         assert_eq!(
-            archive(&state, &good, "tool", &never).await.unwrap(),
+            read(archive(&state, &good, "tool", &never).await.unwrap()),
             b"archive bytes"
         );
         // Cached: served even when the source is gone.
         std::fs::remove_file(&src).unwrap();
         assert_eq!(
-            archive(&state, &good, "tool", &never).await.unwrap(),
+            read(archive(&state, &good, "tool", &never).await.unwrap()),
             b"archive bytes"
         );
         // A tampered cache entry is dropped and fetched again (fails here).
@@ -910,5 +964,25 @@ mod tests {
         std::fs::write(&src, b"other bytes").unwrap();
         let e = archive(&state, &good, "tool", &never).await.unwrap_err();
         assert_eq!(e.code, "railpack_checksum_mismatch");
+        // No temporary files are left behind.
+        let left: Vec<_> = std::fs::read_dir(state.join("tools"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Streaming a file into an exec hashes what was copied.
+    #[tokio::test]
+    async fn copies_are_hashed() {
+        let data = vec![7_u8; 200 * 1024 + 3];
+        let mut out = Vec::new();
+        let sha = super::super::copy_hashed(&mut data.as_slice(), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, data);
+        assert_eq!(sha, sha_hex(&data));
     }
 }

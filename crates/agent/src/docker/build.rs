@@ -79,6 +79,44 @@ struct Ran {
     stderr: String,
 }
 
+/// What an exec reads on its standard input.
+pub(super) enum Stdin {
+    /// Bytes in memory.
+    Bytes(Vec<u8>),
+    /// A file streamed in pieces (never held whole); its SHA-256 (hex)
+    /// must still be `sha256` or the run fails.
+    File {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Its expected SHA-256, lowercase hex.
+        sha256: String,
+    },
+}
+
+/// Copies `from` to `to` in pieces, returning the SHA-256 (hex) of what
+/// was copied.
+pub(super) async fn copy_hashed(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    to: &mut (impl tokio::io::AsyncWrite + Unpin + ?Sized),
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut hash = sha2::Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        to.write_all(&buf[..n]).await?;
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 /// Longest output kept without a line break: longer output is shown in
 /// pieces of about this size.
 pub const MAX_PARTIAL_LINE: usize = 16 * 1024;
@@ -211,7 +249,7 @@ async fn run(
     container: &str,
     cmd: Vec<String>,
     env: Vec<String>,
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Stdin>,
     cancel: &CancellationToken,
     scrub: &Scrubber,
     on_line: &mut (dyn FnMut(pb::log_chunk::Stream, &str) + Send),
@@ -247,13 +285,29 @@ async fn run(
         mut input,
     } = started
     {
-        if let Some(data) = stdin {
-            input.write_all(&data).await.map_err(|e| {
+        if let Some(stdin) = stdin {
+            let writing = |e: std::io::Error| {
                 RuntimeError::new(
                     "build_failed",
                     format!("writing to the build container: {e}"),
                 )
-            })?;
+            };
+            match stdin {
+                Stdin::Bytes(data) => input.write_all(&data).await.map_err(writing)?,
+                Stdin::File { path, sha256 } => {
+                    let mut f = tokio::fs::File::open(&path).await.map_err(writing)?;
+                    let got = tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        r = copy_hashed(&mut f, &mut input) => r.map_err(writing)?,
+                    };
+                    if got != sha256 {
+                        return Err(RuntimeError::new(
+                            "build_failed",
+                            format!("{} changed while it was copied", path.display()),
+                        ));
+                    }
+                }
+            }
             let _ = input.shutdown().await;
         }
         drop(input);
@@ -1120,7 +1174,7 @@ async fn write_secrets(
             format!("umask 077 && mkdir -p {SECRETS_DIR} && tar -x -f - -C {SECRETS_DIR}"),
         ],
         Vec::new(),
-        Some(secret_tar(files)),
+        Some(Stdin::Bytes(secret_tar(files))),
         cancel,
         &none,
         &mut |_, _| {},
