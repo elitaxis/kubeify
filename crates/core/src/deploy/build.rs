@@ -886,18 +886,16 @@ impl Scrubber {
             .filter(|s| s.len() >= MIN_SCRUB_LEN)
             .collect();
         needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        // Standard semantics: overlapping search reports every occurrence.
+        // Building fails only past internal size limits, far beyond any set
+        // of secrets; then `scrub_cow` replaces value by value instead.
         let matcher = if needles.is_empty() {
             None
         } else {
-            // Standard semantics: overlapping search reports every
-            // occurrence. Building fails only past internal size limits,
-            // far beyond any set of secrets.
-            Some(
-                aho_corasick::AhoCorasick::builder()
-                    .match_kind(aho_corasick::MatchKind::Standard)
-                    .build(&needles)
-                    .expect("secret matcher"),
-            )
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::Standard)
+                .build(&needles)
+                .ok()
         };
         Self { needles, matcher }
     }
@@ -924,7 +922,13 @@ impl Scrubber {
     #[must_use]
     pub fn scrub_cow<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
         let Some(matcher) = &self.matcher else {
-            return std::borrow::Cow::Borrowed(line);
+            let mut out = std::borrow::Cow::Borrowed(line);
+            for n in &self.needles {
+                if out.contains(n.as_str()) {
+                    out = std::borrow::Cow::Owned(out.replace(n.as_str(), "[redacted]"));
+                }
+            }
+            return out;
         };
         let mut spans: Vec<(usize, usize)> = matcher
             .find_overlapping_iter(line)
@@ -1350,7 +1354,10 @@ mod tests {
             let line = rng.word(b"xyz", 0, 40);
             let new = s.scrub(&line);
             for n in &s.needles {
-                assert!(!new.contains(n.as_str()), "{n:?} left in {new:?} ({line:?})");
+                assert!(
+                    !new.contains(n.as_str()),
+                    "{n:?} left in {new:?} ({line:?})"
+                );
             }
             let kept = |out: &str| out.replace("[redacted]", "").len();
             assert!(

@@ -307,7 +307,10 @@ mod tests {
                 Some(Payload::LogChunk(c))
                     if c.stream == i32::from(pb::log_chunk::Stream::System) =>
                 {
-                    Some((e.request_id.clone(), String::from_utf8_lossy(&c.data).into_owned()))
+                    Some((
+                        e.request_id.clone(),
+                        String::from_utf8_lossy(&c.data).into_owned(),
+                    ))
                 }
                 _ => None,
             })

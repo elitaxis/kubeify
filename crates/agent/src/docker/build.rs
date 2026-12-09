@@ -110,11 +110,7 @@ pub(super) async fn copy_hashed(
         hash.update(&buf[..n]);
         to.write_all(&buf[..n]).await?;
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Longest output kept without a line break: longer output is shown in
@@ -159,10 +155,7 @@ impl<'s> OutputLines<'s> {
                     continue;
                 }
                 // Redrawn: shown at most every CR_LINE_EVERY.
-                if self
-                    .cr_shown
-                    .is_none_or(|t| t.elapsed() >= CR_LINE_EVERY)
-                {
+                if self.cr_shown.is_none_or(|t| t.elapsed() >= CR_LINE_EVERY) {
                     self.cr_shown = Some(std::time::Instant::now());
                     self.emit(&line, emit);
                 }
@@ -2977,7 +2970,7 @@ mod tests {
         let s = Scrubber::default();
         let out = split(&s, &[b"one\ntw", b"o\r", b"\nthree\r\n\xc3", b"\xa9nd"]);
         assert_eq!(texts(&out), ["one", "two", "three", "\u{e9}nd"]);
-        assert_eq!(out.last().unwrap().1, false);
+        assert!(!out.last().unwrap().1);
         assert!(out[..3].iter().all(|(_, t)| *t));
         // A bare \r at the very end is a line.
         assert_eq!(texts(&split(&s, &[b"a\r"])), ["a"]);

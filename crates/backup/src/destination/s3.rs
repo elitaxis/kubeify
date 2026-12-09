@@ -841,7 +841,9 @@ mod tests {
     /// reused (never grown while read).
     #[tokio::test]
     async fn parts_fill_an_exact_buffer() {
-        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let mut r: ObjectReader = Box::pin(std::io::Cursor::new(data.clone()));
         let mut buf = Vec::new();
         let part = 1024 * 1024;

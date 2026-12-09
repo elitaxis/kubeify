@@ -761,7 +761,10 @@ mod tests {
         let mut buffer = Buffer::default();
         let n = 2 * MAX_BUFFERED_BYTES / (MAX_LINE_BYTES + LINE_OVERHEAD);
         for i in 0..n {
-            buffer.push_back(line(&m, i128::try_from(i).unwrap(), MAX_LINE_BYTES), &dropped);
+            buffer.push_back(
+                line(&m, i128::try_from(i).unwrap(), MAX_LINE_BYTES),
+                &dropped,
+            );
         }
         assert!(buffer.bytes <= MAX_BUFFERED_BYTES);
         let kept = buffer.len();
@@ -771,7 +774,10 @@ mod tests {
             Some(u64::try_from(n - kept).unwrap())
         );
         // The newest are kept.
-        assert_eq!(buffer.lines.back().unwrap().ts_ns, i128::try_from(n - 1).unwrap());
+        assert_eq!(
+            buffer.lines.back().unwrap().ts_ns,
+            i128::try_from(n - 1).unwrap()
+        );
         // Short lines: many more fit.
         let mut small = Buffer::default();
         for i in 0..50_000 {

@@ -785,7 +785,11 @@ async fn run(paths: Paths) -> ExitCode {
     // Keep the policy current between mesh changes: Docker networks created
     // later get their bridge trusted, sshd port changes are picked up (on
     // Docker network events, changed inputs, and every few minutes).
-    tokio::spawn(firewall::watch::run(fw.clone(), paths.clone(), stop.clone()));
+    tokio::spawn(firewall::watch::run(
+        fw.clone(),
+        paths.clone(),
+        stop.clone(),
+    ));
     let mesh: Arc<dyn MeshAgent> = mesh;
     match control::run(paths, mesh, Some(fw), Timing::default(), stop).await {
         Ok(Exit::Stopped) => ExitCode::SUCCESS,
