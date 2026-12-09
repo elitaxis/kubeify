@@ -1751,10 +1751,13 @@ async fn leftover_volume_file_contents_are_swept() {
     };
     assert_eq!(row(done).await, (0, true), "finished file command cleared");
     assert_eq!(row(open).await, (13, false), "a running one is left alone");
+    // Every finished command loses its payload as it finishes (the
+    // `agent_commands_drop_finished_payload` trigger, secfix-e); the sweep
+    // leaves other kinds' results alone.
     assert_eq!(
         row(other).await,
-        (13, false),
-        "other commands are left alone"
+        (0, false),
+        "other commands keep their result"
     );
     c.s.shutdown().await;
 }
