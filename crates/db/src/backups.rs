@@ -506,10 +506,13 @@ pub async fn scheduler_outlook<'e>(e: impl PgExecutor<'e>) -> Result<SchedulerOu
         r#"SELECT
                (SELECT min(next_run_at) FROM backup_policies
                 WHERE enabled AND schedule IS NOT NULL) AS next_due,
-               (EXISTS (SELECT 1 FROM backups
-                        WHERE status IN ('queued', 'running')
-                           OR (pruning_at IS NOT NULL AND pruned_at IS NULL)
-                           OR restore_test_status IN ('pending', 'running'))
+               (EXISTS (SELECT 1 FROM backups WHERE status IN ('queued', 'running'))
+                -- Not EXISTS: the planner would expect a quick match
+                -- (pruned backups keep `pruning_at`) and scan the table.
+                OR (SELECT min(created_at) FROM backups
+                    WHERE pruning_at IS NOT NULL AND pruned_at IS NULL) IS NOT NULL
+                OR EXISTS (SELECT 1 FROM backups
+                           WHERE restore_test_status IN ('pending', 'running'))
                 OR EXISTS (SELECT 1 FROM backup_restores
                            WHERE status IN ('queued', 'running'))) AS "in_flight!""#
     )
