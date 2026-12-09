@@ -1,10 +1,13 @@
 //! Routing (Phase 5): from domains and settings to each server's edge.
 //!
 //! ```text
-//!  API (domains, settings, resource/environment/project delete+restore)
+//!  API (domains, settings, resource/environment/project delete+restore,
+//!       resource moved to another server)
 //!                         ──commit──▶ kick(server) / kick_all
+//!  deployment succeeded ──▶ kick_after_deploy(server)
 //!  agent (re)connects ──▶ kick(server) on the instance holding its stream
-//!  mesh change, mesh status change, `admin open-bootstrap` ──▶ kick_all
+//!  mesh change, mesh status change, `admin open-bootstrap`,
+//!  `kubeify restore` host adoption (NOTIFY, any instance) ──▶ kick_all
 //!  `routing` leader (every 15 s)   ──▶ generated / preview domains, preview
 //!                                      URLs (kick the servers they touched)
 //!                   (every 3 min)  ──▶ sync_server(every server that routes)
@@ -529,6 +532,33 @@ pub fn kick(state: &AppState, server: ServerId) {
     tokio::spawn(async move {
         if let Err(e) = sync_server(&s, server).await {
             tracing::warn!(server = %server, error = %e, "routing sync failed");
+        }
+    });
+}
+
+/// After a deployment on `server` succeeded: syncs it in the background,
+/// and pushes its routing again when the agent last reported a route
+/// waiting for this environment's network (the deploy created the network
+/// and attached the edge; the push refreshes the stored warnings).
+pub fn kick_after_deploy(
+    state: &AppState,
+    server: ServerId,
+    environment: kubeify_core::EnvironmentId,
+) {
+    let s = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync_server(&s, server).await {
+            tracing::warn!(server = %server, error = %e, "routing sync failed");
+            return;
+        }
+        let network = naming::environment_network(environment.as_uuid());
+        let waiting = db::server_routing(&s.pool, server)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.warnings.iter().any(|w| w.contains(&network)));
+        if waiting && let Err(e) = repush(&s, server).await {
+            tracing::warn!(server = %server, error = %e, "routing push failed");
         }
     });
 }

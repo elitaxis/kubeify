@@ -1267,6 +1267,13 @@ pub async fn update_resource(
             .metadata(serde_json::json!({"files_written": files_changed})),
     )
     .await?;
+    if server != locked.server_id {
+        // Its domains leave the old server's edge and join the new one's
+        // (none on Kubernetes) now, not at the routing backstop.
+        for s in [locked.server_id, server].into_iter().flatten() {
+            crate::routing::kick(&state, s);
+        }
+    }
     let fresh = db::get_resource(&state.pool, r.id)
         .await?
         .ok_or_else(|| not_found("resource", r.id))?;

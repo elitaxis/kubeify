@@ -160,6 +160,11 @@ pub async fn adopt_host(
     )
     .await?;
     sdb::notify(&mut *tx, sdb::CHANNEL_SERVERS, &old.to_string()).await?;
+    if !moved.resources.is_empty() {
+        // Their domains move to the new host's edge: running instances
+        // re-sync routing (this runs in another process: the CLI).
+        sdb::notify(&mut *tx, sdb::CHANNEL_SERVERS, sdb::ROUTING_CHANGED).await?;
+    }
     tx.commit().await.map_err(DbError::from)?;
     Ok(Adopted {
         retired,
