@@ -118,13 +118,18 @@ REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
 cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
 cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-linux-musl"
-cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
+# install.sh trusts only the release key: the mirror serves a copy
+# that trusts the throwaway key its SHA256SUMS is signed with.
+sed "s|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY='$(sed -n 2p "$WORK/key/minisign.pub")'|" \
+  "$ROOT/deploy/install/install.sh" >"$REL/install.sh"
 (cd "$ROOT" && cargo xtask release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
   --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
   --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
 (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
   cargo xtask sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
 (cd "$REL" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
+(cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+  cargo xtask sign-sums --file "$REL/SHA256SUMS" --version "$VERSION" --pubkey "$WORK/key/minisign.pub")
 tar -C "$WORK" -czf - mirror key/minisign.pub | on "tar -C $R -xzf -"
 
 FLAGS="--registry $REG --dev-trust-key $R/key/minisign.pub --host $PUBLIC_HOST --port $PORT${JOIN_PORT:+ --join-port $JOIN_PORT}"

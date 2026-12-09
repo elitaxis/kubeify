@@ -151,7 +151,10 @@ release() { # <dir> <version> <server digest> <with probe migration: yes|no>
   mkdir -p "$rel"
   cp "$1/kubeify" "$rel/kubeify-$TARGET"
   cp "$1/kubeify-agent" "$rel/kubeify-agent-$TARGET"
-  cp "$ROOT/deploy/install/install.sh" "$rel/install.sh"
+  # install.sh trusts only the release key: the mirror serves a copy
+  # that trusts the throwaway key its SHA256SUMS is signed with.
+  sed "s|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY='$(sed -n 2p "$WORK/key/minisign.pub")'|" \
+    "$ROOT/deploy/install/install.sh" >"$rel/install.sh"
   (cd "$ROOT" && cargo xtask release-manifest --version "$2" --dist "$rel" --allow-missing \
     --server-image "ghcr.io/elitaxis/kubeify-server@$3" \
     --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$rel/manifest.json")
@@ -168,6 +171,8 @@ EOF
   (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
     cargo xtask sign-manifest --manifest "$rel/manifest.json" --pubkey "$WORK/key/minisign.pub")
   (cd "$rel" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
+  (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+    cargo xtask sign-sums --file "$rel/SHA256SUMS" --version "$2" --pubkey "$WORK/key/minisign.pub")
 }
 release "$A" "$VA" "$DA" no
 release "$B" "$VB" "$DB" yes
