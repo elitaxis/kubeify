@@ -42,7 +42,6 @@ use kubeify_db::servers::{self as db, CommandRecord, CommandState};
 use kubeify_db::{DbError, LeaderConfig, LeaderElection, PgPool};
 use kubeify_proto::agent::v1 as pb;
 use prost::Message;
-use sqlx::postgres::PgListener;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -1284,10 +1283,16 @@ async fn listen_loop(hub: AgentHub) {
         loop {
             let n = tokio::select! {
                 () = hub.stop.cancelled() => return,
-                n = listener.recv() => n,
+                n = listener.try_recv() => n,
             };
             match n {
-                Ok(n) => match n.channel() {
+                // The shared connection reconnected, or this subscriber fell
+                // behind: catch up as after connecting.
+                Ok(None) => {
+                    hub.refresh_revoked().await;
+                    hub.deliver_pending().await;
+                }
+                Ok(Some(n)) => match n.channel() {
                     c if c == db::CHANNEL_COMMANDS => {
                         if let Some(route) = commands::parse_route(n.payload()) {
                             let h = hub.clone();
@@ -1321,7 +1326,7 @@ async fn listen_loop(hub: AgentHub) {
     }
 }
 
-async fn connect_listener(pool: &PgPool) -> Result<PgListener, DbError> {
+async fn connect_listener(pool: &PgPool) -> Result<kubeify_db::listen::Listener, DbError> {
     let mut l = kubeify_db::pool::listener(pool).await?;
     l.listen_all([
         db::CHANNEL_COMMANDS,

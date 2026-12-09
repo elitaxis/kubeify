@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kubeify_core::JobId;
 use sqlx::PgPool;
-use sqlx::postgres::{PgListener, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant as TokioInstant;
@@ -596,7 +596,10 @@ async fn listen(
 
 /// Connects a listener and subscribes to the queue channels, retrying until
 /// it succeeds or `stop` fires (`None`).
-async fn connect_listener(pool: &sqlx::PgPool, stop: &CancellationToken) -> Option<PgListener> {
+async fn connect_listener(
+    pool: &sqlx::PgPool,
+    stop: &CancellationToken,
+) -> Option<crate::listen::Listener> {
     loop {
         let attempt = async {
             let mut l = crate::pool::listener(pool).await?;
