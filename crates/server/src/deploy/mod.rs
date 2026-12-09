@@ -429,6 +429,15 @@ pub async fn purge_due(state: &AppState) -> Result<usize, DbError> {
 /// recovery window passed (and those of deleted projects/environments),
 /// and fails deployments whose job ended without finishing them.
 pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
+    housekeeping_fast(state).await?;
+    housekeeping_slow(state).await
+}
+
+/// The time-sensitive part of [`housekeeping`] (every maintenance tick):
+/// stop resources of deleted scopes, clear leftover volume file data,
+/// expire/start deployment requests, blank withdrawn preview secrets and
+/// recover interrupted deployments.
+pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
     use kubeify_db::deploy as db;
     // Resources of deleted projects/environments: stop them (keep data
     // until the scope is purged; then remove everything).
@@ -451,8 +460,6 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
         db::set_desired_state(&mut *tx, full.id, "stopped").await?;
         tx.commit().await?;
     }
-    // Resources past their recovery window.
-    purge_due(state).await?;
     // Volume file contents left in finished commands (a crash or a dropped
     // request before the API cleared them).
     match kubeify_db::ops::forget_finished_file_commands(&state.pool).await {
@@ -460,17 +467,45 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
         Ok(n) => tracing::info!(commands = n, "cleared leftover volume file command data"),
         Err(e) => tracing::warn!(error = %e, "cannot clear leftover volume file command data"),
     }
-    if let Err(e) = self::registry::maybe_schedule_gc(state).await {
-        tracing::warn!(error = %e, "cannot schedule registry garbage collection");
-    }
     // Deployment requests: expiry, and approved ones waiting for a freeze
     // to end or another deployment to finish.
     if let Err(e) = controls::housekeeping(state).await {
         tracing::warn!(error = %e, "deployment request housekeeping failed");
     }
+    // Secret values copied into previews whose template no longer allows
+    // them (also part of the GitHub housekeeping below).
+    match crate::github::preview::withdraw_secrets(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            count = n,
+            "blanked copied secrets in previews whose template no longer allows them"
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot blank withdrawn preview secrets"),
+    }
+    job::reconcile_interrupted(state).await
+}
+
+/// The pruning part of [`housekeeping`] (every `jobs.prune_interval`):
+/// purge resources past their recovery window, schedule registry garbage
+/// collection, GitHub retention and preview TTLs, deployment history.
+pub async fn housekeeping_slow(state: &AppState) -> Result<(), DbError> {
+    // Resources past their recovery window.
+    purge_due(state).await?;
+    if let Err(e) = self::registry::maybe_schedule_gc(state).await {
+        tracing::warn!(error = %e, "cannot schedule registry garbage collection");
+    }
     // Pull request previews (TTL, orphans) and GitHub retention.
     if let Err(e) = crate::github::report::housekeeping(state).await {
         tracing::warn!(error = %e, "GitHub housekeeping failed");
     }
-    job::reconcile_interrupted(state).await
+    match retention::prune_history(state).await {
+        Ok((0, 0)) => {}
+        Ok((deployments, lines)) => tracing::info!(
+            deployments,
+            log_lines = lines,
+            "pruned old deployment history"
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot prune deployment history"),
+    }
+    Ok(())
 }

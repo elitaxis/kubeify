@@ -38,6 +38,8 @@ use crate::state::AppState;
 
 /// Failed deliveries in a row that turn a channel off.
 pub const DISABLE_AFTER: i32 = 5;
+/// How often old events and orphaned deliveries are cleaned up.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// A planned target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,7 +283,7 @@ pub async fn run(state: AppState, leadership: Leadership) {
     let mut listener: Option<PgListener> = None;
     let mut tick = tokio::time::interval(state.config.notifications.dispatch_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n: u64 = 0;
+    let mut last_prune: Option<tokio::time::Instant> = None;
     loop {
         if listener.is_none() {
             match kubeify_db::pool::listener(&state.pool).await {
@@ -314,9 +316,10 @@ pub async fn run(state: AppState, leadership: Leadership) {
                 Ok(None) | Err(_) => listener = None,
             },
             _ = tick.tick() => {
-                n = n.wrapping_add(1);
                 sweep(&state).await;
-                if n % 720 == 1 {
+                // Hourly.
+                if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+                    last_prune = Some(tokio::time::Instant::now());
                     prune(&state).await;
                 }
             }

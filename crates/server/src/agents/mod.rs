@@ -64,9 +64,28 @@ use crate::secrets::Keyring;
 /// Leader role of the agents singleton.
 pub const ROLE: &str = "agents";
 /// How often an instance refreshes its heartbeat row.
-pub const INSTANCE_HEARTBEAT: Duration = Duration::from_secs(5);
+pub const INSTANCE_HEARTBEAT: Duration = Duration::from_secs(15);
 /// An instance whose heartbeat is older than this is considered gone.
-pub const INSTANCE_STALE_AFTER: Duration = Duration::from_secs(30);
+pub const INSTANCE_STALE_AFTER: Duration = Duration::from_secs(60);
+/// A stream records the agent's heartbeat (`servers.last_seen_at`, and
+/// checks it is still the server's current stream) once every this many
+/// heartbeats. A dead stream is noticed by its holder after three missed
+/// heartbeats regardless; `last_seen_at` is the backstop for holders that
+/// cannot notice ([`stale_after`]).
+pub const TOUCH_EVERY_HEARTBEATS: u32 = 6;
+
+/// How often a stream records the agent's heartbeat.
+#[must_use]
+pub fn touch_interval(heartbeat: Duration) -> Duration {
+    heartbeat * TOUCH_EVERY_HEARTBEATS
+}
+
+/// A server online by its row whose `last_seen_at` is older than this is
+/// marked offline by the agents leader (three missed recordings).
+#[must_use]
+pub fn stale_after(heartbeat: Duration) -> Duration {
+    touch_interval(heartbeat) * 3 + Duration::from_secs(5)
+}
 const fn nz(n: u32) -> std::num::NonZeroU32 {
     match std::num::NonZeroU32::new(n) {
         Some(v) => v,
@@ -145,6 +164,17 @@ pub enum HubError {
 #[derive(Debug, Clone)]
 pub struct AgentHub(Arc<Inner>);
 
+/// A change that may alter routing documents (the routing module syncs on
+/// it; its leader also re-syncs every server periodically).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingEvent {
+    /// A server's agent (re)connected to this instance.
+    Connected(ServerId),
+    /// The mesh changed, a server's mesh status changed, or another process
+    /// asked for a re-sync ([`db::ROUTING_CHANGED`]).
+    Changed,
+}
+
 /// Shared state of the hub.
 pub struct Inner {
     pool: PgPool,
@@ -158,10 +188,16 @@ pub struct Inner {
     listener_cert: Arc<ReloadableCert>,
     sessions: Mutex<HashMap<ServerId, SessionHandle>>,
     notices: broadcast::Sender<CommandNotice>,
+    /// Changes that may alter routing documents (see [`RoutingEvent`]).
+    routing_events: broadcast::Sender<RoutingEvent>,
     mesh: Arc<dyn MeshAllocator>,
     /// Mesh revision (and control endpoints, hashed) last pushed to each
     /// agent stream held here.
     mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64, u64)>>,
+    /// Stable content (hash) and time of the mesh and firewall reports this
+    /// instance last stored per server ([`mesh::sync`] skips unchanged
+    /// ones).
+    network_recorded: Mutex<HashMap<(ServerId, bool), (u64, std::time::Instant)>>,
     relay: Arc<mesh::relay::RelayHub>,
     enroll_limiter: RateLimiter,
     /// `RenewCertificate` per server (this instance only; see
@@ -268,6 +304,7 @@ impl AgentHub {
         let burst =
             std::num::NonZeroU32::new(cfg.enroll_burst).unwrap_or(std::num::NonZeroU32::MIN);
         let (notices, _) = broadcast::channel(1024);
+        let (routing_events, _) = broadcast::channel(64);
         let hub = Self(Arc::new(Inner {
             pool: pool.clone(),
             keyring,
@@ -282,8 +319,10 @@ impl AgentHub {
             listener_cert: listener_cert.clone(),
             sessions: Mutex::new(HashMap::new()),
             notices,
+            routing_events,
             mesh,
             mesh_pushed: Mutex::new(HashMap::new()),
+            network_recorded: Mutex::new(HashMap::new()),
             relay: Arc::new(mesh::relay::RelayHub::default()),
             stop: stop.clone(),
             enroll_addr,
@@ -548,6 +587,7 @@ impl AgentHub {
     }
 
     pub(crate) fn register(&self, handle: SessionHandle) {
+        let server = handle.server_id;
         let old = self
             .sessions
             .lock()
@@ -556,6 +596,7 @@ impl AgentHub {
         if let Some(old) = old {
             old.close("superseded by a new stream from the same agent");
         }
+        self.routing_changed(RoutingEvent::Connected(server));
     }
 
     pub(crate) fn unregister(&self, handle: &SessionHandle) {
@@ -564,6 +605,9 @@ impl AgentHub {
                 .is_some_and(|h| h.session_id == handle.session_id)
         {
             s.remove(&handle.server_id);
+        }
+        if let Ok(mut r) = self.network_recorded.lock() {
+            r.retain(|(server, _), _| *server != handle.server_id);
         }
     }
 
@@ -764,6 +808,18 @@ impl AgentHub {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CommandNotice> {
         self.notices.subscribe()
+    }
+
+    /// Subscribes to changes that may alter routing documents.
+    #[must_use]
+    pub fn routing_events(&self) -> broadcast::Receiver<RoutingEvent> {
+        self.routing_events.subscribe()
+    }
+
+    /// Publishes a change that may alter routing documents (no subscriber
+    /// is fine).
+    pub fn routing_changed(&self, event: RoutingEvent) {
+        let _ = self.routing_events.send(event);
     }
 
     /// Delivers a pending command if this instance holds its server's
@@ -969,7 +1025,7 @@ impl AgentHub {
         &self,
         handle: SessionHandle,
         record: CommandRecord,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        mut rx: session::Frames,
         mut acked: bool,
     ) {
         let id = record.id;
@@ -988,6 +1044,9 @@ impl AgentHub {
         // flight (DS 7–8 N13).
         let mut last_call = false;
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
+        // A frame taken from the queue while coalescing output, handled
+        // next (`Some(None)`: the queue closed).
+        let mut carry: Option<Option<Frame>> = None;
         loop {
             if write_started && !marked {
                 match db::mark_write_started(&self.pool, id).await {
@@ -1006,38 +1065,42 @@ impl AgentHub {
             };
             // Frames first: a write report already queued must be seen
             // before the deadline decides.
-            let frame = tokio::select! {
-                biased;
-                f = rx.recv() => f,
-                () = expired => {
-                    // A write that started is never dropped by the agent
-                    // (its timeout only cancels what has not started):
-                    // keep relaying until it answers, up to the write hold
-                    // (DS 7–8 N6).
-                    if !held
-                        && (write_started
-                            || matches!(db::write_started(&self.pool, id).await, Ok(Some(_))))
-                    {
-                        held = true;
-                        deadline = deadline.map(|d| d + self.config.write_hold);
-                        tracing::info!(command = %id,
-                            "the command is past its deadline but writing; waiting for it");
-                        continue;
+            let frame = if let Some(f) = carry.take() {
+                f
+            } else {
+                tokio::select! {
+                    biased;
+                    f = rx.recv() => f,
+                    () = expired => {
+                        // A write that started is never dropped by the agent
+                        // (its timeout only cancels what has not started):
+                        // keep relaying until it answers, up to the write hold
+                        // (DS 7–8 N6).
+                        if !held
+                            && (write_started
+                                || matches!(db::write_started(&self.pool, id).await, Ok(Some(_))))
+                        {
+                            held = true;
+                            deadline = deadline.map(|d| d + self.config.write_hold);
+                            tracing::info!(command = %id,
+                                "the command is past its deadline but writing; waiting for it");
+                            continue;
+                        }
+                        // A write that started right at the deadline may be
+                        // reported a moment later (behind other frames, or to
+                        // another instance after a reconnect): look again
+                        // shortly before giving up on it (DS 7–8 N13).
+                        if !held && !last_call {
+                            last_call = true;
+                            deadline = deadline.map(|d| d + WRITE_REPORT_GRACE);
+                            continue;
+                        }
+                        handle.cancel(&request_id, "deadline exceeded").await;
+                        handle.detach(&request_id);
+                        self.finish(id, CommandState::TimedOut, None, Some("timed_out"),
+                            Some("the command ran past its deadline")).await;
+                        return;
                     }
-                    // A write that started right at the deadline may be
-                    // reported a moment later (behind other frames, or to
-                    // another instance after a reconnect): look again
-                    // shortly before giving up on it (DS 7–8 N13).
-                    if !held && !last_call {
-                        last_call = true;
-                        deadline = deadline.map(|d| d + WRITE_REPORT_GRACE);
-                        continue;
-                    }
-                    handle.cancel(&request_id, "deadline exceeded").await;
-                    handle.detach(&request_id);
-                    self.finish(id, CommandState::TimedOut, None, Some("timed_out"),
-                        Some("the command ran past its deadline")).await;
-                    return;
                 }
             };
             if matches!(
@@ -1070,19 +1133,27 @@ impl AgentHub {
                     }
                 }
                 Some(Frame::Log(chunk)) => {
-                    let stream = match pb::log_chunk::Stream::try_from(chunk.stream) {
-                        Ok(pb::log_chunk::Stream::Stderr) => "stderr",
-                        Ok(pb::log_chunk::Stream::Stdout) => "stdout",
-                        _ => "system",
-                    };
+                    let (stream, data) = coalesce_output(&mut rx, chunk, &mut carry).await;
+                    // Stored and announced in one transaction.
                     let stored = async {
-                        let mut conn = self.pool.acquire().await.map_err(DbError::from)?;
-                        db::append_log(&mut conn, id, stream, &chunk.data, commands::LOG_CAP_BYTES)
-                            .await
+                        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+                        let stored =
+                            db::append_log(&mut tx, id, stream, &data, commands::LOG_CAP_BYTES)
+                                .await?;
+                        if stored {
+                            db::notify(
+                                &mut *tx,
+                                db::CHANNEL_COMMAND_EVENTS,
+                                &commands::notice_payload(id, NoticeKind::Log),
+                            )
+                            .await?;
+                        }
+                        tx.commit().await.map_err(DbError::from)?;
+                        Ok::<_, DbError>(())
                     }
                     .await;
-                    if matches!(stored, Ok(true)) {
-                        self.announce(id, NoticeKind::Log).await;
+                    if let Err(e) = stored {
+                        tracing::debug!(command = %id, error = %e, "cannot store command output");
                     }
                 }
                 Some(Frame::Result(result)) => {
@@ -1184,12 +1255,10 @@ impl AgentHub {
         {
             tracing::warn!(error = %e, "cannot refresh the instance heartbeat");
         }
-        // Every 15 s: pending commands of local sessions.
-        if tick.is_multiple_of(3) {
-            self.deliver_pending().await;
-        }
+        // Every tick (15 s): pending commands of local sessions.
+        self.deliver_pending().await;
         // Every minute: revocations, CA changes, listener certificate.
-        if tick.is_multiple_of(12) {
+        if tick.is_multiple_of(4) {
             self.refresh_revoked().await;
             if let Err(e) = self.ca.refresh().await {
                 tracing::warn!(error = %e, "cannot refresh the CA");
@@ -1300,8 +1369,12 @@ async fn listen_loop(hub: AgentHub) {
                         }
                     }
                     c if c == kubeify_db::mesh::CHANNEL_MESH => {
+                        hub.routing_changed(RoutingEvent::Changed);
                         let h = hub.clone();
                         tokio::spawn(async move { h.push_mesh_all().await });
+                    }
+                    c if c == db::CHANNEL_SERVERS && n.payload() == db::ROUTING_CHANGED => {
+                        hub.routing_changed(RoutingEvent::Changed);
                     }
                     c if c == db::CHANNEL_SERVERS => {
                         if let Ok(id) = n.payload().parse::<ServerId>() {
@@ -1345,4 +1418,49 @@ async fn housekeeping_loop(hub: AgentHub) {
         n = n.wrapping_add(1);
         hub.housekeeping(n).await;
     }
+}
+
+/// How long command output is gathered into one write.
+const OUTPUT_BATCH_WINDOW: Duration = Duration::from_millis(100);
+/// Most output bytes gathered into one write.
+const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
+
+fn output_stream(chunk: &pb::LogChunk) -> &'static str {
+    match pb::log_chunk::Stream::try_from(chunk.stream) {
+        Ok(pb::log_chunk::Stream::Stderr) => "stderr",
+        Ok(pb::log_chunk::Stream::Stdout) => "stdout",
+        _ => "system",
+    }
+}
+
+/// Gathers output of the same stream queued or arriving within
+/// [`OUTPUT_BATCH_WINDOW`] after `first` (up to [`OUTPUT_BATCH_BYTES`]) into
+/// one chunk. Chunks are joined only after a line end, so readers that
+/// treat chunk boundaries as line ends see the same lines. Any other frame
+/// taken meanwhile is left in `carry`.
+async fn coalesce_output(
+    rx: &mut session::Frames,
+    first: pb::LogChunk,
+    carry: &mut Option<Option<Frame>>,
+) -> (&'static str, Vec<u8>) {
+    let stream = output_stream(&first);
+    let mut data = first.data;
+    let until = tokio::time::Instant::now() + OUTPUT_BATCH_WINDOW;
+    while data.len() < OUTPUT_BATCH_BYTES && data.ends_with(b"\n") {
+        let next = match rx.try_recv() {
+            Some(f) => Some(f),
+            None => tokio::select! {
+                () = tokio::time::sleep_until(until) => return (stream, data),
+                f = rx.recv() => f,
+            },
+        };
+        match next {
+            Some(Frame::Log(c)) if output_stream(&c) == stream => data.extend_from_slice(&c.data),
+            other => {
+                *carry = Some(other);
+                break;
+            }
+        }
+    }
+    (stream, data)
 }

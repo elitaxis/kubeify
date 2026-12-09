@@ -42,8 +42,11 @@ impl DbConfig {
             max_connections: 20,
             min_connections: 0,
             acquire_timeout: Duration::from_secs(10),
+            // Idle connections beyond `min_connections` close after ten
+            // minutes; long-lived ones are recycled every four hours (not
+            // every half hour: each reconnect costs a backend start-up).
             idle_timeout: Some(Duration::from_secs(600)),
-            max_lifetime: Some(Duration::from_secs(1800)),
+            max_lifetime: Some(Duration::from_secs(4 * 3600)),
             statement_timeout: None,
             application_name: "kubeify".to_owned(),
         }

@@ -26,6 +26,7 @@ use time::{Date, OffsetDateTime};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::agents::AgentHub;
 use crate::agents::session::SessionHandle;
@@ -34,8 +35,10 @@ use crate::secrets::Keyring;
 
 /// NOTIFY channel: resource IDs with new log lines (comma-separated).
 pub const CHANNEL_LOGS: &str = "kubeify_logs";
-/// How long resource placement and secrets are cached for scrubbing.
+/// How long resource placement is cached for scrubbing.
 const CACHE_TTL: Duration = Duration::from_secs(30);
+/// How long a release's secret values are cached for scrubbing.
+const SECRETS_TTL: Duration = Duration::from_secs(300);
 /// Batches queued per agent stream before new ones are refused (the agent
 /// re-sends unacknowledged batches).
 const INGEST_QUEUE: usize = 8;
@@ -96,12 +99,26 @@ struct Placement {
     at: Instant,
 }
 
-/// Process-wide caches (keys are globally unique IDs).
+/// Process-wide caches (keys are globally unique IDs). Expired entries are
+/// swept whenever a new one is inserted, so the maps hold only what was
+/// used within the TTL; cached secret values are zeroized when dropped.
 #[derive(Default)]
 struct Caches {
     placement: HashMap<Uuid, Placement>,
-    secrets: HashMap<Uuid, (Instant, Vec<String>)>,
+    secrets: HashMap<Uuid, (Instant, Zeroizing<Vec<String>>)>,
     partitions: BTreeSet<(String, Date)>,
+}
+
+impl Caches {
+    fn insert_placement(&mut self, resource: Uuid, p: Placement) {
+        self.placement.retain(|_, v| v.at.elapsed() < CACHE_TTL);
+        self.placement.insert(resource, p);
+    }
+
+    fn insert_secrets(&mut self, deployment: Uuid, values: Zeroizing<Vec<String>>) {
+        self.secrets.retain(|_, (at, _)| at.elapsed() < SECRETS_TTL);
+        self.secrets.insert(deployment, (Instant::now(), values));
+    }
 }
 
 fn caches() -> &'static Mutex<Caches> {
@@ -134,7 +151,7 @@ async fn placement(pool: &PgPool, resource: Uuid) -> Result<Option<Placement>, D
         at: Instant::now(),
     };
     if let Ok(mut c) = caches().lock() {
-        c.placement.insert(resource, p.clone());
+        c.insert_placement(resource, p.clone());
     }
     Ok(Some(p))
 }
@@ -146,13 +163,13 @@ pub async fn release_secrets(
     deployment: DeploymentId,
 ) -> Vec<String> {
     let key = deployment.as_uuid();
-    if let Some(s) = caches()
-        .lock()
-        .ok()
-        .and_then(|c| c.secrets.get(&key).cloned())
-        .filter(|(at, _)| at.elapsed() < CACHE_TTL * 10)
-    {
-        return s.1;
+    if let Some(s) = caches().lock().ok().and_then(|c| {
+        c.secrets
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < SECRETS_TTL)
+            .map(|(_, v)| v.to_vec())
+    }) {
+        return s;
     }
     let values = async {
         let d = kubeify_db::deploy::get_deployment(pool, deployment)
@@ -178,7 +195,7 @@ pub async fn release_secrets(
     .await
     .unwrap_or_default();
     if let Ok(mut c) = caches().lock() {
-        c.secrets.insert(key, (Instant::now(), values.clone()));
+        c.insert_secrets(key, Zeroizing::new(values.clone()));
     }
     values
 }
@@ -235,7 +252,7 @@ pub async fn ingest(
     let mut rows = db::NewLogLines::default();
     let mut usage: BTreeMap<(Uuid, Date), (i64, i64, i64)> = BTreeMap::new();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
-    let mut secrets: HashMap<(Uuid, Uuid), Vec<String>> = HashMap::new();
+    let mut secrets: HashMap<(Uuid, Uuid), Zeroizing<Vec<String>>> = HashMap::new();
     for e in batch.entries {
         let Ok(resource) = e.resource_id.parse::<Uuid>() else {
             continue;
@@ -273,9 +290,9 @@ pub async fn ingest(
             {
                 s.extend(release_secrets(pool, keyring, cur).await);
             }
-            slot.insert(prepare_secrets(s));
+            slot.insert(Zeroizing::new(prepare_secrets(s)));
         }
-        let line = scrub(&e.line, secrets.get(&key).map_or(&[][..], Vec::as_slice)).into_owned();
+        let line = scrub(&e.line, secrets.get(&key).map_or(&[][..], |v| v.as_slice())).into_owned();
         let level = level_of(&line);
         let level = if level == Level::Unknown && e.stream == 2 {
             Level::Unknown

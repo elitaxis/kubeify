@@ -476,6 +476,18 @@ pub async fn list_org_policies<'e>(
     Ok(rows.into_iter().map(|r| policy_from!(r)).collect())
 }
 
+/// The earliest slot of any enabled scheduled policy (the scheduler sleeps
+/// until then).
+pub async fn next_policy_due<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Option<OffsetDateTime>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT min(next_run_at) FROM backup_policies WHERE enabled AND schedule IS NOT NULL"
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Locks enabled scheduled policies whose slot is due.
 pub async fn lock_due_policies(
     conn: &mut PgConnection,

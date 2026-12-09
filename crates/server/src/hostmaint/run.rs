@@ -350,6 +350,8 @@ async fn finish(
     if !changed {
         return Ok(());
     }
+    // The group's slot is free: the next waiting run may start.
+    super::scheduler::wake();
     let action = match f.state {
         "succeeded" => "update.succeeded",
         "cancelled" => return Ok(()),

@@ -35,6 +35,7 @@ async fn start(db: &TestDatabase, overrides: &[(&str, &str)]) -> RunningServer {
         ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
         ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),
         ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "200ms"),
+        ("KUBEIFY_JOBS_PRUNE_INTERVAL", "200ms"),
     ]
     .iter()
     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

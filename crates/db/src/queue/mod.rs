@@ -48,7 +48,7 @@ use uuid::Uuid;
 pub use backoff::Backoff;
 pub use events::{CHANNEL_AVAILABLE, CHANNEL_CANCEL, CHANNEL_EVENTS, JobEvent, JobEventListener};
 pub use handler::{CancelReason, FnHandler, Job, JobContext, JobError, JobHandler, JobRegistry};
-pub use worker::{ClassSpec, GENERAL_CLASS, Worker, WorkerConfig, WorkerHandle};
+pub use worker::{ClassSpec, GENERAL_CLASS, IDLE_POLL_FACTOR, Worker, WorkerConfig, WorkerHandle};
 
 use crate::DbError;
 use crate::lock::LockKey;
@@ -661,6 +661,21 @@ impl JobQueue {
     }
 
     /// Claims up to `limit` due jobs of the given kinds.
+    /// When the earliest queued job of `kinds` becomes claimable (`None`:
+    /// none is queued). The idle worker sleeps until then.
+    pub(crate) async fn next_run_at(
+        &self,
+        kinds: &[String],
+    ) -> Result<Option<time::OffsetDateTime>, DbError> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT min(run_at) FROM jobs
+               WHERE state = 'queued' AND kind = ANY($1) AND cancel_requested_at IS NULL"#,
+            kinds,
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn claim(
         &self,
         kinds: &[String],

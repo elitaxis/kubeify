@@ -246,15 +246,26 @@ pub async fn pass(state: &AppState) {
 async fn run(state: AppState, leadership: Leadership) {
     let mut cursors = super::logs::Cursors::default();
     let mut next_pass = tokio::time::Instant::now();
+    let mut next_logs = tokio::time::Instant::now();
     loop {
-        if tokio::time::Instant::now() >= next_pass {
+        let now = tokio::time::Instant::now();
+        if now >= next_pass {
             pass(&state).await;
             next_pass = tokio::time::Instant::now() + INTERVAL;
         }
-        super::logs::pass(&state, &mut cursors).await;
+        if now >= next_logs {
+            // With no cluster to read from, look again only now and then.
+            let any = super::logs::pass(&state, &mut cursors).await;
+            next_logs = tokio::time::Instant::now()
+                + if any {
+                    super::logs::INTERVAL
+                } else {
+                    super::logs::IDLE_INTERVAL
+                };
+        }
         tokio::select! {
             () = leadership.lost() => return,
-            () = tokio::time::sleep(super::logs::INTERVAL) => {}
+            () = tokio::time::sleep_until(next_pass.min(next_logs)) => {}
         }
     }
 }

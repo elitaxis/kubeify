@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT min(run_at) FROM jobs\n               WHERE state = 'queued' AND kind = ANY($1) AND cancel_requested_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "min",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a6ca752fffde198151a935fe915f5314b8d7cfa2cbe6e6cddf7c7ea623772b5e"
+}

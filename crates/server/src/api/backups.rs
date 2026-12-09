@@ -1389,6 +1389,7 @@ pub async fn create_policy(
             .metadata(json!({"policy_id": p.id})),
     )
     .await?;
+    crate::backup::schedule::wake_scheduler();
     let p = db::get_policy(&state.pool, p.id)
         .await?
         .ok_or_else(|| not_found("backup policy", p.id))?;
@@ -1521,6 +1522,7 @@ pub async fn update_policy(
             .metadata(json!({"policy_id": p.id})),
     )
     .await?;
+    crate::backup::schedule::wake_scheduler();
     let p = db::get_policy(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("backup policy", id))?;
@@ -1547,6 +1549,7 @@ pub async fn delete_policy(
             .metadata(json!({"policy_id": id, "name": p.name})),
     )
     .await?;
+    crate::backup::schedule::wake_scheduler();
     Ok(StatusCode::NO_CONTENT)
 }
 

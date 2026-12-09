@@ -3,7 +3,8 @@
 //! Exactly one control-plane instance runs it at a time; every operation is
 //! idempotent, so a brief overlap after a partition is harmless:
 //!
-//! - every 15 s: forget instances whose heartbeat stopped, mark servers
+//! - every 30 s ([`SWEEP_INTERVAL`]): forget instances whose heartbeat
+//!   stopped, mark servers
 //!   whose stream holder is gone or that stopped heartbeating `offline`
 //!   (recording a server event), fail/expire commands nobody can finish
 //!   (including ones whose agent stream ended and that the agent did not
@@ -33,10 +34,13 @@ fn ago(d: Duration) -> OffsetDateTime {
     OffsetDateTime::now_utc() - time::Duration::try_from(d).unwrap_or(time::Duration::ZERO)
 }
 
+/// Period of the leader's sweep.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Runs until leadership is lost.
 pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
     tracing::info!(term = leadership.term(), "agents leader: starting");
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
     loop {
@@ -46,13 +50,16 @@ pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
         }
         sweep(&hub).await;
         super::mesh::rotation::tick(&hub).await;
-        if n.is_multiple_of(4) {
+        // Every minute.
+        if n.is_multiple_of(2) {
             expire_pending(&hub).await;
         }
-        if n.is_multiple_of(40) {
+        // Every 10 minutes.
+        if n.is_multiple_of(20) {
             retention(&hub).await;
         }
-        if n.is_multiple_of(240) {
+        // Every hour.
+        if n.is_multiple_of(120) {
             certificates(&hub).await;
             dedication_conflicts(&hub).await;
         }
@@ -75,7 +82,7 @@ pub async fn sweep(hub: &AgentHub) {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "cannot purge stale instances"),
     }
-    let cutoff = ago(hub.config().heartbeat_interval * 3 + Duration::from_secs(5));
+    let cutoff = ago(super::stale_after(hub.config().heartbeat_interval));
     match db::mark_stale_offline(pool, cutoff, live_since).await {
         Ok(servers) => {
             for (id, name) in servers {
