@@ -399,8 +399,52 @@ pub async fn remove_volume(docker: &Docker, name: &str) {
         .await;
 }
 
+/// Capabilities a restore-test container keeps (everything else is
+/// dropped): an engine image's entrypoint takes its data directory over
+/// (`chown`/`chmod` as root) and drops to the engine's user (`gosu`,
+/// `su-exec`); extracting a volume archive keeps owners and modes. No
+/// `MKNOD`, `NET_RAW`, `SETFCAP`, `SETPCAP`, `SYS_CHROOT` or
+/// `AUDIT_WRITE`: a tenant's archive or dump has no use for them.
+fn scratch_caps(volume_archive: bool) -> Vec<String> {
+    let mut caps = vec!["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID"];
+    if !volume_archive {
+        caps.extend(["SETUID", "SETGID", "KILL"]);
+    }
+    caps.into_iter().map(str::to_owned).collect()
+}
+
+/// The host settings of a restore-test container. `volume_archive`: the
+/// busybox helper that extracts a volume archive (read-only root, root
+/// user, file capabilities only) rather than a database engine.
+pub(crate) fn scratch_host_config(
+    volume: &str,
+    data_path: &str,
+    volume_archive: bool,
+) -> HostConfig {
+    HostConfig {
+        network_mode: Some("none".into()),
+        security_opt: Some(vec!["no-new-privileges:true".into()]),
+        cap_drop: Some(vec!["ALL".into()]),
+        cap_add: Some(scratch_caps(volume_archive)),
+        readonly_rootfs: volume_archive.then_some(true),
+        pids_limit: Some(512),
+        memory: Some(1024 * 1024 * 1024),
+        mounts: Some(vec![Mount {
+            target: Some(data_path.to_owned()),
+            source: Some(volume.to_owned()),
+            typ: Some(MountTypeEnum::VOLUME),
+            read_only: Some(false),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }
+}
+
 /// Starts a throwaway database container for a restore test: the pinned
-/// engine image, generated credentials, no network, its own data volume.
+/// engine image, generated credentials, no network, its own data volume,
+/// only the capabilities its entrypoint needs ([`scratch_host_config`]).
+/// A volume archive's restore test runs the helper image itself
+/// (`image == helper_image`).
 pub async fn scratch_container(
     docker: &Docker,
     s: &kubeify_proto::agent::v1::BackupScratchTarget,
@@ -411,25 +455,14 @@ pub async fn scratch_container(
     ensure_image(docker, image).await?;
     let mut env: Vec<String> = s.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     env.sort();
+    let volume_archive = !s.helper_image.is_empty() && s.image == s.helper_image;
     let body = ContainerCreateBody {
         image: Some(image.to_owned()),
         env: Some(env),
         cmd: (!command.is_empty()).then(|| command.to_vec()),
+        user: volume_archive.then(|| "0:0".to_owned()),
         labels: Some(labels.clone()),
-        host_config: Some(HostConfig {
-            network_mode: Some("none".into()),
-            security_opt: Some(vec!["no-new-privileges:true".into()]),
-            pids_limit: Some(512),
-            memory: Some(1024 * 1024 * 1024),
-            mounts: Some(vec![Mount {
-                target: Some(data_path.to_owned()),
-                source: Some(volume.to_owned()),
-                typ: Some(MountTypeEnum::VOLUME),
-                read_only: Some(false),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        }),
+        host_config: Some(scratch_host_config(volume, data_path, volume_archive)),
         ..Default::default()
     };
     create_and_start(docker, name, body).await
@@ -530,5 +563,39 @@ mod disk_note_tests {
         assert_eq!(disk_note(root, 4 << 30, 1 << 30), "");
         // Unknown (statvfs failed): no claim.
         assert_eq!(disk_note(root, 0, 0), "");
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn restore_tests_run_with_few_capabilities() {
+        let db = scratch_host_config("v", "/var/lib/postgresql/data", false);
+        assert_eq!(db.cap_drop, Some(vec!["ALL".to_owned()]));
+        let caps = db.cap_add.clone().unwrap();
+        for needed in ["CHOWN", "SETUID", "SETGID"] {
+            assert!(caps.iter().any(|c| c == needed), "{caps:?}");
+        }
+        for dropped in ["MKNOD", "NET_RAW", "SETFCAP", "SYS_CHROOT"] {
+            assert!(!caps.iter().any(|c| c == dropped), "{caps:?}");
+        }
+        assert_eq!(
+            db.security_opt,
+            Some(vec!["no-new-privileges:true".to_owned()])
+        );
+        assert_eq!(db.network_mode.as_deref(), Some("none"));
+        assert_eq!(db.readonly_rootfs, None, "engines write outside the volume");
+
+        // Extracting a tenant's volume archive: read-only root, no setuid.
+        let tar = scratch_host_config("v", "/v", true);
+        assert_eq!(tar.readonly_rootfs, Some(true));
+        let caps = tar.cap_add.unwrap();
+        assert!(
+            !caps.iter().any(|c| c == "SETUID" || c == "SETGID"),
+            "{caps:?}"
+        );
+        assert!(tar.pids_limit.is_some() && tar.memory.is_some());
     }
 }

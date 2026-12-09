@@ -58,6 +58,7 @@ fn app_spec() -> ResourceSpec {
         limits: Limits {
             cpu_millicores: Some(500),
             memory_mb: Some(256),
+            pids: None,
         },
         health_check: Some(HealthCheck {
             probe: Probe::Http {

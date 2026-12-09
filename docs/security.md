@@ -1385,6 +1385,28 @@ inside the Postgres container as the bootstrap superuser over its local
 socket (no password involved); `kubeify restore` loads as the superuser and
 the install that follows hands every restored object to `kubeify_server`.
 
+**User workloads (Docker mode).** Every container Kubeify runs for a
+resource — replicas, hooks, jobs — gets `no-new-privileges` (setuid and
+file capabilities cannot raise privileges; entrypoints that *drop*
+privileges with `gosu`/`su-exec`, like the database images', still work)
+and a PID limit: `limits.pids` from the spec, else 4096 (enough for any
+ordinary server, low enough to stop a fork bomb from exhausting the
+host's PIDs). Only a `privileged` container (instance admins allow those
+per org) is left without `no-new-privileges`: it is root on the host
+anyway, and tools inside it (sudo) rely on setuid. Kubernetes mode sets
+`allowPrivilegeEscalation: false` instead; pod PID limits are a node
+setting there, so `limits.pids` is ignored. One-click databases get a
+memory limit unless created with one (`limits.memory_mb`: 1024 MiB for
+PostgreSQL, MySQL, MariaDB and MongoDB, 512 MiB for Redis/Valkey);
+databases created before keep theirs (none) until their limits are
+changed. Restore-test containers (a throwaway database, or the helper
+that extracts a tenant's volume archive) run without network, with
+`no-new-privileges`, all capabilities dropped except what the entrypoint
+needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, and `SETUID`,
+`SETGID`, `KILL` for engines that drop to their own user; no `MKNOD`,
+`NET_RAW`, `SETFCAP`, `SYS_CHROOT`), and, for the volume-archive helper,
+a read-only root filesystem.
+
 No container mounts the Docker socket; all restart `unless-stopped` with
 bounded JSON logs.
 

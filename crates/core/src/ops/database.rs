@@ -247,6 +247,18 @@ pub const CATALOGUE: &[Version] = &[
     },
 ];
 
+/// The memory limit (MiB) a new database gets when its request sets none:
+/// enough for the engine's defaults (shared buffers, InnoDB buffer pool,
+/// WiredTiger cache sized from the container's limit) with room for
+/// connections, so one runaway database cannot take the whole server.
+#[must_use]
+pub const fn default_memory_mb(engine: Engine) -> u32 {
+    match engine {
+        Engine::Postgres | Engine::Mysql | Engine::Mariadb | Engine::Mongodb => 1024,
+        Engine::Redis | Engine::Valkey => 512,
+    }
+}
+
 /// The catalogue entry of `engine` at `version` (default version when
 /// `None`).
 #[must_use]
@@ -769,6 +781,7 @@ mod tests {
                 Limits {
                     cpu_millicores: Some(500),
                     memory_mb: Some(256),
+                    pids: None,
                 },
                 None,
             );

@@ -407,6 +407,17 @@ pub(crate) fn container_body(
         healthcheck,
         stop_timeout: Some(i64::from(w.stop_grace_seconds.max(1))),
         host_config: Some(HostConfig {
+            // No setuid/file-capability escalation inside the container
+            // (Kubernetes mode: allowPrivilegeEscalation: false). Images
+            // that drop privileges at start (gosu, su-exec) still can.
+            // A privileged container is root on the host anyway, and
+            // tools inside it (sudo) may rely on setuid.
+            security_opt: (!w.privileged).then(|| vec!["no-new-privileges:true".to_owned()]),
+            pids_limit: Some(i64::from(if w.pids_limit > 0 {
+                w.pids_limit
+            } else {
+                kubeify_core::deploy::spec::DEFAULT_PIDS_LIMIT
+            })),
             memory: (w.memory_bytes > 0).then(|| i64::try_from(w.memory_bytes).unwrap_or(i64::MAX)),
             nano_cpus: (w.cpu_millicores > 0).then(|| i64::from(w.cpu_millicores) * 1_000_000),
             restart_policy: Some(if hook.is_some() {
@@ -1000,6 +1011,37 @@ mod tests {
         assert_eq!(hc.memory, Some(64 << 20));
         assert_eq!(hc.nano_cpus, Some(500_000_000));
         assert_eq!(hc.privileged, Some(false));
+        // Hardened by default: no privilege escalation, bounded processes.
+        assert_eq!(
+            hc.security_opt,
+            Some(vec!["no-new-privileges:true".to_owned()])
+        );
+        assert_eq!(
+            hc.pids_limit,
+            Some(i64::from(kubeify_core::deploy::spec::DEFAULT_PIDS_LIMIT))
+        );
+        let mut custom = workload();
+        custom.pids_limit = 256;
+        let hc2 = container_body(&custom, "web-aa-0", 0, "aa", Vec::new(), None)
+            .host_config
+            .unwrap();
+        assert_eq!(hc2.pids_limit, Some(256));
+        // Hook containers are hardened the same way.
+        let hook = pb::HookSpec {
+            command: vec!["true".into()],
+            ..Default::default()
+        };
+        let hc3 = container_body(&workload(), "web-aa-pre", 0, "aa", Vec::new(), Some(&hook))
+            .host_config
+            .unwrap();
+        assert_eq!(hc3.security_opt, hc.security_opt);
+        // A privileged container (admin-approved) keeps setuid working.
+        let mut privileged = workload();
+        privileged.privileged = true;
+        let hc4 = container_body(&privileged, "web-aa-0", 0, "aa", Vec::new(), None)
+            .host_config
+            .unwrap();
+        assert_eq!(hc4.security_opt, None);
         assert!(
             hc.port_bindings.is_none(),
             "replicas never publish host ports"

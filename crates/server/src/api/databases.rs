@@ -325,7 +325,8 @@ pub struct CreateDatabaseRequest {
     /// Placement (default: automatic).
     #[serde(default)]
     pub placement: Placement,
-    /// CPU and memory limits.
+    /// CPU and memory limits. Without `memory_mb` the database gets the
+    /// engine's default (1024 MiB; Redis/Valkey 512 MiB).
     #[serde(default)]
     pub limits: Limits,
     /// Deploy right away (default true).
@@ -400,7 +401,15 @@ pub async fn create_database(
     if let Err(e) = kubeify_core::node::validate_labels(&req.placement.labels) {
         fields.push("placement/labels", "label_invalid", e.to_string());
     }
-    let spec = version.map(|v| catalogue::spec(v, req.limits, None));
+    // A memory limit unless the request sets one (`limits.memory_mb`).
+    let limits = Limits {
+        memory_mb: req
+            .limits
+            .memory_mb
+            .or(Some(catalogue::default_memory_mb(req.engine))),
+        ..req.limits
+    };
+    let spec = version.map(|v| catalogue::spec(v, limits, None));
     if let Some(s) = &spec {
         for e in s.validate(ResourceKind::Database, "spec") {
             let field = if e.field.starts_with("spec/limits") {
