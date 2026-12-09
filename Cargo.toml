@@ -32,6 +32,7 @@ repository = "https://github.com/elitaxis/kubeify"
 publish = false
 
 [workspace.dependencies]
+aho-corasick = { version = "1.1", default-features = false, features = ["std", "perf-literal"] }
 # Internal crates
 kubeify-core = { path = "crates/core" }
 kubeify-db = { path = "crates/db" }

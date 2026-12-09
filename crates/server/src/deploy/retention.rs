@@ -171,6 +171,60 @@ pub fn reported_removed(
         .collect()
 }
 
+/// Deployments kept per resource regardless of age (history, logs).
+pub const KEEP_DEPLOYMENTS: i64 = 20;
+/// Deployments outside the newest [`KEEP_DEPLOYMENTS`] that are kept as
+/// rollback targets lose their logs after this many days.
+pub const DEPLOYMENT_LOG_DAYS: i32 = 90;
+/// Deployments deleted (or log sets dropped) per statement.
+const PRUNE_BATCH: i64 = 50;
+/// Statements per resource and pass (the rest waits for the next pass).
+const PRUNE_ROUNDS: usize = 10;
+
+/// Deployment history retention (maintenance leader): per resource, the
+/// newest [`KEEP_DEPLOYMENTS`] stay, and so does every deployment that is
+/// in flight, current, a release a rollback can still use, or referred to
+/// by a workload, an open request, a pending commit status or uncollected
+/// registry images ([`kubeify_db::deploy::prune_deployments`]). The others
+/// are deleted with their logs; the logs of kept old ones go after
+/// [`DEPLOYMENT_LOG_DAYS`]. Returns (deployments, log lines) removed.
+pub async fn prune_history(state: &AppState) -> Result<(u64, u64), DbError> {
+    let mut deleted = 0;
+    let mut logs = 0;
+    for id in db::resources_over_deployment_cap(&state.pool, KEEP_DEPLOYMENTS).await? {
+        let Some(resource) = db::get_resource(&state.pool, id).await? else {
+            continue;
+        };
+        let protect: Vec<DeploymentId> = rollback_available(state, &resource)
+            .await?
+            .into_iter()
+            .collect();
+        for _ in 0..PRUNE_ROUNDS {
+            let n = db::prune_deployments(&state.pool, id, KEEP_DEPLOYMENTS, &protect, PRUNE_BATCH)
+                .await?;
+            deleted += n;
+            if n < u64::try_from(PRUNE_BATCH).unwrap_or(0) {
+                break;
+            }
+        }
+        for _ in 0..PRUNE_ROUNDS {
+            let n = db::prune_old_deployment_logs(
+                &state.pool,
+                id,
+                KEEP_DEPLOYMENTS,
+                DEPLOYMENT_LOG_DAYS,
+                PRUNE_BATCH,
+            )
+            .await?;
+            logs += n;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    Ok((deleted, logs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

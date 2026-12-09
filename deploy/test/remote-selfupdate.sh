@@ -2,6 +2,9 @@
 # Phase 8 rehearsal over SSH: Kubeify updating itself.
 #
 #   deploy/test/remote-selfupdate.sh <ssh-target> <public-host> <web-image> <dir-A> <dir-B> <dir-C>
+#   (<web-image>: the dashboard image of a 1.1 release A, built from its tag;
+#   releases since then serve the dashboard from the server image, and their
+#   installer removes the old web container on the way up.)
 #
 # Each release directory holds what a release build produces for x86_64:
 #   kubeify, kubeify-agent   static musl binaries (development builds)

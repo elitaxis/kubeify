@@ -17,6 +17,7 @@ sqlx = ["dep:sqlx"]
 openapi = ["dep:utoipa"]
 
 [dependencies]
+aho-corasick.workspace = true
 base64.workspace = true
 ipnet.workspace = true
 serde.workspace = true

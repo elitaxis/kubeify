@@ -1044,6 +1044,15 @@ pub async fn lock_due_cron_jobs(
     .await?)
 }
 
+/// The earliest slot of any enabled job (the scheduler sleeps until then).
+pub async fn next_cron_due<'e>(e: impl PgExecutor<'e>) -> Result<Option<OffsetDateTime>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT min(next_run_at) FROM cron_jobs WHERE enabled")
+            .fetch_one(e)
+            .await?,
+    )
+}
+
 /// Sets the next slot.
 pub async fn set_next_run<'e>(
     e: impl PgExecutor<'e>,

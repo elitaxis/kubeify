@@ -1,9 +1,18 @@
 //! Routing (Phase 5): from domains and settings to each server's edge.
 //!
 //! ```text
-//!  API (domains, settings) ──commit──▶ kick(server)
-//!  `routing` leader (every 15 s)   ──▶ generated / preview domains, preview URLs
-//!                                  ──▶ sync_server(every server that routes)
+//!  API (domains, settings, resource/environment/project delete+restore,
+//!       resource moved to another server)
+//!                         ──commit──▶ kick(server) / kick_all
+//!  deployment succeeded ──▶ kick_after_deploy(server)
+//!  agent (re)connects ──▶ kick(server) on the instance holding its stream
+//!  mesh change, mesh status change, `admin open-bootstrap`,
+//!  `kubeify restore` host adoption (NOTIFY, any instance) ──▶ kick_all
+//!  `routing` leader (on every kick on any instance via `wake`, after a
+//!                   deployment, at least every 60 s)
+//!                                  ──▶ generated / preview domains, preview
+//!                                      URLs (kick the servers they touched)
+//!                   (every 3 min)  ──▶ sync_server(every server that routes)
 //!  sync_server: lock server_routing row, build the document
 //!               (kubeify_core::routing::ServerRouting), bump the revision when its
 //!               hash changed, certs::hosts::set_routed_hosts (same transaction),
@@ -50,8 +59,35 @@ use kubeify_db::servers::CommandState;
 
 /// Leader role of the routing reconciler.
 pub const ROLE: &str = "routing";
-/// How often the reconciler runs.
-pub const INTERVAL: Duration = Duration::from_secs(15);
+/// Longest the leader waits before naming new generated / preview
+/// domains. Changes that can create candidates (resources created, moved,
+/// restored or deployed, a container port found, environments restored,
+/// pull request previews activated) wake it
+/// on any instance ([`wake_generated`], [`crate::wake`]); this is the
+/// backstop for a lost notification or a change without a wake-up.
+pub const INTERVAL: Duration = Duration::from_secs(60);
+
+fn generated_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's generated-domain pass (when it leads `routing`).
+pub fn wake_generated() {
+    generated_wake().notify_one();
+}
+
+/// Something that may need a generated or preview domain changed (after
+/// commit): wakes the `routing` leader's pass on whichever instance holds
+/// it.
+pub fn generated_changed(state: &AppState) {
+    crate::wake::changed(state, crate::wake::Scheduler::Routing);
+}
+/// How often the leader re-syncs every server (a backstop: changes kick
+/// the servers they affect at once).
+pub const BACKSTOP_INTERVAL: Duration = Duration::from_secs(180);
+/// Bursts of routing events within this window cause one re-sync.
+const EVENT_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Secret purpose of sealed basic-auth lines.
 pub const BASIC_AUTH_PURPOSE: &str = "routing.basic_auth";
 
@@ -402,7 +438,9 @@ pub async fn repush(state: &AppState, server: ServerId) -> Result<(), CoreError>
     push(state, server, revision, &doc.spec).await
 }
 
-/// The per-server sync lock of this instance.
+/// The per-server sync lock of this instance. Gates nobody holds or waits
+/// on are forgotten (clones are only taken under the map lock), so the map
+/// never outlives removed servers.
 fn sync_gate(server: ServerId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static GATES: std::sync::OnceLock<
         std::sync::Mutex<
@@ -413,6 +451,7 @@ fn sync_gate(server: ServerId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     let mut m = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.retain(|k, g| *k == server || std::sync::Arc::strong_count(g) > 1);
     m.entry(server).or_default().clone()
 }
 
@@ -511,12 +550,47 @@ pub fn records_status(pushed: i64, applied: u64) -> bool {
     i64::try_from(applied).is_ok_and(|a| a <= pushed)
 }
 
-/// Syncs a server in the background (after an API change).
+/// Syncs a server in the background (after an API change). It does not
+/// wake the generated-domain pass: a change that can create a candidate
+/// also calls [`generated_changed`], once (not once per server kicked).
 pub fn kick(state: &AppState, server: ServerId) {
+    sync_in_background(state, server);
+}
+
+/// Syncs `server` in the background (no generated-domain wake-up).
+fn sync_in_background(state: &AppState, server: ServerId) {
     let s = state.clone();
     tokio::spawn(async move {
         if let Err(e) = sync_server(&s, server).await {
             tracing::warn!(server = %server, error = %e, "routing sync failed");
+        }
+    });
+}
+
+/// After a deployment on `server` succeeded: syncs it in the background,
+/// and pushes its routing again when the agent last reported a route
+/// waiting for this environment's network (the deploy created the network
+/// and attached the edge; the push refreshes the stored warnings).
+pub fn kick_after_deploy(
+    state: &AppState,
+    server: ServerId,
+    environment: kubeify_core::EnvironmentId,
+) {
+    generated_changed(state);
+    let s = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync_server(&s, server).await {
+            tracing::warn!(server = %server, error = %e, "routing sync failed");
+            return;
+        }
+        let network = naming::environment_network(environment.as_uuid());
+        let waiting = db::server_routing(&s.pool, server)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.warnings.iter().any(|w| w.contains(&network)));
+        if waiting && let Err(e) = repush(&s, server).await {
+            tracing::warn!(server = %server, error = %e, "routing push failed");
         }
     });
 }
@@ -791,8 +865,9 @@ pub async fn ensure_generated(state: &AppState) -> Result<Vec<ServerId>, CoreErr
 }
 
 /// Serves the dashboard on the bootstrap port again (recovery when the
-/// panel domain broke: `kubeify-server admin open-bootstrap`). The routing
-/// leader pushes the change to every control-plane host within seconds.
+/// panel domain broke: `kubeify-server admin open-bootstrap`). Every running
+/// instance is told to re-sync, so the change reaches every control-plane
+/// host within seconds.
 /// Returns whether anything changed.
 pub async fn open_bootstrap(pool: &kubeify_db::PgPool) -> Result<bool, CoreError> {
     let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
@@ -802,6 +877,14 @@ pub async fn open_bootstrap(pool: &kubeify_db::PgPool) -> Result<bool, CoreError
     }
     s.bootstrap_disabled = false;
     db::put_settings(&mut tx, &s, None).await?;
+    // Running instances re-sync every server (this runs in another
+    // process: the CLI).
+    kubeify_db::servers::notify(
+        &mut *tx,
+        kubeify_db::servers::CHANNEL_SERVERS,
+        kubeify_db::servers::ROUTING_CHANGED,
+    )
+    .await?;
     crate::audit::record_system(
         &mut tx,
         AuditEntry::new(
@@ -814,41 +897,95 @@ pub async fn open_bootstrap(pool: &kubeify_db::PgPool) -> Result<bool, CoreError
     Ok(true)
 }
 
+/// Syncs every online server that routes (or may need routing).
+async fn sync_all(state: &AppState) {
+    match db::servers_to_sync(&state.pool).await {
+        Ok(list) => {
+            let mut set = tokio::task::JoinSet::new();
+            for server in list {
+                let online = kubeify_db::servers::get_server(&state.pool, server)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.status == kubeify_db::servers::ServerStatus::Online);
+                if !online {
+                    continue;
+                }
+                let s = state.clone();
+                set.spawn(async move {
+                    if let Err(e) = sync_server(&s, server).await {
+                        tracing::warn!(server = %server, error = %e, "routing sync failed");
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+        }
+        Err(e) => tracing::warn!(error = %e, "routing: listing servers"),
+    }
+}
+
+/// Syncs every server in the background (changes whose servers are not
+/// known at hand: a project or environment deleted or restored).
+pub fn kick_all(state: &AppState) {
+    generated_changed(state);
+    let s = state.clone();
+    tokio::spawn(async move { sync_all(&s).await });
+}
+
 /// The leader loop.
 async fn run(state: AppState, leadership: Leadership) {
+    let mut next_full = tokio::time::Instant::now();
     loop {
         if leadership.is_lost() {
             return;
         }
-        if let Err(e) = ensure_generated(&state).await {
-            tracing::warn!(error = %e, "generated domains");
-        }
-        match db::servers_to_sync(&state.pool).await {
-            Ok(list) => {
-                let mut set = tokio::task::JoinSet::new();
-                for server in list {
-                    let online = kubeify_db::servers::get_server(&state.pool, server)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|s| s.status == kubeify_db::servers::ServerStatus::Online);
-                    if !online {
-                        continue;
-                    }
-                    let s = state.clone();
-                    set.spawn(async move {
-                        if let Err(e) = sync_server(&s, server).await {
-                            tracing::warn!(server = %server, error = %e, "routing sync failed");
-                        }
-                    });
+        match ensure_generated(&state).await {
+            Ok(touched) => {
+                for server in touched {
+                    sync_in_background(&state, server);
                 }
-                while set.join_next().await.is_some() {}
             }
-            Err(e) => tracing::warn!(error = %e, "routing: listing servers"),
+            Err(e) => tracing::warn!(error = %e, "generated domains"),
+        }
+        if tokio::time::Instant::now() >= next_full {
+            sync_all(&state).await;
+            next_full = tokio::time::Instant::now() + BACKSTOP_INTERVAL;
         }
         tokio::select! {
             () = leadership.lost() => return,
+            () = generated_wake().notified() => {}
             () = tokio::time::sleep(INTERVAL) => {}
+        }
+    }
+}
+
+/// Every instance: syncs a server whose agent (re)connected here, and
+/// every server after a mesh change or a re-sync request.
+async fn on_events(state: AppState, stop: CancellationToken) {
+    let Some(hub) = state.agents.clone() else {
+        return;
+    };
+    let mut events = hub.routing_events();
+    loop {
+        let ev = tokio::select! {
+            () = stop.cancelled() => return,
+            ev = events.recv() => ev,
+        };
+        match ev {
+            Ok(crate::agents::RoutingEvent::Connected(server)) => {
+                sync_in_background(&state, server);
+            }
+            Ok(crate::agents::RoutingEvent::Changed)
+            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Coalesce a burst into one re-sync.
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(EVENT_DEBOUNCE) => {}
+                }
+                events = events.resubscribe();
+                sync_all(&state).await;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
 }
@@ -871,6 +1008,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
             stop.clone(),
             move |leadership| run(s.clone(), leadership),
         )),
+        tokio::spawn(on_events(state.clone(), stop.clone())),
     ]
 }
 

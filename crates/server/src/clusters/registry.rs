@@ -339,10 +339,26 @@ pub async fn woken() {
 ///
 /// Database and keyring failures.
 pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
+    maintain_clusters(
+        state,
+        &kubeify_db::clusters::list_clusters(&state.pool).await?,
+    )
+    .await
+}
+
+/// [`maintain`] over `clusters` (as listed).
+///
+/// # Errors
+///
+/// Database and keyring failures.
+pub(crate) async fn maintain_clusters(
+    state: &AppState,
+    clusters: &[kubeify_db::clusters::Cluster],
+) -> Result<(), CoreError> {
     let now = OffsetDateTime::now_utc();
     let rotation = time::Duration::try_from(state.config.clusters.registry_credential_rotation)
         .unwrap_or(time::Duration::days(30));
-    for c in kubeify_db::clusters::list_clusters(&state.pool).await? {
+    for c in clusters {
         if c.kind != "k3s"
             || !c.has_credentials
             || !matches!(c.status.as_str(), "ready" | "degraded" | "unreachable")
@@ -356,7 +372,7 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
         // was down, or the API server rejects it): renewing needs a valid
         // token, so a reconfigure reissues it with a server's admin
         // kubeconfig (the cluster then reports unreachable until it ran).
-        if let Some(why) = token_lost(state, &c, now).await {
+        if let Some(why) = token_lost(state, c, now).await {
             if !reconfigure_failed_recently(state, c.id, now).await?
                 && queue_reconfigure(state, c.id).await?
             {
@@ -402,7 +418,7 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
                 < time::Duration::try_from(super::provision::TOKEN_RENEW_BEFORE)
                     .unwrap_or(time::Duration::days(30))
         {
-            match super::provision::rotate_credential(state, &c).await {
+            match super::provision::rotate_credential(state, c).await {
                 Ok(()) => {
                     let _ = kubeify_db::clusters::insert_event(
                         &state.pool,

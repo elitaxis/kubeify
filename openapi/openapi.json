@@ -36746,7 +36746,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "`server`, `web`, `postgres`, `traefik`."
+            "description": "`server`, `postgres`, `traefik` (and `web` for a release up to 1.1,\nwhich ran the dashboard as its own image)."
           },
           "reference": {
             "type": "string",

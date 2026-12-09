@@ -303,6 +303,7 @@ async fn railpack_detect_build_and_port() {
             ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
             ("KUBEIFY_DEPLOY_REGISTRY_BIND", &dind_ip),
         ],
     )

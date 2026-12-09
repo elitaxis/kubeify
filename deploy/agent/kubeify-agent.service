@@ -42,6 +42,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 #   MemoryDenyWriteExecute= spawned package scripts may JIT
 #   RestrictNamespaces= container runtimes create namespaces
 #   CapabilityBoundingSet=  firewall/mesh need CAP_NET_ADMIN, upgrades need most others
+#   MALLOC_ARENA_MAX=   a glibc knob; the agent is a static musl binary
+#   MemoryHigh=/MemoryMax=  the agent's children (apt/dnf, the k3s installer,
+#                       package scripts) run in its cgroup and would be
+#                       throttled or killed mid-way
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,7 @@
 import { Plus, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react"
+import { useState, type CSSProperties, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -21,7 +21,7 @@ import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { DnsCheck, Domain, DomainList, RoutingSettings, WouldPublish } from "@/lib/api/types"
-import { invalidate, useApi } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
 import { useResourceLinks } from "./links"
@@ -111,12 +111,8 @@ function DomainsPanel() {
   // The edge's state concerns this resource's names: with none, there's nothing for it to apply here.
   const applying = Boolean(count > 0 && routing && !routing.in_sync && !routing.last_error)
 
-  // While the edge catches up, look again every few seconds.
-  useEffect(() => {
-    if (!applying) return
-    const timer = setInterval(() => void list.reload(), 3000)
-    return () => clearInterval(timer)
-  }, [applying, list])
+  // While the edge catches up, look again every few seconds (only while the page is visible).
+  usePolling(applying ? key : null, 3000)
 
   const checkDns = async (d: Domain) => {
     setDns((current) => ({ ...current, [d.id]: "checking" }))

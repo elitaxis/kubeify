@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", protocol, host_port,\n                  resource_id AS \"resource_id: ResourceId\", container_port, created_at\n           FROM port_allocations WHERE resource_id = ANY($1)\n           ORDER BY resource_id, host_port, protocol",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "protocol",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "protocol"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "host_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "host_port"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "container_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "container_port"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9d6c3211f6c5c3d1a0965af281d6a1c7e9ef4b53d50e4c03020db3533c772fec"
+}

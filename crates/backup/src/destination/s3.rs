@@ -589,6 +589,7 @@ impl S3 {
         let mut chunk = first;
         loop {
             total += chunk.len() as u64;
+            let sent = Bytes::from(std::mem::take(&mut chunk));
             let resp = self
                 .send(
                     reqwest::Method::PUT,
@@ -597,7 +598,7 @@ impl S3 {
                         ("partNumber".into(), n.to_string()),
                         ("uploadId".into(), upload_id.to_owned()),
                     ],
-                    Some(Bytes::from(std::mem::take(&mut chunk))),
+                    Some(sent.clone()),
                 )
                 .await?;
             let resp = self.check(resp, "upload part").await?;
@@ -614,7 +615,10 @@ impl S3 {
                     "the object is larger than 10,000 parts".into(),
                 ));
             }
-            chunk = read_up_to(body, part_size(n)).await?;
+            // The next part reuses this one's buffer once the request let
+            // go of it (no copy either way).
+            chunk = sent.try_into_mut().map(Vec::from).unwrap_or_default();
+            read_part(body, &mut chunk, part_size(n)).await?;
             if chunk.is_empty() {
                 break;
             }
@@ -623,11 +627,29 @@ impl S3 {
     }
 }
 
-async fn read_up_to(r: &mut ObjectReader, max: usize) -> Result<Vec<u8>, DestinationError> {
-    let mut buf = Vec::with_capacity(max.min(PART_SIZE));
-    let mut limited = r.take(max as u64);
-    limited.read_to_end(&mut buf).await?;
-    Ok(buf)
+/// Fills `buf` (emptied first) with up to `max` bytes. The part's size is
+/// reserved up front, so the buffer never grows (and doubles) while read;
+/// bytes are read into it directly (untouched capacity stays unused for a
+/// small object).
+async fn read_part(
+    r: &mut ObjectReader,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> Result<(), DestinationError> {
+    buf.clear();
+    buf.reserve_exact(max);
+    while buf.len() < max {
+        let left = (max - buf.len()) as u64;
+        match (&mut *r).take(left).read_buf(buf).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                buf.clear();
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
@@ -698,7 +720,8 @@ impl Destination for S3 {
     async fn put(&self, key: &str, mut body: ObjectReader) -> Result<u64, DestinationError> {
         check_key(key)?;
         let full = self.full_key(key);
-        let first = read_up_to(&mut body, PART_SIZE).await?;
+        let mut first = Vec::new();
+        read_part(&mut body, &mut first, PART_SIZE).await?;
         if first.len() < PART_SIZE {
             let n = first.len() as u64;
             let path = self.path(Some(&full));
@@ -813,6 +836,74 @@ async fn text_capped(mut resp: reqwest::Response, cap: usize) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A multipart upload (three parts, the last one short) against a real
+    /// S3 server reads back byte for byte. Runs when
+    /// `KUBEIFY_TEST_S3=<endpoint>|<bucket>|<key id>|<secret>` names one
+    /// (e.g. MinIO with the bucket created).
+    #[tokio::test]
+    async fn multipart_round_trip() {
+        let Ok(spec) = std::env::var("KUBEIFY_TEST_S3") else {
+            return;
+        };
+        let f: Vec<&str> = spec.split('|').collect();
+        let cfg = S3Config {
+            endpoint: f[0].into(),
+            region: "us-east-1".into(),
+            bucket: f[1].into(),
+            prefix: "multipart-test".into(),
+            path_style: true,
+            access_key_id: f[2].into(),
+            secret_access_key: f[3].into(),
+            ca_pem: None,
+        };
+        let ctx = super::super::OpenContext {
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        let dest = super::super::open(&super::super::DestinationConfig::S3(cfg), &ctx)
+            .await
+            .unwrap();
+        let data: Vec<u8> = (0..(2 * PART_SIZE + 12_345))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let n = dest
+            .put("big.bin", Box::pin(std::io::Cursor::new(data.clone())))
+            .await
+            .unwrap();
+        assert_eq!(n, data.len() as u64);
+        let mut back = Vec::new();
+        dest.get("big.bin")
+            .await
+            .unwrap()
+            .read_to_end(&mut back)
+            .await
+            .unwrap();
+        assert!(back == data, "the object read back differs");
+        dest.delete("big.bin").await.unwrap();
+    }
+
+    /// Parts are read into a buffer of exactly their size, which is
+    /// reused (never grown while read).
+    #[tokio::test]
+    async fn parts_fill_an_exact_buffer() {
+        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut r: ObjectReader = Box::pin(std::io::Cursor::new(data.clone()));
+        let mut buf = Vec::new();
+        let part = 1024 * 1024;
+        let mut got = Vec::new();
+        loop {
+            read_part(&mut r, &mut buf, part).await.unwrap();
+            assert!(buf.capacity() >= part && buf.capacity() < 2 * part);
+            if buf.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&buf);
+        }
+        assert_eq!(got, data);
+    }
 
     /// Accepts connections on 127.0.0.1 and counts them, answering each
     /// with an empty 404.

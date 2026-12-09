@@ -42,6 +42,33 @@ function logSource() {
   return { virtual, set: (next: readonly LogLine[]) => void (lines = next) }
 }
 
+// Warning and error counts that follow a growing log without rescanning it: when the new array is the old one
+// with lines added at the end (and maybe some dropped from the front, by a viewer's line cap), only those lines
+// are counted. Anything else (a new filter, a reload) counts from scratch.
+function levelTally() {
+  let seen: readonly LogLine[] = []
+  let warnings = 0
+  let errors = 0
+  const add = (line: LogLine, by: number) => {
+    if (line.level === "warn") warnings += by
+    else if (line.level === "error") errors += by
+  }
+  return (lines: readonly LogLine[]) => {
+    const dropped = seen.length && lines.length ? (lines[0] === seen[0] ? 0 : seen.indexOf(lines[0]!)) : -1
+    const kept = dropped >= 0 ? seen.length - dropped : 0
+    if (dropped >= 0 && kept <= lines.length && lines[kept - 1] === seen[seen.length - 1]) {
+      for (let index = 0; index < dropped; index += 1) add(seen[index]!, -1)
+      for (let index = kept; index < lines.length; index += 1) add(lines[index]!, 1)
+    } else {
+      warnings = 0
+      errors = 0
+      for (const line of lines) add(line, 1)
+    }
+    seen = lines
+    return { warnings, errors }
+  }
+}
+
 function highlight(text: string, query: string) {
   if (!query) return text
   const lower = text.toLowerCase()
@@ -114,8 +141,8 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
     () => (search && needle ? lines.flatMap((line, index) => (line.text.toLowerCase().includes(needle) ? [index] : [])) : []),
     [lines, needle, search],
   )
-  const warnings = useMemo(() => lines.filter((line) => line.level === "warn").length, [lines])
-  const errors = useMemo(() => lines.filter((line) => line.level === "error").length, [lines])
+  const [tally] = useState(levelTally)
+  const { warnings, errors } = useMemo(() => tally(lines), [lines, tally])
   const active = matches.length > 0 ? Math.min(current, matches.length - 1) : -1
   const activeIndex = active >= 0 ? matches[active] : undefined
 

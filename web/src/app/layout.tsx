@@ -1,6 +1,5 @@
 import type { Metadata, Viewport } from "next"
 import localFont from "next/font/local"
-import { headers } from "next/headers"
 import type { ReactNode } from "react"
 import { themeBootScript, themeColors } from "@/components/theme/color-scheme"
 import { ThemePreferences } from "@/components/theme/theme-preferences"
@@ -37,20 +36,19 @@ export const viewport: Viewport = {
   viewportFit: "cover",
 }
 
-export default async function RootLayout({ children }: { children: ReactNode }) {
-  // The Content-Security-Policy nonce from src/proxy.ts (pages render per
-  // request so every response gets a fresh one).
-  const nonce = (await headers()).get("x-nonce") ?? undefined
+// Built once as static HTML (`output: "export"`). kubeify-server adds a fresh Content-Security-Policy nonce to
+// every <script> of a page as it serves it (crates/server/src/http/ui.rs), so the scripts here carry none.
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable}`} suppressHydrationWarning>
       <head>
         <meta name="color-scheme" content="light dark" />
         <meta name="theme-color" media="(prefers-color-scheme: light)" content={themeColors.light} />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content={themeColors.dark} />
-        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeBootScript() }} />
+        <script dangerouslySetInnerHTML={{ __html: themeBootScript() }} />
       </head>
       <body>
-        <ThemePreferences nonce={nonce}>{children}</ThemePreferences>
+        <ThemePreferences>{children}</ThemePreferences>
       </body>
     </html>
   )

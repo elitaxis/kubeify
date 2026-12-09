@@ -136,6 +136,32 @@ pub fn workload_scrubber(w: &pb::Workload, extra: impl IntoIterator<Item = Strin
     )
 }
 
+/// Request timeout of [`shared_client`] (callers wanting less use
+/// `Docker::with_timeout` on their clone).
+pub const CLIENT_TIMEOUT_SECS: u64 = 300;
+
+/// One Docker Engine client per socket for the whole agent. A bollard
+/// client pools its connections, so sharing it saves a new connection (and
+/// client) per call; a restarted Engine is reached again on the next
+/// request. A missing socket is not remembered: the next call tries again.
+pub fn shared_client(socket: &str) -> Result<Docker, bollard::errors::Error> {
+    static CLIENTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Docker>>> =
+        std::sync::LazyLock::new(Default::default);
+    if let Some(d) = CLIENTS.lock().ok().and_then(|c| c.get(socket).cloned()) {
+        return Ok(d);
+    }
+    let docker = if let Some(addr) = socket.strip_prefix("tcp://") {
+        Docker::connect_with_http(addr, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
+    } else {
+        let path = socket.strip_prefix("unix://").unwrap_or(socket);
+        Docker::connect_with_unix(path, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
+    };
+    if let Ok(mut c) = CLIENTS.lock() {
+        c.entry(socket.to_owned()).or_insert_with(|| docker.clone());
+    }
+    Ok(docker)
+}
+
 /// Where the Docker Engine looks for per-registry CA certificates.
 pub const DEFAULT_DOCKER_CERTS_DIR: &str = "/etc/docker/certs.d";
 
@@ -172,16 +198,11 @@ impl Runtime {
         &self.state_dir
     }
 
-    /// Connects to the Docker Engine (a Unix socket; `tcp://` only for
-    /// tests against a throwaway Engine).
+    /// The Docker Engine client (a Unix socket; `tcp://` only for tests
+    /// against a throwaway Engine), shared by the whole agent: see
+    /// [`shared_client`].
     pub fn client(&self) -> Result<Docker, RuntimeError> {
-        if let Some(addr) = self.socket.strip_prefix("tcp://") {
-            return Docker::connect_with_http(addr, 300, bollard::API_DEFAULT_VERSION).map_err(
-                |e| RuntimeError::docker("docker_unavailable", "cannot reach Docker", &e),
-            );
-        }
-        let path = self.socket.strip_prefix("unix://").unwrap_or(&self.socket);
-        Docker::connect_with_unix(path, 300, bollard::API_DEFAULT_VERSION)
+        shared_client(&self.socket)
             .map_err(|e| RuntimeError::docker("docker_unavailable", "cannot reach Docker", &e))
     }
 

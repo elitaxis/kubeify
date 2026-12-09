@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ResourcePage } from "@/features/resources/tab-pages"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Environment" }
+export const generateStaticParams = placeholderParams("resourceId")
 
-export default async function Page({ params }: PageProps<"/resources/[resourceId]/environment">) {
-  const { resourceId } = await params
-  return <ResourcePage resourceId={resourceId} tab="environment" />
+export default function Page() {
+  return <Screen />
 }

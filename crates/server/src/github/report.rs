@@ -30,18 +30,101 @@ use tokio_util::sync::CancellationToken;
 use super::{client, preview, trigger};
 use crate::state::AppState;
 
-/// How often the reporter runs.
-pub const INTERVAL: Duration = Duration::from_secs(2);
+/// How often the reporter runs when nothing wakes it (retries with
+/// backoff, deployments finishing on another instance without a job
+/// event reaching this one).
+pub const INTERVAL: Duration = Duration::from_secs(15);
+/// Least time between two passes (job events wake the reporter).
+pub const MIN_GAP: Duration = Duration::from_secs(2);
+/// How long "no GitHub installation exists" is believed before it is
+/// checked again (a GitHub webhook job checks at once: an installation
+/// arrives as one).
+pub const NO_INSTALLATION_TTL: Duration = Duration::from_secs(60);
 
-/// Runs until `stop`.
+/// What a job event means to the reporter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// Nothing to report (other job kinds, progress).
+    No,
+    /// A deployment's job changed state.
+    Deployment,
+    /// A GitHub webhook job changed state (perhaps a new installation), or
+    /// events were missed.
+    GitHub,
+}
+
+fn wake_for(event: &kubeify_db::queue::JobEvent) -> Wake {
+    use kubeify_db::queue::{Job as _, JobEvent};
+    let JobEvent::State { kind, .. } = event else {
+        return Wake::No;
+    };
+    if kind == crate::deploy::job::DeployJob::KIND || kind == trigger::DeployLaterJob::KIND {
+        Wake::Deployment
+    } else if kind == super::webhook::WebhookJob::KIND {
+        Wake::GitHub
+    } else {
+        Wake::No
+    }
+}
+
+/// Runs until `stop`. A pass runs every [`INTERVAL`] and soon after a
+/// deployment's or webhook's job changes state (deployments are driven by
+/// jobs), at most every [`MIN_GAP`]; with no GitHub App installed it does
+/// nothing but check that every [`NO_INSTALLATION_TTL`] (or after a webhook).
 pub async fn run(state: AppState, stop: CancellationToken) {
-    let mut tick = tokio::time::interval(INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    use tokio::sync::broadcast::error::RecvError;
+    let mut events = state.events.subscribe();
+    // When "no installation" was last confirmed.
+    let mut none_since: Option<tokio::time::Instant> = None;
+    let mut last_pass: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = tick.tick() => {}
+        // Unrelated events do not push the periodic pass back.
+        let deadline = tokio::time::Instant::now() + INTERVAL;
+        let wake = loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep_until(deadline) => break Wake::No,
+                e = events.recv() => match e {
+                    Ok(e) => match wake_for(&e) {
+                        Wake::No => {}
+                        w => break w,
+                    },
+                    Err(RecvError::Lagged(_)) => break Wake::GitHub,
+                    Err(RecvError::Closed) => {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep_until(deadline) => break Wake::No,
+                        }
+                    }
+                },
+            }
+        };
+        if let Some(t) = last_pass {
+            let wait = MIN_GAP.saturating_sub(t.elapsed());
+            if !wait.is_zero() {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
         }
+        // Events seen meanwhile are covered by this pass.
+        events = events.resubscribe();
+        if wake != Wake::GitHub && none_since.is_some_and(|t| t.elapsed() < NO_INSTALLATION_TTL) {
+            continue;
+        }
+        match gdb::any_installation(&state.pool).await {
+            Ok(false) => {
+                none_since = Some(tokio::time::Instant::now());
+                continue;
+            }
+            Ok(true) => none_since = None,
+            Err(e) => {
+                tracing::debug!(error = %e, "GitHub reporting failed");
+                continue;
+            }
+        }
+        last_pass = Some(tokio::time::Instant::now());
         if let Err(e) = once(&state).await {
             tracing::debug!(error = %e, "GitHub reporting failed");
         }
@@ -285,4 +368,39 @@ async fn comment_once(
         Err(e) => return Err(CoreError::Conflict(e.to_string())),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kubeify_core::JobId;
+    use kubeify_db::queue::{JobEvent, JobState};
+
+    use super::{Wake, wake_for};
+
+    fn state(kind: &str) -> JobEvent {
+        JobEvent::State {
+            job_id: JobId::generate(),
+            kind: kind.to_owned(),
+            state: JobState::Succeeded,
+            attempt: 1,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn only_deployment_and_webhook_state_changes_wake_the_reporter() {
+        assert_eq!(wake_for(&state("deploy.run")), Wake::Deployment);
+        assert_eq!(wake_for(&state("github.deploy_later")), Wake::Deployment);
+        assert_eq!(wake_for(&state("github.webhook")), Wake::GitHub);
+        for other in ["backup.run", "cron.run", "notify.deliver", "cert.issue"] {
+            assert_eq!(wake_for(&state(other)), Wake::No, "{other}");
+        }
+        let progress = JobEvent::Progress {
+            job_id: JobId::generate(),
+            kind: "deploy.run".to_owned(),
+            percent: Some(50),
+            message: "building".to_owned(),
+        };
+        assert_eq!(wake_for(&progress), Wake::No);
+    }
 }

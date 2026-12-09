@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n               (SELECT min(next_run_at) FROM backup_policies\n                WHERE enabled AND schedule IS NOT NULL) AS next_due,\n               (EXISTS (SELECT 1 FROM backups WHERE status IN ('queued', 'running'))\n                -- Not EXISTS: the planner would expect a quick match\n                -- (pruned backups keep `pruning_at`) and scan the table.\n                OR (SELECT min(created_at) FROM backups\n                    WHERE pruning_at IS NOT NULL AND pruned_at IS NULL) IS NOT NULL\n                OR EXISTS (SELECT 1 FROM backups\n                           WHERE restore_test_status IN ('pending', 'running'))\n                OR EXISTS (SELECT 1 FROM backup_restores\n                           WHERE status IN ('queued', 'running'))) AS \"in_flight!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "next_due",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "in_flight!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "822a60f91356067c1d085362f8aa59976e2afe691e90dd1294dc111598d2aca3"
+}

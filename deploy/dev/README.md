@@ -8,8 +8,7 @@ this file on a server; production installs use `kubeify install`
 | Service    | URL                          | What |
 |------------|------------------------------|------|
 | `edge`     | http://localhost:8000        | Traefik: dashboard and `/api` on one origin (use this in the browser) |
-| `server`   | http://127.0.0.1:8080        | `kubeify-server` API directly |
-| `web`      | http://127.0.0.1:3000        | `kubeify-web` directly |
+| `server`   | http://127.0.0.1:8080        | `kubeify-server` directly: the API and the dashboard (the static build in its image) |
 | `postgres` | `postgres://kubeify:kubeify-dev-only@127.0.0.1:5432/kubeify` | Postgres 16 |
 
 ```sh
@@ -24,11 +23,10 @@ export KUBEIFY_DATABASE_URL=postgres://kubeify:kubeify-dev-only@127.0.0.1:5432/k
 
 # Dashboard with hot reload against the containerized API:
 docker compose -f deploy/dev/compose.yaml up -d postgres server
-(cd web && pnpm dev)          # proxies /api to 127.0.0.1:8080
+(cd web && pnpm dev)          # http://localhost:3000, proxies /api to 127.0.0.1:8080
 
 # Use prebuilt images instead of building:
 KUBEIFY_SERVER_IMAGE=ghcr.io/elitaxis/kubeify-server:beta \
-KUBEIFY_WEB_IMAGE=ghcr.io/elitaxis/kubeify-web:beta \
   docker compose -f deploy/dev/compose.yaml up -d --no-build
 
 # Stop; add -v to also delete the database volume:

@@ -5,17 +5,14 @@ http:
       rule: "PathPrefix(`/api`)"
       priority: 100
       service: server
+    # The dashboard is served by kubeify-server too (its static build).
     web:
       entryPoints: [web]
       rule: "PathPrefix(`/`)"
       priority: 1
-      service: web
+      service: server
   services:
     server:
       loadBalancer:
         servers:
           - url: "http://server:8080"
-    web:
-      loadBalancer:
-        servers:
-          - url: "http://web:3000"

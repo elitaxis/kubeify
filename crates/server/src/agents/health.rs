@@ -3,12 +3,14 @@
 //! Exactly one control-plane instance runs it at a time; every operation is
 //! idempotent, so a brief overlap after a partition is harmless:
 //!
-//! - every 15 s: forget instances whose heartbeat stopped, mark servers
+//! - every 30 s ([`SWEEP_INTERVAL`]): mark servers
 //!   whose stream holder is gone or that stopped heartbeating `offline`
 //!   (recording a server event), fail/expire commands nobody can finish
 //!   (including ones whose agent stream ended and that the agent did not
 //!   re-attach within [`super::COMMAND_DETACH_GRACE`]);
-//! - every minute: remove servers that enrolled but never connected within
+//! - every minute: forget instances whose heartbeat stopped (liveness is
+//!   judged by the heartbeat's age, so this is housekeeping only); remove
+//!   servers that enrolled but never connected within
 //!   `agent.pending_expiry` (address released, certificate revoked,
 //!   `pending_expired` event);
 //! - every 10 min: apply retention to health samples, server events,
@@ -33,10 +35,13 @@ fn ago(d: Duration) -> OffsetDateTime {
     OffsetDateTime::now_utc() - time::Duration::try_from(d).unwrap_or(time::Duration::ZERO)
 }
 
+/// Period of the leader's sweep.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Runs until leadership is lost.
 pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
     tracing::info!(term = leadership.term(), "agents leader: starting");
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
     loop {
@@ -44,15 +49,19 @@ pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
             () = leadership.lost() => break,
             _ = tick.tick() => {}
         }
-        sweep(&hub).await;
+        sweep_servers(&hub).await;
         super::mesh::rotation::tick(&hub).await;
-        if n.is_multiple_of(4) {
+        // Every minute.
+        if n.is_multiple_of(2) {
+            purge_instances(&hub).await;
             expire_pending(&hub).await;
         }
-        if n.is_multiple_of(40) {
+        // Every 10 minutes.
+        if n.is_multiple_of(20) {
             retention(&hub).await;
         }
-        if n.is_multiple_of(240) {
+        // Every hour.
+        if n.is_multiple_of(120) {
             certificates(&hub).await;
             dedication_conflicts(&hub).await;
         }
@@ -61,11 +70,16 @@ pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
     tracing::info!(term = leadership.term(), "agents leader: stopping");
 }
 
-/// Stale instances, stale sessions, expired commands.
+/// Stale sessions and expired commands (every [`SWEEP_INTERVAL`]).
 pub async fn sweep(hub: &AgentHub) {
-    let pool = hub.pool();
-    let live_since = ago(super::INSTANCE_STALE_AFTER);
-    match db::purge_stale_instances(pool, ago(super::INSTANCE_STALE_AFTER * 2)).await {
+    sweep_servers(hub).await;
+    purge_instances(hub).await;
+}
+
+/// Forgets instances whose heartbeat stopped long ago (housekeeping only:
+/// liveness is judged by `heartbeat_at`, not by the row existing).
+async fn purge_instances(hub: &AgentHub) {
+    match db::purge_stale_instances(hub.pool(), ago(super::INSTANCE_STALE_AFTER * 2)).await {
         Ok(gone) if !gone.is_empty() => {
             tracing::info!(
                 count = gone.len(),
@@ -75,7 +89,13 @@ pub async fn sweep(hub: &AgentHub) {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "cannot purge stale instances"),
     }
-    let cutoff = ago(hub.config().heartbeat_interval * 3 + Duration::from_secs(5));
+}
+
+/// Stale sessions, offline announcements, expired commands.
+async fn sweep_servers(hub: &AgentHub) {
+    let pool = hub.pool();
+    let live_since = ago(super::INSTANCE_STALE_AFTER);
+    let cutoff = ago(super::stale_after(hub.config().heartbeat_interval));
     match db::mark_stale_offline(pool, cutoff, live_since).await {
         Ok(servers) => {
             for (id, name) in servers {

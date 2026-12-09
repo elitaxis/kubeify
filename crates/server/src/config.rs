@@ -125,6 +125,12 @@ pub const KEYS: &[Key] = &[
         "External URL of the dashboard/API (e.g. https://panel.example.com).",
     ),
     key(
+        "server.web_root",
+        Kind::Str,
+        crate::http::ui::DEFAULT_WEB_ROOT,
+        "Directory of the dashboard's static build (web/out), served on the API's origin for every path outside /api. Empty: API only. The server image ships it at the default; a missing directory also means API only.",
+    ),
+    key(
         "server.instance_id",
         Kind::Str,
         "",
@@ -232,8 +238,8 @@ pub const KEYS: &[Key] = &[
     key(
         "database.min_connections",
         Kind::Int,
-        "0",
-        "Idle connections kept open.",
+        "2",
+        "Idle connections kept open (at most database.max_connections). Pooled connections are recycled after 4 hours and closed after 10 minutes idle beyond these.",
     ),
     key(
         "database.acquire_timeout",
@@ -529,7 +535,13 @@ pub const KEYS: &[Key] = &[
         "jobs.maintenance_interval",
         Kind::Duration,
         "60s",
-        "Period of the leader-only maintenance task.",
+        "Period of the leader-only maintenance task (time-sensitive housekeeping: expired job leases, deployment requests, interrupted deployments).",
+    ),
+    key(
+        "jobs.prune_interval",
+        Kind::Duration,
+        "15m",
+        "Period of the leader-only pruning (finished jobs, expired sessions and audit entries, purged projects and resources, GitHub retention, deployment history). Never shorter than jobs.maintenance_interval.",
     ),
     key(
         "agent.enabled",
@@ -715,13 +727,13 @@ pub const KEYS: &[Key] = &[
         "leader.retry_interval",
         Kind::Duration,
         "5s",
-        "How often followers retry leader election.",
+        "How often an instance campaigns for the leader roles it does not hold (one statement for all of them).",
     ),
     key(
         "leader.check_interval",
         Kind::Duration,
         "5s",
-        "How often a leader verifies its lock connection.",
+        "How often an instance holding leader roles verifies its leader session (one connection for all its roles).",
     ),
     key(
         "deploy.edge_image",
@@ -954,8 +966,8 @@ pub const KEYS: &[Key] = &[
     key(
         "notifications.dispatch_interval",
         Kind::Duration,
-        "5s",
-        "How often the notification dispatcher looks for events that were not dispatched yet (events normally dispatch at once).",
+        "60s",
+        "How often the notification dispatcher looks for events that were not dispatched yet (events normally dispatch at once, woken by NOTIFY; this is the safety net).",
     ),
     key(
         "notifications.coalesce_window",
@@ -1045,6 +1057,8 @@ pub struct ServerConfig {
     pub dev_endpoints: bool,
     /// Rate limiting.
     pub rate_limit: RateLimitConfig,
+    /// The dashboard's static build (`None`: API only).
+    pub web_root: Option<PathBuf>,
 }
 
 /// Rate limiting settings.
@@ -1059,6 +1073,9 @@ pub struct RateLimitConfig {
     /// Proxies whose `X-Forwarded-For` is trusted.
     pub trusted_proxies: Vec<IpNet>,
 }
+
+/// Idle pool connections kept by default (capped by `database.max_connections`).
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 2;
 
 /// Database settings.
 #[derive(Clone)]
@@ -1157,6 +1174,8 @@ pub struct JobsConfig {
     pub retention: Duration,
     /// Maintenance task period.
     pub maintenance_interval: Duration,
+    /// Pruning period of the maintenance task.
+    pub prune_interval: Duration,
 }
 
 /// Leader election timing.
@@ -2161,6 +2180,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
             secs(60),
             Duration::from_millis(100),
         ),
+        prune_interval: r.duration("jobs.prune_interval", secs(900), Duration::from_millis(100)),
     };
     let leader = LeaderTiming {
         retry_interval: r.duration("leader.retry_interval", secs(5), Duration::from_millis(50)),
@@ -2240,7 +2260,7 @@ fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
         ),
         dispatch_interval: r.duration(
             "notifications.dispatch_interval",
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             Duration::from_millis(50),
         ),
         coalesce_window: r.duration(
@@ -3196,6 +3216,12 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
         ),
         shutdown_timeout: r.duration("server.shutdown_timeout", secs(30), Duration::ZERO),
         dev_endpoints: r.bool("server.dev_endpoints", false),
+        // Unset: the image's copy; set but empty: API only.
+        web_root: match r.text("server.web_root", Kind::Str) {
+            None => Some(PathBuf::from(crate::http::ui::DEFAULT_WEB_ROOT)),
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(PathBuf::from(s.trim())),
+        },
         rate_limit: RateLimitConfig {
             enabled: r.bool("server.rate_limit.enabled", true),
             per_second: r.int("server.rate_limit.per_second", 20_u32, 1, 1_000_000),
@@ -3208,7 +3234,12 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
 fn build_database(r: &mut Reader<'_>) -> Option<DatabaseConfig> {
     let url = database_url(r);
     let max_connections = r.int("database.max_connections", 20_u32, 1, 10_000);
-    let min_connections = r.int("database.min_connections", 0_u32, 0, 10_000);
+    let min_connections = r.int(
+        "database.min_connections",
+        DEFAULT_MIN_CONNECTIONS.min(max_connections),
+        0,
+        10_000,
+    );
     if min_connections > max_connections {
         r.err(
             "database.min_connections",

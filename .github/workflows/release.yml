@@ -157,7 +157,9 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        component: [server, web]
+        # The server image carries the dashboard too (the web app's static
+        # export); there is no separate web image.
+        component: [server]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -231,7 +233,7 @@ jobs:
       attestations: write
     strategy:
       matrix:
-        component: [server, web]
+        component: [server]
     env:
       IMAGE: ghcr.io/elitaxis/kubeify-${{ matrix.component }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -322,7 +324,6 @@ jobs:
           cp images/sbom-*.spdx.json dist/
           cargo xtask release-manifest --version "$VERSION" --dist dist \
             --server-image "$(cat images/image-server.ref)" \
-            --web-image "$(cat images/image-web.ref)" \
             --commit "$GITHUB_SHA" --out dist/manifest.json
           cat dist/manifest.json
       - name: Sign the manifest (minisign)
@@ -362,8 +363,7 @@ jobs:
             echo
             echo "Images (deploy by digest):"
             echo
-            echo "- \`$(cat images/image-server.ref)\`"
-            echo "- \`$(cat images/image-web.ref)\`"
+            echo "- \`$(cat images/image-server.ref)\` (API and dashboard)"
             echo
             echo "Verify downloads and images: see docs/release.md (\"Verifying a release\")."
           } > "$RUNNER_TEMP/notes.md"
@@ -398,7 +398,7 @@ jobs:
       - name: Move the ${{ env.CHANNEL }} channel tag (only after the release exists)
         if: steps.head.outputs.newest == 'true'
         run: |
-          for c in server web; do
+          for c in server; do
             ref=$(cat "images/image-$c.ref")
             docker buildx imagetools create -t "${ref%@*}:$CHANNEL" "$ref"
           done

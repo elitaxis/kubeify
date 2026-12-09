@@ -2,6 +2,9 @@
 # Real-server installer test over SSH, without publishing anything.
 #
 #   deploy/test/remote.sh <ssh-target> <public-host> <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]
+#   (<web-image>: releases since the server image carries the dashboard ignore
+#   it; pass the server image again. It is still listed in the manifest, which
+#   1.1 requires.)
 #   e.g. deploy/test/remote.sh root@test.example test.example kubeify-server:dev kubeify-web:dev \
 #          target/p1/kubeify-x86_64-unknown-linux-musl target/p1/kubeify-agent-x86_64-unknown-linux-musl
 #

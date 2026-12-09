@@ -773,12 +773,36 @@ pub async fn gc_retired(
             }
         }
     }
+    // Releases running a deleted image; and any other deployment whose
+    // managed-registry tags are all gone (marked so history retention may
+    // delete the row: the collector no longer needs it).
+    let all_tags_deleted = |d: &db::GcDeployment| {
+        let mut tags = d
+            .built_images
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|i| i["registry"] == "managed")
+            .peekable();
+        tags.peek().is_some()
+            && tags.all(|i| {
+                deleted.contains(&(
+                    i["repository"].as_str().unwrap_or_default(),
+                    i["tag"].as_str().unwrap_or_default(),
+                ))
+            })
+    };
     Ok(rows
         .iter()
         .filter(|d| {
-            d.state == "succeeded"
-                && matches!(d.trigger.as_str(), "deploy" | "redeploy" | "rollback")
-                && digests_of(d).iter().any(|g| digests.contains(g))
+            let release = d.state == "succeeded"
+                && matches!(d.trigger.as_str(), "deploy" | "redeploy" | "rollback");
+            if release {
+                digests_of(d).iter().any(|g| digests.contains(g))
+            } else {
+                all_tags_deleted(d)
+            }
         })
         .map(|d| d.id)
         .collect())

@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH won AS (\n                   SELECT c.name FROM unnest($1::text[], $2::int4[], $3::int4[]) AS c(name, namespace, id)\n                   WHERE pg_try_advisory_lock(c.namespace, c.id)\n               )\n               INSERT INTO leader_terms (name, term, holder)\n               SELECT name, 1, $4 FROM won\n               ON CONFLICT (name) DO UPDATE\n               SET term = leader_terms.term + 1, holder = EXCLUDED.holder, acquired_at = now()\n               RETURNING name AS \"name!\", term AS \"term!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leader_terms",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "term!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "leader_terms",
+            "name": "term"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int4Array",
+        "Int4Array",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b1f9d5e1438612b8f38ee7efb2535ebc2ba8eaf706f154832752443b83091c6f"
+}

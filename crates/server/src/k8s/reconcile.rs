@@ -160,19 +160,20 @@ pub async fn pass(state: &AppState) {
     let Some(access) = state.k8s.access() else {
         return;
     };
-    let clusters = match access.clusters().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "k8s reconcile: listing clusters");
-            return;
-        }
-    };
+    match access.clusters().await {
+        Ok(c) => pass_over(state, &c).await,
+        Err(e) => tracing::warn!(error = %e, "k8s reconcile: listing clusters"),
+    }
+}
+
+/// One pass over `clusters` (those that run workloads).
+async fn pass_over(state: &AppState, clusters: &[crate::k8s::access::ClusterTarget]) {
     for c in clusters {
         // The cluster's HTTP-01 route and routed TLS names.
         if c.provisioned
             && let Ok(client) = super::deploy::client(state, c.cluster_id).await
         {
-            super::edge::cluster_pass(state, &c, &client).await;
+            super::edge::cluster_pass(state, c, &client).await;
         }
         // Objects of purged resources and environments.
         if let Ok(client) = super::deploy::client(state, c.cluster_id).await {
@@ -246,15 +247,45 @@ pub async fn pass(state: &AppState) {
 async fn run(state: AppState, leadership: Leadership) {
     let mut cursors = super::logs::Cursors::default();
     let mut next_pass = tokio::time::Instant::now();
+    let mut next_logs = tokio::time::Instant::now();
     loop {
-        if tokio::time::Instant::now() >= next_pass {
-            pass(&state).await;
+        let now = tokio::time::Instant::now();
+        let (pass_due, logs_due) = (now >= next_pass, now >= next_logs);
+        // One cluster list serves both passes when they fall together
+        // (always while no cluster runs workloads: both wait 60 s).
+        let clusters = match state.k8s.access() {
+            Some(access) if pass_due || logs_due => match access.clusters().await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "k8s reconcile: listing clusters");
+                    None
+                }
+            },
+            _ => None,
+        };
+        if pass_due {
+            if let Some(c) = &clusters {
+                pass_over(&state, c).await;
+            }
             next_pass = tokio::time::Instant::now() + INTERVAL;
         }
-        super::logs::pass(&state, &mut cursors).await;
+        if logs_due {
+            // With no cluster to read from, look again only now and then.
+            // A failed listing counts as "some" (retry at the fast pace).
+            let any = match &clusters {
+                Some(c) => super::logs::pass_over(&state, &mut cursors, c).await,
+                None => state.k8s.access().is_some(),
+            };
+            next_logs = tokio::time::Instant::now()
+                + if any {
+                    super::logs::INTERVAL
+                } else {
+                    super::logs::IDLE_INTERVAL
+                };
+        }
         tokio::select! {
             () = leadership.lost() => return,
-            () = tokio::time::sleep(super::logs::INTERVAL) => {}
+            () = tokio::time::sleep_until(next_pass.min(next_logs)) => {}
         }
     }
 }

@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { GithubAppScreen } from "@/features/github/github-settings"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "GitHub app" }
+export const generateStaticParams = placeholderParams("appId")
 
-export default async function Page({ params }: PageProps<"/settings/integrations/github/[appId]">) {
-  const { appId } = await params
-  return <GithubAppScreen appId={appId} />
+export default function Page() {
+  return <Screen />
 }

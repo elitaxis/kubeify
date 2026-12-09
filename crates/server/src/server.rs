@@ -236,6 +236,10 @@ impl Server {
             queue: JobQueue::new(pool.clone()),
             metrics: metrics.clone(),
             interval: config.jobs.maintenance_interval,
+            prune_interval: config
+                .jobs
+                .prune_interval
+                .max(config.jobs.maintenance_interval),
             retention: config.jobs.retention,
             state: state.clone(),
         };
@@ -254,6 +258,10 @@ impl Server {
             background.clone(),
         )));
         tasks.extend(crate::ops::start(&state, &background));
+        tasks.push(tokio::spawn(crate::wake::listen(
+            state.clone(),
+            background.clone(),
+        )));
         tasks.extend(crate::backup::start(&state, &background));
         tasks.extend(crate::routing::start(&state, &background));
         tasks.extend(crate::certs::start(&state, &background));

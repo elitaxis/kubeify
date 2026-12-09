@@ -1311,6 +1311,7 @@ async fn end_to_end() {
             ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
             ("KUBEIFY_DEPLOY_ROLLOUT_TIMEOUT", "300s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
         ],
     )
     .await;

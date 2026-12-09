@@ -880,6 +880,8 @@ pub async fn run(
                 moved_port = Some(new);
                 if let Some(s) = resource.server_id {
                     crate::routing::kick(state, s);
+                    // A port can make it a generated-domain candidate.
+                    crate::routing::generated_changed(state);
                 }
                 log(
                     state,

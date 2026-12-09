@@ -4,7 +4,10 @@
 //! - [`migrate`]: embedded migrations, run under an advisory lock.
 //! - [`queue`]: the durable job queue (enqueue, workers, retries, leases,
 //!   cancellation, progress).
-//! - [`leader`]: advisory-lock leader election for singleton work.
+//! - [`leader`]: advisory-lock leader election for singleton work (one
+//!   session per instance for all roles).
+//! - [`listen`]: one shared `LISTEN` connection per process, fanned out to
+//!   in-process subscribers.
 //! - [`lock`]: advisory lock keys shared by the above.
 //! - [`tenancy`]: users, orgs, projects, environments, roles, memberships,
 //!   invites and instance settings.
@@ -50,6 +53,7 @@ pub mod job_owner;
 pub mod k8s;
 pub mod keys;
 pub mod leader;
+pub mod listen;
 pub mod lock;
 pub mod mail;
 pub mod master_key;

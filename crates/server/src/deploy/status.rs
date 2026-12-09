@@ -1,6 +1,10 @@
 //! Container status reporting: every instance asks the agents it holds,
 //! every `deploy.status_interval`, for the containers of the resources
-//! placed on them and stores a summary per resource (`resources.status`).
+//! placed on them (directly on the agent stream, no command row) and stores
+//! a summary per resource (`resources.status`) when it changed — CPU and
+//! memory figures alone do not count — or the stored one is older than
+//! [`STATUS_REFRESH`]. A page asking for one resource's containers always
+//! gets (and stores) a fresh report.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,6 +17,35 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::state::AppState;
+
+/// A periodic report rewrites an unchanged status this often (so CPU and
+/// memory figures and `status_at` never fall far behind).
+pub const STATUS_REFRESH: Duration = Duration::from_secs(300);
+/// How long the agent may take to report.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A status without its volatile figures (CPU, memory use).
+fn stable(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(cs) = v.get_mut("containers").and_then(Value::as_array_mut) {
+        for c in cs {
+            if let Some(o) = c.as_object_mut() {
+                o.remove("cpu_percent");
+                o.remove("memory_bytes");
+            }
+        }
+    }
+    v
+}
+
+/// Whether a periodic report must be stored over `old` (stored at `at`).
+fn must_store(old: Option<&Value>, at: Option<time::OffsetDateTime>, new: &Value) -> bool {
+    let fresh = at.is_some_and(|t| {
+        time::OffsetDateTime::now_utc() - t
+            < time::Duration::try_from(STATUS_REFRESH).unwrap_or_default()
+    });
+    !fresh || old.is_none_or(|o| stable(o) != stable(new))
+}
 
 fn ts(t: Option<&prost_types::Timestamp>) -> Value {
     t.and_then(|t| time::OffsetDateTime::from_unix_timestamp(t.seconds).ok())
@@ -195,18 +228,33 @@ pub async fn collect_only(
         include_usage: true,
         all_roles: false,
     }));
-    let opts = DispatchOptions {
-        deliver_within: Duration::from_secs(10),
-        timeout: Some(Duration::from_secs(30)),
-        idempotency_key: None,
-        requested_by: "status".to_owned(),
-    };
-    let out = hub
-        .run(server, &cmd, &opts)
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some(CommandOutput::DockerResourceStatus(report)) = out.output else {
-        return Err(out.error_message.unwrap_or_else(|| "no status".into()));
+    let report = if let Some(handle) = hub.session(server) {
+        // This instance holds the stream: ask directly (no command row).
+        let r = handle
+            .request(&cmd, STATUS_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())?;
+        match CommandOutput::from_result(&r) {
+            CommandOutput::DockerResourceStatus(report) => report,
+            _ if !r.error_message.is_empty() => return Err(r.error_message),
+            _ => return Err("no status".into()),
+        }
+    } else {
+        // Another instance holds it (a page asked for one resource).
+        let opts = DispatchOptions {
+            deliver_within: Duration::from_secs(10),
+            timeout: Some(STATUS_TIMEOUT),
+            idempotency_key: None,
+            requested_by: "status".to_owned(),
+        };
+        let out = hub
+            .run(server, &cmd, &opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(CommandOutput::DockerResourceStatus(report)) = out.output else {
+            return Err(out.error_message.unwrap_or_else(|| "no status".into()));
+        };
+        report
     };
     let mut by: BTreeMap<String, Vec<pb::ContainerStatus>> = BTreeMap::new();
     for c in report.containers {
@@ -241,6 +289,9 @@ pub async fn collect_only(
         let containers = by.remove(&r.id.to_string()).unwrap_or_default();
         let current = r.current_deployment_id.map(|d| d.to_string());
         let summary = summarize(desired, &r.desired_state, current.as_deref(), &containers);
+        if only.is_none() && !must_store(r.status.as_ref(), r.status_at, &summary) {
+            continue;
+        }
         db::set_status(&state.pool, r.id, &summary)
             .await
             .map_err(|e| e.to_string())?;
@@ -289,6 +340,27 @@ pub async fn run(state: AppState, stop: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volatile_figures_alone_are_not_stored() {
+        let a = json!({"state": "running", "containers": [
+            {"name": "web", "cpu_percent": 1.5, "memory_bytes": 10, "restart_count": 0}]});
+        let mut b = a.clone();
+        b["containers"][0]["cpu_percent"] = json!(9.9);
+        b["containers"][0]["memory_bytes"] = json!(99);
+        let now = time::OffsetDateTime::now_utc();
+        assert!(!must_store(Some(&a), Some(now), &b));
+        // Stale: stored anyway.
+        assert!(must_store(
+            Some(&a),
+            Some(now - time::Duration::minutes(6)),
+            &b
+        ));
+        assert!(must_store(None, None, &b));
+        let mut c = a.clone();
+        c["containers"][0]["restart_count"] = json!(1);
+        assert!(must_store(Some(&a), Some(now), &c));
+    }
 
     fn c(state: &str, health: &str) -> pb::ContainerStatus {
         pb::ContainerStatus {
