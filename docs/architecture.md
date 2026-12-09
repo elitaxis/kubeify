@@ -1071,7 +1071,10 @@ secure. Compression is left to Postgres (TOAST for long lines).
   dispatch) go through `ops::databases::rebase_release`, which swaps in
   the current spec's command, ports and TLS mounts, the current port
   allocations and the stored TLS material (bundle resealed), so the
-  exposure a database runs with is always the one it shows. A public database may have one domain
+  exposure a database runs with is always the one it shows. In Kubernetes
+  mode that holds for redeploys and rollbacks (they create a release);
+  restart, start, stop and scale act on the release the cluster recorded,
+  so their deployment rows carry a rebased config the cluster did not run. A public database may have one domain
   ([n58](decisions.md#n58); enforced with the resource row locked in the
   domain's write transaction, `routing::domains::lock_database_domain`):
   routing lists it as a TLS name only (no

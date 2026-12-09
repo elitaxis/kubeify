@@ -395,6 +395,12 @@ pub async fn drop_tls(conn: &mut sqlx::PgConnection, r: &Resource) -> Result<(),
 /// ([`snapshot::ports_of`]) and the TLS material stored now. Everything
 /// else (image, variables, other files, limits) stays the release's.
 ///
+/// In Docker mode every one of those triggers runs the deployment's
+/// (rebased) snapshot. In Kubernetes mode only the triggers that create a
+/// release (redeploy, rollback) apply it; restart, start, stop and scale
+/// act on the release the cluster recorded (`k8s::deploy`), so their
+/// deployment rows record a rebased config the cluster did not run.
+///
 /// Without this, a rollback to a release from before the database was made
 /// private would publish the old host port again (freed, maybe another
 /// resource's by now; plaintext, or with a certificate no longer renewed)
