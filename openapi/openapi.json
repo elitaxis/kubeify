@@ -24392,7 +24392,7 @@
       },
       "BackupHook": {
         "type": "object",
-        "description": "How Phase 7 backs a database up: a logical dump run inside the database\ncontainer (`docker exec`), streamed to the backup destinations, and the\nmatching restore. Nothing runs it yet; the API shows it as\n`backup.method` so the UI can explain what a backup will be.",
+        "description": "How a database is backed up: a logical dump run inside the database\ncontainer (`docker exec` / `kubectl exec`), streamed to the backup\ndestinations, and the matching restore. The API shows it as `backup`;\nthese are the commands the backup runner executes ([`dump_command`],\n[`restore_command`]).",
         "required": [
           "method",
           "dump",
@@ -24420,7 +24420,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Restore command reading the dump from stdin."
+            "description": "Restore command reading the dump from stdin (empty: Redis/Valkey\nare restored through their stopped data volume)."
           }
         }
       },
@@ -26597,7 +26597,7 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits",
-            "description": "CPU and memory limits."
+            "description": "CPU and memory limits. Without `memory_mb` the database gets the\nengine's default (1024 MiB; Redis/Valkey 512 MiB)."
           },
           "name": {
             "type": "string",
@@ -34016,6 +34016,15 @@
             ],
             "format": "int32",
             "description": "Memory limit per replica in MiB.",
+            "minimum": 0
+          },
+          "pids": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Docker mode: the most processes/threads a replica may run\n(unset: [`DEFAULT_PIDS_LIMIT`]). Kubernetes sets this per node, not\nper pod, so it is ignored there.",
             "minimum": 0
           }
         },
