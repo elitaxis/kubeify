@@ -1207,6 +1207,13 @@ pub async fn update_resource(
         spec.settle_ports(previous.as_ref(), kind);
     }
     check_registry_images(&state, r.org_id, r.id, &spec).await?;
+    // A first routable port can make it a generated-domain candidate.
+    let gained_port = new_spec
+        && crate::routing::generated_port(&spec).is_some()
+        && serde_json::from_value::<ResourceSpec>(r.spec.clone())
+            .ok()
+            .and_then(|s| crate::routing::generated_port(&s))
+            .is_none();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let locked = db::lock_resource(m.conn(), r.id)
         .await?
@@ -1275,6 +1282,9 @@ pub async fn update_resource(
         for s in [locked.server_id, server].into_iter().flatten() {
             crate::routing::kick(&state, s);
         }
+    }
+    if server != locked.server_id || gained_port {
+        crate::routing::generated_changed(&state);
     }
     let fresh = db::get_resource(&state.pool, r.id)
         .await?
@@ -1389,6 +1399,7 @@ pub async fn restore_resource(
     .await?;
     if let Some(server) = restored.server_id {
         crate::routing::kick(&state, server);
+        crate::routing::generated_changed(&state);
     }
     Ok(Json(view(&state, restored).await?))
 }

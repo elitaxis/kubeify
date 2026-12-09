@@ -61,7 +61,8 @@ use kubeify_db::servers::CommandState;
 pub const ROLE: &str = "routing";
 /// Longest the leader waits before naming new generated / preview
 /// domains. Changes that can create candidates (resources created, moved,
-/// restored or deployed, environments restored, routing settings) wake it
+/// restored or deployed, a container port found, environments restored,
+/// pull request previews activated) wake it
 /// on any instance ([`wake_generated`], [`crate::wake`]); this is the
 /// backstop for a lost notification or a change without a wake-up.
 pub const INTERVAL: Duration = Duration::from_secs(60);
@@ -549,9 +550,10 @@ pub fn records_status(pushed: i64, applied: u64) -> bool {
     i64::try_from(applied).is_ok_and(|a| a <= pushed)
 }
 
-/// Syncs a server in the background (after an API change).
+/// Syncs a server in the background (after an API change). It does not
+/// wake the generated-domain pass: a change that can create a candidate
+/// also calls [`generated_changed`], once (not once per server kicked).
 pub fn kick(state: &AppState, server: ServerId) {
-    generated_changed(state);
     sync_in_background(state, server);
 }
 
