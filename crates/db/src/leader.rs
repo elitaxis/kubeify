@@ -16,11 +16,19 @@
 //! proves the connection alive; otherwise it pings. Ticks come every
 //! [`LeaderConfig::retry_interval`] while a role is unheld and every
 //! [`LeaderConfig::check_interval`] while any is held (the shorter when
-//! both). If a statement fails or times out, **every** role the session
-//! held steps down at once (cancelling each current [`Leadership`] token);
-//! the session reconnects and campaigns again — the same as a role losing
-//! its own connection before, only for all of the instance's roles
-//! together.
+//! both).
+//!
+//! A campaign that Postgres *rejects* — it runs into the session's
+//! `statement_timeout` (set below `op_timeout`, e.g. stuck behind a row lock
+//! on `leader_terms`) or fails with any other server error — rolls back its
+//! term bumps but not the session-level locks it already took, so the
+//! session releases those (only locks of roles it does not hold) and keeps
+//! going: roles it already held are unaffected. Only when the connection
+//! itself is in doubt — a ping fails, an I/O or protocol error, a
+//! client-side timeout (the server's state is then unknown), or the cleanup
+//! after a rejected campaign fails — does **every** role the session held
+//! step down at once (cancelling each current [`Leadership`] token); the
+//! session reconnects and campaigns again.
 //!
 //! # Failover bound
 //!
@@ -28,13 +36,15 @@
 //! releases the locks at once. A crashed or partitioned *host* sends
 //! nothing, so the session sets server-side limits (see
 //! [`session_settings`]): `idle_session_timeout` of
-//! `3 × check_interval + op_timeout` (a live leader is never idle longer
-//! than about one `check_interval`), plus TCP keepalives and
+//! `3 × max(check_interval, retry_interval) + op_timeout` (a live session
+//! is never idle longer than about one of those intervals — a pure follower
+//! only runs a statement every `retry_interval`), plus TCP keepalives and
 //! `tcp_user_timeout` for a session stuck mid-statement. Postgres therefore
 //! ends a vanished leader's session — releasing its locks — within that
 //! timeout, and a follower takes over at its next attempt: **at most
-//! `3 × check_interval + op_timeout + retry_interval`** (25 s with the
-//! defaults) instead of the kernel's ~2 h TCP keepalive default.
+//! `3 × max(check_interval, retry_interval) + op_timeout + retry_interval`**
+//! (25 s with the defaults) instead of the kernel's ~2 h TCP keepalive
+//! default.
 //!
 //! A partitioned leader notices on its next tick (bounded by `op_timeout`),
 //! so singleton work must tolerate a brief overlap: make it idempotent,
@@ -269,8 +279,15 @@ pub fn session_settings(config: &LeaderConfig) -> Vec<(&'static str, String)> {
     let idle = idle_session_timeout(config);
     let keepalive_secs = config.check_interval.as_secs().clamp(1, 60);
     vec![
-        // PG 14+. A live leader runs a statement every `check_interval`.
+        // PG 14+. A live session runs a statement every `check_interval`
+        // (leading) or `retry_interval` (campaigning).
         ("idle_session_timeout", format!("{}ms", idle.as_millis())),
+        // A slow statement errors on the server before the client gives up
+        // on it, so the session stays usable (see the module docs).
+        (
+            "statement_timeout",
+            format!("{}ms", statement_timeout(config).as_millis()),
+        ),
         // Dead-peer detection while a statement is in flight.
         ("tcp_keepalives_idle", keepalive_secs.to_string()),
         ("tcp_keepalives_interval", keepalive_secs.to_string()),
@@ -279,11 +296,34 @@ pub fn session_settings(config: &LeaderConfig) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// `3 × check_interval + op_timeout`, at least one second.
+/// `3 × max(check_interval, retry_interval) + op_timeout`, at least one
+/// second.
 fn idle_session_timeout(config: &LeaderConfig) -> Duration {
-    (config.check_interval.saturating_mul(3))
+    config
+        .check_interval
+        .max(config.retry_interval)
+        .saturating_mul(3)
         .saturating_add(config.op_timeout)
         .max(Duration::from_secs(1))
+}
+
+/// `¾ × op_timeout` (at least 1 ms): server-side limit per statement, so a
+/// slow campaign fails cleanly before the client-side `op_timeout` would
+/// leave the session in an unknown state.
+fn statement_timeout(config: &LeaderConfig) -> Duration {
+    (config.op_timeout.saturating_mul(3) / 4).max(Duration::from_millis(1))
+}
+
+/// Why a campaign failed.
+#[derive(Debug, thiserror::Error)]
+enum CampaignError {
+    /// Postgres rejected the statement (e.g. `statement_timeout`); the
+    /// session is still usable.
+    #[error("campaign rejected: {0}")]
+    Rejected(sqlx::Error),
+    /// The connection is in doubt.
+    #[error("{0}")]
+    Session(DbError),
 }
 
 async fn close(conn: PgConnection) {
@@ -529,7 +569,17 @@ impl Actor {
                     role.tx.send_replace(Some(leadership));
                 }
             }
-            Err(e) => {
+            Err(CampaignError::Rejected(e)) => {
+                // Roles already held are unaffected; only locks this failed
+                // statement may have taken (for candidates) are released.
+                tracing::warn!(holder = %self.holder, error = %e, "leader election: campaign rejected");
+                if let Err(e) = self.release_candidates(&candidates).await {
+                    tracing::warn!(holder = %self.holder, error = %e, "leader election: releasing unwon locks failed");
+                    self.lose_all("campaign cleanup failed");
+                }
+                return now + self.config.retry_interval;
+            }
+            Err(CampaignError::Session(e)) => {
                 tracing::warn!(holder = %self.holder, error = %e, "leader election: campaign failed");
                 self.lose_all("campaign failed");
                 return now + self.config.retry_interval;
@@ -565,11 +615,13 @@ impl Actor {
 
     /// Tries every candidate's lock and bumps the term of each one won, in
     /// one statement. Returns `(role index, term)` of the roles won.
-    async fn campaign(&mut self, candidates: &[usize]) -> Result<Vec<(usize, i64)>, DbError> {
+    async fn campaign(&mut self, candidates: &[usize]) -> Result<Vec<(usize, i64)>, CampaignError> {
         let conn = self
             .conn
             .as_mut()
-            .ok_or(DbError::Sqlx(sqlx::Error::PoolTimedOut))?;
+            .ok_or(CampaignError::Session(DbError::Sqlx(
+                sqlx::Error::PoolTimedOut,
+            )))?;
         let names: Vec<String> = candidates
             .iter()
             .map(|&i| self.roles[i].name.clone())
@@ -580,8 +632,8 @@ impl Actor {
             .collect();
         let ids: Vec<i32> = candidates.iter().map(|&i| self.roles[i].key.id).collect();
         // A role's term only moves when its lock was won in this statement.
-        // Should the statement fail after taking a lock, the caller drops
-        // the connection, which releases it.
+        // Should the statement fail after taking a lock, the caller releases
+        // it (`release_candidates`) or drops the connection.
         let attempt = sqlx::query!(
             r#"WITH won AS (
                    SELECT c.name FROM unnest($1::text[], $2::int4[], $3::int4[]) AS c(name, namespace, id)
@@ -599,8 +651,15 @@ impl Actor {
         )
         .fetch_all(&mut *conn);
         let rows = match tokio::time::timeout(self.config.op_timeout, attempt).await {
-            Ok(r) => r?,
-            Err(_) => return Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+            Ok(Ok(rows)) => rows,
+            // The server ended the statement (and its transaction) cleanly.
+            Ok(Err(e @ sqlx::Error::Database(_))) => return Err(CampaignError::Rejected(e)),
+            Ok(Err(e)) => return Err(CampaignError::Session(e.into())),
+            Err(_) => {
+                return Err(CampaignError::Session(DbError::Sqlx(
+                    sqlx::Error::PoolTimedOut,
+                )));
+            }
         };
         Ok(rows
             .into_iter()
@@ -609,6 +668,52 @@ impl Actor {
                 Some((candidates[pos], row.term))
             })
             .collect())
+    }
+
+    /// After a rejected campaign: unlocks every candidate's lock this
+    /// session holds. No role holds a candidate's lock (see
+    /// [`Self::candidates`]), so any such lock was taken by the failed
+    /// statement, whose term bump rolled back; releasing it keeps "lock
+    /// held ⇔ term bumped" and the lock's re-entrancy count at zero.
+    async fn release_candidates(&mut self, candidates: &[usize]) -> Result<(), DbError> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or(DbError::Sqlx(sqlx::Error::PoolTimedOut))?;
+        let namespaces: Vec<i32> = candidates
+            .iter()
+            .map(|&i| self.roles[i].key.namespace)
+            .collect();
+        let ids: Vec<i32> = candidates.iter().map(|&i| self.roles[i].key.id).collect();
+        // A two-int4 advisory key shows in pg_locks as classid/objid with
+        // objsubid 2. Only locks actually held are unlocked (no warnings).
+        // Repeated in case a lock was somehow taken more than once.
+        for _ in 0..4 {
+            let release = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FILTER (WHERE pg_advisory_unlock(c.namespace, c.id))
+                 FROM unnest($1::int4[], $2::int4[]) AS c(namespace, id)
+                 WHERE EXISTS (
+                     SELECT 1 FROM pg_locks l
+                     WHERE l.locktype = 'advisory' AND l.pid = pg_backend_pid()
+                       AND l.granted AND l.objsubid = 2
+                       AND l.classid = c.namespace::oid AND l.objid = c.id::oid
+                 )",
+            )
+            .bind(&namespaces)
+            .bind(&ids)
+            .fetch_one(&mut *conn);
+            let released = match tokio::time::timeout(self.config.op_timeout, release).await {
+                Ok(r) => r?,
+                Err(_) => return Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+            };
+            if released == 0 {
+                return Ok(());
+            }
+            tracing::info!(holder = %self.holder, released, "released locks of a rejected campaign");
+        }
+        Err(DbError::Config(
+            "advisory locks of a rejected campaign kept re-appearing".to_owned(),
+        ))
     }
 
     /// The session is gone (or suspect): every role it held steps down, and
@@ -730,6 +835,8 @@ mod tests {
         let get = |k: &str| s.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         // 3 × 5 s + 5 s.
         assert_eq!(get("idle_session_timeout"), Some("20000ms"));
+        // ¾ × 5 s.
+        assert_eq!(get("statement_timeout"), Some("3750ms"));
         assert_eq!(get("tcp_user_timeout"), Some("20000"));
         assert_eq!(get("tcp_keepalives_idle"), Some("5"));
         assert_eq!(get("tcp_keepalives_count"), Some("3"));
@@ -740,7 +847,20 @@ mod tests {
             op_timeout: Duration::from_millis(10),
         };
         let s = session_settings(&fast);
-        assert_eq!(s[0], ("idle_session_timeout", "1000ms".to_owned()));
-        assert_eq!(s[1], ("tcp_keepalives_idle", "1".to_owned()));
+        let get = |k: &str| s.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("idle_session_timeout").as_deref(), Some("1000ms"));
+        assert_eq!(get("tcp_keepalives_idle").as_deref(), Some("1"));
+        assert_eq!(get("statement_timeout").as_deref(), Some("7ms"));
+
+        // A pure follower only runs a statement every `retry_interval`: the
+        // idle limit must cover that too.
+        let slow_retry = LeaderConfig {
+            retry_interval: Duration::from_secs(30),
+            check_interval: Duration::from_secs(5),
+            op_timeout: Duration::from_secs(5),
+        };
+        let s = session_settings(&slow_retry);
+        let get = |k: &str| s.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("idle_session_timeout").as_deref(), Some("95000ms"));
     }
 }

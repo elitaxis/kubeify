@@ -224,8 +224,10 @@ async fn election_connection_applies_session_limits() {
         .await
         .unwrap();
     let mut expected = vec![
-        // 3 × 200 ms + 2 s.
+        // 3 × max(200 ms, 100 ms) + 2 s.
         ("idle_session_timeout", "2600ms"),
+        // ¾ × 2 s.
+        ("statement_timeout", "1500ms"),
     ];
     if tcp {
         expected.extend([("tcp_keepalives_count", "3"), ("tcp_user_timeout", "2600")]);
@@ -451,4 +453,105 @@ async fn an_aborted_role_task_releases_its_lock() {
     stop.cancel();
     keep_task.await.unwrap();
     other_task.await.unwrap();
+}
+
+/// Start time of the instance's leader-session statement that currently
+/// waits on a lock, if any.
+async fn blocked_campaign(pool: &sqlx::PgPool, holder: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT query_start::text FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name = $1
+           AND wait_event_type = 'Lock'",
+    )
+    .bind(format!("kubeify-leader:{holder}"))
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A campaign Postgres rejects — here stuck behind a row lock on
+/// `leader_terms` until the session's `statement_timeout` — costs nothing
+/// but the role being campaigned for: roles the instance already holds
+/// survive on the same session, and the lock the failed statement took is
+/// released (not leaked as an extra re-entrant count).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_campaign_keeps_the_roles_already_held() {
+    let db = db().await;
+    let stop = CancellationToken::new();
+    let (mut one, one_task) = LeaderElection::new(&db.pool, "held-one", "instance-a")
+        .with_config(fast())
+        .spawn(stop.clone());
+    let (mut two, two_task) = LeaderElection::new(&db.pool, "held-two", "instance-a")
+        .with_config(fast())
+        .spawn(stop.clone());
+    let lead_one = acquired(&mut one).await;
+    let lead_two = acquired(&mut two).await;
+    let pids = sessions_of(&db.pool, "instance-a").await;
+    assert_eq!(pids.len(), 1);
+
+    // Any write to the `slow` row blocks while the blocker holds it.
+    sqlx::query("INSERT INTO leader_terms (name, term, holder) VALUES ('slow', 7, 'nobody')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM leader_terms WHERE name = 'slow' FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let stop_slow = CancellationToken::new();
+    let election = LeaderElection::new(&db.pool, "slow", "instance-a").with_config(fast());
+    let key = election.lock_key();
+    let (mut slow, slow_task) = election.spawn(stop_slow.clone());
+
+    // Two distinct blocked campaigns: the first was rejected (after
+    // `statement_timeout`, 1.5 s) and the session campaigned again.
+    let first = eventually(T, "a blocked campaign", || {
+        blocked_campaign(&db.pool, "instance-a")
+    })
+    .await;
+    eventually(T, "a second blocked campaign", || async {
+        blocked_campaign(&db.pool, "instance-a")
+            .await
+            .filter(|started| *started != first)
+    })
+    .await;
+    assert!(!lead_one.is_lost(), "held role lost on a rejected campaign");
+    assert!(!lead_two.is_lost(), "held role lost on a rejected campaign");
+    assert!(!slow.is_leader());
+    assert_eq!(sessions_of(&db.pool, "instance-a").await, pids);
+
+    // Unblocked, the campaign succeeds with the next term.
+    blocker.rollback().await.unwrap();
+    let lead_slow = acquired(&mut slow).await;
+    assert_eq!(lead_slow.term(), 8);
+    assert_eq!(
+        term_holder(&db.pool, "slow").await,
+        (8, "instance-a".into())
+    );
+    assert!(!lead_one.is_lost() && !lead_two.is_lost());
+
+    // Stepping down releases the lock completely: no count leaked by the
+    // rejected attempts.
+    stop_slow.cancel();
+    slow_task.await.unwrap();
+    let mut probe = db.pool.acquire().await.unwrap();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .fetch_one(&mut *probe)
+        .await
+        .unwrap();
+    assert!(got, "the rejected campaign leaked its lock");
+    sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *probe)
+        .await
+        .unwrap();
+
+    stop.cancel();
+    one_task.await.unwrap();
+    two_task.await.unwrap();
 }
