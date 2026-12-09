@@ -14,7 +14,7 @@
 //!   five; the allocator learns changed endpoints from it. A report is
 //!   stored only when its stable content changed (traffic counters and
 //!   handshake times do not count, a peer's handshake going stale does) or
-//!   the stored one is older than [`REPORT_REFRESH`].
+//!   the stored one is older than [`REPORT_REFRESH`] (150 s).
 
 use std::time::Duration;
 
@@ -38,9 +38,11 @@ const RECENT_MESH_ERRORS: i64 = 5;
 /// How long an `ApplyMesh` may take on the agent.
 pub const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// An unchanged mesh or firewall report is stored again this often
-/// (`*_reported_at` stays at most this old while the agent is connected).
-pub const REPORT_REFRESH: Duration = Duration::from_secs(300);
+/// An unchanged mesh or firewall report is stored again this often, so
+/// `*_reported_at` stays at most this plus one metrics interval old while
+/// the agent is connected: well inside the 5 min after which the API calls
+/// a control-plane mesh report stale (`api::mesh`).
+pub const REPORT_REFRESH: Duration = Duration::from_secs(150);
 
 /// A peer whose last handshake is older than this counts as stale (the
 /// dashboard warns from the same age).
@@ -305,6 +307,14 @@ impl AgentHub {
             .ok()
             .and_then(|m| m.get(&(server, firewall)).copied())
             .is_some_and(|(k, at)| k == key && at.elapsed() < REPORT_REFRESH)
+    }
+
+    /// Forgets which reports of `server` this instance stored, so the next
+    /// ones are stored even when unchanged.
+    pub fn forget_network_reports(&self, server: ServerId) {
+        if let Ok(mut m) = self.network_recorded.lock() {
+            m.retain(|(s, _), _| *s != server);
+        }
     }
 
     fn network_recorded(&self, server: ServerId, firewall: bool, key: u64) {
