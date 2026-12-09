@@ -95,6 +95,9 @@ pub enum AgentCommand {
     DockerVolumeFiles(Box<pb::DockerVolumeFiles>),
     /// Operations: a scheduled-job run (carries the app's environment).
     DockerRunJob(Box<pb::DockerRunJob>),
+    /// Operations: replace file mounts of running containers in place and
+    /// reload (a database's renewed TLS certificate; carries its key).
+    DockerReloadFiles(Box<pb::DockerReloadFiles>),
     /// Builds: resolve a Git ref, scan host keys, read a file (carries Git
     /// credentials).
     GitResolve(Box<pb::GitResolve>),
@@ -190,6 +193,7 @@ impl AgentCommand {
             Self::DockerContainerAction(_) => "docker_container_action",
             Self::DockerVolumeFiles(_) => "docker_volume_files",
             Self::DockerRunJob(_) => "docker_run_job",
+            Self::DockerReloadFiles(_) => "docker_reload_files",
             Self::GitResolve(_) => "git_resolve",
             Self::BuildImage(_) => "build_image",
             Self::BuildCacheClear(_) => "build_cache_clear",
@@ -236,7 +240,7 @@ impl AgentCommand {
             | Self::BackupPrune(_)
             | Self::BackupDestinationTest(_) => true,
             Self::DockerPullImage(p) => p.auth.is_some(),
-            Self::DockerRunJob(_) => true,
+            Self::DockerRunJob(_) | Self::DockerReloadFiles(_) => true,
             Self::DockerVolumeFiles(f) => !f.data.is_empty(),
             Self::GitResolve(g) => g
                 .source
@@ -301,6 +305,7 @@ impl AgentCommand {
             }
             Self::DockerVolumeFiles(c) => pb::command::Kind::DockerVolumeFiles((**c).clone()),
             Self::DockerRunJob(c) => pb::command::Kind::DockerRunJob((**c).clone()),
+            Self::DockerReloadFiles(c) => pb::command::Kind::DockerReloadFiles((**c).clone()),
             Self::GitResolve(c) => pb::command::Kind::GitResolve((**c).clone()),
             Self::BuildImage(c) => pb::command::Kind::BuildImage((**c).clone()),
             Self::BuildCacheClear(c) => pb::command::Kind::BuildCacheClear((**c).clone()),
@@ -393,6 +398,8 @@ pub enum CommandOutput {
     VolumeFiles(Box<pb::VolumeFilesResult>),
     /// `docker_run_job`.
     DockerJob(Box<pb::DockerJobResult>),
+    /// `docker_reload_files`.
+    DockerFilesReloaded(Box<pb::DockerFilesReloaded>),
     /// `git_resolve`.
     GitResolved(Box<pb::GitResolved>),
     /// `build_image`.
@@ -479,6 +486,9 @@ impl CommandOutput {
                 Self::VolumeFiles(Box::new(f.clone()))
             }
             Some(pb::command_result::Output::DockerJob(j)) => Self::DockerJob(Box::new(*j)),
+            Some(pb::command_result::Output::DockerFilesReloaded(r)) => {
+                Self::DockerFilesReloaded(Box::new(r.clone()))
+            }
             Some(pb::command_result::Output::GitResolved(r)) => {
                 Self::GitResolved(Box::new(r.clone()))
             }

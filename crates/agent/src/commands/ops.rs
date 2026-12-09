@@ -190,6 +190,19 @@ impl Executor {
                     Err(e) => failed(e),
                 }
             }
+            Kind::DockerReloadFiles(r) => {
+                let (Some(rt), Some(docker)) = (self.docker.as_ref(), docker) else {
+                    return result(
+                        Status::Failed,
+                        "Docker is not available on this agent",
+                        "docker_unavailable",
+                    );
+                };
+                match crate::docker::reload::run(rt, &docker, &r).await {
+                    Ok(out) => ok(Output::DockerFilesReloaded(out)),
+                    Err(e) => failed(e),
+                }
+            }
             Kind::DockerRunJob(j) => {
                 let Some(rt) = self.docker.as_ref() else {
                     return result(

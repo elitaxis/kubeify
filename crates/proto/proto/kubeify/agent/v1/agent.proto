@@ -297,6 +297,11 @@ message Command {
     DockerVolumeFiles docker_volume_files = 42;
     // Run a one-off job container (scheduled jobs) and wait for it.
     DockerRunJob docker_run_job = 43;
+    // Replace the content of file mounts of a resource's running
+    // containers in place and run a command in each (a database's renewed
+    // TLS certificate, reloaded without a restart). Sealed: carries keys.
+    // Answered with `docker_files_reloaded`.
+    DockerReloadFiles docker_reload_files = 44;
 
     // Routing (Phase 5). Tags 70-79 are reserved for routing.
     // The full HTTP routing of this server's edge (and, on a control-plane
@@ -519,6 +524,7 @@ message CommandResult {
     ChannelClosed channel_closed = 40;
     VolumeFilesResult volume_files = 41;
     DockerJobResult docker_job = 42;
+    DockerFilesReloaded docker_files_reloaded = 43;
 
     // Routing (Phase 5). Tags 70-79 are reserved for routing.
     EdgeRoutingStatus edge_routing = 70;
@@ -1011,6 +1017,35 @@ message DockerContainerAction {
   // For remove: the edge router (the replica leaves the resource's
   // routes first). Absent from older control planes: routes unchanged.
   EdgeSettings edge = 5;
+}
+
+// Replaces file mounts of a resource's running containers. The agent
+// writes each file in place into the host file that is already bind-mounted
+// at `path` (from its own files directory; a path the container does not
+// have as such a mount is refused), so the container sees the new content
+// at once and keeps it across restarts of the same container, then runs
+// `reload` in each container (as root, with the container's environment)
+// and fails when it exits non-zero.
+message DockerReloadFiles {
+  string resource_id = 1;
+  repeated ReloadFile files = 2;
+  // Program and arguments (empty: write only).
+  repeated string reload = 3;
+  // Longest the reload may take per container (0 = 60 s).
+  uint32 timeout_seconds = 4;
+}
+
+message ReloadFile {
+  // Mount path in the container.
+  string path = 1;
+  bytes content = 2;
+}
+
+message DockerFilesReloaded {
+  // Containers updated (running replicas of the resource).
+  repeated string containers = 1;
+  // Output of the reload commands (capped, no secrets expected).
+  string output = 2;
 }
 
 // File operations in a named volume, executed in a short-lived helper
