@@ -525,8 +525,18 @@ impl SelfUpdater {
             .map_err(|e| fail("release_untrusted", e.to_string()))
     }
 
-    /// `ReleaseFetch`.
+    /// `ReleaseFetch`: a release file from a `file://` mirror on this host.
+    /// The control plane fetches HTTP(S) sources itself and only asks an
+    /// agent for host paths its container cannot see, so anything but
+    /// `file://` is refused (the agent never makes requests to URLs it is
+    /// handed).
     pub async fn release_fetch(&self, c: &pb::ReleaseFetch) -> Result<pb::ReleaseFile, Failure> {
+        if !release_fetch_base_allowed(&c.base_url) {
+            return Err(fail(
+                "invalid_command",
+                "release files are only read from a file:// mirror on this host",
+            ));
+        }
         let limit = allowed_release_path(&c.path)
             .ok_or_else(|| fail("invalid_command", "not a release manifest path"))?;
         let src =
@@ -992,6 +1002,13 @@ pub struct HostStatusFile {
     pub version: String,
 }
 
+/// Whether `ReleaseFetch` may read from `base`: a local `file://` mirror
+/// only (an absolute path, no host part).
+fn release_fetch_base_allowed(base: &str) -> bool {
+    base.strip_prefix("file://")
+        .is_some_and(|p| p.starts_with('/') && !p.split('/').any(|s| s == ".."))
+}
+
 /// The size limit for an allowed release path, `None` when not allowed.
 #[must_use]
 pub fn allowed_release_path(path: &str) -> Option<u64> {
@@ -1019,6 +1036,42 @@ mod tests {
             config_dir: dir.join("etc"),
             state_dir: dir.join("var"),
         }
+    }
+
+    /// Security review (info): the agent reads release files only from a
+    /// local mirror; the control plane fetches HTTP(S) sources itself.
+    #[test]
+    fn release_fetch_reads_local_mirrors_only() {
+        assert!(release_fetch_base_allowed("file:///srv/kubeify-mirror"));
+        for bad in [
+            "https://github.com/elitaxis/kubeify/releases",
+            "http://169.254.169.254/latest",
+            "file://host/srv/mirror",
+            "file:///srv/../etc",
+            "ftp://x/y",
+            "",
+        ] {
+            assert!(!release_fetch_base_allowed(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn release_fetch_refuses_remote_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = SelfUpdater::with_layout(
+            &paths(dir.path()),
+            dir.path().join("bin/kubeify-agent"),
+            dir.path().join("kubeify"),
+            false,
+        );
+        let e = u
+            .release_fetch(&pb::ReleaseFetch {
+                base_url: "https://example.com/releases".into(),
+                path: "channel/stable.json".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_command");
     }
 
     #[test]
