@@ -1068,7 +1068,9 @@ secure. Compression is left to Postgres (TOAST for long lines).
   the current spec's command, ports and TLS mounts, the current port
   allocations and the stored TLS material (bundle resealed), so the
   exposure a database runs with is always the one it shows. A public database may have one domain
-  ([n58](decisions.md#n58)): routing lists it as a TLS name only (no
+  ([n58](decisions.md#n58); enforced with the resource row locked in the
+  domain's write transaction, `routing::domains::lock_database_domain`):
+  routing lists it as a TLS name only (no
   HTTP route), the certificates leader issues its Let's Encrypt
   certificate, and `ensure` installs it (the org's own certificates
   only) in place of the internal one. Redis/Valkey publish a

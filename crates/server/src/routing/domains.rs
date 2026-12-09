@@ -311,9 +311,9 @@ pub async fn prepare(
 }
 
 /// The public port a database's domain names, after checking that it may
-/// have one: public (exposure on), on a server (Docker mode; Kubernetes
-/// environments publish databases through the cluster) and without another
-/// domain (`id` is the domain being written).
+/// have one: public (exposure on), without another domain (`id` is the
+/// domain being written) and on a server (Docker mode; Kubernetes
+/// environments publish databases through the cluster).
 async fn database_domain_target(
     state: &AppState,
     r: &Resource,
@@ -330,12 +330,15 @@ async fn database_domain_target(
             kind: "database",
             id: r.id.to_string(),
         })?;
-    if !settings.as_ref().is_some_and(|s| s.public) {
-        return Err(conflict(
-            "database_private",
-            "a database gets a domain only while it is public: turn public access on first (its domain names the public port)".to_owned(),
-        ));
-    }
+    // Checked again under the resource row lock when the domain is written
+    // ([`lock_database_domain`]).
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    database_domain_rules(&mut conn, r, id).await?;
+    drop(conn);
     if r.server_id.is_none()
         || crate::k8s::deploy::target(state, r.environment_id)
             .await?
@@ -346,17 +349,65 @@ async fn database_domain_target(
             "databases in Kubernetes environments cannot have a domain yet".to_owned(),
         ));
     }
-    if db::list_for_resource(&state.pool, r.id)
+    Ok(engine.public_port())
+}
+
+/// The rules of a database's domain that depend on other writes: the
+/// database is public (exposure on) and has no other domain (`id` is the
+/// domain being written).
+async fn database_domain_rules(
+    conn: &mut PgConnection,
+    r: &Resource,
+    id: Uuid,
+) -> Result<(), crate::error::ApiError> {
+    let conflict = |reason: &'static str, msg: &str| {
+        crate::auth::with_reason(CoreError::Conflict(msg.to_owned()), reason)
+    };
+    if !kubeify_db::ops::get_database(&mut *conn, r.id.as_uuid())
+        .await?
+        .is_some_and(|s| s.public)
+    {
+        return Err(conflict(
+            "database_private",
+            "a database gets a domain only while it is public: turn public access on first (its domain names the public port)",
+        ));
+    }
+    if db::list_for_resource(&mut *conn, r.id)
         .await?
         .iter()
         .any(|d| d.id != id)
     {
         return Err(conflict(
             "database_domain_exists",
-            "a database has at most one domain: change or remove the one it has".to_owned(),
+            "a database has at most one domain: change or remove the one it has",
         ));
     }
-    Ok(engine.public_port())
+    Ok(())
+}
+
+/// In the transaction that writes domain `id` of `r`: for a database, locks
+/// its resource row (`SELECT … FOR UPDATE`) and checks its domain rules
+/// again under the lock. Two concurrent writes of a domain for one database
+/// (or a domain and an exposure change, which locks the same row) are
+/// serialized, so a database never ends up with two domains, or one while
+/// private. (A unique index cannot say this: the domains table does not
+/// know which resources are databases.) Other resources: nothing.
+pub async fn lock_database_domain(
+    conn: &mut PgConnection,
+    r: &Resource,
+    id: Uuid,
+) -> Result<(), crate::error::ApiError> {
+    if r.kind != "database" {
+        return Ok(());
+    }
+    kubeify_db::deploy::lock_resource(&mut *conn, r.id)
+        .await?
+        .filter(|l| l.deleted_at.is_none())
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "resource",
+            id: r.id.to_string(),
+        })?;
+    database_domain_rules(conn, r, id).await
 }
 
 /// What a database's domain may not set: it routes no HTTP (no paths,

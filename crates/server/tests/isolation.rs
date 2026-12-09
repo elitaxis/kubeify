@@ -3461,3 +3461,61 @@ async fn renewal_redeploys_do_not_ship_staged_changes() {
     assert!(vars.to_string().contains("STAGED_ONLY"), "{vars}");
     c.s.shutdown().await;
 }
+
+/// A database has at most one domain, also under concurrent writes
+/// (council round 4 #4): the check runs again with the resource row
+/// locked, so of several domains created at once exactly one is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_database_domains_store_one() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Domains").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let path = format!("/api/v1/resources/{pg}/domains");
+    for round in 0..3 {
+        let results = futures::future::join_all((0..6).map(|i| {
+            owner.post(
+                &path,
+                json!({"hostname": format!("db{round}-{i}.kp5c-race.net")}),
+            )
+        }))
+        .await;
+        let created = results.iter().filter(|r| r.0.as_u16() == 201).count();
+        for r in &results {
+            assert!(
+                r.0.as_u16() == 201
+                    || (r.0.as_u16() == 409 && r.1["reason"] == "database_domain_exists"),
+                "{r:?}"
+            );
+        }
+        assert_eq!(created, usize::from(round == 0), "{results:?}");
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM domains WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&pg).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
+    c.s.shutdown().await;
+}

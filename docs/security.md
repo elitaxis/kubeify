@@ -2004,7 +2004,10 @@ audited).
 *Public certificates for a database's domain.* A public database in a
 Docker environment may have one custom domain (`POST
 /resources/{id}/domains`, `domain:manage`, the same ownership, cross-org
-conflict and audit checks as an app's domain; only the host name:
+conflict and audit checks as an app's domain; "public" and "one" are
+checked again in the write transaction with the database's resource row
+locked, the lock exposure changes take too, so concurrent writes cannot
+store a second domain or one for a database just made private; only the host name:
 paths, headers, redirects, basic auth, rate limits, allow-lists and
 wildcards are refused, `database_domain`). The domain names the public
 port; it is never an HTTP route (before this, a custom domain on a

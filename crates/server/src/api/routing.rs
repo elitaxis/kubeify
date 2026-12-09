@@ -365,6 +365,7 @@ pub async fn create_domain(
     let id = Uuid::now_v7();
     let w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::lock_database_domain(m.conn(), &r, id).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, id, &w, public_host.as_deref()).await?;
     db::insert(
@@ -481,6 +482,7 @@ pub async fn update_domain(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::lock_database_domain(m.conn(), &r, before.id).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     db::update(m.conn(), before.id, &w)
