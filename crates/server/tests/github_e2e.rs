@@ -477,6 +477,7 @@ async fn github_push_and_preview_end_to_end() {
             ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
             ("KUBEIFY_DEPLOY_REGISTRY_BIND", &dind_ip),
             ("KUBEIFY_DEPLOY_BUILDKIT_IMAGE", &pinned),
         ],

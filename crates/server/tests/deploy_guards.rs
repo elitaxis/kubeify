@@ -65,6 +65,7 @@ async fn setup() -> Ctx {
             ),
             ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
             ("KUBEIFY_JOBS_CONCURRENCY", "16"),
         ],
     )

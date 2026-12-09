@@ -232,8 +232,8 @@ pub const KEYS: &[Key] = &[
     key(
         "database.min_connections",
         Kind::Int,
-        "0",
-        "Idle connections kept open.",
+        "2",
+        "Idle connections kept open (at most database.max_connections). Pooled connections are recycled after 4 hours and closed after 10 minutes idle beyond these.",
     ),
     key(
         "database.acquire_timeout",
@@ -529,7 +529,13 @@ pub const KEYS: &[Key] = &[
         "jobs.maintenance_interval",
         Kind::Duration,
         "60s",
-        "Period of the leader-only maintenance task.",
+        "Period of the leader-only maintenance task (time-sensitive housekeeping: expired job leases, deployment requests, interrupted deployments).",
+    ),
+    key(
+        "jobs.prune_interval",
+        Kind::Duration,
+        "15m",
+        "Period of the leader-only pruning (finished jobs, expired sessions and audit entries, purged projects and resources, GitHub retention, deployment history). Never shorter than jobs.maintenance_interval.",
     ),
     key(
         "agent.enabled",
@@ -954,8 +960,8 @@ pub const KEYS: &[Key] = &[
     key(
         "notifications.dispatch_interval",
         Kind::Duration,
-        "5s",
-        "How often the notification dispatcher looks for events that were not dispatched yet (events normally dispatch at once).",
+        "60s",
+        "How often the notification dispatcher looks for events that were not dispatched yet (events normally dispatch at once, woken by NOTIFY; this is the safety net).",
     ),
     key(
         "notifications.coalesce_window",
@@ -1060,6 +1066,9 @@ pub struct RateLimitConfig {
     pub trusted_proxies: Vec<IpNet>,
 }
 
+/// Idle pool connections kept by default (capped by `database.max_connections`).
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 2;
+
 /// Database settings.
 #[derive(Clone)]
 pub struct DatabaseConfig {
@@ -1157,6 +1166,8 @@ pub struct JobsConfig {
     pub retention: Duration,
     /// Maintenance task period.
     pub maintenance_interval: Duration,
+    /// Pruning period of the maintenance task.
+    pub prune_interval: Duration,
 }
 
 /// Leader election timing.
@@ -2161,6 +2172,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
             secs(60),
             Duration::from_millis(100),
         ),
+        prune_interval: r.duration("jobs.prune_interval", secs(900), Duration::from_millis(100)),
     };
     let leader = LeaderTiming {
         retry_interval: r.duration("leader.retry_interval", secs(5), Duration::from_millis(50)),
@@ -2240,7 +2252,7 @@ fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
         ),
         dispatch_interval: r.duration(
             "notifications.dispatch_interval",
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             Duration::from_millis(50),
         ),
         coalesce_window: r.duration(
@@ -3208,7 +3220,12 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
 fn build_database(r: &mut Reader<'_>) -> Option<DatabaseConfig> {
     let url = database_url(r);
     let max_connections = r.int("database.max_connections", 20_u32, 1, 10_000);
-    let min_connections = r.int("database.min_connections", 0_u32, 0, 10_000);
+    let min_connections = r.int(
+        "database.min_connections",
+        DEFAULT_MIN_CONNECTIONS.min(max_connections),
+        0,
+        10_000,
+    );
     if min_connections > max_connections {
         r.err(
             "database.min_connections",
