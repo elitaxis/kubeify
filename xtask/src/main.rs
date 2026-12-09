@@ -10,6 +10,7 @@
 //! | `dist`             | Reproducible static musl release binaries (`kubeify`, `kubeify-server`, `kubeify-agent`) into `dist/`. |
 //! | `release-manifest` | Writes `manifest.json` (binaries + SHA-256, images by digest, compatibility). |
 //! | `sign-manifest`    | Signs it with minisign (`MINISIGN_SECRET_KEY`, optional `MINISIGN_PASSWORD`) and verifies the result against the committed public key. |
+//! | `sign-sums`        | Signs `SHA256SUMS` the same way (trusted comment `kubeify-release-sums version=<v>`; `install.sh` checks it). |
 //! | `check-signing-key`| Fails fast when the signing secret is missing or does not match the committed public key. |
 //! | `verify-manifest`  | Verifies a manifest and signature with a public key (for users and CI). |
 //! | `keygen`           | Generates a minisign key pair outside the repository (dev mirrors or the real release key). |
@@ -111,6 +112,19 @@ enum Cmd {
         #[arg(long, default_value = release::PUBKEY_PATH)]
         pubkey: PathBuf,
     },
+    /// Sign `SHA256SUMS` with minisign (secret from `MINISIGN_SECRET_KEY`);
+    /// `install.sh` checks the signature before trusting the checksums.
+    SignSums {
+        /// The checksum file; the signature goes to `<file>.minisig`.
+        #[arg(long, default_value = "dist/SHA256SUMS")]
+        file: PathBuf,
+        /// Release version (in the trusted comment).
+        #[arg(long)]
+        version: String,
+        /// Public key the signature must verify with.
+        #[arg(long, default_value = release::PUBKEY_PATH)]
+        pubkey: PathBuf,
+    },
     /// Check that `MINISIGN_SECRET_KEY` matches the committed public key.
     CheckSigningKey {
         /// Public key file.
@@ -152,6 +166,11 @@ fn main() -> ExitCode {
         } => dist::run(&target, &out, !no_zig, dev, &profile),
         Cmd::ReleaseManifest(a) => release::write_manifest(&a),
         Cmd::SignManifest { manifest, pubkey } => release::sign(&manifest, &pubkey),
+        Cmd::SignSums {
+            file,
+            version,
+            pubkey,
+        } => release::sign_sums(&file, &version, &pubkey),
         Cmd::CheckSigningKey { pubkey } => release::check_signing_key(&pubkey),
         Cmd::VerifyManifest { manifest, pubkey } => release::verify(&manifest, &pubkey),
         Cmd::Keygen { out, unencrypted } => keys::keygen(&out, unencrypted),
