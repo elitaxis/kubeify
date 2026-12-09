@@ -196,11 +196,49 @@ fn redirect_to(target: &str, https: bool) -> Value {
     }})
 }
 
+/// Middleware refusing every client (the deny routers of allowlisted
+/// routes): no TCP client has the broadcast address.
+pub const DENY_ALL: &str = "kubeify-deny-all";
+
+/// `(ClientIP(`a`) || ClientIP(`b`))` over the valid CIDRs/addresses in
+/// `ranges` (`None` when there are none).
+fn client_ip_matcher(ranges: &[String]) -> Option<String> {
+    let parts: Vec<String> = ranges
+        .iter()
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.bytes()
+                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'/'))
+        })
+        .map(|c| format!("ClientIP(`{c}`)"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("({})", parts.join(" || ")))
+}
+
 /// Routers and middlewares of a server's edge (everything but the
 /// services, which depend on the current replicas). `local_acme` is the
 /// challenge upstream when [`AcmeTarget::Local`].
 #[must_use]
 pub fn edge_routing(spec: &ServerRouting, local_acme: Option<&str>) -> Value {
+    edge_routing_guarded(spec, local_acme, &[])
+}
+
+/// [`edge_routing`], with the source ranges of this server's own
+/// containers (`internal`: its Docker networks, loopback). The edge sits
+/// on every environment network, so a container next to it reaches it
+/// with an address from those ranges, and an IP allowlist that happens to
+/// cover them would let another tenant's container in. A route with an
+/// allowlist therefore never serves those sources: its router excludes
+/// them (`!ClientIP(...)`) and a deny router with the same rule and
+/// priority answers them with 403 (an exclusive pair, so a less specific
+/// route on the same host cannot serve them either).
+#[must_use]
+pub fn edge_routing_guarded(
+    spec: &ServerRouting,
+    local_acme: Option<&str>,
+    internal: &[String],
+) -> Value {
     let mut routers = Map::new();
     let mut mw = Map::new();
     let mut services = Map::new();
@@ -211,19 +249,47 @@ pub fn edge_routing(spec: &ServerRouting, local_acme: Option<&str>) -> Value {
         HTTPS_REDIRECT.into(),
         json!({"redirectScheme": {"scheme": "https", "permanent": true}}),
     );
+    let internal_match = client_ip_matcher(internal);
     for r in &spec.routes {
         let id = compact(&r.id);
         let chain = middlewares(r, &mut mw);
         let svc = service_name(&r.key, r.target_port);
-        let rl = rule(&r.hostname, &r.path_prefix);
+        let plain = rule(&r.hostname, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
+        // Allowlisted: this server's own containers never pass.
+        let guard = internal_match
+            .as_deref()
+            .filter(|_| !r.ip_allowlist.is_empty());
+        let rl = match guard {
+            Some(m) => format!("({plain}) && !{m}"),
+            None => plain.clone(),
+        };
+        if let Some(m) = guard {
+            mw.insert(
+                DENY_ALL.into(),
+                json!({"ipAllowList": {"sourceRange": ["255.255.255.255/32"]}}),
+            );
+            let deny = format!("({plain}) && {m}");
+            routers.insert(
+                format!("d-{id}-tls-local"),
+                json!({"entryPoints": ["websecure"], "rule": deny, "priority": prio,
+                       "middlewares": [DENY_ALL], "service": "noop@internal", "tls": {}}),
+            );
+            if !r.https_redirect {
+                routers.insert(
+                    format!("d-{id}-web-local"),
+                    json!({"entryPoints": ["web"], "rule": deny, "priority": prio,
+                           "middlewares": [DENY_ALL], "service": "noop@internal"}),
+                );
+            }
+        }
         routers.insert(
             format!("d-{id}-tls"),
             json!({"entryPoints": ["websecure"], "rule": rl, "priority": prio,
                    "middlewares": chain, "service": svc, "tls": {}}),
         );
         let web = if r.https_redirect {
-            json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
+            json!({"entryPoints": ["web"], "rule": plain, "priority": prio,
                    "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"})
         } else {
             json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
@@ -562,6 +628,50 @@ mod tests {
         assert_eq!(mw["d-b-auth"]["basicAuth"]["removeHeader"], true);
         assert_eq!(mw["d-b-rl"]["rateLimit"]["burst"], 20);
         assert_eq!(mw["d-b-hdr"]["headers"]["customRequestHeaders"]["X-A"], "1");
+    }
+
+    /// Security review (low): a route with an IP allowlist never serves
+    /// this server's own containers (another tenant's container next to
+    /// the edge has a private source address an allowlist may cover): an
+    /// exclusive pair of routers with the same rule and priority, the deny
+    /// one answering 403. Routes without an allowlist are unchanged.
+    #[test]
+    fn allowlisted_routes_refuse_local_containers() {
+        let mut a = route("a", "app.example.com", "/admin");
+        a.ip_allowlist = vec!["10.0.0.0/8".into()];
+        a.https_redirect = false;
+        let open = route("o", "app.example.com", "/");
+        let spec = ServerRouting {
+            routes: vec![a, open],
+            ..ServerRouting::default()
+        };
+        let internal = vec![
+            "172.18.0.0/16".to_owned(),
+            "fd00:1::/64".to_owned(),
+            "bad`) || Host(`x".to_owned(),
+        ];
+        let c = edge_routing_guarded(&spec, None, &internal);
+        let r = &c["http"]["routers"];
+        let m = "(ClientIP(`172.18.0.0/16`) || ClientIP(`fd00:1::/64`))";
+        let plain = "Host(`app.example.com`) && PathPrefix(`/admin`)";
+        assert_eq!(r["d-a-tls"]["rule"], format!("({plain}) && !{m}"));
+        assert_eq!(r["d-a-web"]["rule"], format!("({plain}) && !{m}"));
+        for name in ["d-a-tls-local", "d-a-web-local"] {
+            assert_eq!(r[name]["rule"], format!("({plain}) && {m}"), "{name}");
+            assert_eq!(r[name]["priority"], r["d-a-tls"]["priority"], "{name}");
+            assert_eq!(r[name]["middlewares"], json!([DENY_ALL]), "{name}");
+        }
+        assert_eq!(
+            c["http"]["middlewares"][DENY_ALL]["ipAllowList"]["sourceRange"],
+            json!(["255.255.255.255/32"])
+        );
+        // The route without an allowlist is untouched.
+        assert_eq!(r["d-o-tls"]["rule"], "Host(`app.example.com`)");
+        assert!(r.get("d-o-tls-local").is_none());
+        // Without known ranges nothing changes.
+        let plain_c = edge_routing(&spec, None);
+        assert_eq!(plain_c["http"]["routers"]["d-a-tls"]["rule"], plain);
+        assert!(plain_c["http"]["routers"].get("d-a-tls-local").is_none());
     }
 
     #[test]

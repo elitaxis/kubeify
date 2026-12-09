@@ -993,6 +993,9 @@ struct Desired {
     local_acme: Option<String>,
     /// Route networks that do not exist (set by [`converge`]).
     missing_networks: BTreeSet<String>,
+    /// Source ranges of this server's own containers (its Docker bridge
+    /// networks, loopback): allowlisted routes never serve them.
+    internal: Vec<String>,
 }
 
 impl Desired {
@@ -1036,6 +1039,7 @@ impl Desired {
             layout,
             local_acme,
             missing_networks: BTreeSet::new(),
+            internal: Vec::new(),
         }
     }
 
@@ -1073,7 +1077,11 @@ impl Desired {
             ));
         }
         if only.is_none() {
-            let mut routing = render::edge_routing(&self.routing, self.local_acme.as_deref());
+            let mut routing = render::edge_routing_guarded(
+                &self.routing,
+                self.local_acme.as_deref(),
+                &self.internal,
+            );
             if let Some(tcp) = self.control_plane_passthrough() {
                 routing["tcp"] = tcp;
             }
@@ -1344,6 +1352,71 @@ async fn network_exists(docker: &Docker, name: &str) -> Option<bool> {
     }
 }
 
+/// File (under the edge state directory) with the local ranges the
+/// routing file was last rendered with.
+const INTERNAL_FILE: &str = "internal.json";
+
+/// Source ranges of this server's own containers: the subnets of every
+/// Docker bridge network here (any container next to the edge connects
+/// from one of them, directly or through a bridge gateway) and loopback.
+/// `None` when Docker cannot be asked.
+async fn local_ranges(docker: &Docker) -> Option<Vec<String>> {
+    let opts = bollard::query_parameters::ListNetworksOptions {
+        filters: Some([("driver".to_owned(), vec!["bridge".to_owned()])].into()),
+    };
+    let nets = tokio::time::timeout(Duration::from_secs(10), docker.list_networks(Some(opts)))
+        .await
+        .ok()?
+        .ok()?;
+    let mut out: BTreeSet<String> = ["127.0.0.0/8", "::1/128"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for n in nets {
+        for c in n.ipam.and_then(|i| i.config).unwrap_or_default() {
+            if let Some(sub) = c.subnet.filter(|s| is_cidr(s)) {
+                out.insert(sub);
+            }
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// Whether `s` is `address/length`.
+fn is_cidr(s: &str) -> bool {
+    let Some((a, l)) = s.split_once('/') else {
+        return false;
+    };
+    match (a.parse::<std::net::IpAddr>(), l.parse::<u8>()) {
+        (Ok(std::net::IpAddr::V4(_)), Ok(len)) => len <= 32,
+        (Ok(std::net::IpAddr::V6(_)), Ok(len)) => len <= 128,
+        _ => false,
+    }
+}
+
+/// Sets `d.internal` from Docker (keeping the last known ranges when
+/// Docker cannot be asked) and returns whether they differ from those the
+/// routing file was last rendered with.
+async fn refresh_internal(docker: &Docker, edge_dir: &Path, d: &mut Desired) -> bool {
+    let path = edge_dir.join(INTERNAL_FILE);
+    let saved: Vec<String> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    d.internal = match local_ranges(docker).await {
+        Some(r) => r,
+        None => saved.clone(),
+    };
+    d.internal != saved
+}
+
+fn save_internal(edge_dir: &Path, d: &Desired) {
+    let raw = serde_json::to_vec(&d.internal).unwrap_or_default();
+    if let Err(e) = std::fs::write(edge_dir.join(INTERNAL_FILE), raw) {
+        tracing::warn!(error = %e, "cannot record the edge's local ranges");
+    }
+}
+
 /// Attaches `container` to every network the edge needs and returns the
 /// ones that do not exist. A route's environment network is created by its
 /// first rollout: a resource placed here but never deployed has none yet.
@@ -1392,16 +1465,26 @@ async fn converge(
     report: &dyn super::Report,
 ) -> Result<Desired, RuntimeError> {
     let mut d = Desired::load(docker, edge_dir, settings).await;
+    // A network created since the routing file was written (another
+    // tenant's first deploy) re-renders it: allowlisted routes refuse it.
+    let ranges_changed = refresh_internal(docker, edge_dir, &mut d).await;
     let current = current_edge(docker).await;
     let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
         *running && *label == d.layout.label() && *image == settings.image
     });
     if up_to_date {
         d.missing_networks = attach(docker, &d, naming::EDGE_CONTAINER).await?;
-        let files = match change {
+        let mut files = match change {
             Change::Key(k) => d.files(Some(k)),
             Change::Routing => d.files(None),
         };
+        if ranges_changed && let Change::Key(_) = change {
+            files.extend(
+                d.files(None)
+                    .into_iter()
+                    .filter(|(name, _)| name == ROUTING_FILE),
+            );
+        }
         upload_files(docker, naming::EDGE_CONTAINER, &files, true).await?;
         if matches!(change, Change::Routing) {
             prune_files(docker, &files).await?;
@@ -1439,6 +1522,7 @@ async fn converge(
         confirm_all(docker, &d, &Change::Routing, &d.files(None)).await?;
     }
     save_published(edge_dir, &d.layout.host_ports());
+    save_internal(edge_dir, &d);
     Ok(d)
 }
 
@@ -2184,6 +2268,25 @@ mod tests {
         assert_eq!(parse_cp_static(""), (CP_WEBSECURE_PORT, false));
     }
 
+    /// Security review (low): only well-formed Docker subnets become the
+    /// edge's local ranges (they end up in Traefik rules).
+    #[test]
+    fn local_ranges_are_cidrs() {
+        for ok in ["172.18.0.0/16", "10.213.37.0/24", "fd00:1::/64", "::1/128"] {
+            assert!(is_cidr(ok), "{ok}");
+        }
+        for bad in [
+            "172.18.0.0",
+            "172.18.0.0/33",
+            "fd00::/129",
+            "x/8",
+            "1.2.3.4/8`)",
+            "",
+        ] {
+            assert!(!is_cidr(bad), "{bad}");
+        }
+    }
+
     /// Council P5 R1 (DS M4): when the edge publishes 443 on a control-plane
     /// host (the installer's Traefik does not), the panel domain is passed
     /// through to the installer's Traefik; never on a front door.
@@ -2203,6 +2306,7 @@ mod tests {
             },
             local_acme: None,
             missing_networks: BTreeSet::new(),
+            internal: Vec::new(),
         };
         let routing_file = |d: &Desired| -> Value {
             let files = d.files(None);
