@@ -1977,7 +1977,10 @@ exposure, see below) taken from what is stored now, so variables,
 limits or a version saved but not deployed are never shipped under the
 system's name; freeze windows refuse it (retried with backoff), and like
 any redeploy it needs no approval (it deploys nothing new); a database
-redeploy restarts it (stop, then start). What the container serves is tracked from the current
+redeploy restarts it (stop, then start). It never starts a stopped
+database: a stop that lands after the renewal job read the database is
+seen with its row locked and the redeploy is dropped (the next start
+carries the stored certificate). What the container serves is tracked from the current
 deployment's snapshot (file fingerprints) or the last live reload, so a
 rollback to an older release is caught up again. Renewals are audited
 (`database.tls_renew`, `database.tls_deliver`, `database.tls_renew_failed`

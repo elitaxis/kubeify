@@ -72,6 +72,11 @@ pub struct Request {
     /// applied when it is dispatched). The caller passes the resource with
     /// the prospective spec.
     pub exposure: Option<Exposure>,
+    /// Refuse (`409 resource_stopped`) when the resource is stopped by the
+    /// time its row is locked, like a restart: a system redeploy (a
+    /// certificate renewal's) must not start a resource someone stopped
+    /// after it was decided.
+    pub only_if_running: bool,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -102,6 +107,7 @@ impl Request {
             override_freeze: false,
             emergency: false,
             exposure: None,
+            only_if_running: false,
         }
     }
 }
@@ -615,6 +621,12 @@ async fn start_fresh(
         .ok_or_else(|| not_found("resource", resource.id))?;
     if locked.desired_state == "stopped" && req.trigger == Trigger::Restart {
         return Err(stopped_restart());
+    }
+    if locked.desired_state == "stopped" && req.only_if_running {
+        return Err(
+            conflict("the resource was stopped; it is not started again")
+                .with_extension("reason", json!("resource_stopped")),
+        );
     }
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have

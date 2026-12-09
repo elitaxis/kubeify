@@ -757,10 +757,17 @@ async fn redeploy(
     let req = Request {
         idempotency_key: Some(format!("database-tls:{print}:{attempt}")),
         reason: Some("renewed TLS certificate".to_owned()),
+        // A stop that finished after `deliver` read the resource wins: the
+        // next start carries the stored certificate.
+        only_if_running: true,
         ..Request::new(Trigger::Redeploy)
     };
     let now = OffsetDateTime::now_utc();
-    match start(state, &caller, r, &project, &env, req).await? {
+    let outcome = match start(state, &caller, r, &project, &env, req).await {
+        Err(e) if e.reason() == Some("resource_stopped") => return Ok(Delivery::None),
+        x => x?,
+    };
+    match outcome {
         // The key's earlier redeploy ended without delivering: a failure
         // (the next attempt, after the backoff, uses a new key).
         Outcome::Queued {

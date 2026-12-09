@@ -3487,6 +3487,95 @@ async fn waiting_tls_switch_never_republishes_a_private_database() {
     c.s.shutdown().await;
 }
 
+/// A certificate renewal's redeploy never starts a database stopped after
+/// the renewal job read it (council round 5 N1): `only_if_running` is
+/// checked with the resource row locked; a redeploy without it would start
+/// the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_redeploy_leaves_a_stopped_database_stopped() {
+    use kubeify_server::deploy::ops::{Outcome, Request, start};
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Stopped renewal").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres",
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    succeed_latest(&c.db, &pg).await;
+    // Stopped after the renewal job read the resource as running.
+    let rid = ResourceId::from_uuid(Uuid::parse_str(&pg).unwrap());
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(rid.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let r = kubeify_db::deploy::get_resource(&c.db.pool, rid)
+        .await
+        .unwrap()
+        .unwrap();
+    let project = kubeify_db::tenancy::get_project(&c.db.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let envr = kubeify_db::tenancy::get_environment(&c.db.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = kubeify_server::actor::Caller::new(
+        kubeify_core::authz::Actor::system(),
+        kubeify_server::ops::database_tls::ACTOR_LABEL,
+        kubeify_server::actor::RequestMeta::default(),
+    );
+    let deployments = deployment_count(&c.db, &pg).await;
+    let state = c.s.state();
+    let err = start(
+        state,
+        &caller,
+        &r,
+        &project,
+        &envr,
+        Request {
+            only_if_running: true,
+            ..Request::new(kubeify_core::deploy::Trigger::Redeploy)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.reason(), Some("resource_stopped"));
+    assert_eq!(deployment_count(&c.db, &pg).await, deployments);
+    let desired = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT desired_state FROM resources WHERE id = $1")
+            .bind(rid.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(desired(c.db.pool.clone()).await, "stopped");
+    // Without the flag (a user's redeploy) it starts.
+    let out = start(
+        state,
+        &caller,
+        &r,
+        &project,
+        &envr,
+        Request::new(kubeify_core::deploy::Trigger::Redeploy),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, Outcome::Queued { .. }));
+    assert_eq!(desired(c.db.pool.clone()).await, "running");
+    c.s.shutdown().await;
+}
+
 /// A certificate renewal that falls back to a redeploy ships the running
 /// release with only the new TLS files (council round 4 #3): a variable
 /// saved but not deployed stays staged instead of going out under
