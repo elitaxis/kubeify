@@ -11,7 +11,7 @@
 //! release; `server_id` holds the cluster ID (the column has no foreign
 //! key). Kubernetes merges stdout and stderr, so every line is `stdout`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
@@ -28,12 +28,38 @@ use crate::state::AppState;
 
 /// Poll interval.
 pub const INTERVAL: Duration = Duration::from_secs(5);
+/// Poll interval while no cluster runs workloads (one cheap query).
+pub const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 /// Most bytes read per pod and pass.
 pub const MAX_BYTES: i64 = 1024 * 1024;
 
-/// Where each pod's log was read up to.
+/// Where each pod's log was read up to. Only pods listed in the latest
+/// pass are kept (a forgotten cursor is re-read from the store).
 #[derive(Debug, Default)]
-pub struct Cursors(HashMap<(Uuid, String), OffsetDateTime>);
+pub struct Cursors {
+    at: HashMap<(Uuid, String), OffsetDateTime>,
+    seen: HashSet<(Uuid, String)>,
+}
+
+impl Cursors {
+    /// Forgets the cursors of pods not seen since the last call.
+    fn retain_seen(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        self.at.retain(|k, _| seen.contains(k));
+    }
+
+    /// Number of pods with a cursor.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    /// Whether no pod has a cursor.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+}
 
 /// Splits `<RFC 3339 timestamp> <line>`.
 #[must_use]
@@ -85,7 +111,8 @@ pub async fn collect_resource(
             continue;
         }
         let key = (resource, name.clone());
-        let since = match cursors.0.get(&key) {
+        cursors.seen.insert(key.clone());
+        let since = match cursors.at.get(&key) {
             Some(t) => Some(*t),
             None => kubeify_db::k8s::last_log_at(&state.pool, resource, &name)
                 .await
@@ -152,7 +179,7 @@ pub async fn collect_resource(
             last = Some(at);
         }
         if let Some(t) = last {
-            cursors.0.insert(key, t);
+            cursors.at.insert(key, t);
         }
     }
     let n = rows.len();
@@ -208,14 +235,16 @@ fn chrono_like(t: OffsetDateTime) -> k8s_openapi::jiff::Timestamp {
         .unwrap_or(k8s_openapi::jiff::Timestamp::UNIX_EPOCH)
 }
 
-/// One pass over every deployed resource.
-pub async fn pass(state: &AppState, cursors: &mut Cursors) {
+/// One pass over every deployed resource. Returns whether any cluster runs
+/// workloads (the caller polls less often while none does).
+pub async fn pass(state: &AppState, cursors: &mut Cursors) -> bool {
     let Some(access) = state.k8s.access() else {
-        return;
+        return false;
     };
     let Ok(clusters) = access.clusters().await else {
-        return;
+        return true;
     };
+    let any = !clusters.is_empty();
     for c in clusters {
         let Ok(client) = access.client(c.cluster_id).await else {
             continue;
@@ -239,6 +268,8 @@ pub async fn pass(state: &AppState, cursors: &mut Cursors) {
             }
         }
     }
+    cursors.retain_seen();
+    any
 }
 
 #[cfg(test)]

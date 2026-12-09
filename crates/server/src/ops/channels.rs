@@ -259,6 +259,7 @@ pub async fn open(
     let cmd = AgentCommand::OpenChannel(Box::new(open)).to_proto(Some(max_session), None);
     let me = hub.instance_id().to_string();
     let to = holder.to_string();
+    let ev_watch = ev_tx.clone();
     if let Ok(mut w) = relays.waiting.lock() {
         w.insert(request_id.to_owned(), ev_tx);
     }
@@ -324,8 +325,13 @@ pub async fn open(
                 }
             }
         }
-        // Stop waiting after the session's maximum length.
-        tokio::time::sleep(max_session + Duration::from_secs(30)).await;
+        // Stop waiting once the local side stopped reading events (the
+        // WebSocket closed), or after the session's maximum length.
+        tokio::select! {
+            () = ev_watch.closed() => {}
+            () = tokio::time::sleep(max_session + Duration::from_secs(30)) => {}
+        }
+        drop(ev_watch);
         if let Ok(mut w) = relays2.waiting.lock() {
             w.remove(&id);
         }
