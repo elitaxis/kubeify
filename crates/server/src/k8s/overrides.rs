@@ -25,7 +25,7 @@
 //! | kind | fields |
 //! |------|--------|
 //! | every kind | `metadata.annotations` and `metadata.labels`, except reserved keys (Kubeify's, `kubernetes.io`, `k8s.io`, Traefik, k3s/ServiceLB, MetalLB prefixes; `app.kubernetes.io/*` labels are fine but `managed-by`) |
-//! | Deployment, StatefulSet, CronJob | pod template annotations and labels (same key rules); per container `resources` and the probes' timing (`initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`, `successThreshold`); `terminationGracePeriodSeconds`; `affinity` (no `node-role` keys, no `matchFields`); `topologySpreadConstraints`; `tolerations` (none for every taint, `node-role`, `CriticalAddonsOnly` or `unschedulable`) |
+//! | Deployment, StatefulSet, CronJob | pod template annotations and labels (same key rules); per container `resources` and the probes' timing (`initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`, `successThreshold`); `terminationGracePeriodSeconds`; `affinity` (no `node-role` keys, no `matchFields`, no required node affinity on node identities); `topologySpreadConstraints`; `tolerations` (none for every taint, `node-role`, `CriticalAddonsOnly`, `unschedulable` or Kubeify taints); the same rules as the resource spec's scheduling (`kubeify_core::deploy::kubernetes::refused_toleration` / `refused_node_key`) |
 //! | Deployment | `strategy.rollingUpdate.maxSurge` / `maxUnavailable`, `revisionHistoryLimit`, `minReadySeconds`, `progressDeadlineSeconds` |
 //! | StatefulSet | `revisionHistoryLimit`, `minReadySeconds` |
 //! | CronJob | `successfulJobsHistoryLimit`, `failedJobsHistoryLimit` |
@@ -178,10 +178,12 @@ enum Check {
     /// The last path segment is a label key that is not reserved.
     LabelKey,
     /// The whole list (checked once): no toleration of control-plane,
-    /// critical-addon or unschedulable taints, none for every taint.
+    /// critical-addon, unschedulable or Kubeify taints, none for every
+    /// taint (the resource spec's rules).
     Tolerations,
     /// The whole affinity (checked once): no `node-role` keys, no
-    /// `matchFields` (node name pinning).
+    /// `matchFields` (node name pinning), no required node affinity on
+    /// node identities (the resource spec's rules).
     Affinity,
     /// The whole metric list (checked once): no `External` metrics.
     Metrics,
@@ -448,39 +450,22 @@ fn str_at<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Why a toleration list is refused.
-fn check_tolerations(v: Option<&Value>) -> Option<String> {
+/// Why a toleration list is refused (the rules the resource spec's
+/// tolerations follow too: [`kubeify_core::deploy::kubernetes::refused_toleration`]).
+pub(crate) fn check_tolerations(v: Option<&Value>) -> Option<String> {
     for t in v.and_then(Value::as_array).into_iter().flatten() {
         let key = str_at(t, "key");
-        let op = str_at(t, "operator");
-        if key.is_empty() && op == "Exists" {
-            return Some("a toleration of every taint is not allowed".into());
-        }
-        if key.starts_with("node-role.kubernetes.io/")
-            || key == "CriticalAddonsOnly"
-            || key == "node.kubernetes.io/unschedulable"
-            || key.contains("kubeify")
-        {
-            return Some(format!(
-                "tolerating {key} is not allowed (control-plane, critical-addon, cordoned and Kubeify taints)"
-            ));
+        // An absent operator means Equal.
+        let exists = str_at(t, "operator") == "Exists";
+        if let Some(why) = kubeify_core::deploy::kubernetes::refused_toleration(key, exists) {
+            return Some(why);
         }
     }
     None
 }
 
 /// Why an affinity is refused.
-/// Node labels that name one node: a required affinity on them pins pods
-/// to a host (e.g. a control-plane server), like `nodeName`.
-const NODE_IDENTITY_KEYS: [&str; 5] = [
-    "kubernetes.io/hostname",
-    "k3s.io/hostname",
-    "k3s.io/internal-ip",
-    "k3s.io/external-ip",
-    kubeify_core::cluster::SERVER_ID_LABEL,
-];
-
-fn check_affinity(v: Option<&Value>) -> Option<String> {
+pub(crate) fn check_affinity(v: Option<&Value>) -> Option<String> {
     let v = v?;
     if let Some(na) = v.get("nodeAffinity")
         && let Some(why) = check_node_affinity(na)
@@ -528,15 +513,8 @@ fn check_node_affinity(na: &Value) -> Option<String> {
             .flatten()
         {
             let key = str_at(e, "key");
-            if key.starts_with("node-role.kubernetes.io/") {
-                return Some(format!(
-                    "node affinity on {key} (control-plane placement) is not allowed"
-                ));
-            }
-            if required && NODE_IDENTITY_KEYS.contains(&key) {
-                return Some(format!(
-                    "required node affinity on {key} pins pods to particular nodes and is not allowed (a preferred one is)"
-                ));
+            if let Some(why) = kubeify_core::deploy::kubernetes::refused_node_key(key, required) {
+                return Some(format!("node affinity: {why}"));
             }
         }
     }

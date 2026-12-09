@@ -1458,6 +1458,15 @@ environments cannot reach each other's containers. The per-server helpers
 bound to its own loopback) and `kubeify-probe` (busybox, read-only root
 filesystem, no capabilities, nobody user, 32 MiB) are attached to every
 environment network that needs them; they do not forward between networks.
+The probe's HTTP check sends one fixed request (`GET <path> HTTP/1.0`,
+`Host: <replica>[:<port>]`, `Connection: close`) through `nc` and reads
+only the status line: it **never follows a redirect** (busybox `wget`
+did, so a tenant's app could send it with a `302` to another org's
+container on another network, a cross-org `GET` whose result came back in
+the deployment failure), counts 2xx and 3xx as healthy, and reports only
+the path, port and status code. The path is refused with spaces or control
+characters (CR/LF would inject request lines) and the host must be a
+plain container name, at save time and again in the agent.
 Replicas never publish host ports; only the edge does, and only ports a
 user explicitly published. The allocator never hands out a port the
 server's agent reports as listening (another program, the bootstrap port,
@@ -1497,8 +1506,14 @@ Docker-mode server, or the environment's cluster — an instance admin
 apply whatever the org's policy says, and the deploy is refused naming the
 rule and saying the target is shared (`deploy::policy::effective`; Pod
 Security levels in Kubernetes mode follow the same capped policy). A
-dedicated server takes only its org's resources and builds; a dedicated
-cluster binds only its org's environments; dedicating is refused while
+dedicated server takes only its org's resources and builds (in
+Kubernetes mode also the image pinning, which receives the org's registry
+credentials, and the backup runner, which receives the content key,
+destination credentials and a `pods/exec` token: both pick only servers
+shared or dedicated to the org, never one dedicated to another org, and the worker
+checks the pinning server's dedication again before it pulls; the backup
+runner is never a dedicated build server); a dedicated cluster binds only
+its org's environments; dedicating is refused while
 another org uses the target. Single-org installs dedicate explicitly too
 (one click on the server or cluster page): automatic dedication would
 silently widen when a second org appears. Dedicating the control-plane
@@ -2360,9 +2375,13 @@ namespace, to the cluster DNS (`kube-system`, `k8s-app: kube-dns`, port
 the ingress controller's pods), Kubeify's mesh (the nodes' API server,
 kubelets, agents and relay) and cloud metadata (`169.254.0.0/16`,
 `100.100.100.200`, `168.63.129.16`, `fe80::/10`, `fd00:ec2::254`,
-`fd20:ce::/48`). What stays reachable: the internet, the nodes' own
-public and LAN addresses (and what listens there), and other machines of
-the LAN. Residual: k3s's policy controller (kube-router) programs a new
+`fd20:ce::/48`), plus Tailscale's ranges (`100.64.0.0/10`,
+`fd7a:115c:a1e0::/48`) on a Tailscale mesh. What stays reachable: the
+internet, the nodes' own public and LAN addresses (and what listens
+there), and other machines of the LAN or VPC, Docker's default address
+pools (`172.16.0.0/12`, `192.168.0.0/16`) included: pods and Docker-mode
+workloads on one node are kept apart by the host firewall (see "Pods and
+Docker workloads on one node"), not by the egress policy. Residual: k3s's policy controller (kube-router) programs a new
 pod's rules a few seconds after the pod starts, so a pod's first seconds
 are not yet filtered (the host firewall's mesh and metadata rules apply
 throughout). Longhorn is installed with its chart's own NetworkPolicies
@@ -2426,8 +2445,12 @@ above and the **final checks of the rendered set** (`check_rendered`,
 also on every deploy and reconciler pass whatever produced the objects):
 every container image is one of the releases' images (pinned by digest
 under `require_pinned_digest`), pods reference only Secrets rendered for
-the resource, and Services never carry `externalIPs`, an `externalName`,
-a requested load balancer address, source ranges or class. Deploys also
+the resource, Services never carry `externalIPs`, an `externalName`,
+a requested load balancer address, source ranges or class, and pods are
+scheduled by the tenant rules below (no `nodeName`, no node selector or
+required node affinity on node-identity keys, nothing on
+`node-role.kubernetes.io/*`, none of the refused tolerations, no pod
+affinity across namespaces). Deploys also
 check the allowed sources (images) again on what they apply. Validation
 then runs a server-side `dryRun=All` apply of the patched objects when the
 namespace exists. Saving needs `resource:update` and is audited
@@ -2435,6 +2458,24 @@ namespace exists. Saving needs `resource:update` and is audited
 with the next deploy, so approvals in protected environments cover them.
 A release whose stored patches cannot be read fails instead of running
 without them.
+
+**Scheduling in the resource spec** (`kubernetes.scheduling`) follows the
+same rules as the override patches, from one rule set
+(`kubeify_core::deploy::kubernetes::refused_toleration` and
+`refused_node_key`, used by both): `node_selector` (a required selection)
+refuses `node-role.kubernetes.io/*` and the node-identity keys
+(`kubernetes.io/hostname`, `k3s.io/hostname`, `k3s.io/internal-ip`,
+`k3s.io/external-ip`, `kubeify.dev/server-id`); `preferred_node_labels`
+refuses `node-role.kubernetes.io/*` only (a preference does not pin);
+`tolerations` refuse an empty key with `exists` (every taint),
+`node-role.kubernetes.io/*`, `CriticalAddonsOnly`,
+`node.kubernetes.io/unschedulable` and any key containing `kubeify`
+(`node_key_refused`, `toleration_refused` on save). Before, the spec only
+checked syntax and the renderer copied these into every pod template, so
+a tenant could tolerate every taint and pin pods to a control-plane
+server. The final checks above repeat the rules on the rendered pod specs,
+so a release saved before them is refused whenever it would be applied
+again (a deploy, the reconciler) instead of being re-applied as it was.
 
 **Preemption.** Every environment namespace gets a `kubeify-priority`
 ResourceQuota of zero pods scoped to the PriorityClasses above the
@@ -2515,6 +2556,28 @@ disabled`). The VXLAN socket is a kernel socket on every address; the host
 firewall drops it everywhere but the mesh interface, like every other
 non-public port. Kubeify reaches the API at `https://<mesh address>:6443`
 from the control plane (D9: the control plane never runs in the cluster).
+
+**Pods and Docker workloads on one node.** A k3s node may also run
+Docker-mode workloads. Docker before 28 routes to unpublished container
+addresses (Kubeify supports Docker from 24.0), and kube-proxy DNATs a
+Service address such as `10.43.0.1:443` (the API server) to its endpoint
+before the host firewall's mesh guard, which matches the *original*
+destination, sees it. So the host firewall, in the `forward` chain on
+every backend and before any bridge is trusted, drops **new connections
+between the pod interfaces and the bridges of Kubeify's workload, stack
+and build networks in both directions**, except DNATed connections to
+public ports (reachable from the internet anyway); and in `input` and
+`forward` it drops those bridges' connections whose original destination
+is the cluster's **Service network** (recorded at install, k3s's
+`10.43.0.0/16` when an older install did not record it). Established
+connections are unaffected. These rules are what isolates pods from
+Docker-mode workloads: the namespaces' egress policies do not exclude
+Docker's address pools (`172.16.0.0/12`, `192.168.0.0/16`), so pods keep
+reaching LAN and VPC machines in those ranges (e.g. AWS's default VPC
+`172.31.0.0/16`, a home LAN in `192.168.0.0/16`). Residual: a container
+address on *another* host is not covered by these rules; it is reachable
+from a pod only if the network routes those ranges to that host, as it
+would be from any machine there.
 
 **Host firewall.** A k3s node's pod interfaces (`cni0`, `flannel.1`) are
 trusted like container bridges (pods reach the host and leave through
@@ -2777,7 +2840,7 @@ What protects a backup of a database or volume (`docs/architecture.md`,
 | Plaintext on disk | Dumps stream from the container's stdout into the encryptor and restores stream from the decryptor into the container's stdin. Restores spool **ciphertext** (0600, removed afterwards). Exceptions: Redis restores write the RDB into the (stopped) database's own data volume, where the data lives anyway; restore tests write into a throwaway volume that is removed |
 | Credentials in process lists | Dump/restore commands run `sh -c` in the database container and read credentials from its environment (`MYSQL_PWD`, `REDISCLI_AUTH`, MongoDB's password in a private config file). Throwaway restore-test containers use generated passwords that die with them, kept in their environment (the MongoDB check authenticates from `process.env` inside `mongosh`, never with `-p`) |
 | Helper containers as an escape hatch | busybox pinned by digest, no network, read-only root filesystem, all capabilities dropped except file ownership/permission ones, `no-new-privileges`, PID and memory limits; they mount only the one volume (read-only for archives) |
-| Kubernetes mode: what the cluster gets | No Kubeify secret. The content key and destination credentials go only to the runner agent (sealed command), as in Docker mode; the control plane never sees backup data. Dump credentials stay in the database pod's environment |
+| Kubernetes mode: what the cluster gets | No Kubeify secret. The content key and destination credentials go only to the runner agent (sealed command), as in Docker mode; the control plane never sees backup data. Dump credentials stay in the database pod's environment. The runner is a node of the cluster, else the server that pinned the release, else another server (the org's own dedicated ones first), and only one that is online, shared or dedicated to the resource's org and not a dedicated build server (`backup::kube::may_run`; before, the fallback took any online server, even one dedicated to another org or a build server); with none the run fails |
 | Kubernetes mode: the runner's cluster access | A per-run ServiceAccount whose Role allows only `pods/exec` (`create`, `get`) on the pods named for that run (the database pod, the run's helper pod or the restore-test pod) — no reads of Secrets, no other verbs or resources. Its token comes from the TokenRequest API (expires within 5 h, never stored in a Secret) and travels only in the sealed command; the agent pins the cluster CA and uses no proxy. The ServiceAccount (owning the Role and binding) is deleted when the run ends, which revokes the token; leftovers of a crashed run are swept by their `kubeify.dev/expires-at` annotation on the next run in that namespace |
 | Kubernetes mode: helper and restore-test pods | Helper: busybox pinned by digest, root with every capability dropped except `DAC_OVERRIDE` (archives) or `CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`FSETID` (restores), no privilege escalation, no service-account token, CPU/memory limits, `activeDeadlineSeconds`, only the one claim (read-only for archives), not selected by any Service. Restore tests: their own namespace (PSA baseline, deny-all NetworkPolicy), generated credentials in a Secret of that namespace, no token; the namespace is deleted afterwards |
 | Kubernetes mode: CSI snapshots mistaken for backups | Opt-in per backup or schedule (`method: snapshot`); documented and shown as in-cluster restore points (often on the same storage system), not off-site backups — they have no destinations, no Kubeify encryption (the storage system's applies) and no restore tests; they restore only within their namespace |
@@ -3149,7 +3212,9 @@ you apply on your installation.
   Pod Security `baseline` at most and only warn on `restricted` (Kubeify's
   own check enforces non-root per workload). ([n10](decisions.md#n10), [n23](decisions.md#n23))
 - **Kubernetes isolation.** Egress NetworkPolicies still allow the
-  internet, the nodes' public and LAN addresses and other LAN machines; a
+  internet, the nodes' public and LAN addresses and other LAN machines
+  (Docker's default pools included: pods and Docker workloads on one node
+  are kept apart by the host firewall); a
   new pod's first seconds are unfiltered until kube-router programs it.
   Traefik reads all Secrets of every namespace (it serves every
   namespace's TLS and basic-auth Secrets, but a Traefik compromise also

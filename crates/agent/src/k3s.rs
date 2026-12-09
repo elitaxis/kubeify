@@ -102,6 +102,11 @@ pub struct HostState {
     /// the firewall lets DNATed connections to them through.
     #[serde(default)]
     pub public_ports: Vec<(u16, String)>,
+    /// The cluster's Service network (the firewall keeps Docker workloads
+    /// off it); `None` in state written before it was recorded (k3s's
+    /// default then).
+    #[serde(default)]
+    pub service_cidr: Option<String>,
 }
 
 /// Validates the published ports (`5432/tcp`, `31053/udp`).
@@ -560,6 +565,7 @@ impl K3sHost {
             node_ip: Some(config.node_ip),
             acme_upstreams,
             public_ports,
+            service_cidr: Some(config.service_cidr.clone()).filter(|c| !c.is_empty()),
         };
         let state_json =
             serde_json::to_vec_pretty(&state).map_err(|e| err("internal", e.to_string()))?;

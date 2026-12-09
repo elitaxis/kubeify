@@ -189,7 +189,13 @@ pub fn check_pod(pod: &Value, base: &str, policy: &RuntimePolicy) -> Vec<Violati
 ///   files, pull credentials): never another Secret of the namespace;
 /// - Services keep a plain type (`ClusterIP`, `NodePort`, `LoadBalancer`)
 ///   and never carry `externalIPs`, an `externalName`, a requested load
-///   balancer address or source ranges (CVE-2020-8554).
+///   balancer address or source ranges (CVE-2020-8554);
+/// - pods are scheduled by the tenant rules of the spec and overrides
+///   ([`scheduling_refusals`]): no `nodeName`, no node selector or
+///   required node affinity on node identities, nothing on control-plane
+///   roles, no tolerations of every taint or of control-plane,
+///   critical-addon, cordoned or Kubeify taints, no pod affinity across
+///   namespaces.
 #[must_use]
 pub fn check_rendered(
     objects: &[super::render::Object],
@@ -252,6 +258,9 @@ pub fn check_rendered(
                 }
             }
         }
+        for why in scheduling_refusals(pod) {
+            out.push(format!("{}: {why}", o.key()));
+        }
         for name in secret_refs(pod) {
             if !secrets.contains(&name.as_str()) {
                 out.push(format!(
@@ -260,6 +269,35 @@ pub fn check_rendered(
                 ));
             }
         }
+    }
+    out
+}
+
+/// Why a final pod spec's scheduling is refused (the rules of
+/// [`kubeify_core::deploy::kubernetes::refused_node_key`] and
+/// [`kubeify_core::deploy::kubernetes::refused_toleration`], applied
+/// again after rendering and patching).
+#[must_use]
+pub fn scheduling_refusals(pod: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if pod.get("nodeName").is_some_and(|v| !v.is_null()) {
+        out.push("pods never set nodeName".to_owned());
+    }
+    for k in pod
+        .get("nodeSelector")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        if let Some(why) = kubeify_core::deploy::kubernetes::refused_node_key(k, true) {
+            out.push(format!("node selector: {why}"));
+        }
+    }
+    if let Some(why) = super::overrides::check_affinity(pod.get("affinity")) {
+        out.push(why);
+    }
+    if let Some(why) = super::overrides::check_tolerations(pod.get("tolerations")) {
+        out.push(why);
     }
     out
 }
@@ -615,6 +653,83 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("pinned"))
         );
+    }
+
+    /// Scheduling is checked again on the final pod specs, whatever
+    /// produced them (a spec saved before the rules, a patch).
+    #[test]
+    fn rendered_scheduling_checks() {
+        use crate::k8s::render::{Kind, Object};
+        let deployment = |pod: Value| {
+            let mut pod = pod;
+            pod["containers"] = json!([{"name": "app", "image": "r/a@sha256:aa"}]);
+            vec![Object {
+                kind: Kind::Deployment,
+                name: "web".into(),
+                namespace: Some("ns".into()),
+                body: json!({"spec": {"template": {"spec": pod}}}),
+                sensitive: false,
+            }]
+        };
+        let ok = deployment(json!({
+            "nodeSelector": {"disktype": "ssd"},
+            "tolerations": [{"key": "dedicated", "operator": "Exists"}],
+            "affinity": {
+                "nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                    {"weight": 50, "preference": {"matchExpressions": [
+                        {"key": "kubernetes.io/hostname", "operator": "In", "values": ["n1"]}]}}]},
+                "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                    {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname",
+                        "labelSelector": {"matchLabels": {"a": "b"}}}}]}}
+        }));
+        assert!(check_rendered(&ok, &["r/a@sha256:aa"], true).is_empty());
+        for (pod, want) in [
+            (json!({"nodeName": "cp-1"}), "never set nodeName"),
+            (
+                json!({"nodeSelector": {"kubernetes.io/hostname": "cp-1"}}),
+                "kubernetes.io/hostname",
+            ),
+            (
+                json!({"nodeSelector": {"kubeify.dev/server-id": "x"}}),
+                "kubeify.dev/server-id",
+            ),
+            (
+                json!({"nodeSelector": {"node-role.kubernetes.io/control-plane": "true"}}),
+                "control-plane placement",
+            ),
+            (
+                json!({"tolerations": [{"operator": "Exists"}]}),
+                "every taint",
+            ),
+            (
+                json!({"tolerations": [{"key": "node-role.kubernetes.io/control-plane",
+                                        "operator": "Exists", "effect": "NoSchedule"}]}),
+                "tolerating node-role.kubernetes.io/control-plane",
+            ),
+            (
+                json!({"tolerations": [{"key": "CriticalAddonsOnly", "operator": "Exists"}]}),
+                "tolerating CriticalAddonsOnly",
+            ),
+            (
+                json!({"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution":
+                    {"nodeSelectorTerms": [{"matchExpressions": [
+                        {"key": "k3s.io/internal-ip", "operator": "In", "values": ["10.0.0.1"]}]}]}}}}),
+                "k3s.io/internal-ip",
+            ),
+            (
+                json!({"affinity": {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+                    {"topologyKey": "kubernetes.io/hostname", "namespaces": ["other"],
+                     "labelSelector": {}}]}}}),
+                "own namespace",
+            ),
+        ] {
+            let v = check_rendered(&deployment(pod.clone()), &["r/a@sha256:aa"], true);
+            assert!(
+                v.iter()
+                    .any(|m| m.starts_with("Deployment/web: ") && m.contains(want)),
+                "{pod}: {want} missing in {v:?}"
+            );
+        }
     }
 
     #[test]

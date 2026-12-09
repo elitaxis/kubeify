@@ -578,6 +578,7 @@ mod tests {
             node_ip: Some("10.213.128.7".parse().unwrap()),
             acme_upstreams: vec!["10.213.128.1:8445".into(), "bad".into()],
             public_ports: vec![],
+            service_cidr: None,
         };
         std::fs::write(
             dir.path().join(crate::k3s::STATE_FILE),

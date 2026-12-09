@@ -918,7 +918,9 @@ impl JobHandler for RestoreHandler {
             // Kubernetes mode: the pipeline runs on a runner agent.
             let site = super::kube::site(state, target.environment_id).await?;
             let server = match &site {
-                Some(s) => super::kube::runner(state, s.cluster(), Some(&target)).await?,
+                Some(s) => {
+                    super::kube::runner(state, s.cluster(), target.org_id, Some(&target)).await?
+                }
                 None => target
                     .server_id
                     .ok_or_else(|| "the target is not placed on a server".to_owned())?,
@@ -1166,7 +1168,13 @@ impl JobHandler for RestoreTestHandler {
                             .flatten(),
                         None => None,
                     };
-                    super::kube::runner(state, s.cluster(), res.as_ref()).await?
+                    super::kube::runner(
+                        state,
+                        s.cluster(),
+                        kubeify_core::OrgId::from_uuid(b.org_id),
+                        res.as_ref(),
+                    )
+                    .await?
                 }
                 None => b
                     .server_id

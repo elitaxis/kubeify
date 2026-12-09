@@ -836,14 +836,21 @@ impl Manager {
                 public_tcp.insert(*port);
             }
         }
-        let (cluster_bridges, cluster_mesh_ports): (BTreeSet<String>, BTreeSet<u16>) =
-            match k3s_state {
-                Some(k) => (
-                    k.interfaces.into_iter().collect(),
-                    k.mesh_ports.into_iter().collect(),
-                ),
-                None => Default::default(),
-            };
+        let (cluster_bridges, cluster_mesh_ports, cluster_service_cidrs): (
+            BTreeSet<String>,
+            BTreeSet<u16>,
+            BTreeSet<String>,
+        ) = match k3s_state {
+            Some(k) => (
+                k.interfaces.into_iter().collect(),
+                k.mesh_ports.into_iter().collect(),
+                [k.service_cidr.unwrap_or_else(|| {
+                    kubeify_core::cluster::k3s::DEFAULT_SERVICE_CIDR.to_owned()
+                })]
+                .into(),
+            ),
+            None => Default::default(),
+        };
         let policy = Policy {
             ssh_ports: self.ssh_ports().await,
             public_tcp,
@@ -855,6 +862,7 @@ impl Manager {
             registry_ports,
             cluster_bridges,
             cluster_mesh_ports,
+            cluster_service_cidrs,
         }
         .normalized();
         let mut notes = Vec::new();
@@ -2610,6 +2618,12 @@ mod tests {
         assert!(plan.policy.public_tcp.contains(&30432), "{:?}", plan.policy);
         assert!(plan.policy.public_udp.contains(&31053));
         assert!(!plan.policy.public_tcp.contains(&31053));
+        // State written before the Service network was recorded: k3s's
+        // default.
+        assert_eq!(
+            plan.policy.cluster_service_cidrs,
+            ["10.43.0.0/16".to_owned()].into()
+        );
         assert!(
             plan.ruleset
                 .contains("ct original proto-dst { 80, 443, 8443, 30432 }")
