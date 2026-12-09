@@ -34,8 +34,24 @@ use super::{destinations, events, run};
 use crate::ops::cron::{next_run, time_zone};
 use crate::state::AppState;
 
-/// How often the scheduler looks for due policies.
-pub const TICK: Duration = Duration::from_secs(10);
+/// Longest the scheduler sleeps: it wakes at the earliest due slot and
+/// when a policy changes on this instance (a change made on another
+/// instance is seen within this; policies allow at least 60 s of delay
+/// before a slot counts as missed).
+pub const TICK: Duration = Duration::from_secs(30);
+/// Shortest pause between two passes.
+const MIN_TICK: Duration = Duration::from_secs(1);
+
+fn scheduler_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's scheduler (a policy was created, changed or
+/// deleted).
+pub fn wake_scheduler() {
+    scheduler_wake().notify_one();
+}
 
 /// The next slot of a policy after `after` (`None`: on demand only or
 /// invalid).
@@ -214,15 +230,23 @@ async fn missed_event(state: &AppState, p: &Policy, missed: u32, reason: &str) {
 
 /// The scheduler loop (run while holding the `backups` leader role).
 pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) {
-    let mut every = tokio::time::interval(TICK);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            () = leadership.lost() => return,
-            _ = every.tick() => {}
-        }
         if let Err(e) = tick(&state).await {
             tracing::warn!(error = %e, "backup scheduler pass failed");
+        }
+        let mut wait = TICK;
+        match db::next_policy_due(&state.pool).await {
+            Ok(Some(at)) => {
+                wait = wait
+                    .min(Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or_default());
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!(error = %e, "backups: next due slot"),
+        }
+        tokio::select! {
+            () = leadership.lost() => return,
+            () = scheduler_wake().notified() => {}
+            () = tokio::time::sleep(wait.max(MIN_TICK)) => {}
         }
     }
 }

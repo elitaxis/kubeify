@@ -30,18 +30,57 @@ use tokio_util::sync::CancellationToken;
 use super::{client, preview, trigger};
 use crate::state::AppState;
 
-/// How often the reporter runs.
-pub const INTERVAL: Duration = Duration::from_secs(2);
+/// How often the reporter runs when nothing wakes it (retries with
+/// backoff, deployments finishing on another instance without a job
+/// event reaching this one).
+pub const INTERVAL: Duration = Duration::from_secs(15);
+/// Least time between two passes (job events wake the reporter).
+pub const MIN_GAP: Duration = Duration::from_secs(2);
+/// How long "no GitHub installation exists" is believed between timer
+/// passes (a job event always checks again).
+pub const NO_INSTALLATION_TTL: Duration = Duration::from_secs(60);
 
-/// Runs until `stop`.
+/// Runs until `stop`. A pass runs every [`INTERVAL`] and soon after any job
+/// event (deployments are driven by jobs, so their state changes come with
+/// one), at most every [`MIN_GAP`]; with no GitHub App installed it does
+/// nothing but check that now and then.
 pub async fn run(state: AppState, stop: CancellationToken) {
-    let mut tick = tokio::time::interval(INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut events = state.events.subscribe();
+    // When "no installation" was last confirmed.
+    let mut none_since: Option<tokio::time::Instant> = None;
+    let mut last_pass: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
+        let woken = tokio::select! {
             () = stop.cancelled() => return,
-            _ = tick.tick() => {}
+            () = tokio::time::sleep(INTERVAL) => false,
+            e = events.recv() => !matches!(e, Err(tokio::sync::broadcast::error::RecvError::Closed)),
+        };
+        if let Some(t) = last_pass {
+            let wait = MIN_GAP.saturating_sub(t.elapsed());
+            if !wait.is_zero() {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
         }
+        // Events seen meanwhile are covered by this pass.
+        events = events.resubscribe();
+        if !woken && none_since.is_some_and(|t| t.elapsed() < NO_INSTALLATION_TTL) {
+            continue;
+        }
+        match gdb::any_installation(&state.pool).await {
+            Ok(false) => {
+                none_since = Some(tokio::time::Instant::now());
+                continue;
+            }
+            Ok(true) => none_since = None,
+            Err(e) => {
+                tracing::debug!(error = %e, "GitHub reporting failed");
+                continue;
+            }
+        }
+        last_pass = Some(tokio::time::Instant::now());
         if let Err(e) = once(&state).await {
             tracing::debug!(error = %e, "GitHub reporting failed");
         }
