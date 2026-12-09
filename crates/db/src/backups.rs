@@ -488,6 +488,39 @@ pub async fn next_policy_due<'e>(
     .await?)
 }
 
+/// What the backup scheduler has to do, in one read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedulerOutlook {
+    /// The earliest slot of any enabled scheduled policy.
+    pub next_due: Option<OffsetDateTime>,
+    /// A backup, restore, restore test or prune is in flight: the
+    /// crash-recovery sweeps ([`stuck_backups`], [`stuck_restores`],
+    /// [`stuck_restore_tests`], [`clear_stale_prunes`]) may find
+    /// something. False means none of them can.
+    pub in_flight: bool,
+}
+
+/// The scheduler's [`SchedulerOutlook`].
+pub async fn scheduler_outlook<'e>(e: impl PgExecutor<'e>) -> Result<SchedulerOutlook, DbError> {
+    let r = sqlx::query!(
+        r#"SELECT
+               (SELECT min(next_run_at) FROM backup_policies
+                WHERE enabled AND schedule IS NOT NULL) AS next_due,
+               (EXISTS (SELECT 1 FROM backups
+                        WHERE status IN ('queued', 'running')
+                           OR (pruning_at IS NOT NULL AND pruned_at IS NULL)
+                           OR restore_test_status IN ('pending', 'running'))
+                OR EXISTS (SELECT 1 FROM backup_restores
+                           WHERE status IN ('queued', 'running'))) AS "in_flight!""#
+    )
+    .fetch_one(e)
+    .await?;
+    Ok(SchedulerOutlook {
+        next_due: r.next_due,
+        in_flight: r.in_flight,
+    })
+}
+
 /// Locks enabled scheduled policies whose slot is due.
 pub async fn lock_due_policies(
     conn: &mut PgConnection,
