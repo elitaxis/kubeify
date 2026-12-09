@@ -930,6 +930,15 @@ async fn pull_request_previews() {
         200,
     );
     assert_eq!(s["max_previews"], 2);
+    // A base for preview names.
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"preview_base_domain": "previews.gh-test.net"}),
+        )
+        .await,
+        200,
+    );
 
     // Same-repository pull request: a preview environment with the
     // template's resources, the PR ref, the secret copied, a deploy pinned
@@ -953,6 +962,17 @@ async fn pull_request_previews() {
     let prepo = &res_list["items"][0]["spec"]["source"]["repository"];
     assert_eq!(prepo["ref"], "refs/pull/7/head");
     assert_eq!(prepo["auto_deploy"], false);
+    // Its preview name comes from the routing leader woken by the new
+    // preview, well before the leader's 60 s backstop (and without a
+    // successful deploy).
+    let domains_url = format!("/api/v1/resources/{prid}/domains");
+    wait_for("preview domain", Duration::from_secs(20), || async {
+        let l = expect(&api.get(&domains_url).await, 200);
+        l["domains"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|d| d["kind"] == "preview"))
+    })
+    .await;
     assert_eq!(secret_value(api, &prid, "API_KEY").await, "s3cret-value");
     let ds = deployments(&c.db, &prid).await;
     assert_eq!(ds.len(), 1);

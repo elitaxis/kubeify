@@ -2067,3 +2067,61 @@ async fn settings_say_what_a_base_would_publish() {
     assert_eq!(mine["would_publish"]["resources"], 0, "{mine}");
     s.shutdown().await;
 }
+
+/// Hostnames routed on `server`'s edge (what its last synced document
+/// routes).
+async fn routed_on(db: &TestDatabase, server: ServerId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT hostname FROM tls_routed_hosts WHERE server_id = $1 AND target = 'edge'
+         ORDER BY hostname",
+    )
+    .bind(server.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// Moving a (stopped) resource to another server re-syncs both servers'
+/// routing at once: its domains leave the old edge and reach the new one
+/// without waiting for the routing backstop (minutes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_a_resource_moves_its_routes_at_once() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let a = add_server(&db, "edge-a").await;
+    let b = add_server(&db, "edge-b").await;
+    let r = app(&api, &org.to_string(), "mover", a).await;
+    let (st, d) = add_domain(&api, &r, "web.mover-route.net").await;
+    assert_eq!(st, 201, "{d}");
+    let host = vec!["web.mover-route.net".to_owned()];
+    let within = std::time::Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + within;
+    while routed_on(&db, a).await != host {
+        assert!(tokio::time::Instant::now() < deadline, "never routed on A");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    expect(
+        &api.patch(
+            &format!("/api/v1/resources/{r}"),
+            json!({"placement": {"server_id": b.to_string()}}),
+        )
+        .await,
+        200,
+    );
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let (on_a, on_b) = (routed_on(&db, a).await, routed_on(&db, b).await);
+        if on_a.is_empty() && on_b == host {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "routes did not follow the move: A {on_a:?}, B {on_b:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    s.shutdown().await;
+}

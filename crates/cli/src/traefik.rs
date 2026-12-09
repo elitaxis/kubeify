@@ -76,7 +76,11 @@ pub const CONFIG_DIR: &str = "/etc/traefik";
 pub struct Upstreams {
     /// API base URL on the internal network (e.g. `http://server:8080`).
     pub server: String,
-    /// Dashboard base URL on the internal network (e.g. `http://web:3000`).
+    /// Dashboard base URL on the internal network: the server too, or, while
+    /// an upgrade from 1.1 runs, the old `web` container (`http://web:3000`).
+    /// Traefik keeps calling this service `kubeify-web`: the control plane's
+    /// routing file (panel domain, `kubeify_core::routing::traefik`) refers
+    /// to it by that name, in this release and in the one before.
     pub web: String,
 }
 
@@ -178,7 +182,8 @@ log:
 }
 
 /// Dynamic configuration for the bootstrap entrypoint: `/api` goes to the
-/// server, everything else to the web app, on one origin over HTTPS.
+/// server, everything else to the dashboard (served by the server too), on
+/// one origin over HTTPS.
 #[must_use]
 pub fn bootstrap_routes(up: &Upstreams) -> String {
     format!(

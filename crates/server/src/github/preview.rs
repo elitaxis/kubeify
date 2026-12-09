@@ -389,6 +389,12 @@ async fn update(
     )
     .await?;
     tx.commit().await.map_err(DbError::from)?;
+    if created || p.state != "active" {
+        // Its apps and services now want preview domains (an active
+        // preview makes them candidates): name them now, not at the
+        // routing leader's backstop.
+        crate::routing::generated_changed(state);
+    }
 
     // Deploy: the pull request's resources at the head commit; on
     // creation also the others (their template sources).

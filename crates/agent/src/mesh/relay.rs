@@ -162,8 +162,10 @@ impl Relay {
             .proxies
             .lock()
             .map_err(|_| MeshError("relay lock".into()))?;
-        // Another task may have raced us: keep the first one.
+        // Another task may have raced us: keep the first one, and stop
+        // ours (a dropped handle would leave it running with its socket).
         if let Some(p) = proxies.get(peer) {
+            task.abort();
             return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, p.port)));
         }
         proxies.insert(peer.to_owned(), Proxy { socket, port, task });
@@ -217,7 +219,8 @@ impl Relay {
     }
 
     /// Starts the tunnel loop (once): connects with `connect`, reconnects
-    /// with backoff, until [`Self::stop`].
+    /// with backoff (1 s doubling to 60 s, with jitter so a fleet does not
+    /// reconnect in step), until [`Self::stop`].
     pub fn start<F, Fut>(&self, connect: F)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -249,7 +252,7 @@ impl Relay {
                 relay.detach();
                 tokio::select! {
                     () = stop.cancelled() => break,
-                    () = tokio::time::sleep(backoff) => {}
+                    () = tokio::time::sleep(backoff.mul_f64(crate::control::jitter())) => {}
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }

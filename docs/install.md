@@ -293,8 +293,7 @@ with curl; with wget it follows redirects one by one and refuses any to
 | Container | Image (pinned by digest) | Network | Published port |
 |---|---|---|---|
 | `kubeify-postgres` | `postgres:16-alpine` (not with `--database-url`) | `kubeify-internal` | none |
-| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` | `kubeify-internal` + `kubeify-edge` (outbound only) | none |
-| `kubeify-web` | `ghcr.io/elitaxis/kubeify-web` | `kubeify-internal` | none |
+| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` (API and dashboard) | `kubeify-internal` + `kubeify-edge` (outbound only) | none |
 | `kubeify-traefik` | `traefik:v3` | `kubeify-edge` + `kubeify-internal` | `--port` (default 8443/tcp) |
 
 - `kubeify-internal` is a Docker `internal` network with no route to the
@@ -303,12 +302,19 @@ with curl; with wget it follows redirects one by one and refuses any to
 - The server is also attached to `kubeify-edge` so it can make **outbound**
   connections: sign-in providers (OIDC/OAuth), Resend or an SMTP server,
   an external database. It publishes nothing and has no alias there;
-  Traefik reaches it only over `kubeify-internal`. Postgres and the web app
-  have no outbound access. If you filter egress on the host, allow the
+  Traefik reaches it only over `kubeify-internal`. Postgres has no
+  outbound access. If you filter egress on the host, allow the
   server to reach your identity provider and mail service.
 - Traefik is the only container that publishes a port. It serves the dashboard
-  and `/api` on the same HTTPS origin. Its routes are files written by the
-  installer; it gets **no Docker socket**.
+  and `/api` on the same HTTPS origin, both answered by the server (the
+  dashboard is a static build inside the server image; no Node.js runs). Its
+  routes are files written by the installer; it gets **no Docker socket**.
+- Upgrading from 1.1, which ran the dashboard as its own container
+  (`kubeify-web`): the installer keeps the dashboard on that container until
+  the new server is ready, then moves it to the server and removes the old
+  container. Its image is kept so `kubeify rollback` to 1.1 can recreate it
+  (also offline); remove it with `docker image rm` once you no longer need
+  to roll back.
 - All containers drop capabilities where they can, set `no-new-privileges`, use
   read-only root filesystems (except Postgres), and run as non-root users.
 - Data lives in the Docker volumes `kubeify-postgres-data` and
@@ -1602,8 +1608,8 @@ installer's values, so a disaster recovery restores them. Raise
   along; a mirror without it (or a host with neither minisign nor OpenSSL
   3) is refused unless cosign is installed. It still refuses `http://`
   unless `KUBEIFY_ALLOW_INSECURE_HTTP=1` is set.
-- **Images**: mirror `ghcr.io/elitaxis/kubeify-server`,
-  `ghcr.io/elitaxis/kubeify-web`, `docker.io/library/postgres` and
+- **Images**: mirror `ghcr.io/elitaxis/kubeify-server` (it carries the
+  dashboard too), `docker.io/library/postgres` and
   `docker.io/library/traefik` with their digests intact, for example with
   `docker buildx imagetools create` or `crane copy`. Then pass
   `--registry mirror.example.com[:port][/prefix]`. The registry host is

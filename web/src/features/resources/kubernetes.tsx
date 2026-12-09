@@ -4,7 +4,7 @@
 // overview, the cluster settings (rollout strategy and canary steps, autoscaling, scheduling,
 // storage) and the advanced panel (generated YAML, override patches).
 
-import { useMemo, useState, type CSSProperties, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -258,6 +258,11 @@ function PodLogDialog({ pod, onClose }: { pod: PodSummary; onClose: () => void }
   const { resource } = useResource()
   const [previous, setPrevious] = useState(false)
   const log = useApi<{ lines: string[] }>(`/resources/${resource.id}/kubernetes/pods/${encodeURIComponent(pod.name)}/logs?tail=500${previous ? "&previous=true" : ""}`)
+  // A log cached from an earlier look is old by now: fetch it again whenever the dialog opens or switches.
+  const { reload } = log
+  useEffect(() => {
+    void reload()
+  }, [reload])
   const lines: LogLine[] = useMemo(
     () =>
       (log.data?.lines ?? []).map((raw, index) => {

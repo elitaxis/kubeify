@@ -102,10 +102,19 @@ pub fn cpu_info() -> (u32, String) {
             matches!(k.trim(), "model name" | "Model" | "cpu model").then(|| v.trim().to_owned())
         })
         .unwrap_or_default();
-    let cores = std::thread::available_parallelism()
-        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
-        .unwrap_or(1);
-    (cores, model)
+    (cpu_cores(), model)
+}
+
+/// Logical CPUs available to the agent, looked up once (metrics report it
+/// every sample; the lookup reads cgroup files).
+#[must_use]
+pub fn cpu_cores() -> u32 {
+    static CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+            .unwrap_or(1)
+    })
 }
 
 /// Memory figures in bytes.
@@ -274,14 +283,11 @@ pub async fn time_sync() -> pb::TimeSync {
 
 fn docker(socket: &str) -> Result<bollard::Docker, String> {
     // A throwaway Engine over TCP (tests only; agents use the socket).
-    if let Some(addr) = socket.strip_prefix("tcp://") {
-        return bollard::Docker::connect_with_http(addr, 20, bollard::API_DEFAULT_VERSION)
-            .map_err(|e| e.to_string());
-    }
-    if !Path::new(socket).exists() {
+    if !socket.starts_with("tcp://") && !Path::new(socket).exists() {
         return Err("no Docker socket".to_owned());
     }
-    bollard::Docker::connect_with_unix(socket, 20, bollard::API_DEFAULT_VERSION)
+    crate::docker::shared_client(socket)
+        .map(|d| d.with_timeout(std::time::Duration::from_secs(20)))
         .map_err(|e| e.to_string())
 }
 
@@ -474,7 +480,7 @@ pub async fn metrics(src: &FactsSource, cpu_window: Duration, docker: bool) -> p
             nanos: 0,
         }),
         cpu_percent: cpu,
-        cpu_cores: cpu_info().0,
+        cpu_cores: cpu_cores(),
         load_1: l1,
         load_5: l5,
         load_15: l15,

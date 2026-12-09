@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ProjectSettingsScreen } from "@/features/projects/project-settings-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Project settings" }
+export const generateStaticParams = placeholderParams("projectId")
 
-export default async function Page({ params }: PageProps<"/projects/[projectId]/settings">) {
-  const { projectId } = await params
-  return <ProjectSettingsScreen projectId={projectId} />
+export default function Page() {
+  return <Screen />
 }

@@ -55,8 +55,10 @@ pub fn conflicting_keys(cfg: &WgConfig) -> HashSet<PublicKey> {
     bad
 }
 
-/// How often handshakes are checked.
-pub const MONITOR_EVERY: Duration = Duration::from_secs(10);
+/// How often handshakes are checked (only when a relay is configured): a
+/// broken direct path is relayed within [`FIRST_HANDSHAKE_WITHIN`] or
+/// [`HANDSHAKE_STALE_AFTER`] plus this.
+pub const MONITOR_EVERY: Duration = Duration::from_secs(30);
 /// A new peer must complete a handshake within this time, or it is relayed.
 pub const FIRST_HANDSHAKE_WITHIN: i64 = 35;
 /// A handshake older than this means the path broke (WireGuard re-keys

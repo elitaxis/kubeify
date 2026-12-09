@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n56`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n58`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n57](#n57) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -2049,7 +2049,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   nothing now" or ask "This publishes N apps in M environments now: …"
   first.
 
-- <a id="n57"></a>**2026-12-09, spec §6 "Domains" and §3 one-click
+- <a id="n57"></a>**2026-12-08, D13 "Web runtime" (supersedes the container
+  part of D13; performance pass).** The dashboard no longer runs as a
+  Node.js container. On an idle host `kubeify-web` was the heaviest Kubeify
+  process (~156 MB RSS for a frontend with no server-side work: every route
+  was dynamic only to stamp a CSP nonce). The web app is now a static export
+  (`output: "export"`) baked into the server image and served by
+  `kubeify-server` for every path outside `/api` (routes with ids from a
+  placeholder page, `/` → `/projects`, the export's 404 page), with the same
+  Content-Security-Policy: a fresh nonce per page response, put on each
+  script as the server sends the page. Still no auth or business logic in
+  the frontend. Upgrades from 1.1 keep the dashboard on the old container
+  until the new server is ready, then remove the container (its image stays
+  for `kubeify rollback`); manifests keep a `web` image entry (the server
+  image) because 1.1 requires one. See
+  [architecture.md § Dashboard](architecture.md#dashboard).
+
+- <a id="n58"></a>**2026-12-09, spec §6 "Domains" and §3 one-click
   databases (a public database may have a domain with a Let's Encrypt
   certificate).** A public database (exposure on) in a Docker environment
   may have one custom domain. The domain names the database's public

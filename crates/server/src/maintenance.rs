@@ -1,8 +1,13 @@
 //! Leader-only periodic maintenance.
 //!
 //! Exactly one instance (the holder of the `maintenance` advisory-lock role)
-//! runs it: recover jobs whose worker died (`reap_expired`; workers also do
-//! this, so overlap is harmless), delete finished jobs past retention,
+//! runs it. Every tick (`jobs.maintenance_interval`): recover jobs whose
+//! worker died (`reap_expired`; workers also do this, so overlap is
+//! harmless) and the time-sensitive deployment housekeeping
+//! ([`crate::deploy::housekeeping_fast`]). Every `jobs.prune_interval`
+//! (and on the first tick): delete finished jobs past retention, the rest of
+//! the deployment housekeeping (purges, registry collection, GitHub
+//! retention, deployment history),
 //! hard-delete soft-deleted projects/environments past their recovery
 //! window, purge expired sessions, sign-in ceremonies, emailed tokens and
 //! lockout counters, and purge audit entries past retention
@@ -30,8 +35,10 @@ pub struct Maintenance {
     pub queue: JobQueue,
     /// Metrics.
     pub metrics: Arc<Metrics>,
-    /// Period.
+    /// Period of the time-sensitive part.
     pub interval: Duration,
+    /// Period of the pruning part (never shorter than `interval`).
+    pub prune_interval: Duration,
     /// Finished-job retention.
     pub retention: Duration,
     /// Shared state for deployment housekeeping.
@@ -54,16 +61,23 @@ impl Maintenance {
         tracing::info!(term = leadership.term(), "maintenance leader: starting");
         let mut tick = tokio::time::interval(self.interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_prune: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 () = leadership.lost() => break,
-                _ = tick.tick() => self.run_once().await,
+                _ = tick.tick() => {
+                    let prune = last_prune.is_none_or(|t| t.elapsed() >= self.prune_interval);
+                    if prune {
+                        last_prune = Some(tokio::time::Instant::now());
+                    }
+                    self.run_once(prune).await;
+                }
             }
         }
         tracing::info!(term = leadership.term(), "maintenance leader: stopping");
     }
 
-    async fn run_once(&self) {
+    async fn run_once(&self, prune: bool) {
         match self.queue.reap_expired().await {
             Ok(n) => {
                 self.metrics.jobs_reaped(n);
@@ -76,6 +90,16 @@ impl Maintenance {
                 self.metrics.maintenance_run("reap_expired", false);
                 tracing::warn!(error = %e, "reaping expired jobs failed");
             }
+        }
+        if !prune {
+            match crate::deploy::housekeeping_fast(&self.state).await {
+                Ok(()) => self.metrics.maintenance_run("deploy_housekeeping", true),
+                Err(e) => {
+                    self.metrics.maintenance_run("deploy_housekeeping", false);
+                    tracing::warn!(error = %e, "deployment housekeeping failed");
+                }
+            }
+            return;
         }
         match self.queue.prune_finished(self.retention).await {
             Ok(n) => {

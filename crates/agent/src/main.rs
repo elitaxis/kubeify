@@ -751,10 +751,6 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
     }
 }
 
-/// How often the service re-checks the firewall policy (new Docker
-/// networks, sshd ports).
-const FIREWALL_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
-
 async fn run(paths: Paths) -> ExitCode {
     let stop = CancellationToken::new();
     // First thing: a new binary on probation arms its watchdog before
@@ -787,22 +783,13 @@ async fn run(paths: Paths) -> ExitCode {
         tracing::warn!(error = %e, "cannot apply the firewall");
     }
     // Keep the policy current between mesh changes: Docker networks created
-    // later get their bridge trusted, sshd port changes are picked up.
-    let (fw2, s2) = (fw.clone(), stop.clone());
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(FIREWALL_REFRESH);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                () = s2.cancelled() => return,
-                _ = tick.tick() => {}
-            }
-            if let Err(e) = fw2.refresh().await {
-                tracing::warn!(error = %e, "cannot refresh the firewall");
-            }
-        }
-    });
+    // later get their bridge trusted, sshd port changes are picked up (on
+    // Docker network events, changed inputs, and every few minutes).
+    tokio::spawn(firewall::watch::run(
+        fw.clone(),
+        paths.clone(),
+        stop.clone(),
+    ));
     let mesh: Arc<dyn MeshAgent> = mesh;
     match control::run(paths, mesh, Some(fw), Timing::default(), stop).await {
         Ok(Exit::Stopped) => ExitCode::SUCCESS,

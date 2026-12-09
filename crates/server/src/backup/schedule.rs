@@ -1,6 +1,7 @@
 //! Backup schedules and retention.
 //!
-//! **Scheduling**: the `backups` leader wakes every [`TICK`], locks due
+//! **Scheduling**: the `backups` leader wakes at the earliest due slot (at
+//! least every [`TICK`], and when a policy changes), locks due
 //! policies (`FOR UPDATE SKIP LOCKED`) and plans each with the cron
 //! missed-run policy ([`kubeify_core::ops::cron::plan_due`]) using the
 //! policy's `missed_after_seconds` as the starting deadline: the latest due
@@ -34,8 +35,31 @@ use super::{destinations, events, run};
 use crate::ops::cron::{next_run, time_zone};
 use crate::state::AppState;
 
-/// How often the scheduler looks for due policies.
-pub const TICK: Duration = Duration::from_secs(10);
+/// Longest the scheduler sleeps: it wakes at the earliest due slot and
+/// when a policy changes on any instance ([`crate::wake`]; a lost
+/// notification is seen within this; policies allow at least 60 s of delay
+/// before a slot counts as missed). Each wake-up reads one
+/// [`db::SchedulerOutlook`]; the policy pass runs only when a slot is due
+/// (or after a wake-up), the crash-recovery sweeps only while a backup,
+/// restore, restore test or prune is in flight.
+pub const TICK: Duration = Duration::from_secs(30);
+/// How often archives left without copies are pruned
+/// ([`db::copyless_unmanaged`]; they qualify ten minutes after they
+/// finished).
+const COPYLESS_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Shortest pause between two passes.
+const MIN_TICK: Duration = Duration::from_secs(1);
+
+fn scheduler_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's scheduler (a policy was created, changed or
+/// deleted).
+pub fn wake_scheduler() {
+    scheduler_wake().notify_one();
+}
 
 /// The next slot of a policy after `after` (`None`: on demand only or
 /// invalid).
@@ -71,8 +95,18 @@ pub fn civil_in(t: OffsetDateTime, tz: &str) -> Option<CivilDate> {
     civil_date(t.unix_timestamp(), offset)
 }
 
-/// One scheduler pass. Returns backups queued.
+/// One full scheduler pass: due policies, then every crash-recovery
+/// sweep. Returns backups queued.
 pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
+    let queued = schedule_due(state).await?;
+    recover(state).await?;
+    prune_copyless(state).await?;
+    Ok(queued)
+}
+
+/// Queues (or records as missed) the slots of due policies. Returns
+/// backups queued.
+async fn schedule_due(state: &AppState) -> Result<usize, CoreError> {
     let now = OffsetDateTime::now_utc();
     let mut tx = state
         .pool
@@ -162,6 +196,11 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
     for (p, n, reason) in missed_events {
         missed_event(state, &p, n, &reason).await;
     }
+    Ok(queued)
+}
+
+/// Finishes backups, restore tests, prunes and restores whose job died.
+async fn recover(state: &AppState) -> Result<(), CoreError> {
     // Rows whose job ended without finishing them (crashes).
     for id in db::stuck_backups(&state.pool).await? {
         if let Some(b) = db::get_backup(&state.pool, id).await? {
@@ -178,19 +217,23 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
     for id in db::clear_stale_prunes(&state.pool).await? {
         tracing::warn!(backup = %id, "cleared the marker of an interrupted prune");
     }
-    // Archives no policy keeps whose every copy is gone: pruned.
-    for id in db::copyless_unmanaged(&state.pool).await? {
-        if let Err(e) = prune_backup(state, id, None).await {
-            tracing::warn!(backup = %id, error = %e, "cannot mark a backup without copies pruned");
-        }
-    }
     // Restores whose job died: finished from their agent command once it
     // answered; left running (the target locked) while it may still
     // write (DS 7–8 N12).
     for id in db::stuck_restores(&state.pool).await? {
         super::restore::finish_stuck(state, id).await?;
     }
-    Ok(queued)
+    Ok(())
+}
+
+/// Archives no policy keeps whose every copy is gone: pruned.
+async fn prune_copyless(state: &AppState) -> Result<(), CoreError> {
+    for id in db::copyless_unmanaged(&state.pool).await? {
+        if let Err(e) = prune_backup(state, id, None).await {
+            tracing::warn!(backup = %id, error = %e, "cannot mark a backup without copies pruned");
+        }
+    }
+    Ok(())
 }
 
 async fn missed_event(state: &AppState, p: &Policy, missed: u32, reason: &str) {
@@ -214,15 +257,42 @@ async fn missed_event(state: &AppState, p: &Policy, missed: u32, reason: &str) {
 
 /// The scheduler loop (run while holding the `backups` leader role).
 pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) {
-    let mut every = tokio::time::interval(TICK);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first pass (taking the role) and every wake-up run the policy
+    // pass whatever the outlook says.
+    let mut woken = true;
+    let mut last_copyless: Option<tokio::time::Instant> = None;
     loop {
+        let mut wait = TICK;
+        match db::scheduler_outlook(&state.pool).await {
+            Ok(o) => {
+                let now = OffsetDateTime::now_utc();
+                if (woken || o.next_due.is_some_and(|at| at <= now))
+                    && let Err(e) = schedule_due(&state).await
+                {
+                    tracing::warn!(error = %e, "backup scheduler pass failed");
+                }
+                if (woken || o.in_flight)
+                    && let Err(e) = recover(&state).await
+                {
+                    tracing::warn!(error = %e, "backup recovery pass failed");
+                }
+                if let Some(at) = o.next_due {
+                    wait = wait.min(Duration::try_from(at - now).unwrap_or_default());
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "backups: scheduler outlook"),
+        }
+        if last_copyless.is_none_or(|t| t.elapsed() >= COPYLESS_EVERY) {
+            last_copyless = Some(tokio::time::Instant::now());
+            if let Err(e) = prune_copyless(&state).await {
+                tracing::warn!(error = %e, "pruning backups without copies failed");
+            }
+        }
+        woken = false;
         tokio::select! {
             () = leadership.lost() => return,
-            _ = every.tick() => {}
-        }
-        if let Err(e) = tick(&state).await {
-            tracing::warn!(error = %e, "backup scheduler pass failed");
+            () = scheduler_wake().notified() => woken = true,
+            () = tokio::time::sleep(wait.max(MIN_TICK)) => {}
         }
     }
 }

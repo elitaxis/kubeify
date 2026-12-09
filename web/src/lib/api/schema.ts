@@ -12899,7 +12899,10 @@ export interface components {
         };
         /** @description One image of the release, pinned by digest. */
         PlanImage: {
-            /** @description `server`, `web`, `postgres`, `traefik`. */
+            /**
+             * @description `server`, `postgres`, `traefik` (and `web` for a release up to 1.1,
+             *     which ran the dashboard as its own image).
+             */
             name: string;
             /** @description `repository@sha256:…` (after the registry mirror, if any). */
             reference: string;

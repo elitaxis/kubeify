@@ -3,8 +3,9 @@
 //! Uses a throwaway instance prefix (`kubeify-it-<random>`), a temp state
 //! directory and a random loopback port; never the real install paths. Real
 //! Postgres and Traefik images run with the installer's own specs and host
-//! files; `traefik/whoami` stands in for kubeify-server and kubeify-web
-//! (their images are not published yet). Images come from `mirror.gcr.io`
+//! files; `traefik/whoami` stands in for kubeify-server and for the
+//! separate dashboard container of releases up to 1.1 (routed with
+//! `stack::legacy_upstreams`, as during an upgrade from one). Images come from `mirror.gcr.io`
 //! through the same registry-rewrite path as `kubeify install --registry`.
 //!
 //! Skips when Docker is unreachable unless `KUBEIFY_REQUIRE_DOCKER=1` (CI).
@@ -57,23 +58,31 @@ fn pinned(repo: &str, digest: &str) -> String {
 
 /// A whoami container answering on `port` as `alias` on the internal network.
 fn standin(cfg: &StackConfig, alias: &str, port: u16, name_tag: &str) -> ContainerSpec {
-    let mut spec = stack::web_container(cfg, &pinned(WHOAMI, WHOAMI_DIGEST));
-    spec.name = Names::new(&cfg.prefix).container(alias);
-    spec.component = alias.into();
-    spec.cmd = Some(vec![
-        "--port".into(),
-        port.to_string(),
-        "--name".into(),
-        name_tag.into(),
-    ]);
-    spec.env = vec![];
-    spec.tmpfs = BTreeMap::new();
-    spec.networks = vec![(
-        Names::new(&cfg.prefix).internal_network(),
-        vec![alias.into()],
-    )];
-    spec.ready_timeout_s = 60;
-    spec
+    ContainerSpec {
+        name: Names::new(&cfg.prefix).container(alias),
+        component: alias.into(),
+        image: pinned(WHOAMI, WHOAMI_DIGEST),
+        cmd: Some(vec![
+            "--port".into(),
+            port.to_string(),
+            "--name".into(),
+            name_tag.into(),
+        ]),
+        env: vec![],
+        user: Some(format!("{0}:{0}", stack::NONROOT_UID)),
+        networks: vec![(
+            Names::new(&cfg.prefix).internal_network(),
+            vec![alias.into()],
+        )],
+        mounts: vec![],
+        ports: vec![],
+        health: None,
+        read_only: true,
+        tmpfs: BTreeMap::new(),
+        cap_add: Some(vec![]),
+        labels: stack::base_labels(&cfg.prefix, &cfg.version),
+        ready_timeout_s: 60,
+    }
 }
 
 fn test_stack(cfg: &StackConfig, web_tag: &str) -> Stack {
@@ -212,6 +221,7 @@ async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
         time::OffsetDateTime::now_utc(),
         &kubeify_cli::commands::install::DatabaseSetting::Bundled,
         kubeify_cli::traefik::AgentRouting::Public,
+        &stack::legacy_upstreams(),
         None,
     )
     .unwrap();

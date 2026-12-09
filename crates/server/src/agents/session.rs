@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,90 @@ pub enum Frame {
 
 type Outbound = mpsc::Sender<Result<pb::Envelope, Status>>;
 
+/// Output bytes queued for one request before further output frames are
+/// dropped (results, progress and disconnects are always delivered). The
+/// stream reader never waits on a slow consumer, so one stalled request
+/// cannot hold up heartbeats and other commands; stored command output is
+/// capped well below this anyway.
+pub const MAX_QUEUED_OUTPUT: usize = 8 * 1024 * 1024;
+
+/// The sending side of a request's frames.
+#[derive(Debug)]
+struct FrameTx {
+    tx: mpsc::UnboundedSender<Frame>,
+    queued: Arc<AtomicUsize>,
+    /// Output dropped since the consumer last kept up: (chunks, bytes).
+    dropped: (u64, u64),
+}
+
+impl FrameTx {
+    /// Queues an output frame (counted against [`MAX_QUEUED_OUTPUT`]).
+    fn send_output(&self, chunk: pb::LogChunk) {
+        self.queued.fetch_add(chunk.data.len(), Ordering::AcqRel);
+        let _ = self.tx.send(Frame::Log(chunk));
+    }
+
+    /// Queues the notice about output dropped so far, if any, and resets
+    /// the count.
+    fn flush_dropped(&mut self, server: ServerId, request_id: &str) {
+        let (chunks, bytes) = std::mem::take(&mut self.dropped);
+        if bytes == 0 && chunks == 0 {
+            return;
+        }
+        tracing::info!(server = %server, request_id, chunks, bytes,
+            "command output is stored again after dropping some");
+        self.send_output(dropped_notice(chunks, bytes));
+    }
+}
+
+/// The output line marking a gap in a request's output (a `System` chunk,
+/// like the agent's own notice when its outbox overflows).
+#[must_use]
+pub fn dropped_notice(chunks: u64, bytes: u64) -> pb::LogChunk {
+    pb::LogChunk {
+        stream: pb::log_chunk::Stream::System.into(),
+        data: format!(
+            "[kubeify: {chunks} chunk(s), {bytes} byte(s) of output dropped: the control plane \
+             could not store it as fast as it arrived]\n"
+        )
+        .into_bytes(),
+        offset: 0,
+    }
+}
+
+/// The frames of one request (see [`SessionHandle::start`]).
+#[derive(Debug)]
+pub struct Frames {
+    rx: mpsc::UnboundedReceiver<Frame>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Frames {
+    fn taken(&self, f: &Frame) {
+        if let Frame::Log(c) = f {
+            self.queued.fetch_sub(c.data.len(), Ordering::AcqRel);
+        }
+    }
+
+    /// The next frame (`None`: the request was detached).
+    pub async fn recv(&mut self) -> Option<Frame> {
+        let f = self.rx.recv().await;
+        if let Some(f) = &f {
+            self.taken(f);
+        }
+        f
+    }
+
+    /// The next frame if one is queued.
+    pub fn try_recv(&mut self) -> Option<Frame> {
+        let f = self.rx.try_recv().ok();
+        if let Some(f) = &f {
+            self.taken(f);
+        }
+        f
+    }
+}
+
 /// Handle to one agent stream held by this instance.
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
@@ -56,7 +140,7 @@ pub struct SessionHandle {
     /// Stream ID (`servers.session_id`).
     pub session_id: Uuid,
     outbound: Outbound,
-    requests: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>>,
+    requests: Arc<Mutex<HashMap<String, FrameTx>>>,
     closed: CancellationToken,
     close_status: Arc<Mutex<Option<Status>>>,
     /// Set by the first [`Self::decommission`]: the API handler and this
@@ -100,12 +184,20 @@ impl SessionHandle {
     }
 
     /// Registers interest in a request's frames.
-    pub fn attach(&self, request_id: String) -> mpsc::UnboundedReceiver<Frame> {
+    pub fn attach(&self, request_id: String) -> Frames {
         let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         if let Ok(mut r) = self.requests.lock() {
-            r.insert(request_id, tx);
+            r.insert(
+                request_id,
+                FrameTx {
+                    tx,
+                    queued: queued.clone(),
+                    dropped: (0, 0),
+                },
+            );
         }
-        rx
+        Frames { rx, queued }
     }
 
     /// Stops routing a request's frames.
@@ -120,7 +212,7 @@ impl SessionHandle {
         &self,
         request_id: String,
         command: pb::Command,
-    ) -> Result<mpsc::UnboundedReceiver<Frame>, CommandError> {
+    ) -> Result<Frames, CommandError> {
         let rx = self.attach(request_id.clone());
         if let Err(e) = self
             .send(envelope(&request_id, Payload::Command(command)))
@@ -165,10 +257,18 @@ impl SessionHandle {
         let mut rx = self
             .start(request_id.clone(), command.to_proto(Some(timeout), None))
             .await?;
+        // A caller dropped mid-request (its task aborted, a select! arm
+        // lost) must not leave the routing entry and its channel behind.
+        let mut guard = RequestGuard {
+            handle: self,
+            request_id: &request_id,
+            done: false,
+        };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(2);
         loop {
             let frame = tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
+                    guard.done = true;
                     self.cancel(&request_id, "timed out").await;
                     self.detach(&request_id);
                     return Err(CommandError::Protocol("no reply before the timeout".into()));
@@ -176,9 +276,15 @@ impl SessionHandle {
                 f = rx.recv() => f,
             };
             match frame {
-                Some(Frame::Result(r)) => return Ok(*r),
+                Some(Frame::Result(r)) => {
+                    guard.done = true;
+                    return Ok(*r);
+                }
                 Some(Frame::Progress(_) | Frame::Log(_)) => {}
-                Some(Frame::Disconnected) | None => return Err(CommandError::Disconnected),
+                Some(Frame::Disconnected) | None => {
+                    guard.done = true;
+                    return Err(CommandError::Disconnected);
+                }
             }
         }
     }
@@ -190,9 +296,31 @@ impl SessionHandle {
         let Ok(mut r) = self.requests.lock() else {
             return false;
         };
-        match r.get(request_id) {
+        match r.get_mut(request_id) {
             Some(tx) => {
-                let _ = tx.send(frame);
+                match frame {
+                    Frame::Log(c) => {
+                        let len = c.data.len();
+                        if tx.queued.load(Ordering::Acquire) + len > MAX_QUEUED_OUTPUT {
+                            if tx.dropped == (0, 0) {
+                                tracing::warn!(server = %self.server_id, request_id,
+                                    "command output arrives faster than it is stored; dropping output");
+                            }
+                            tx.dropped.0 += 1;
+                            tx.dropped.1 += u64::try_from(len).unwrap_or(u64::MAX);
+                            return true;
+                        }
+                        // Output fits again: mark the gap first.
+                        tx.flush_dropped(self.server_id, request_id);
+                        tx.send_output(c);
+                    }
+                    frame => {
+                        if terminal {
+                            tx.flush_dropped(self.server_id, request_id);
+                        }
+                        let _ = tx.tx.send(frame);
+                    }
+                }
                 if terminal {
                     r.remove(request_id);
                 }
@@ -208,7 +336,7 @@ impl SessionHandle {
     fn disconnect_all(&self) {
         if let Ok(mut r) = self.requests.lock() {
             for (_, tx) in r.drain() {
-                let _ = tx.send(Frame::Disconnected);
+                let _ = tx.tx.send(Frame::Disconnected);
             }
         }
     }
@@ -246,6 +374,31 @@ impl SessionHandle {
             *s = Some(status);
         }
         self.closed.cancel();
+    }
+}
+
+/// Forgets an unfinished [`SessionHandle::request`] whose future was
+/// dropped, and asks the agent to cancel it (best effort, without waiting).
+struct RequestGuard<'a> {
+    handle: &'a SessionHandle,
+    request_id: &'a str,
+    done: bool,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.handle.detach(self.request_id);
+        if !self.handle.closed.is_cancelled() {
+            let _ = self.handle.outbound.try_send(Ok(envelope(
+                self.request_id,
+                Payload::Cancel(pb::Cancel {
+                    reason: "abandoned".to_owned(),
+                }),
+            )));
+        }
     }
 }
 
@@ -926,8 +1079,9 @@ async fn run(
                     let request_id = env.request_id;
                     match env.payload {
                         Some(Payload::Heartbeat(_)) => {
-                            // Persist at most every heartbeat interval.
-                            if last_touch.elapsed() >= interval / 2 {
+                            // Persist (and check the stream is still the
+                            // server's current one) every few heartbeats.
+                            if last_touch.elapsed() >= super::touch_interval(interval) {
                                 last_touch = tokio::time::Instant::now();
                                 match db::touch_session(hub.pool(), handle.server_id, handle.session_id).await {
                                     Ok(true) => {}
@@ -1016,11 +1170,16 @@ async fn collect_mesh(hub: &AgentHub, handle: &SessionHandle) {
     }
 }
 
+/// How often a metrics sample includes Docker disk usage (`docker system
+/// df` is slow and heavy on the host). The first sample after the agent
+/// connects always does.
+pub const DOCKER_DISK_INTERVAL: Duration = Duration::from_secs(3600);
+
 /// The facts and metrics loop of [`collect`]; ends when the agent is gone.
 async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     let cfg = hub.config().clone();
     let docker_every =
-        (Duration::from_secs(900).as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
+        (DOCKER_DISK_INTERVAL.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
     let facts_every = (cfg.facts_interval.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
     let mut tick = tokio::time::interval(cfg.metrics_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1171,6 +1330,55 @@ mod renewal_tests {
 mod decommission_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn chunk(len: usize) -> pb::LogChunk {
+        pb::LogChunk {
+            stream: pb::log_chunk::Stream::Stdout.into(),
+            data: vec![b'x'; len],
+            offset: 0,
+        }
+    }
+
+    /// Output beyond [`MAX_QUEUED_OUTPUT`] is dropped, and once output fits
+    /// again a notice says how much went missing (each gap counted on its
+    /// own); a gap at the end is reported before the result.
+    #[test]
+    fn dropped_output_is_counted_and_reported_when_output_resumes() {
+        let (tx, _rx) = mpsc::channel(4);
+        let h = SessionHandle::new(ServerId::from_uuid(Uuid::now_v7()), tx);
+        let mut frames = h.attach("r".into());
+        let half = MAX_QUEUED_OUTPUT / 2;
+        assert!(h.route("r", Frame::Log(chunk(half))));
+        assert!(h.route("r", Frame::Log(chunk(half))));
+        // Full: two chunks are dropped.
+        assert!(h.route("r", Frame::Log(chunk(10))));
+        assert!(h.route("r", Frame::Log(chunk(20))));
+        let text = |f: Option<Frame>| match f {
+            Some(Frame::Log(c)) => (c.stream, String::from_utf8_lossy(&c.data).into_owned()),
+            other => panic!("expected output, got {other:?}"),
+        };
+        assert_eq!(text(frames.try_recv()).1.len(), half);
+        // The consumer catches up; the next chunk comes after the notice.
+        assert!(h.route("r", Frame::Log(chunk(5))));
+        assert_eq!(text(frames.try_recv()).1.len(), half);
+        let (stream, notice) = text(frames.try_recv());
+        assert_eq!(stream, i32::from(pb::log_chunk::Stream::System));
+        assert!(
+            notice.contains("2 chunk(s), 30 byte(s) of output dropped"),
+            "{notice}"
+        );
+        assert_eq!(text(frames.try_recv()).1, "xxxxx");
+        assert!(frames.try_recv().is_none());
+
+        // A second gap is counted afresh and reported before the result.
+        assert!(h.route("r", Frame::Log(chunk(MAX_QUEUED_OUTPUT))));
+        assert!(h.route("r", Frame::Log(chunk(7))));
+        assert!(h.route("r", Frame::Result(Box::default())));
+        assert_eq!(text(frames.try_recv()).1.len(), MAX_QUEUED_OUTPUT);
+        let (_, notice) = text(frames.try_recv());
+        assert!(notice.contains("1 chunk(s), 7 byte(s)"), "{notice}");
+        assert!(matches!(frames.try_recv(), Some(Frame::Result(_))));
+    }
 
     /// The API handler and the NOTIFY listener revoke a removed server at
     /// the same time: exactly one of them ends the live stream (and so

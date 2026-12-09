@@ -1,4 +1,7 @@
-# kubeify-server: static musl binary on distroless/static, non-root (uid 65532).
+# kubeify-server: static musl binary on distroless/static, non-root (uid 65532),
+# with the dashboard (the web app's static export, web/out) in
+# /usr/share/kubeify/web: the server serves it next to the API, so no Node.js
+# runs in production (crates/server/src/http/ui.rs).
 #
 # Where the binary comes from (build arg BIN_SOURCE):
 #   build     (default) compile from source inside this build. Local/dev use.
@@ -17,6 +20,29 @@
 # updates for the gcr.io base.
 
 ARG BIN_SOURCE=build
+
+# --- the dashboard (static export; the same files on every platform) ----------
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS web
+# Matches web/package.json "packageManager".
+ARG PNPM_VERSION=11.28.12
+ENV CI=1 \
+    NEXT_TELEMETRY_DISABLED=1 \
+    npm_config_fund=false \
+    npm_config_audit=false
+RUN npm install -g "pnpm@${PNPM_VERSION}"
+WORKDIR /app/web
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN --mount=type=cache,id=kubeify-pnpm-store,target=/pnpm-store,sharing=locked \
+    pnpm install --frozen-lockfile --store-dir /pnpm-store
+COPY web/ ./
+ARG SOURCE_DATE_EPOCH=0
+# Next.js build ID (web/next.config.ts): the commit, so a given commit always
+# produces identical output. There is no .git in the build context; without it
+# the build uses a fixed "kubeify-dev" ID.
+ARG KUBEIFY_GIT_COMMIT=
+ARG KUBEIFY_BUILD_ID=${KUBEIFY_GIT_COMMIT}
+RUN KUBEIFY_BUILD_ID="${KUBEIFY_BUILD_ID}" pnpm build \
+ && node scripts/precompress.mjs out
 
 # --- from source (native build for the target platform) ---------------------
 FROM mirror.gcr.io/library/rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
@@ -57,6 +83,8 @@ LABEL org.opencontainers.image.title="kubeify-server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${KUBEIFY_GIT_COMMIT}"
 COPY --from=bin --chmod=0755 /out/kubeify-server /usr/local/bin/kubeify-server
+# Owned by root, read-only for the server (server.web_root's default).
+COPY --from=web /app/web/out /usr/share/kubeify/web
 # Writable data dir owned by the runtime user (named volumes inherit it).
 COPY --from=runtime-base --chown=65532:65532 /home/nonroot /var/lib/kubeify
 USER 65532:65532

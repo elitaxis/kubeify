@@ -4,16 +4,21 @@
 //!   host :<port>, :443 ──▶ traefik ──(edge net)  (only published ports)
 //!                      │            └── server (outbound only: OIDC, mail, ...)
 //!                      └──(internal net, no egress)──▶ server :8080 ──▶ postgres :5432
-//!                                                  └─▶ web    :3000
 //! ```
+//!
+//! The server serves the API and the dashboard (the web app's static
+//! build, baked into its image). Releases up to 1.1 ran the dashboard as a
+//! separate Node.js container (`<prefix>-web`); an upgrade keeps routing
+//! the dashboard to it until the new server is ready, then removes it
+//! ([`LEGACY_WEB`], `commands::install`).
 //!
 //! The server is also attached to the edge network, without an alias and
 //! without published ports, purely so it can reach the internet (sign-in
 //! providers, Resend/SMTP, an external database, later registries and
 //! nodes). Traefik reaches it only through the internal network (`server`
 //! alias), and requests arriving over the edge network come from an
-//! untrusted address, so they cannot spoof `X-Forwarded-For`. Postgres and
-//! the web app stay internal-only.
+//! untrusted address, so they cannot spoof `X-Forwarded-For`. Postgres
+//! stays internal-only.
 //!
 //! Every object is named `<prefix>-<name>` and labelled with the instance, so
 //! tests can run a throwaway stack beside a real one.
@@ -33,7 +38,7 @@ use crate::docker::{
     NetworkSpec, PortSpec, VolumeSpec,
 };
 use crate::error::Result;
-use crate::manifest::{DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, IMAGE_WEB, Manifest};
+use crate::manifest::{DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, Manifest};
 use crate::secrets;
 use crate::traefik;
 
@@ -78,11 +83,16 @@ pub fn default_edge_subnet(internal: &str) -> String {
 }
 /// uid/gid of `postgres` in the Alpine Postgres image.
 pub const POSTGRES_UID: u32 = 70;
-/// uid/gid of the distroless `nonroot` user (server, web, traefik).
+/// uid/gid of the distroless `nonroot` user (server, traefik).
 pub const NONROOT_UID: u32 = 65532;
 
 /// Component names (container label values, stack order).
-pub const COMPONENTS: [&str; 4] = ["postgres", "server", "web", "traefik"];
+pub const COMPONENTS: [&str; 3] = ["postgres", "server", "traefik"];
+
+/// The dashboard container of releases up to 1.1 (Next.js on Node.js).
+/// Since then the server serves the dashboard; an upgrade removes it once
+/// the new server answers (the release's `web` image is no longer used).
+pub const LEGACY_WEB: &str = "web";
 
 /// Database name, and the bundled Postgres's bootstrap superuser
 /// (`POSTGRES_USER`): only the installer uses it.
@@ -108,10 +118,8 @@ pub const SECRETS_MOUNT: &str = "/run/secrets/kubeify";
 pub struct Images {
     /// Bundled Postgres.
     pub postgres: String,
-    /// kubeify-server.
+    /// kubeify-server (API and dashboard).
     pub server: String,
-    /// kubeify-web.
-    pub web: String,
     /// Traefik.
     pub traefik: String,
 }
@@ -127,7 +135,6 @@ impl Images {
         Ok(Self {
             postgres: pin(m.dependency(DEP_POSTGRES)?),
             server: pin(m.image(IMAGE_SERVER)?),
-            web: pin(m.image(IMAGE_WEB)?),
             traefik: pin(m.dependency(DEP_TRAEFIK)?),
         })
     }
@@ -593,7 +600,7 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         ports: vec![],
         // `kubeify-server healthcheck` probes its own /readyz (database
         // reachable, migrations applied), so the rollout waits for a server
-        // that can actually serve before starting web and Traefik. The long
+        // that can actually serve before starting Traefik. The long
         // start period covers first-boot migrations; the end-to-end check
         // through Traefik still runs after the rollout.
         health: Some(HealthSpec {
@@ -610,34 +617,6 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         cap_add: Some(vec![]),
         labels: base_labels(&cfg.prefix, &cfg.version),
         ready_timeout_s: 300,
-    }
-}
-
-/// The dashboard container.
-#[must_use]
-pub fn web_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
-    let n = Names::new(&cfg.prefix);
-    ContainerSpec {
-        name: n.container("web"),
-        component: "web".into(),
-        image: image.into(),
-        cmd: None,
-        env: vec![
-            "HOSTNAME=0.0.0.0".into(),
-            "NEXT_TELEMETRY_DISABLED=1".into(),
-            "NODE_ENV=production".into(),
-            "PORT=3000".into(),
-        ],
-        user: Some(format!("{NONROOT_UID}:{NONROOT_UID}")),
-        networks: vec![(n.internal_network(), vec!["web".into()])],
-        mounts: vec![],
-        ports: vec![],
-        health: None,
-        read_only: true,
-        tmpfs: tmpfs(&["/tmp", "/app/.next/cache"], Some(NONROOT_UID)),
-        cap_add: Some(vec![]),
-        labels: base_labels(&cfg.prefix, &cfg.version),
-        ready_timeout_s: 120,
     }
 }
 
@@ -698,11 +677,26 @@ fn traefik_ports(cfg: &StackConfig) -> Vec<PortSpec> {
     ports
 }
 
-/// Traefik upstreams on the internal network.
+/// The server on the internal network.
+pub const SERVER_UPSTREAM: &str = "http://server:8080";
+
+/// Traefik upstreams on the internal network: the server for the API and
+/// the dashboard.
 #[must_use]
 pub fn upstreams() -> traefik::Upstreams {
     traefik::Upstreams {
-        server: "http://server:8080".into(),
+        server: SERVER_UPSTREAM.into(),
+        web: SERVER_UPSTREAM.into(),
+    }
+}
+
+/// Upstreams while an upgrade from a release with the [`LEGACY_WEB`]
+/// container runs: the dashboard stays on that container until the new
+/// server is ready to serve it.
+#[must_use]
+pub fn legacy_upstreams() -> traefik::Upstreams {
+    traefik::Upstreams {
+        server: SERVER_UPSTREAM.into(),
         web: "http://web:3000".into(),
     }
 }
@@ -748,7 +742,6 @@ pub fn build(cfg: &StackConfig, images: &Images) -> Stack {
     volumes.push(n.server_volume());
     containers.extend([
         server_container(cfg, &images.server),
-        web_container(cfg, &images.web),
         traefik_container(cfg, &images.traefik),
     ]);
     Stack {
@@ -880,7 +873,6 @@ pub(crate) mod tests {
         Images {
             postgres: "docker.io/library/postgres@sha256:aa".into(),
             server: "ghcr.io/elitaxis/kubeify-server@sha256:bb".into(),
-            web: "ghcr.io/elitaxis/kubeify-web@sha256:cc".into(),
             traefik: "docker.io/library/traefik@sha256:dd".into(),
         }
     }
@@ -912,6 +904,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_server_serves_the_dashboard_except_while_the_old_container_is_replaced() {
+        let s = build(&config("kubeify"), &images());
+        assert!(s.containers.iter().all(|c| c.component != LEGACY_WEB));
+        let y = traefik::bootstrap_routes(&upstreams());
+        assert!(!y.contains("web:3000"), "{y}");
+        assert_eq!(y.matches("url: \"http://server:8080\"").count(), 2, "{y}");
+        // The service keeps its name: the control plane's routing file
+        // (panel domain) refers to `kubeify-web`.
+        assert!(y.contains("    kubeify-web:\n      loadBalancer:"), "{y}");
+        assert!(y.contains("service: kubeify-web"), "{y}");
+        let legacy = traefik::bootstrap_routes(&legacy_upstreams());
+        assert!(legacy.contains("url: \"http://web:3000\""), "{legacy}");
+        assert_eq!(
+            Names::new("kubeify").container(LEGACY_WEB),
+            "kubeify-web",
+            "the container releases up to 1.1 created"
+        );
+    }
+
+    #[test]
     fn internal_network_has_no_egress_and_holds_backends() {
         let s = build(&config("kubeify"), &images());
         assert!(
@@ -927,8 +939,8 @@ pub(crate) mod tests {
         for c in &s.containers {
             let nets: Vec<&str> = c.networks.iter().map(|(n, _)| n.as_str()).collect();
             match c.component.as_str() {
-                // Postgres and the dashboard never leave the internal network.
-                "postgres" | "web" => assert_eq!(nets, ["kubeify-internal"], "{}", c.name),
+                // Postgres never leaves the internal network.
+                "postgres" => assert_eq!(nets, ["kubeify-internal"], "{}", c.name),
                 "traefik" => assert_eq!(nets, ["kubeify-edge", "kubeify-internal"]),
                 "server" => {
                     // Reachable by Traefik only through the internal

@@ -16,8 +16,23 @@ use super::run::HostUpdateJob;
 use super::{effective_windows, events, membership, scan, weekly, window};
 use crate::state::AppState;
 
-/// How often waiting runs are looked at.
-pub const TICK: Duration = Duration::from_secs(10);
+/// How often waiting runs are looked at (a run requested or finished on
+/// any instance wakes the leader at once, [`crate::wake`]).
+pub const TICK: Duration = Duration::from_secs(60);
+/// How often updates are detected.
+const DETECT_EVERY: Duration = Duration::from_secs(60);
+/// How often disk alerts and plan cleanup run.
+const DISK_EVERY: Duration = Duration::from_secs(300);
+
+fn scheduler_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's leader (a run was requested or ended).
+pub fn wake() {
+    scheduler_wake().notify_one();
+}
 
 /// Runs until leadership is lost.
 pub async fn run(state: AppState, leadership: Leadership) {
@@ -25,29 +40,30 @@ pub async fn run(state: AppState, leadership: Leadership) {
         term = leadership.term(),
         "host maintenance leader: starting"
     );
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n: u64 = 0;
+    let mut last_detect: Option<tokio::time::Instant> = None;
+    let mut last_disk: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
-            () = leadership.lost() => break,
-            _ = tick.tick() => {}
-        }
-        n += 1;
         if let Err(e) = dispatch(&state, OffsetDateTime::now_utc()).await {
             tracing::warn!(error = %e, "host maintenance: dispatching runs failed");
         }
         // Every minute: detections; every 5 minutes: disk and cleanup.
-        if n % 6 == 1 {
+        if last_detect.is_none_or(|t| t.elapsed() >= DETECT_EVERY) {
+            last_detect = Some(tokio::time::Instant::now());
             detect_due(&state).await;
         }
-        if n % 30 == 1 {
+        if last_disk.is_none_or(|t| t.elapsed() >= DISK_EVERY) {
+            last_disk = Some(tokio::time::Instant::now());
             disk_alerts(&state).await;
             let _ = db::prune_old_plans(
                 &state.pool,
                 OffsetDateTime::now_utc() - time::Duration::days(1),
             )
             .await;
+        }
+        tokio::select! {
+            () = leadership.lost() => break,
+            () = scheduler_wake().notified() => {}
+            () = tokio::time::sleep(TICK) => {}
         }
     }
     tracing::info!(
@@ -63,13 +79,17 @@ pub async fn run(state: AppState, leadership: Leadership) {
 ///
 /// Database errors.
 pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubeify_core::Error> {
+    let waiting = db::waiting_runs(&state.pool).await?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
     let policy = db::policy(&state.pool).await?;
     let concurrency = i64::from(policy.concurrency.max(1));
     let mut running: HashMap<String, i64> = db::running_per_group(&state.pool)
         .await?
         .into_iter()
         .collect();
-    for r in db::waiting_runs(&state.pool).await? {
+    for r in waiting {
         if r.timing == "window" {
             let m = membership(state, ServerId::from_uuid(r.server_id)).await?;
             let (stored, _) = effective_windows(state, r.server_id, m.cluster_id).await?;

@@ -4,7 +4,7 @@ import { defineConfig, devices } from "@playwright/test"
 // Engine (enrolled with the join command from the UI), the GitHub mock and MinIO. One serial project,
 // started from a fresh install (its own backend, ports and state directory: tests/core-flows/support).
 //   pnpm test:e2e:core
-// Ports: E2E_PORT (dashboard, default 3300), E2E_WEB_INTERNAL_PORT (default E2E_PORT + 1), E2E_API_PORT
+// Ports: E2E_PORT (dashboard, default 3300; a proxy to the server like Traefik), E2E_API_PORT
 // (default 18280). State lives in $TMPDIR/kubeify-core-flows. See docs/testing/core-flows.md.
 const port = Number(process.env.E2E_PORT ?? 3300)
 const apiPort = Number(process.env.E2E_API_PORT ?? 18280)
@@ -42,7 +42,8 @@ export default defineConfig({
   ],
   webServer: {
     command: process.env.E2E_SKIP_BUILD ? "node scripts/e2e-serve.mjs" : "KUBEIFY_GALLERY=1 pnpm build && node scripts/e2e-serve.mjs",
-    url: `${baseURL}/login`,
+    // The proxy itself: kubeify-server (pages and API) starts in the global setup, after the build.
+    url: `${baseURL}/__e2e/ready`,
     env: { PORT: String(port), E2E_API_PORT: String(apiPort), NEXT_TELEMETRY_DISABLED: "1", KUBEIFY_GALLERY: "1" },
     reuseExistingServer: false,
     timeout: 240_000,

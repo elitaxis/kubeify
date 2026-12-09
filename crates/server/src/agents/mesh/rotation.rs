@@ -1,7 +1,7 @@
 //! WireGuard key rotation, driven by the `agents` leader (one node at a
 //! time; see [`kubeify_core::mesh`] for the three stages).
 //!
-//! Each leader tick (15 s) advances at most one stage:
+//! Each leader tick (30 s) advances at most one stage:
 //!
 //! 1. A node is due (`mesh_settings.rotation_interval_secs` since its last
 //!    key change, or an administrator asked): send it `PrepareMeshKey`

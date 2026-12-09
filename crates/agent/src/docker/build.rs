@@ -82,6 +82,153 @@ struct Ran {
     stderr: String,
 }
 
+/// What an exec reads on its standard input.
+pub(super) enum Stdin {
+    /// Bytes in memory.
+    Bytes(Vec<u8>),
+    /// A file streamed in pieces (never held whole); its SHA-256 (hex)
+    /// must still be `sha256` or the run fails.
+    File {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Its expected SHA-256, lowercase hex.
+        sha256: String,
+    },
+}
+
+/// Copies `from` to `to` in pieces, returning the SHA-256 (hex) of what
+/// was copied.
+pub(super) async fn copy_hashed(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    to: &mut (impl tokio::io::AsyncWrite + Unpin + ?Sized),
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut hash = sha2::Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        to.write_all(&buf[..n]).await?;
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Longest output kept without a line break: longer output is shown in
+/// pieces of about this size.
+pub const MAX_PARTIAL_LINE: usize = 16 * 1024;
+/// How often a line ended by a bare `\r` (a progress bar redrawing itself:
+/// pip, curl, apt) is shown; the redraws in between are dropped. The last
+/// state, ended by `\n`, is always shown.
+pub const CR_LINE_EVERY: Duration = Duration::from_secs(1);
+
+/// Splits one output stream into scrubbed lines: on `\n`, `\r\n` and bare
+/// `\r` (throttled, see [`CR_LINE_EVERY`]), and in pieces of
+/// [`MAX_PARTIAL_LINE`] when no break comes. Bytes are looked at once
+/// (no rescans of the pending line) and decoded per line, so a character
+/// split between chunks stays whole.
+struct OutputLines<'s> {
+    scrub: &'s Scrubber,
+    buf: Vec<u8>,
+    /// A line ended by `\r`, until the next byte shows whether `\n`
+    /// follows.
+    cr: Option<Vec<u8>>,
+    cr_shown: Option<std::time::Instant>,
+}
+
+impl<'s> OutputLines<'s> {
+    fn new(scrub: &'s Scrubber) -> Self {
+        Self {
+            scrub,
+            buf: Vec::new(),
+            cr: None,
+            cr_shown: None,
+        }
+    }
+
+    /// Feeds output; `emit(line, terminated)` gets each complete line.
+    fn push(&mut self, mut bytes: &[u8], emit: &mut dyn FnMut(&str, bool)) {
+        while !bytes.is_empty() {
+            if let Some(line) = self.cr.take() {
+                if bytes[0] == b'\n' {
+                    self.emit(&line, emit);
+                    bytes = &bytes[1..];
+                    continue;
+                }
+                // Redrawn: shown at most every CR_LINE_EVERY.
+                if self.cr_shown.is_none_or(|t| t.elapsed() >= CR_LINE_EVERY) {
+                    self.cr_shown = Some(std::time::Instant::now());
+                    self.emit(&line, emit);
+                }
+            }
+            match bytes.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+                Some(i) => {
+                    self.buf.extend_from_slice(&bytes[..i]);
+                    let line = std::mem::take(&mut self.buf);
+                    if bytes[i] == b'\n' {
+                        self.emit(&line, emit);
+                    } else {
+                        self.cr = Some(line);
+                    }
+                    bytes = &bytes[i + 1..];
+                }
+                None => {
+                    self.buf.extend_from_slice(bytes);
+                    bytes = &[];
+                    self.cut(emit);
+                }
+            }
+        }
+    }
+
+    fn emit(&self, line: &[u8], emit: &mut dyn FnMut(&str, bool)) {
+        let text = String::from_utf8_lossy(line);
+        emit(&self.scrub.scrub_cow(&text), true);
+    }
+
+    /// Shows the pending output in pieces while it is too long. The last
+    /// `max_len - 1` bytes of each scrubbed piece stay pending: a secret
+    /// that starts there may continue in output not read yet.
+    fn cut(&mut self, emit: &mut dyn FnMut(&str, bool)) {
+        let keep = self.scrub.max_len().saturating_sub(1);
+        while self.buf.len() >= MAX_PARTIAL_LINE {
+            // A character split at the end stays pending as bytes.
+            let incomplete = match std::str::from_utf8(&self.buf) {
+                Err(e) if e.error_len().is_none() => self.buf.len() - e.valid_up_to(),
+                _ => 0,
+            };
+            let split = self.buf.len() - incomplete;
+            let text = String::from_utf8_lossy(&self.buf[..split]);
+            let text = self.scrub.scrub_cow(&text);
+            if text.len() <= keep {
+                // (Only a secret longer than the limit gets here.)
+                return;
+            }
+            let mut at = text.len() - keep;
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            emit(&text[..at], true);
+            let mut rest = text[at..].as_bytes().to_vec();
+            rest.extend_from_slice(&self.buf[split..]);
+            self.buf = rest;
+        }
+    }
+
+    /// The output ended: what is pending is the last line (unterminated).
+    fn finish(self, emit: &mut dyn FnMut(&str, bool)) {
+        if let Some(line) = &self.cr {
+            self.emit(line, emit);
+        }
+        if !self.buf.is_empty() {
+            let text = String::from_utf8_lossy(&self.buf);
+            emit(&self.scrub.scrub_cow(&text), false);
+        }
+    }
+}
+
 fn cancelled() -> RuntimeError {
     RuntimeError::new("cancelled", "cancelled")
 }
@@ -98,7 +245,7 @@ async fn run(
     container: &str,
     cmd: Vec<String>,
     env: Vec<String>,
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Stdin>,
     cancel: &CancellationToken,
     scrub: &Scrubber,
     on_line: &mut (dyn FnMut(pb::log_chunk::Stream, &str) + Send),
@@ -134,17 +281,47 @@ async fn run(
         mut input,
     } = started
     {
-        if let Some(data) = stdin {
-            input.write_all(&data).await.map_err(|e| {
+        if let Some(stdin) = stdin {
+            let writing = |e: std::io::Error| {
                 RuntimeError::new(
                     "build_failed",
                     format!("writing to the build container: {e}"),
                 )
-            })?;
+            };
+            match stdin {
+                Stdin::Bytes(data) => input.write_all(&data).await.map_err(writing)?,
+                Stdin::File { path, sha256 } => {
+                    let mut f = tokio::fs::File::open(&path).await.map_err(writing)?;
+                    let got = tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        r = copy_hashed(&mut f, &mut input) => r.map_err(writing)?,
+                    };
+                    if got != sha256 {
+                        return Err(RuntimeError::new(
+                            "build_failed",
+                            format!("{} changed while it was copied", path.display()),
+                        ));
+                    }
+                }
+            }
             let _ = input.shutdown().await;
         }
         drop(input);
-        let mut partial: HashMap<bool, String> = HashMap::new();
+        let mut lines = [OutputLines::new(scrub), OutputLines::new(scrub)];
+        let mut deliver = |is_err: bool, line: &str, terminated: bool| {
+            let (stream, cap) = if is_err {
+                (pb::log_chunk::Stream::Stderr, &mut ran.stderr)
+            } else {
+                (pb::log_chunk::Stream::Stdout, &mut ran.stdout)
+            };
+            if !terminated {
+                cap.push_str(line);
+            } else if cap.len() < 1024 * 1024 {
+                cap.push_str(line);
+                cap.push('\n');
+            }
+            on_line(stream, line);
+        };
         loop {
             let item = tokio::select! {
                 () = cancel.cancelled() => return Err(cancelled()),
@@ -158,36 +335,11 @@ async fn run(
                 | bollard::container::LogOutput::Console { message } => (false, message),
                 bollard::container::LogOutput::StdIn { .. } => continue,
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let buf = partial.entry(is_err).or_default();
-            buf.push_str(&text);
-            while let Some(i) = buf.find('\n') {
-                let line: String = buf.drain(..=i).collect();
-                let line = scrub.scrub(line.trim_end_matches(['\n', '\r']));
-                let (stream, cap) = if is_err {
-                    (pb::log_chunk::Stream::Stderr, &mut ran.stderr)
-                } else {
-                    (pb::log_chunk::Stream::Stdout, &mut ran.stdout)
-                };
-                if cap.len() < 1024 * 1024 {
-                    cap.push_str(&line);
-                    cap.push('\n');
-                }
-                on_line(stream, &line);
-            }
+            lines[usize::from(is_err)].push(&bytes, &mut |l, t| deliver(is_err, l, t));
         }
-        for (is_err, rest) in partial {
-            if !rest.is_empty() {
-                let line = scrub.scrub(&rest);
-                let (stream, cap) = if is_err {
-                    (pb::log_chunk::Stream::Stderr, &mut ran.stderr)
-                } else {
-                    (pb::log_chunk::Stream::Stdout, &mut ran.stdout)
-                };
-                cap.push_str(&line);
-                on_line(stream, &line);
-            }
-        }
+        let [out, err] = lines;
+        out.finish(&mut |l, t| deliver(false, l, t));
+        err.finish(&mut |l, t| deliver(true, l, t));
     }
     let inspect = docker
         .inspect_exec(&created.id)
@@ -1074,7 +1226,7 @@ async fn write_secrets(
             format!("umask 077 && mkdir -p {SECRETS_DIR} && tar -x -f - -C {SECRETS_DIR}"),
         ],
         Vec::new(),
-        Some(secret_tar(files)),
+        Some(Stdin::Bytes(secret_tar(files))),
         cancel,
         &none,
         &mut |_, _| {},
@@ -2865,6 +3017,78 @@ fn railpack_secrets_hash(img: &pb::BuildImageSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split(scrub: &Scrubber, chunks: &[&[u8]]) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        let mut lines = OutputLines::new(scrub);
+        for c in chunks {
+            lines.push(c, &mut |l, t| out.push((l.to_owned(), t)));
+        }
+        lines.finish(&mut |l, t| out.push((l.to_owned(), t)));
+        out
+    }
+
+    fn texts(v: &[(String, bool)]) -> Vec<&str> {
+        v.iter().map(|(l, _)| l.as_str()).collect()
+    }
+
+    /// `\n`, `\r\n` (also split between chunks) and the final unterminated
+    /// line; characters split between chunks stay whole.
+    #[test]
+    fn output_lines_split() {
+        let s = Scrubber::default();
+        let out = split(&s, &[b"one\ntw", b"o\r", b"\nthree\r\n\xc3", b"\xa9nd"]);
+        assert_eq!(texts(&out), ["one", "two", "three", "\u{e9}nd"]);
+        assert!(!out.last().unwrap().1);
+        assert!(out[..3].iter().all(|(_, t)| *t));
+        // A bare \r at the very end is a line.
+        assert_eq!(texts(&split(&s, &[b"a\r"])), ["a"]);
+    }
+
+    /// Progress bars redrawn with bare `\r` show at most once per
+    /// CR_LINE_EVERY; the final state (ended by `\n`) always shows.
+    #[test]
+    fn carriage_returns_are_throttled() {
+        let s = Scrubber::default();
+        let mut chunks: Vec<Vec<u8>> = (0..100).map(|i| format!("{i}%\r").into_bytes()).collect();
+        chunks.push(b"done\n".to_vec());
+        let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        let out = split(&s, &refs);
+        // The first redraw shows, the rest within the second are dropped.
+        assert_eq!(texts(&out), ["0%", "done"]);
+    }
+
+    /// Output without breaks is shown in pieces of MAX_PARTIAL_LINE, not
+    /// held whole; a secret across a piece boundary is still masked.
+    #[test]
+    fn long_output_is_cut_and_stays_scrubbed() {
+        let s = Scrubber::default();
+        let chunk = vec![b'x'; 4096];
+        let chunks: Vec<&[u8]> = std::iter::repeat_n(chunk.as_slice(), 64).collect();
+        let mut lines = OutputLines::new(&s);
+        let mut out = Vec::new();
+        for c in &chunks {
+            lines.push(c, &mut |l, _| out.push(l.len()));
+            assert!(lines.buf.len() < MAX_PARTIAL_LINE);
+        }
+        lines.finish(&mut |l, _| out.push(l.len()));
+        assert_eq!(out.iter().sum::<usize>(), 64 * 4096);
+        assert!(out.iter().all(|l| *l <= MAX_PARTIAL_LINE + 4096));
+        // A secret straddling where a piece would end.
+        let secret = "S3CRET-value-0123456789";
+        let s = Scrubber::new([secret]);
+        let mut text = "y".repeat(MAX_PARTIAL_LINE - 5);
+        text.push_str(secret);
+        text.push_str(&"z".repeat(MAX_PARTIAL_LINE));
+        let bytes = text.as_bytes();
+        // Fed so that a chunk ends in the middle of the secret.
+        let mid = MAX_PARTIAL_LINE;
+        let out = split(&s, &[&bytes[..mid], &bytes[mid..]]);
+        let all: String = out.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(!all.contains("S3CRET"), "secret leaked across a cut");
+        assert!(all.contains("[redacted]"));
+        assert_eq!(all.len(), text.len() - secret.len() + "[redacted]".len());
+    }
 
     #[test]
     fn resolved_build_paths_stay_in_the_workspace() {

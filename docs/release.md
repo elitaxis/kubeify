@@ -13,8 +13,8 @@ tag is pushed. Nothing is signed or published from a developer machine.
 | `manifest.json`: version, channel, date, binary URLs + SHA-256, images by digest, `min_compatible_version`, every database migration with its expand/contract phase, release notes URL | GitHub Release | **minisign** (`manifest.json.minisig`, decision D6), cosign keyless |
 | `stable.json` / `beta.json`: the channel pointer (newest version on the channel) | the fixed `channel` pre-release (replaced on each channel-head release) | not signed (see "Releases that self-update cleanly") |
 | `SHA256SUMS` (every file above) | GitHub Release | **minisign** (`SHA256SUMS.minisig`, trusted comment `kubeify-release-sums version=<v>`; `install.sh` checks it with the key written into the script), cosign keyless (`SHA256SUMS.sigstore.json`) |
-| `sbom-server.spdx.json`, `sbom-web.spdx.json` | GitHub Release | (also attached to the images) |
-| `ghcr.io/elitaxis/kubeify-server`, `ghcr.io/elitaxis/kubeify-web` (`linux/amd64` + `linux/arm64`) | ghcr.io: immutable `X.Y.Z` tag, moving `stable` or `beta` tag | cosign keyless signature, SPDX SBOM attestation (syft), SLSA provenance (GitHub attestations, also pushed to the registry) |
+| `sbom-server.spdx.json` | GitHub Release | (also attached to the image) |
+| `ghcr.io/elitaxis/kubeify-server` (`linux/amd64` + `linux/arm64`; API and dashboard) | ghcr.io: immutable `X.Y.Z` tag, moving `stable` or `beta` tag | cosign keyless signature, SPDX SBOM attestation (syft), SLSA provenance (GitHub attestations, also pushed to the registry) |
 
 Channels: `vX.Y.Z` is **stable** and becomes the GitHub "latest" release.
 `vX.Y.Z-alpha.N`, `-beta.N` and `-rc.N` are **beta** and are marked as
@@ -61,11 +61,14 @@ release build starts from a clean runner.
      missing
 3. **images**: each image is built on a native runner for its architecture.
    - `kubeify-server` copies the exact release binary into
-     `distroless/static:nonroot`.
-   - `kubeify-web` is the Next.js standalone build on
-     `distroless/nodejs24:nonroot`. Its Next.js build ID is the commit SHA
-     (`KUBEIFY_BUILD_ID` build arg, read by `web/next.config.ts`), not a
-     random per-build value, so a commit always yields the same output.
+     `distroless/static:nonroot`, with the dashboard: the web app's static
+     export (`web/out`, precompressed) in `/usr/share/kubeify/web`. Its
+     Next.js build ID is the commit SHA (`KUBEIFY_BUILD_ID` build arg, read
+     by `web/next.config.ts`), not a random per-build value, so a commit
+     always yields the same output. There is no separate web image since
+     1.1; the manifest's `web` entry repeats the server image, because 1.1
+     refuses a manifest without one (`cargo xtask release-manifest`
+     defaults `--web-image` to `--server-image`).
    - Each image is pushed by digest, with `rewrite-timestamp` for
      reproducible layers.
 4. **publish-images** creates the multi-arch index under the version tag, then
@@ -167,8 +170,7 @@ All of this works without secrets:
 cargo xtask keygen --out target/devkey --unencrypted        # throwaway key
 cargo xtask dist --target x86_64-unknown-linux-musl --dev   # needs zig + cargo-zigbuild
 cargo xtask release-manifest --allow-missing \
-  --server-image ghcr.io/elitaxis/kubeify-server@sha256:<64 hex> \
-  --web-image ghcr.io/elitaxis/kubeify-web@sha256:<64 hex>
+  --server-image ghcr.io/elitaxis/kubeify-server@sha256:<64 hex>
 MINISIGN_SECRET_KEY="$(cat target/devkey/minisign.key)" \
   cargo xtask sign-manifest --pubkey target/devkey/minisign.pub
 cargo xtask verify-manifest --pubkey target/devkey/minisign.pub

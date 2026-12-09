@@ -60,7 +60,7 @@ impl Report for Masked<'_> {
         self.inner.progress(percent, self.scrub.scrub(&message));
     }
     fn log(&self, stream: pb::log_chunk::Stream, line: &str) {
-        self.inner.log(stream, &self.scrub.scrub(line));
+        self.inner.log(stream, &self.scrub.scrub_cow(line));
     }
 }
 

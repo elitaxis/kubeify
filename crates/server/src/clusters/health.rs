@@ -60,15 +60,19 @@ pub fn credential_scope(capabilities: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Round interval while no cluster exists (a cluster added through the
+/// API is checked there at once; one cheap query per round meanwhile).
+pub const IDLE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Runs while this instance leads.
 pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
-    let mut tick = tokio::time::interval(state.config.clusters.health_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let interval = state.config.clusters.health_interval;
+    let mut next = tokio::time::Instant::now();
     let mut round: u64 = 0;
     loop {
         tokio::select! {
             () = leadership.lost() => return,
-            _ = tick.tick() => {}
+            () = tokio::time::sleep_until(next) => {}
             () = super::registry::woken() => {
                 // A release was recorded: its published ports reach the
                 // nodes' firewalls now (DS 6 N2).
@@ -78,19 +82,36 @@ pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
                 continue;
             }
         }
+        let started = tokio::time::Instant::now();
         // Permissions change rarely: every 10th round.
         let rbac = round.is_multiple_of(10);
         round += 1;
-        if let Err(e) = check_all(&state, rbac).await {
+        // One list serves the health checks and the registry round.
+        let clusters = match db::list_clusters(&state.pool).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "cluster health round failed");
+                next = started + interval;
+                continue;
+            }
+        };
+        if let Err(e) = check_clusters(&state, &clusters, rbac).await {
             tracing::warn!(error = %e, "cluster health round failed");
         }
-        if let Err(e) = super::registry::maintain(&state).await {
+        if let Err(e) = super::registry::maintain_clusters(&state, &clusters).await {
             tracing::warn!(error = %e, "cluster registry credentials");
         }
         if round.is_multiple_of(120) {
             let before = time::OffsetDateTime::now_utc() - time::Duration::days(30);
             let _ = db::prune_events(&state.pool, before).await;
         }
+        let every = if clusters.is_empty() {
+            interval.max(IDLE_INTERVAL)
+        } else {
+            interval
+        };
+        // Like a delayed interval: a slow round is not followed at once.
+        next = (started + every).max(tokio::time::Instant::now());
     }
 }
 
@@ -100,7 +121,16 @@ pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
 ///
 /// Database errors.
 pub async fn check_all(state: &AppState, rbac: bool) -> Result<(), kubeify_db::DbError> {
-    for c in db::list_clusters(&state.pool).await? {
+    check_clusters(state, &db::list_clusters(&state.pool).await?, rbac).await
+}
+
+/// One round over `clusters` (as listed).
+async fn check_clusters(
+    state: &AppState,
+    clusters: &[db::Cluster],
+    rbac: bool,
+) -> Result<(), kubeify_db::DbError> {
+    for c in clusters {
         if !c.has_credentials || matches!(c.status.as_str(), "provisioning" | "deleting") {
             continue;
         }
@@ -109,7 +139,7 @@ pub async fn check_all(state: &AppState, rbac: bool) -> Result<(), kubeify_db::D
             Duration::from_secs(30),
             check(
                 state,
-                &c,
+                c,
                 rbac || c
                     .capabilities
                     .as_object()

@@ -222,6 +222,12 @@ async fn finish(
         ),
     };
     log(state, d.id, "system", &summary).await;
+    if end.state == DeploymentState::Succeeded {
+        // The release is up: the server's edge has joined its environment
+        // network, so routing (and its "waits for its environment network"
+        // warnings) can catch up now.
+        crate::routing::kick_after_deploy(state, d.server_id, d.environment_id);
+    }
     if end.state == DeploymentState::Succeeded && d.trigger()?.creates_release() {
         db::set_current_deployment(&state.pool, d.resource_id, d.id).await?;
         retire_images(state, d).await;

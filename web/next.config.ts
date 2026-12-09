@@ -41,18 +41,18 @@ function buildId(): string {
 }
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // A static export (out/), served by kubeify-server; no Node.js server in production. `next dev` keeps the
+  // regular server so it can proxy /api to the Rust API (rewrites don't exist in an export).
+  output: isDev ? undefined : "export",
   poweredByHeader: false,
   pageExtensions: galleryEnabled ? ["tsx", "ts", "gallery.tsx"] : ["tsx", "ts"],
   reactStrictMode: true,
   typedRoutes: true,
   allowedDevOrigins: ["127.0.0.1", "localhost"],
   generateBuildId: async () => buildId(),
-  // In production Traefik serves the Rust API on the same origin, so only dev proxies /api.
-  async rewrites() {
-    if (!isDev) return []
-    return [{ source: "/api/:path*", destination: `${apiUrl}/api/:path*` }]
-  },
+  // In production kubeify-server serves the API and the pages on one origin, so only dev proxies /api (an
+  // export has no rewrites, so the key exists only in development).
+  ...(isDev ? { rewrites: async () => [{ source: "/api/:path*", destination: `${apiUrl}/api/:path*` }] } : {}),
 }
 
 export default nextConfig

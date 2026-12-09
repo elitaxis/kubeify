@@ -1,7 +1,7 @@
 # Architecture
 
 Kubeify is a control plane (`kubeify-server`) backed by Postgres, a
-dashboard (`kubeify-web`), an agent on every managed server
+dashboard (the `web/` app, a static build the server serves), an agent on every managed server
 (`kubeify-agent`) and a CLI (`kubeify`). This page describes how they fit
 together. `docs/spec.md` is the product spec and `docs/decisions.md` (which
 wins where the two differ) records the agreed decisions, referenced here as
@@ -19,12 +19,12 @@ and [`spec-coverage.md`](spec-coverage.md).
                        │ 443 join endpoint (D7)   51820/udp WireGuard (D7)
 ┌──────────────────────┼─────────── control-plane host (Docker, D9) ─────────┐
 │                  ┌───┴────┐                                                │
-│                  │Traefik │  /api/* ──────────┐      everything else        │
-│                  └───┬────┘                   ▼          ▼                  │
-│                      │             ┌────────────────┐  ┌────────────┐       │
-│                      │             │ kubeify-server │  │kubeify-web │       │
-│                      │             │ (1..n replicas)│  │ (Next.js)  │       │
-│                      │             └───────┬────────┘  └────────────┘       │
+│                  │Traefik │  /api/* and everything else (dashboard)     │
+│                  └───┬────┘                   ▼                             │
+│                      │             ┌────────────────┐                       │
+│                      │             │ kubeify-server │ API + the dashboard's │
+│                      │             │ (1..n replicas)│ static files          │
+│                      │             └───────┬────────┘                       │
 │                      │                     │ SQL, LISTEN/NOTIFY, adv. locks │
 │                      │             ┌───────┴────────┐                       │
 │                      │             │   PostgreSQL   │ bundled (D10) or      │
@@ -40,11 +40,45 @@ and [`spec-coverage.md`](spec-coverage.md).
 | Component | Runs as | Role |
 |---|---|---|
 | `kubeify-server` | container (D5, D9) | REST + WebSocket API, authentication and RBAC, job queue workers, leader-elected schedulers and reconcilers, agent gRPC (enrollment, control, relay), ACME, the internal CA |
-| `kubeify-web` | container (D13) | Next.js dashboard; pure frontend, calls `/api/v1` on the same origin, no business logic |
+| dashboard (`web/`) | static files in the server image | Next.js app built as a static export (`output: "export"`); pure frontend, calls `/api/v1` on the same origin, no business logic. `kubeify-server` serves it (below, "Dashboard"); releases up to 1.1 ran it as a separate Node.js container, `kubeify-web` |
 | PostgreSQL 16+ | container (D10) or external | all persistent state, job queue, leader locks, event notifications |
 | Traefik | container | public entry on the control-plane host: dashboard/API routing, bootstrap port, join endpoint, panel domain; every server also runs its own `kubeify-edge` Traefik for app domains and published ports |
 | `kubeify-agent` | systemd, host (D5) | enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, and executes typed commands: Docker rollouts and builds, the edge router, mesh and host firewall, k3s, backups, host maintenance, its own updates |
 | `kubeify` CLI | host binary | install, preflight, admin recovery, scripting against the public API |
+
+## Dashboard
+
+The web app (`web/`, Next.js) is built as a static export: one HTML page
+per route plus content-hashed assets (`web/out`), baked into the server
+image at `/usr/share/kubeify/web` (`server.web_root`). `kubeify-server`
+serves it for every path outside `/api` (`crates/server/src/http/ui.rs`), so
+no Node.js process runs in production:
+
+- **Routes with ids** (`/resources/<id>/logs`) are built once for the
+  placeholder id `_`. A path segment with no file or directory of its own
+  name falls back to the placeholder's (`/resources/_/logs.html`), static
+  names first, the way Next.js routes; the same mapping serves
+  client-navigation payloads (`.txt`). Pages read the real ids from the
+  address (`web/src/lib/route-params.ts`), not from the build's `params`.
+- `/` redirects to `/projects`; unknown paths get the export's `404.html`
+  with status 404 (HTML, not problem+json); `/api/*` never falls back.
+- **Content-Security-Policy**: every page response gets a fresh nonce, added
+  to each `<script>` and script preload as the page is served;
+  `script-src 'self' 'nonce-…' 'strict-dynamic'`, no inline script without
+  it and no `eval`, plus the rest of the policy (same-origin WebSockets,
+  `frame-ancestors 'none'`, …) that the Node.js server used to set.
+- **Caching**: `/_next/static/` is `immutable` for a year, everything else
+  `no-cache`; text assets ship precompressed (`.br`/`.gz`), pages are
+  compressed on the way out.
+- **Upgrades from 1.1** (`kubeify install`/`update`, which run the new
+  release's installer): Traefik keeps sending the dashboard to the old
+  `kubeify-web` container until the new server is ready, then the bootstrap
+  routes move it to the server and, once Traefik answers from there, the
+  old container is removed (its image stays, like every earlier release's,
+  so `kubeify rollback` can recreate it). Traefik's service keeps the name
+  `kubeify-web` (now pointing at the server): the control plane's panel
+  domain routes refer to it. Release manifests still list a `web` image
+  (the server image again) because 1.1 refuses a manifest without one.
 
 ## Workspace crates
 
@@ -82,7 +116,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `tenancy` | first-owner bootstrap and invite acceptance (called by authentication), invite tokens, purges |
 | `jobs` | job handler registry (every kind, wrapped for spans and metrics) and the concurrency classes |
 | `events` | one `LISTEN` connection per instance fanned out to WebSocket subscribers |
-| `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
+| `maintenance` | leader-only periodic task: every `jobs.maintenance_interval` (60 s) reap expired leases and the time-sensitive deployment housekeeping (deleted scopes, deployment requests, interrupted deployments); every `jobs.prune_interval` (15 min) prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention, GitHub retention and deployment history (newest 20 per resource plus everything current, in flight or still a rollback target; logs of older kept ones after 90 days) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
@@ -145,7 +179,17 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
 - **Long operations** are durable jobs (`kubeify_db::queue`): idempotency
   keys, leases with heartbeats, retries with backoff, dead-lettering,
   cooperative cancellation. Any instance may enqueue; any instance's worker
-  may run a job.
+  may run a job. Each worker pass starts with one read of the queue's
+  outlook (which kinds have claimable jobs, when the next queued job is
+  due, when the earliest lease expires, whether a queued job carries a
+  cancellation request) and runs the reaper and a class's claim only when
+  that read says they can do something. An idle worker sleeps until the
+  next due job or lease expiry, at most `reap_interval` (15 s: a job
+  claimed elsewhere after the read and then stranded by a crash is reaped
+  as promptly as while jobs run); an enqueue wakes it through
+  `NOTIFY kubeify_jobs_available`. While jobs
+  flow (the previous pass claimed some) passes skip that read, claim in
+  every class with free slots and reap every `reap_interval`.
 - **Progress** is persisted on the job row and published with `pg_notify`.
   Each server instance holds one `LISTEN` connection and fans events out to
   WebSocket clients (`GET /api/v1/jobs/{id}/events`). NOTIFY is
@@ -217,17 +261,27 @@ certificate renewals, mail and notifications behind them.
   `database.max_connections` comfortably above it (handlers hold a pool
   connection only per query, and heartbeats use their own one-connection
   pool).
-- **Connections outside the pool.** Every `LISTEN` connection (jobs,
+- **Connections outside the pool.** Every `LISTEN` consumer (jobs,
   job events, agents, logs, channels, certificates, notifications, data
-  keys: 8 per instance) has a one-connection pool of its own
-  (`kubeify_db::pool::listener`; clippy forbids
-  `PgListener::connect_with` elsewhere): a listener built on the main pool
-  keeps one of its connections for good, and 8 of them left a 10-connection
-  pool starving (n49). Leader elections use their own connections too (one
-  per role, 12). Postgres therefore needs `max_connections` of at least
-  `database.max_connections` + 8 + 12 + 1 per job worker, about 41 per
-  instance with the defaults (Postgres' default of 100 covers two
-  instances; size an external database for more).
+  keys) subscribes to the process's **one shared `LISTEN` connection**
+  (`kubeify_db::listen`, via `kubeify_db::pool::listener`; clippy forbids
+  `PgListener::connect_with` elsewhere; `application_name`
+  `kubeify-listen`): a listener built on the main pool keeps one of its
+  connections for good, and 8 of them left a 10-connection pool starving
+  (n49). The hub `LISTEN`s on the union of its subscribers' channels
+  (reference-counted, `UNLISTEN`ed when the last subscriber leaves) and
+  fans notifications out through a bounded queue per subscriber
+  (`SUBSCRIBER_BUFFER`, 1024): a slow subscriber never blocks the others;
+  it is told it lagged instead, exactly like after a reconnect
+  (`try_recv` → `Ok(None)`), and catches up the way it does after
+  connecting (re-sweep). All leader roles of an instance share **one
+  leader session** (`kubeify-leader:<instance>`, see "High availability
+  and leader election"). The job worker's heartbeats keep their own
+  one-connection pool (a lease must be renewable while handlers hold the
+  whole main pool). Postgres therefore needs `max_connections` of at least
+  `database.max_connections` + 1 (`LISTEN`) + 1 (leader) + 1 per job
+  worker, about 23 per instance with the defaults (before 2026-12: 41, one
+  connection per listener and per role).
 
 ## Tenancy and authorization (Phase 1)
 
@@ -403,16 +457,19 @@ instance still holding a stale stream cannot take work it cannot deliver —
 sends the command, writes progress/output/result into the row and
 `NOTIFY`s `kubeify_agent_command_events`; waiters on any instance wake up
 (and poll every 2 s, since NOTIFY is best-effort). Cancellation flags the
-row and notifies the holder. Holders also rescan pending commands every
-15 s. If the stream ends before the agent acknowledged a command (any
+row and notifies the holder. Holders also rescan pending commands of their
+streams every minute, and on their next 15 s tick after a delivery failed
+on a database error. If the stream ends before the agent acknowledged a command (any
 frame for it), the command goes back to `pending`; an acknowledged one is
 marked detached. When an agent reconnects (to any instance), that instance
 re-attaches the in-flight commands the agent reports (also requeued ones)
 and fails `running` ones the agent no longer has (`agent_lost_command`);
 results the agent finished while disconnected arrive from its outbox and
 are still recorded. Each instance heartbeats its `control_plane_instances`
-row every 5 s; the `agents` leader marks servers offline whose holder
-stopped heartbeating or that went silent, fails commands nobody can
+row every 15 s (an instance counts as gone after 60 s, i.e. four missed
+heartbeats; its row is deleted after 120 s, checked every minute); the `agents` leader (every 30 s) marks servers offline whose holder
+stopped heartbeating or that went silent (a stream records the agent's heartbeat in
+`servers.last_seen_at` every sixth heartbeat), fails commands nobody can
 deliver (`agent_unavailable`), whose holder died, or whose stream ended
 and that the agent did not re-attach within 150 s (`agent_disconnected`),
 and times out commands past their deadline. A command whose agent reported
@@ -432,7 +489,7 @@ explicitly long-running kinds needs a timeout (at most one hour). Removal is bro
 re-reads the removed set every minute).
 
 **Health.** While connected, the holding instance samples metrics every
-`agent.metrics_interval` (Docker disk usage every 15 minutes) into
+`agent.metrics_interval` (Docker disk usage on connect and hourly: `docker system df` is heavy) into
 `server_metrics` and refreshes host facts every `agent.facts_interval` into
 `servers.facts`. `server_events` records `enrolled`, `online`, `offline`,
 `cert_renewed`, `cert_expiring`, `removed`; Phase 9 turns them into
@@ -877,8 +934,9 @@ secure. Compression is left to Postgres (TOAST for long lines).
 
 - **Shipping** (`kubeify_agent::docker::logs`): the agent follows the
   Docker logs (`--timestamps`) of every managed container with role
-  `replica`, `hook` or `job`, buffers at most 50 000 lines while the
-  control plane is unreachable (oldest dropped), limits each container to
+  `replica`, `hook` or `job` (found on Docker container events, with a
+  full re-list every 60 s as a backstop), buffers at most 8 MiB of lines
+  while the control plane is unreachable (oldest dropped), limits each container to
   1000 lines/s (burst 5000), cuts lines at 16 KiB and sends batches (≤
   1000 lines / 1 MiB, every 0.5 s) as `LogBatch` frames on its control
   stream. Per-container cursors advance only when the control plane acks a
@@ -900,7 +958,7 @@ secure. Compression is left to Postgres (TOAST for long lines).
 - **Search**: filters in SQL; substring with `ILIKE` (escaped); regular
   expressions are evaluated in Rust (`regex`, linear time, size limits)
   over at most 50 000 rows per request; 10 s statement timeout.
-- **Retention** (scheduler leader, every minute): partitions for today and
+- **Retention** (scheduler leader, every 5 minutes): partitions for today and
   the next two days exist; partitions older than the instance retention
   (default 7 days, max 90) are dropped; a resource's own shorter
   retention and its size cap (default 256 MiB) delete its oldest days
@@ -1001,7 +1059,7 @@ secure. Compression is left to Postgres (TOAST for long lines).
   `deploy::ops::start`. What runs is tracked in `database_tls` (migration
   `20280108120000_database_tls.sql`) against the current deployment's
   snapshot fingerprints. A public database may have one domain
-  ([n57](decisions.md#n57)): routing lists it as a TLS name only (no
+  ([n58](decisions.md#n58)): routing lists it as a TLS name only (no
   HTTP route), the certificates leader issues its Let's Encrypt
   certificate, and `ensure` installs it (the org's own certificates
   only) in place of the internal one. Redis/Valkey publish a
@@ -1022,7 +1080,9 @@ secure. Compression is left to Postgres (TOAST for long lines).
   app's **current release** (pinned image, resolved environment, secret
   files, volumes, environment network) on the app's server, so deploying
   the app updates what its jobs run.
-- **Scheduling**: the `scheduler` leader ticks every 5 s, locks due jobs
+- **Scheduling**: the `scheduler` leader sleeps until the earliest
+  `next_run_at` (at most 60 s; a cron job change on any instance wakes it); a
+  wake-up without a due slot reads only that slot, otherwise it locks due jobs
   (`FOR UPDATE SKIP LOCKED`), applies the missed-run policy (after downtime
   only the latest missed slot runs, and only if at most
   `starting_deadline_seconds` late; the rest is recorded as one `skipped`
@@ -1198,7 +1258,8 @@ them.
                  pull_request   ─▶ previews (below)
  builds          git::secrets() ─▶ installation token scoped to the repository (contents: read)
                  ─▶ the existing sealed HTTPS credential helper on the build server
- reporter loop   every 2 s per instance (rows claimed FOR UPDATE SKIP LOCKED):
+ reporter loop   every 15 s per instance and soon after any job event, at most every 2 s;
+                 idle while no GitHub App is installed (rows claimed FOR UPDATE SKIP LOCKED):
                  commit statuses, PR comments; every minute: preview TTL, retention
 ```
 
@@ -1260,8 +1321,18 @@ day after expiry.
  API: domains (per resource / compose service), instance settings (panel domain,
       bootstrap port, generated names), org base, environment auto-domains
    └─ validated, conflict-checked under a per-name advisory lock, audited ─▶ kick(server)
- `routing` leader (every 15 s): generated + preview domains, preview URLs,
-                                sync_server(every server that routes)
+ API: a resource moved to another server (or to Kubernetes) ─▶ kick(old), kick(new);
+      resource / environment / project deleted or restored ─▶ kick(server) / every server
+ deployment succeeded ─▶ sync its server (a fresh push when a route waited for its network)
+ `routing` leader (resource created, moved, restored, given a first port or deployed,
+                  environment restored, preview activated — on any instance via
+                  NOTIFY kubeify_wake, one per 250 ms burst; at least every 60 s):
+                  generated + preview domains,
+                  preview URLs (kick the servers they touch);
+                  (every 3 min, a backstop): sync_server(every server that routes)
+ every instance: an agent (re)connecting ─▶ kick(server); mesh change,
+                 `admin open-bootstrap`, `kubeify restore` adopting a host, or
+                 notifications possibly missed ─▶ sync every server
  sync_server: lock server_routing row ─ build ServerRouting (kubeify_core::routing)
               ─ revision += 1 when its hash changed ─ certs::hosts::set_routed_hosts
               ─ commit ─ EdgeApplyRouting (sealed agent command, tag 70) ─ record result
@@ -1398,7 +1469,7 @@ edge network's container addresses, gateway excluded). The panel check
 tests `https://<panel>` on `deploy.edge_websecure_port` (443).
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
-host routes it on 443 (`/api` → `kubeify-server`, the rest → `kubeify-web`,
+host routes it on 443 (`/api` → `kubeify-server`, the rest → the dashboard, which the server serves too,
 the bootstrap certificate until the certificate side delivers one) and
 redirects it from 80. Disabling the bootstrap port needs the typed panel
 domain and a passing check (DNS hint, a valid certificate delivered to every
@@ -2010,7 +2081,7 @@ deletion is refused while the org owns live dedicated targets, and the
           └─ `cluster.operation` job (any instance, not retried: re-run resumes)
                provision · add_nodes · remove_node · drain · upgrade · addons · reconfigure · uninstall
                  └─ sealed agent commands K3sInstall / K3sUninstall / K3sStatus (tags 90-99)
- `clusters` leader, every clusters.health_interval (30 s):
+ `clusters` leader, every clusters.health_interval (30 s; 60 s while no cluster exists):
      API version, nodes (conditions, versions, taints) → cluster_nodes,
      RBAC self-check (every 10th round), Traefik's address, Longhorn ready,
      status ready / degraded / unreachable + events on change;
@@ -2517,7 +2588,12 @@ time (a second is refused, a due slot is reported missed).
 `backup_policies`: source (`database` or a `volume`), cron expression in
 an IANA time zone (or none: on demand), destinations, retention, restore
 test flag and `missed_after_seconds`. The `backups` leader
-(`crate::backup::schedule`) wakes every 10 s, locks due policies and
+(`crate::backup::schedule`) wakes at the earliest due slot (at least every 30 s,
+and when a policy changes); each wake-up reads the earliest slot and
+whether any backup, restore, restore test or prune is in flight in one
+statement, runs the policy pass only when a slot is due (or after a
+change) and the crash-recovery sweeps only while something is in flight
+(archives left without copies are pruned every 10 min). It locks due policies and
 applies the cron missed-run policy with `missed_after_seconds` as the
 deadline: the latest slot runs if it is late by at most that much; every
 other slot is reported as `backup.missed` (with the count and reason),
@@ -2677,7 +2753,7 @@ feed and the input of Phase 9 notifications: `backup.succeeded`,
 ## Kubeify self-backups and disaster recovery (Phase 7, control-plane half)
 
 ```text
- scheduler leader "self-backup" (30 s tick) ── due slot ──▶ self_backups row + job self_backup.run
+ scheduler leader "self-backup" (60 s tick) ── due slot ──▶ self_backups row + job self_backup.run
  API POST /instance/self-backups, kubeify backup create ──────────────────────┘
                                                                               │ (any instance's worker)
  server: preflight (recovery key, destinations, local master key, online CP agent)
@@ -2794,7 +2870,8 @@ Parsers and version ordering are pure code in
 the exact versions confirmed, the drain plan that was shown, per-step state
 and a capped log. At most one unfinished run per server (unique index).
 
-- **Scheduling** (leader role `host_maintenance`, every 10 s): `scheduled`
+- **Scheduling** (leader role `host_maintenance`, every 60 s and when a run is
+  requested or ends): `scheduled`
   runs (timing `window`) become `queued` while one of the server's windows
   is open (its own windows, else its cluster's) and go back to `scheduled`
   for the next occurrence when it closes before they start; `queued` runs
@@ -3137,10 +3214,23 @@ bound to the channel ID (`notify.channel`). Formatting is in
   `self-backup`, `host_maintenance`, `self-update`, `notifications`) runs
   under a named leader role: a session-level
   advisory lock on a dedicated connection, so a crashed leader loses the role
-  as soon as Postgres drops its session. That connection sets
-  `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
-  a vanished host's session ends within `3 × check_interval + op_timeout`
-  (20 s by default) and a follower takes over at its next retry. Each acquisition bumps a fencing
+  as soon as Postgres drops its session. All roles of one instance share
+  that connection (the *leader session*, `kubeify_db::leader`): each role
+  is still its own lock, so instances may split the roles between them, and
+  one role steps down (`pg_advisory_unlock`) without the others. A tick
+  is one statement: while a role is unheld, one campaign for all unheld
+  roles (`pg_try_advisory_lock` per role plus the term bump of each role
+  won) that doubles as the liveness check, otherwise a ping. A campaign
+  Postgres rejects (its `statement_timeout`, ¾ of `op_timeout`, or any
+  other server error) costs only the roles campaigned for: the locks it
+  took are released (their term bumps rolled back) and held roles stay.
+  If the session itself fails (ping, I/O error, client-side timeout), every
+  role it held is lost at once (each `Leadership` token cancelled) and
+  re-campaigned on a new session. The session sets `idle_session_timeout`
+  (and TCP keepalives / `tcp_user_timeout`), so even a vanished host's
+  session ends within `3 × max(check_interval, retry_interval) +
+  op_timeout` (20 s by default) and a follower takes over at its next
+  retry. Each acquisition bumps a fencing
   term in `leader_terms`. Singleton tasks must be idempotent because a
   partitioned leader notices loss only at its next connection check.
 - Multi-instance HA requires an external HA Postgres (D10); the bundled

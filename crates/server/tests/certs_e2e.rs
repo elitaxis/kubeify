@@ -942,7 +942,7 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
     )
     .await;
 
-    // ---- A public database's domain (secfix-d #2, n57): the domain is
+    // ---- A public database's domain (secfix-d #2, n58): the domain is
     // a TLS name of the server (no HTTP route), the CA issues its
     // certificate over HTTP-01 like any routed name, and the database
     // installs it in place of Kubeify's (the public connection string

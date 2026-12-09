@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { RequestScreen } from "@/features/deploy-controls/requests"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Deployment request" }
+export const generateStaticParams = placeholderParams("requestId")
 
-export default async function Page({ params }: PageProps<"/projects/approvals/[requestId]">) {
-  const { requestId } = await params
-  return <RequestScreen requestId={requestId} />
+export default function Page() {
+  return <Screen />
 }

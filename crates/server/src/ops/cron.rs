@@ -45,8 +45,29 @@ use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::deploy::snapshot;
 use crate::state::AppState;
 
-/// How often the scheduler looks for due jobs.
-pub const TICK: Duration = Duration::from_secs(5);
+/// Longest the scheduler sleeps between passes: it wakes at the earliest
+/// `next_run_at` and when a cron job changes on any instance
+/// ([`crate::wake`]; a lost notification is seen within this).
+pub const TICK: Duration = Duration::from_secs(60);
+/// Shortest pause between two passes.
+const MIN_TICK: Duration = Duration::from_secs(1);
+/// How often runs whose job died are failed.
+const HOUSEKEEPING: Duration = Duration::from_secs(60);
+/// How often the log store (partitions, retention, size caps) and terminal
+/// sessions (lost ones closed, recordings past retention) are maintained:
+/// all day- or minutes-scale limits.
+const STORE_HOUSEKEEPING: Duration = Duration::from_secs(300);
+
+fn scheduler_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes this instance's scheduler (a cron job was created, changed or
+/// deleted).
+pub fn wake_scheduler() {
+    scheduler_wake().notify_one();
+}
 /// Runs kept per job.
 pub const KEEP_RUNS: i64 = 100;
 
@@ -242,28 +263,46 @@ pub async fn tick(state: &AppState) -> Result<usize, kubeify_db::DbError> {
         db::set_next_run(&mut *tx, job.id, next).await?;
     }
     tx.commit().await?;
-    // Runs whose durable job ended without finishing them (crashes).
+    Ok(queued)
+}
+
+/// Fails runs whose durable job ended without finishing them (crashes).
+pub async fn fail_stuck_runs(state: &AppState) -> Result<(), kubeify_db::DbError> {
     for id in db::stuck_cron_runs(&state.pool).await? {
         db::finish_cron_run(&state.pool, id, "failed", None, "the run was interrupted").await?;
     }
-    Ok(queued)
+    Ok(())
 }
 
 /// The scheduler loop (run while holding the `scheduler` leader role).
 pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) {
-    let mut tick_every = tokio::time::interval(TICK);
-    tick_every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n: u64 = 0;
+    let mut last_housekeeping: Option<tokio::time::Instant> = None;
+    let mut last_store: Option<tokio::time::Instant> = None;
+    // The first pass (taking the role) and every wake-up run the pass
+    // whatever the next slot says; otherwise it runs only when one is due.
+    let mut woken = true;
     loop {
-        tokio::select! {
-            () = leadership.lost() => return,
-            _ = tick_every.tick() => {}
+        let mut next_due = db::next_cron_due(&state.pool).await;
+        let due = match &next_due {
+            Ok(at) => at.is_some_and(|at| at <= OffsetDateTime::now_utc()),
+            Err(_) => true,
+        };
+        if woken || due {
+            if let Err(e) = tick(&state).await {
+                tracing::warn!(error = %e, "cron scheduler pass failed");
+            }
+            next_due = db::next_cron_due(&state.pool).await;
         }
-        if let Err(e) = tick(&state).await {
-            tracing::warn!(error = %e, "cron scheduler pass failed");
+        // Every minute: stuck runs; every 5 minutes: log store and
+        // terminal housekeeping.
+        if last_housekeeping.is_none_or(|t| t.elapsed() >= HOUSEKEEPING) {
+            last_housekeeping = Some(tokio::time::Instant::now());
+            if let Err(e) = fail_stuck_runs(&state).await {
+                tracing::warn!(error = %e, "cron stuck-run check failed");
+            }
         }
-        // Every minute: log store and terminal housekeeping.
-        if n.is_multiple_of(12) {
+        if last_store.is_none_or(|t| t.elapsed() >= STORE_HOUSEKEEPING) {
+            last_store = Some(tokio::time::Instant::now());
             if let Err(e) = super::logs::maintain(&state.pool).await {
                 tracing::warn!(error = %e, "log store housekeeping failed");
             }
@@ -271,7 +310,26 @@ pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) 
                 tracing::warn!(error = %e, "terminal housekeeping failed");
             }
         }
-        n = n.wrapping_add(1);
+        // Until the next slot, the next housekeeping, or TICK.
+        let mut wait = TICK;
+        if let Some(t) = last_housekeeping {
+            wait = wait.min(HOUSEKEEPING.saturating_sub(t.elapsed()));
+        }
+        match next_due {
+            Ok(Some(at)) => {
+                let left = Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or_default();
+                wait = wait.min(left);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!(error = %e, "cron: next due slot"),
+        }
+        let wait = wait.max(MIN_TICK);
+        woken = false;
+        tokio::select! {
+            () = leadership.lost() => return,
+            () = scheduler_wake().notified() => woken = true,
+            () = tokio::time::sleep(wait) => {}
+        }
     }
 }
 

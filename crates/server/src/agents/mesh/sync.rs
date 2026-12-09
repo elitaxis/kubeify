@@ -11,7 +11,10 @@
 //!   was offline during changes converges at once.
 //! - **Status**: while connected, the session collector asks for
 //!   `MeshStatus` every metrics interval and for `FirewallStatus` every
-//!   five; the allocator learns changed endpoints from it.
+//!   five; the allocator learns changed endpoints from it. A report is
+//!   stored only when its stable content changed (traffic counters and
+//!   handshake times do not count, a peer's handshake going stale does) or
+//!   the stored one is older than [`REPORT_REFRESH`] (150 s).
 
 use std::time::Duration;
 
@@ -34,6 +37,40 @@ const RECENT_MESH_ERRORS: i64 = 5;
 
 /// How long an `ApplyMesh` may take on the agent.
 pub const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// An unchanged mesh or firewall report is stored again this often, so
+/// `*_reported_at` stays at most this plus one metrics interval old while
+/// the agent is connected: well inside the 5 min after which the API calls
+/// a control-plane mesh report stale (`api::mesh`).
+pub const REPORT_REFRESH: Duration = Duration::from_secs(150);
+
+/// A peer whose last handshake is older than this counts as stale (the
+/// dashboard warns from the same age).
+pub const STALE_HANDSHAKE: Duration = Duration::from_secs(180);
+
+fn hash_of(v: &impl Serialize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(v).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
+/// A mesh report without its volatile figures: traffic counters and
+/// handshake times are dropped, only whether each peer's handshake is
+/// recent stays.
+#[must_use]
+pub fn stable_mesh(r: &MeshReport, now: OffsetDateTime) -> MeshReport {
+    let mut r = r.clone();
+    for p in &mut r.peers {
+        p.rx_bytes = 0;
+        p.tx_bytes = 0;
+        p.last_handshake = p
+            .last_handshake
+            .filter(|t| now - *t <= time::Duration::try_from(STALE_HANDSHAKE).unwrap_or_default())
+            .map(|_| OffsetDateTime::UNIX_EPOCH);
+    }
+    r
+}
 
 fn endpoints_hash(endpoints: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -188,6 +225,11 @@ impl AgentHub {
     /// A new mesh error (the node cannot bring its interface up) becomes a
     /// `mesh_error` server event.
     pub async fn record_mesh_status(&self, server: ServerId, status: &pb::MeshStatus) {
+        let report = MeshReport::from(status);
+        let key = hash_of(&stable_mesh(&report, OffsetDateTime::now_utc()));
+        if self.network_unchanged(server, false, key) {
+            return;
+        }
         let r = async {
             let mut tx = self
                 .pool()
@@ -236,8 +278,7 @@ impl AgentHub {
                 )
                 .await?;
             }
-            let json = serde_json::to_value(MeshReport::from(status))
-                .map_err(kubeify_db::DbError::from)?;
+            let json = serde_json::to_value(&report).map_err(kubeify_db::DbError::from)?;
             db::record_mesh_status(
                 &mut *tx,
                 server,
@@ -252,21 +293,51 @@ impl AgentHub {
             tx.commit().await.map_err(kubeify_db::DbError::from)
         }
         .await;
-        if let Err(e) = r {
-            tracing::warn!(server = %server, error = %e, "cannot record mesh status");
+        match r {
+            Ok(()) => self.network_recorded(server, false, key),
+            Err(e) => tracing::warn!(server = %server, error = %e, "cannot record mesh status"),
+        }
+    }
+
+    /// Whether this instance stored the same report of `server` less than
+    /// [`REPORT_REFRESH`] ago (`firewall`: which report).
+    fn network_unchanged(&self, server: ServerId, firewall: bool, key: u64) -> bool {
+        self.network_recorded
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(server, firewall)).copied())
+            .is_some_and(|(k, at)| k == key && at.elapsed() < REPORT_REFRESH)
+    }
+
+    /// Forgets which reports of `server` this instance stored, so the next
+    /// ones are stored even when unchanged.
+    pub fn forget_network_reports(&self, server: ServerId) {
+        if let Ok(mut m) = self.network_recorded.lock() {
+            m.retain(|(s, _), _| *s != server);
+        }
+    }
+
+    fn network_recorded(&self, server: ServerId, firewall: bool, key: u64) {
+        if let Ok(mut m) = self.network_recorded.lock() {
+            m.insert((server, firewall), (key, std::time::Instant::now()));
         }
     }
 
     /// Records a node's firewall status.
     pub async fn record_firewall_status(&self, server: ServerId, status: &pb::FirewallStatus) {
+        let report = FirewallReport::from(status);
+        let key = hash_of(&report);
+        if self.network_unchanged(server, true, key) {
+            return;
+        }
         let r = async {
-            let json = serde_json::to_value(FirewallReport::from(status))
-                .map_err(kubeify_db::DbError::from)?;
+            let json = serde_json::to_value(&report).map_err(kubeify_db::DbError::from)?;
             db::record_firewall_status(self.pool(), server, &json).await
         }
         .await;
-        if let Err(e) = r {
-            tracing::warn!(server = %server, error = %e, "cannot record firewall status");
+        match r {
+            Ok(()) => self.network_recorded(server, true, key),
+            Err(e) => tracing::warn!(server = %server, error = %e, "cannot record firewall status"),
         }
     }
 
@@ -407,6 +478,37 @@ impl AgentHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_mesh_ignores_counters_but_not_stale_peers() {
+        let now = OffsetDateTime::now_utc();
+        let peer = |hs: i64, rx: u64| PeerReport {
+            server_id: "p".into(),
+            public_key: "k".into(),
+            endpoint: "1.2.3.4:51820".into(),
+            last_handshake: Some(now - time::Duration::seconds(hs)),
+            rx_bytes: rx,
+            tx_bytes: rx,
+            relayed: false,
+            allowed_ips: vec![],
+        };
+        let report = |p: PeerReport| MeshReport {
+            provider: "wireguard".into(),
+            interface: "kubeify0".into(),
+            overlay_address: "10.0.0.1/32".into(),
+            public_key: None,
+            pending_public_key: None,
+            listen_port: 51820,
+            endpoints: vec![],
+            applied_revision: 3,
+            relay_connected: false,
+            error: String::new(),
+            peers: vec![p],
+        };
+        let a = hash_of(&stable_mesh(&report(peer(10, 1)), now));
+        assert_eq!(a, hash_of(&stable_mesh(&report(peer(100, 999)), now)));
+        assert_ne!(a, hash_of(&stable_mesh(&report(peer(500, 1)), now)));
+    }
 
     /// The agent's unconfirmed firewall apply reaches the API (P2 R5
     /// observation); reports stored before the field existed still parse.

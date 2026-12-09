@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ServerScreen } from "@/features/servers/server-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Server updates" }
+export const generateStaticParams = placeholderParams("serverId")
 
-export default async function Page({ params }: PageProps<"/servers/[serverId]/updates">) {
-  const { serverId } = await params
-  return <ServerScreen serverId={serverId} tab="updates" />
+export default function Page() {
+  return <Screen />
 }

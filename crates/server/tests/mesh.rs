@@ -1128,7 +1128,9 @@ async fn control_endpoint_needs_a_reported_working_mesh() {
         "{st}"
     );
     assert_eq!(st["control_endpoint_public"], false, "{st}");
-    // A fresh working report: healthy.
+    // A fresh working report: healthy. (The hub skips a report identical
+    // to one it stored moments ago; the row was aged by hand above.)
+    hub(&s).forget_network_reports(a.id);
     hub(&s)
         .record_mesh_status(a.id, &report(&format!("{addr}/17"), ""))
         .await;

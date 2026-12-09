@@ -263,6 +263,7 @@ async fn docker_deployments_end_to_end() {
             ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
         ],
     )
     .await;

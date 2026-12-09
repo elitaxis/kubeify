@@ -2,7 +2,7 @@
 //! configuration, placement, host ports, registry credentials, file mounts
 //! and live container status. Deploying them lives in `deployments`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::State;
@@ -291,8 +291,8 @@ async fn exposure(
     r: &Resource,
     spec: &ResourceSpec,
     allocated: &[u16],
+    domains: &[kubeify_db::routing::Domain],
 ) -> Result<ExposureView, ApiError> {
-    let domains = kubeify_db::routing::list_for_resource(&state.pool, r.id).await?;
     // The address to show: its own name before a generated one, and a
     // wildcard only when it has nothing else (a wildcard still routes every
     // name under it, so it makes the resource public).
@@ -446,10 +446,63 @@ fn audit_view(r: &Resource) -> AuditView<'_> {
     }
 }
 
+/// The rows resource views need besides the resource itself, loaded for
+/// many resources with one query per table (lists would otherwise run a
+/// handful of queries per resource).
+#[derive(Default)]
+struct Related {
+    ports: HashMap<ResourceId, Vec<db::PortAllocation>>,
+    files: HashMap<ResourceId, Vec<StoredFile>>,
+    domains: HashMap<ResourceId, Vec<kubeify_db::routing::Domain>>,
+    releases: HashMap<ResourceId, kubeify_db::activity::ReleaseSummary>,
+}
+
+impl Related {
+    async fn load(state: &AppState, ids: &[ResourceId]) -> Result<Self, ApiError> {
+        let mut out = Self::default();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for p in db::resource_ports_of(&state.pool, ids).await? {
+            out.ports.entry(p.resource_id).or_default().push(p);
+        }
+        for (id, f) in db::list_files_of(&state.pool, ids).await? {
+            out.files.entry(id).or_default().push(f);
+        }
+        for d in kubeify_db::routing::list_for_resources(&state.pool, ids).await? {
+            out.domains.entry(d.resource_id).or_default().push(d);
+        }
+        out.releases = kubeify_db::activity::release_summaries(&state.pool, ids).await?;
+        Ok(out)
+    }
+}
+
 /// Builds the API view of a resource.
 pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiError> {
-    let ports: Vec<PortView> = db::resource_ports(&state.pool, r.id)
-        .await?
+    let mut related = Related::load(state, &[r.id]).await?;
+    view_with(state, r, &mut related).await
+}
+
+/// Builds the views of several resources (one query per related table).
+pub async fn views(state: &AppState, rs: Vec<Resource>) -> Result<Vec<ResourceView>, ApiError> {
+    let ids: Vec<ResourceId> = rs.iter().map(|r| r.id).collect();
+    let mut related = Related::load(state, &ids).await?;
+    let mut out = Vec::with_capacity(rs.len());
+    for r in rs {
+        out.push(view_with(state, r, &mut related).await?);
+    }
+    Ok(out)
+}
+
+async fn view_with(
+    state: &AppState,
+    r: Resource,
+    related: &mut Related,
+) -> Result<ResourceView, ApiError> {
+    let ports: Vec<PortView> = related
+        .ports
+        .remove(&r.id)
+        .unwrap_or_default()
         .into_iter()
         .map(|p| PortView {
             protocol: p.protocol,
@@ -457,8 +510,10 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
             container_port: p.container_port,
         })
         .collect();
-    let files = db::list_files(&state.pool, r.id)
-        .await?
+    let files = related
+        .files
+        .remove(&r.id)
+        .unwrap_or_default()
         .into_iter()
         .map(|f| FileView {
             content: (!f.secret).then(|| String::from_utf8_lossy(&f.content).into_owned()),
@@ -473,11 +528,9 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
         .iter()
         .filter_map(|p| u16::try_from(p.host_port).ok())
         .collect();
-    let exposure = exposure(state, &r, &spec, &allocated).await?;
-    let release = kubeify_db::activity::release_summaries(&state.pool, &[r.id])
-        .await?
-        .remove(&r.id)
-        .map(ReleaseSummaryView::from);
+    let domains = related.domains.remove(&r.id).unwrap_or_default();
+    let exposure = exposure(state, &r, &spec, &allocated, &domains).await?;
+    let release = related.releases.remove(&r.id).map(ReleaseSummaryView::from);
     Ok(ResourceView {
         id: r.id.as_uuid(),
         org_id: r.org_id.as_uuid(),
@@ -576,12 +629,12 @@ pub async fn list_resources(
     } else {
         Permission::ResourceRead
     };
-    let mut items = Vec::new();
-    for r in db::list_resources(&state.pool, env.id, q.deleted).await? {
-        if authz::authorize(&caller.actor, perm, &resource_target(&r)).is_ok() {
-            items.push(view(&state, r).await?);
-        }
-    }
+    let visible: Vec<Resource> = db::list_resources(&state.pool, env.id, q.deleted)
+        .await?
+        .into_iter()
+        .filter(|r| authz::authorize(&caller.actor, perm, &resource_target(r)).is_ok())
+        .collect();
+    let items = views(&state, visible).await?;
     Ok(Json(ResourceList { items }))
 }
 
@@ -1037,6 +1090,8 @@ pub async fn create_resource(
     let r = db::get_resource(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("resource", id))?;
+    // A placed app may need a generated domain.
+    crate::routing::generated_changed(&state);
     Ok((StatusCode::CREATED, Json(view(&state, r).await?)))
 }
 
@@ -1224,6 +1279,13 @@ pub async fn update_resource(
         spec.settle_ports(previous.as_ref(), kind);
     }
     check_registry_images(&state, r.org_id, r.id, &spec).await?;
+    // A first routable port can make it a generated-domain candidate.
+    let gained_port = new_spec
+        && crate::routing::generated_port(&spec).is_some()
+        && serde_json::from_value::<ResourceSpec>(r.spec.clone())
+            .ok()
+            .and_then(|s| crate::routing::generated_port(&s))
+            .is_none();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let locked = db::lock_resource(m.conn(), r.id)
         .await?
@@ -1286,6 +1348,16 @@ pub async fn update_resource(
             .metadata(serde_json::json!({"files_written": files_changed})),
     )
     .await?;
+    if server != locked.server_id {
+        // Its domains leave the old server's edge and join the new one's
+        // (none on Kubernetes) now, not at the routing backstop.
+        for s in [locked.server_id, server].into_iter().flatten() {
+            crate::routing::kick(&state, s);
+        }
+    }
+    if server != locked.server_id || gained_port {
+        crate::routing::generated_changed(&state);
+    }
     let fresh = db::get_resource(&state.pool, r.id)
         .await?
         .ok_or_else(|| not_found("resource", r.id))?;
@@ -1341,6 +1413,9 @@ pub async fn delete_resource(
         ),
     )
     .await?;
+    if let Some(server) = deleted.server_id {
+        crate::routing::kick(&state, server);
+    }
     Ok(Json(view(&state, deleted).await?))
 }
 
@@ -1394,6 +1469,10 @@ pub async fn restore_resource(
         resource_audit(&restored),
     ))
     .await?;
+    if let Some(server) = restored.server_id {
+        crate::routing::kick(&state, server);
+        crate::routing::generated_changed(&state);
+    }
     Ok(Json(view(&state, restored).await?))
 }
 

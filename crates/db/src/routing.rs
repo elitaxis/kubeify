@@ -119,6 +119,29 @@ pub async fn list_for_resource<'e>(
     .await?)
 }
 
+/// Domains of several resources.
+pub async fn list_for_resources<'e>(
+    e: impl PgExecutor<'e>,
+    resources: &[ResourceId],
+) -> Result<Vec<Domain>, DbError> {
+    let ids: Vec<Uuid> = resources.iter().map(|r| r.as_uuid()).collect();
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId",
+           resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
+           strip_prefix, target_port, https_redirect, www_redirect, request_headers,
+           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
+           basic_auth_users, basic_auth_sealed, kind,
+           created_by AS "created_by: UserId", created_at, updated_at
+           FROM domains WHERE resource_id = ANY($1)
+           ORDER BY resource_id, hostname, path_prefix, id"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// One domain.
 pub async fn get<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Domain>, DbError> {
     Ok(sqlx::query_as!(

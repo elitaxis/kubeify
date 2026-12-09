@@ -23,6 +23,9 @@ pub const CHANNEL_COMMAND_EVENTS: &str = "kubeify_agent_command_events";
 /// `NOTIFY` channel: a server's trust changed (removed/revoked; payload:
 /// server ID), so every instance refreshes its revocation set.
 pub const CHANNEL_SERVERS: &str = "kubeify_servers";
+/// [`CHANNEL_SERVERS`] payload asking every instance to re-sync routing
+/// (e.g. `kubeify-server admin open-bootstrap`, run from another process).
+pub const ROUTING_CHANGED: &str = "routing";
 
 /// Sends `NOTIFY channel, payload` (delivered on commit when inside a
 /// transaction).

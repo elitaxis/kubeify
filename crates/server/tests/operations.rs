@@ -282,6 +282,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
             ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            ("KUBEIFY_JOBS_PRUNE_INTERVAL", "1s"),
             // Open terminals re-check their caller every second.
             ("KUBEIFY_SERVER_STREAM_RECHECK_INTERVAL", "1s"),
         ],

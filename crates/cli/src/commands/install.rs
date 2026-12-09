@@ -48,7 +48,7 @@ use crate::release::ReleaseSource;
 use crate::secrets::{self, MasterKeyPlan, SetupToken};
 use crate::stack::{
     self, DATABASE_URL_FILE, DEFAULT_PORT, DEFAULT_PREFIX, DatabaseMode, Images, Layout,
-    NONROOT_UID, POSTGRES_UID, StackConfig,
+    NONROOT_UID, Names, POSTGRES_UID, StackConfig,
 };
 use crate::state::{self, DatabaseState, InstallState, STATE_SCHEMA, Status};
 use crate::tls::{self, CertInfo};
@@ -688,9 +688,72 @@ fn parse_internal_subnet(s: &str) -> Result<String> {
     Ok(net.trunc().to_string())
 }
 
+/// Writes Traefik's bootstrap routes (`dynamic/bootstrap.yml`; Traefik
+/// reloads it on change).
+pub fn write_bootstrap_routes(
+    writer: &FileWriter,
+    layout: &Layout,
+    upstreams: &traefik::Upstreams,
+) -> Result<()> {
+    writer.write(
+        &layout.traefik_dir().join("dynamic/bootstrap.yml"),
+        traefik::bootstrap_routes(upstreams).as_bytes(),
+        0o400,
+        Some((NONROOT_UID, NONROOT_UID)),
+    )
+}
+
+/// A missing build file: kubeify-server answers it with a 404 whose body
+/// names it ([`SERVER_DASHBOARD_MARK`]); the old Node.js dashboard did not.
+const SERVER_DASHBOARD_PROBE: &str = "/_next/static/kubeify-dashboard-probe";
+/// `kubeify_server::http::ui::MISSING_FILE` (contains).
+const SERVER_DASHBOARD_MARK: &str = "kubeify-server dashboard";
+
+/// Waits until Traefik sends the dashboard to the server (after the
+/// bootstrap routes moved it off the old web container). Blocking.
+pub fn probe_dashboard_on_server(
+    base: &str,
+    cert_pem: &[u8],
+    attempts: u32,
+    delay: std::time::Duration,
+) -> Result<()> {
+    let cert = ureq::tls::Certificate::from_pem(cert_pem).map_err(|e| Error::Tls(e.to_string()))?;
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::new_with_certs(&[cert]))
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build()
+        .into();
+    let url = format!("{}{SERVER_DASHBOARD_PROBE}", base.trim_end_matches('/'));
+    let mut last = String::new();
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(delay);
+        }
+        match agent.get(&url).call() {
+            Ok(mut r) => {
+                let status = r.status();
+                let body = r.body_mut().read_to_string().unwrap_or_default();
+                if status.as_u16() == 404 && body.contains(SERVER_DASHBOARD_MARK) {
+                    return Ok(());
+                }
+                last = format!("HTTP {status}, not yet the server's answer");
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(Error::Unhealthy {
+        name: "the dashboard (served by kubeify-server)".into(),
+        detail: format!("{url}: {last}"),
+    })
+}
+
 /// Checks the dashboard end to end through Traefik: TLS with the bootstrap
 /// certificate, `/api/v1/ready` answered by the server (database reachable,
-/// migrations applied) and `/` answered by the web app. Blocking.
+/// migrations applied) and `/` answered by the dashboard. Blocking.
 pub fn probe_dashboard(
     base: &str,
     cert_pem: &[u8],
@@ -709,7 +772,7 @@ pub fn probe_dashboard(
         .into();
     for (path, what) in [
         ("/api/v1/ready", "the API (kubeify-server)"),
-        ("/", "the dashboard (kubeify-web)"),
+        ("/", "the dashboard"),
     ] {
         let url = format!("{}{path}", base.trim_end_matches('/'));
         let mut last = String::new();
@@ -743,7 +806,10 @@ pub fn probe_dashboard(
 /// kept (the database was initialized with them); the certificate is reused
 /// unless names changed or it expires soon. `edge_subnet` is the stack's
 /// edge network, trusted for PROXY protocol on `websecure`
-/// ([`traefik::static_config_trusting`]).
+/// ([`traefik::static_config_trusting`]). `upstreams`: where the bootstrap
+/// routes send the API and the dashboard ([`stack::upstreams`], or
+/// [`stack::legacy_upstreams`] while an upgrade replaces the old web
+/// container).
 #[allow(clippy::too_many_arguments)] // each is an independent install input
 pub fn write_host_files(
     writer: &FileWriter,
@@ -753,6 +819,7 @@ pub fn write_host_files(
     now: OffsetDateTime,
     database: &DatabaseSetting,
     routing: traefik::AgentRouting,
+    upstreams: &traefik::Upstreams,
     edge_subnet: Option<&str>,
 ) -> Result<CertInfo> {
     let pg = Some((POSTGRES_UID, POSTGRES_UID));
@@ -831,12 +898,7 @@ pub fn write_host_files(
         0o400,
         nonroot,
     )?;
-    writer.write(
-        &tdir.join("dynamic/bootstrap.yml"),
-        traefik::bootstrap_routes(&stack::upstreams()).as_bytes(),
-        0o400,
-        nonroot,
-    )?;
+    write_bootstrap_routes(writer, layout, upstreams)?;
     writer.write(
         &tdir.join("dynamic/agents.yml"),
         traefik::agent_routes("server", routing).as_bytes(),
@@ -1758,6 +1820,38 @@ struct HostChange<'a> {
     before_start: Option<&'a dyn BeforeStart>,
 }
 
+/// Upgrading from a release with the separate dashboard container
+/// ([`stack::LEGACY_WEB`]): once the new server is ready, the bootstrap
+/// routes send the dashboard to it; when Traefik does (it reloads the file
+/// within seconds), the old container is removed. Until then the old
+/// container keeps serving, so the dashboard is never unrouted. Its image
+/// stays, like every earlier release's, for `kubeify rollback` (the old
+/// release's installer recreates the container from it, offline too).
+async fn move_dashboard_to_server(
+    docker: &dyn DockerApi,
+    writer: &FileWriter,
+    layout: &Layout,
+    local: &str,
+    legacy_web: &str,
+) -> Result<()> {
+    write_bootstrap_routes(writer, layout, &stack::upstreams())?;
+    ui::detail("the dashboard is served by kubeify-server now; waiting for Traefik to switch");
+    let pem_path = layout.traefik_dir().join("certs/bootstrap.crt");
+    let pem = std::fs::read(&pem_path).map_err(|e| Error::io(&pem_path, e))?;
+    let base = local.to_owned();
+    tokio::task::spawn_blocking(move || {
+        probe_dashboard_on_server(&base, &pem, 60, Duration::from_secs(1))
+    })
+    .await
+    .map_err(|e| Error::Invalid(format!("check task failed: {e}")))??;
+    ui::detail(&format!(
+        "removing the old dashboard container {legacy_web}"
+    ));
+    docker.stop_container(legacy_web, 30).await?;
+    docker.remove_container(legacy_web).await?;
+    Ok(())
+}
+
 /// `--firewall=skip` (or the older `--no-firewall`).
 fn skip_firewall(args: &InstallArgs) -> bool {
     args.no_firewall || args.firewall == FirewallMode::Skip
@@ -1772,6 +1866,15 @@ async fn change_host(
     now: OffsetDateTime,
 ) -> Result<Option<SetupToken>> {
     let total = STEPS.len();
+    // An upgrade from a release with the separate dashboard container: the
+    // dashboard stays on it until the new server serves it (step 8).
+    let legacy_web = Names::new(c.prefix).container(stack::LEGACY_WEB);
+    let replaces_web = c.plan.remove_containers.contains(&legacy_web);
+    let upstreams = if replaces_web {
+        stack::legacy_upstreams()
+    } else {
+        stack::upstreams()
+    };
 
     let s = STEPS[5];
     ui::step(6, total, s);
@@ -1802,6 +1905,7 @@ async fn change_host(
             // Public until step 10 verified the mesh route live (F1: a
             // remembered mesh address may be down now).
             traefik::AgentRouting::Public,
+            &upstreams,
             traefik::websecure_proxy_trust(
                 c.settings.join_port,
                 c.settings.port,
@@ -1887,10 +1991,14 @@ async fn change_host(
         }
         None => None,
     };
-    let rest = Plan {
+    let mut rest = Plan {
         pulls: Vec::new(),
         ..replanned.unwrap_or_else(|| c.plan.clone())
     };
+    // The old dashboard container goes only once the new server serves the
+    // dashboard (below).
+    rest.remove_containers
+        .retain(|name| !replaces_web || *name != legacy_web);
     match c.database {
         // The database first, then its least-privilege role (created, or
         // repaired after an upgrade or a restore), then the server that
@@ -1928,6 +2036,11 @@ async fn change_host(
         }
     }
     let local = c.settings.local_url();
+    if replaces_web {
+        move_dashboard_to_server(docker, writer, layout, &local, &legacy_web)
+            .await
+            .map_err(|e| e.in_step(s))?;
+    }
     ui::detail(&format!(
         "checking {local}/api/v1/ready and {local}/ through Traefik"
     ));
@@ -3281,6 +3394,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            &stack::upstreams(),
             None,
         )
         .unwrap();
@@ -3325,6 +3439,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            &stack::upstreams(),
             None,
         )
         .unwrap();
@@ -3357,6 +3472,7 @@ mod tests {
             now,
             &db,
             traefik::AgentRouting::Public,
+            &stack::upstreams(),
             None,
         )
         .unwrap();
@@ -3513,6 +3629,7 @@ mod tests {
             OffsetDateTime::now_utc(),
             &db,
             traefik::AgentRouting::Public,
+            &stack::upstreams(),
             None,
         )
         .unwrap();

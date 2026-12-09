@@ -384,39 +384,32 @@ jobs:
         run: |
           mkdir -p dist/docker/amd64
           cp dist/kubeify-server-x86_64-unknown-linux-musl dist/docker/amd64/kubeify-server
+      # The image carries the dashboard too (the web app's static export,
+      # built in the Dockerfile's web stage).
       - name: Build kubeify-server image (prebuilt binary)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: deploy/docker/server.Dockerfile
-          build-args: BIN_SOURCE=prebuilt
+          build-args: |
+            BIN_SOURCE=prebuilt
+            KUBEIFY_BUILD_ID=${{ github.sha }}
           build-contexts: dist=dist/docker
           load: true
           tags: kubeify-server:ci
           provenance: false
           sbom: false
-      - name: Build kubeify-web image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: deploy/docker/web.Dockerfile
-          build-args: KUBEIFY_BUILD_ID=${{ github.sha }}
-          load: true
-          tags: kubeify-web:ci
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=web-amd64
+          cache-from: type=gha,scope=server-amd64
           # Written from main only; pull requests read it.
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=web-amd64' || '' }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=server-amd64' || '' }}
       - name: Image sizes
-        run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^kubeify-(server|web):ci'
+        run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^kubeify-server:ci'
       - name: Dev compose stack answers through Traefik
         env:
           KUBEIFY_SERVER_IMAGE: kubeify-server:ci
-          KUBEIFY_WEB_IMAGE: kubeify-web:ci
         run: |
           docker compose -f deploy/dev/compose.yaml up -d --no-build --wait --wait-timeout 180
-          for path in /api/v1/health /api/v1/ready /; do
+          for path in /api/v1/health /api/v1/ready / /projects /projects/some-id; do
             curl -fsS --retry 30 --retry-delay 2 --retry-all-errors -o /dev/null -w "%{http_code} $path\n" "http://127.0.0.1:8000$path"
           done
       - name: Dev compose logs
@@ -428,7 +421,7 @@ jobs:
       - name: install.sh + kubeify install / repair / status / uninstall on this disposable runner
         env:
           KUBEIFY_E2E_DISPOSABLE_HOST: "1"
-        run: deploy/ci/install-e2e.sh kubeify-server:ci kubeify-web:ci dist/kubeify-x86_64-unknown-linux-musl dist/kubeify-agent-x86_64-unknown-linux-musl
+        run: deploy/ci/install-e2e.sh kubeify-server:ci dist/kubeify-x86_64-unknown-linux-musl dist/kubeify-agent-x86_64-unknown-linux-musl
       - name: Install log
         if: always()
         run: sudo cat /var/log/kubeify/install.log || true

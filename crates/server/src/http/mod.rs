@@ -23,12 +23,17 @@
 //!    paths answered by the 404 fallback) except health/readiness.
 //! 9. **body limit** — `server.body_limit`, then 413 (the GitHub webhook
 //!    receiver caps deliveries itself at GitHub's 25 MB).
+//!
+//! Paths outside `/api` that no route matches are the dashboard's
+//! ([`ui`], the web app's static export), when it is installed.
 
 pub mod origin;
 pub mod rate_limit;
+pub mod ui;
 
 use std::any::Any;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -145,13 +150,41 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(cfg.body_limit, body_limit))
         .layer(DefaultBodyLimit::max(cfg.body_limit));
 
+    let dashboard = load_dashboard(cfg.web_root.as_deref());
     Router::new()
         .merge(api::system_router())
         .merge(api_routes)
         .merge(root)
-        .fallback(not_found)
+        .fallback(move |req: Request| fallback(dashboard.clone(), req))
         .layer(stack)
         .with_state(state)
+}
+
+/// The dashboard's files ([`ui`]), if installed and readable.
+fn load_dashboard(root: Option<&std::path::Path>) -> Option<Arc<ui::Ui>> {
+    let root = root?;
+    match ui::Ui::load(root) {
+        Ok(Some(ui)) => {
+            tracing::info!(root = %root.display(), files = ui.file_count(), "serving the dashboard");
+            Some(Arc::new(ui))
+        }
+        Ok(None) => {
+            tracing::info!(root = %root.display(), "no dashboard build here; serving the API only");
+            None
+        }
+        Err(e) => {
+            tracing::error!(root = %root.display(), error = %e, "cannot read the dashboard; serving the API only");
+            None
+        }
+    }
+}
+
+/// Unmatched requests: the dashboard's pages and files, else 404.
+async fn fallback(dashboard: Option<Arc<ui::Ui>>, req: Request) -> Response {
+    match dashboard {
+        Some(ui) if !ui::is_api_path(req.uri().path()) => ui.serve(req).await,
+        _ => not_found(req).await.into_response(),
+    }
 }
 
 /// `server.body_limit` (413 beyond it), except on the GitHub webhook
@@ -220,6 +253,7 @@ pub async fn observe(State(state): State<AppState>, req: Request, next: Next) ->
         .get::<MatchedPath>()
         .map_or("unmatched", MatchedPath::as_str)
         .to_owned();
+    let path_is_api = ui::is_api_path(req.uri().path());
     let request_id = req
         .extensions()
         .get::<RequestId>()
@@ -239,6 +273,14 @@ pub async fn observe(State(state): State<AppState>, req: Request, next: Next) ->
     let response = next.run(req).instrument(span.clone()).await;
     let elapsed = start.elapsed();
     let status = response.status();
+    // The dashboard's pages and files: one label, logged like probes (a page
+    // load fetches dozens of files).
+    let dashboard = response.extensions().get::<ui::UiResponse>().is_some() && !path_is_api;
+    let route = if dashboard {
+        "dashboard".to_owned()
+    } else {
+        route
+    };
 
     span.record("http.status_code", status.as_u16());
     span.record("latency_ms", elapsed.as_secs_f64() * 1000.0);
@@ -247,7 +289,7 @@ pub async fn observe(State(state): State<AppState>, req: Request, next: Next) ->
             tracing::error!("request completed");
         } else if status.is_client_error() {
             tracing::info!("request completed");
-        } else if QUIET_ROUTES.contains(&route.as_str()) {
+        } else if dashboard || QUIET_ROUTES.contains(&route.as_str()) {
             tracing::debug!("request completed");
         } else {
             tracing::info!("request completed");
@@ -287,6 +329,10 @@ pub async fn problem_safety_net(req: Request, next: Next) -> Response {
     let response = next.run(req).await;
     let status = response.status();
     if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    // The dashboard's own 404 page (HTML) and missing-file answers.
+    if response.extensions().get::<ui::UiResponse>().is_some() {
         return response;
     }
     let is_problem = response

@@ -3,7 +3,8 @@
 //! Commands run in their own tasks, independent of the control stream: a
 //! reconnect does not interrupt them. Their frames (progress, output,
 //! result) go through an outbox that holds them while disconnected and
-//! sends them, in order, on the next stream. `Hello` lists the request IDs
+//! sends them, in order, on the next stream (output beyond its byte budget
+//! is dropped, oldest first; results and progress never are). `Hello` lists the request IDs
 //! still running so the control plane can re-attach them.
 //!
 //! Every command honours its timeout (`TIMED_OUT`) and cooperative
@@ -25,6 +26,8 @@ use crate::facts::{self, FactsSource};
 /// Operations commands (Phase 3): terminals, container actions, volume
 /// files, job runs, log shipping.
 mod ops;
+/// The outbox: frames held for the control plane.
+mod outbox;
 
 /// Longest `Sleep` honoured.
 pub const MAX_SLEEP: Duration = Duration::from_secs(600);
@@ -86,7 +89,7 @@ struct State {
 #[derive(Clone)]
 pub struct Executor {
     state: Arc<Mutex<State>>,
-    outbox: mpsc::UnboundedSender<pb::Envelope>,
+    outbox: outbox::Outbox,
     sink: Arc<watch::Sender<Option<Sink>>>,
     facts: FactsSource,
     mesh: Option<Arc<dyn crate::mesh::MeshAgent>>,
@@ -232,9 +235,8 @@ impl Executor {
     /// A new executor (spawns its outbox task).
     #[must_use]
     pub fn new(facts: FactsSource) -> Self {
-        let (outbox, rx) = mpsc::unbounded_channel();
         let (sink, sink_rx) = watch::channel(None);
-        tokio::spawn(run_outbox(rx, sink_rx));
+        let outbox = outbox::Outbox::new(sink_rx);
         Self {
             state: Arc::new(Mutex::new(State::default())),
             outbox,
@@ -364,7 +366,7 @@ impl Executor {
     }
 
     fn emit(&self, env: pb::Envelope) {
-        let _ = self.outbox.send(env);
+        self.outbox.send(env);
     }
 
     /// Starts a command (ignored if `request_id` is already running).
@@ -1117,27 +1119,6 @@ impl crate::k3s::Progress for K3sReport {
     fn step(&self, percent: u32, message: &str) {
         self.exec
             .progress(&self.request_id, Some(percent), message.to_owned());
-    }
-}
-
-/// Forwards frames to the current sink in order, holding them while there
-/// is none.
-async fn run_outbox(
-    mut rx: mpsc::UnboundedReceiver<pb::Envelope>,
-    mut sink: watch::Receiver<Option<Sink>>,
-) {
-    while let Some(env) = rx.recv().await {
-        loop {
-            let current = sink.borrow_and_update().clone();
-            if let Some(s) = current
-                && s.send(env.clone()).await.is_ok()
-            {
-                break;
-            }
-            if sink.changed().await.is_err() {
-                return;
-            }
-        }
     }
 }
 

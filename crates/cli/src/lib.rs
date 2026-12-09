@@ -1,7 +1,7 @@
 //! Library behind the `kubeify` CLI.
 //!
 //! The installer brings up the Kubeify control plane (Postgres — bundled or
-//! external —, `kubeify-server`, `kubeify-web`, Traefik) on one Docker host
+//! external —, `kubeify-server` (API and dashboard), Traefik) on one Docker host
 //! from a signed release manifest, after a read-only preflight that can
 //! install missing prerequisites (asking first). Also `preflight`,
 //! `uninstall`, `status` and `version`.
