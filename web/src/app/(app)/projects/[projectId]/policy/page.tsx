@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ProjectPolicyScreen } from "@/features/deploy-controls/runtime-policy"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Runtime policy and quota" }
+export const generateStaticParams = placeholderParams("projectId")
 
-export default async function Page({ params }: PageProps<"/projects/[projectId]/policy">) {
-  const { projectId } = await params
-  return <ProjectPolicyScreen projectId={projectId} />
+export default function Page() {
+  return <Screen />
 }

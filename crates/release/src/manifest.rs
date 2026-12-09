@@ -30,7 +30,9 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Control-plane images built by Kubeify.
 pub const IMAGE_SERVER: &str = "server";
-/// Dashboard image.
+/// Dashboard image of releases up to 1.1. Later releases serve the
+/// dashboard from the server image and repeat that image here, because 1.1
+/// and older refuse a manifest without it.
 pub const IMAGE_WEB: &str = "web";
 /// Bundled Postgres image (third party, pinned).
 pub const DEP_POSTGRES: &str = "postgres";

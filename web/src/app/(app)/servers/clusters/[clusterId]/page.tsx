@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ClusterScreen } from "@/features/clusters/cluster-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Cluster" }
+export const generateStaticParams = placeholderParams("clusterId")
 
-export default async function Page({ params }: PageProps<"/servers/clusters/[clusterId]">) {
-  const { clusterId } = await params
-  return <ClusterScreen clusterId={clusterId} />
+export default function Page() {
+  return <Screen />
 }

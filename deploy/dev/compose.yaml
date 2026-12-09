@@ -1,6 +1,6 @@
-# Local development stack: Postgres 16 + kubeify-server + kubeify-web, with a
-# plain-HTTP Traefik on 127.0.0.1:8000 serving the dashboard and /api on one
-# origin (browsers treat http://localhost as a secure context, so Secure
+# Local development stack: Postgres 16 + kubeify-server (API and dashboard),
+# with a plain-HTTP Traefik on 127.0.0.1:8000 serving the dashboard and /api
+# on one origin (browsers treat http://localhost as a secure context, so Secure
 # cookies work). Everything listens on 127.0.0.1 only. See deploy/dev/README.md.
 #
 #   docker compose -f deploy/dev/compose.yaml up -d --build      # everything
@@ -52,17 +52,6 @@ services:
       postgres:
         condition: service_healthy
 
-  web:
-    image: ${KUBEIFY_WEB_IMAGE:-kubeify-web:dev}
-    build:
-      context: ../..
-      dockerfile: deploy/docker/web.Dockerfile
-    <<: *hardening
-    tmpfs:
-      - "/tmp:size=64m,uid=65532,gid=65532,mode=0700"
-      - "/app/.next/cache:size=64m,uid=65532,gid=65532,mode=0700"
-    ports: ["127.0.0.1:${KUBEIFY_DEV_WEB_PORT:-3000}:3000"]
-
   edge:
     image: mirror.gcr.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
     <<: *hardening
@@ -70,7 +59,7 @@ services:
     command: ["--configFile=/etc/traefik/traefik.yml"]
     volumes: ["./traefik:/etc/traefik:ro"]
     ports: ["127.0.0.1:${KUBEIFY_DEV_PORT:-8000}:8000"]
-    depends_on: [server, web]
+    depends_on: [server]
 
 volumes:
   postgres-data:

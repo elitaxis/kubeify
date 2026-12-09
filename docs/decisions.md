@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n56`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n57`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -2036,3 +2036,19 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   of resources the caller may read) count them, the actions say "publishes
   nothing now" or ask "This publishes N apps in M environments now: …"
   first.
+
+- <a id="n57"></a>**2026-12-08, D13 "Web runtime" (supersedes the container
+  part of D13; performance pass).** The dashboard no longer runs as a
+  Node.js container. On an idle host `kubeify-web` was the heaviest Kubeify
+  process (~156 MB RSS for a frontend with no server-side work: every route
+  was dynamic only to stamp a CSP nonce). The web app is now a static export
+  (`output: "export"`) baked into the server image and served by
+  `kubeify-server` for every path outside `/api` (routes with ids from a
+  placeholder page, `/` → `/projects`, the export's 404 page), with the same
+  Content-Security-Policy: a fresh nonce per page response, put on each
+  script as the server sends the page. Still no auth or business logic in
+  the frontend. Upgrades from 1.1 keep the dashboard on the old container
+  until the new server is ready, then remove the container (its image stays
+  for `kubeify rollback`); manifests keep a `web` image entry (the server
+  image) because 1.1 requires one. See
+  [architecture.md § Dashboard](architecture.md#dashboard).

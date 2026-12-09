@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { CertificateScreen } from "@/features/certs/certificate-detail"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Certificate" }
+export const generateStaticParams = placeholderParams("certificateId")
 
-export default async function Page({ params }: PageProps<"/settings/certificates/[certificateId]">) {
-  const { certificateId } = await params
-  return <CertificateScreen id={certificateId} />
+export default function Page() {
+  return <Screen />
 }

@@ -1,7 +1,7 @@
 # Architecture
 
 Kubeify is a control plane (`kubeify-server`) backed by Postgres, a
-dashboard (`kubeify-web`), an agent on every managed server
+dashboard (the `web/` app, a static build the server serves), an agent on every managed server
 (`kubeify-agent`) and a CLI (`kubeify`). This page describes how they fit
 together. `docs/spec.md` is the product spec and `docs/decisions.md` (which
 wins where the two differ) records the agreed decisions, referenced here as
@@ -19,12 +19,12 @@ and [`spec-coverage.md`](spec-coverage.md).
                        │ 443 join endpoint (D7)   51820/udp WireGuard (D7)
 ┌──────────────────────┼─────────── control-plane host (Docker, D9) ─────────┐
 │                  ┌───┴────┐                                                │
-│                  │Traefik │  /api/* ──────────┐      everything else        │
-│                  └───┬────┘                   ▼          ▼                  │
-│                      │             ┌────────────────┐  ┌────────────┐       │
-│                      │             │ kubeify-server │  │kubeify-web │       │
-│                      │             │ (1..n replicas)│  │ (Next.js)  │       │
-│                      │             └───────┬────────┘  └────────────┘       │
+│                  │Traefik │  /api/* and everything else (dashboard)     │
+│                  └───┬────┘                   ▼                             │
+│                      │             ┌────────────────┐                       │
+│                      │             │ kubeify-server │ API + the dashboard's │
+│                      │             │ (1..n replicas)│ static files          │
+│                      │             └───────┬────────┘                       │
 │                      │                     │ SQL, LISTEN/NOTIFY, adv. locks │
 │                      │             ┌───────┴────────┐                       │
 │                      │             │   PostgreSQL   │ bundled (D10) or      │
@@ -40,11 +40,45 @@ and [`spec-coverage.md`](spec-coverage.md).
 | Component | Runs as | Role |
 |---|---|---|
 | `kubeify-server` | container (D5, D9) | REST + WebSocket API, authentication and RBAC, job queue workers, leader-elected schedulers and reconcilers, agent gRPC (enrollment, control, relay), ACME, the internal CA |
-| `kubeify-web` | container (D13) | Next.js dashboard; pure frontend, calls `/api/v1` on the same origin, no business logic |
+| dashboard (`web/`) | static files in the server image | Next.js app built as a static export (`output: "export"`); pure frontend, calls `/api/v1` on the same origin, no business logic. `kubeify-server` serves it (below, "Dashboard"); releases up to 1.1 ran it as a separate Node.js container, `kubeify-web` |
 | PostgreSQL 16+ | container (D10) or external | all persistent state, job queue, leader locks, event notifications |
 | Traefik | container | public entry on the control-plane host: dashboard/API routing, bootstrap port, join endpoint, panel domain; every server also runs its own `kubeify-edge` Traefik for app domains and published ports |
 | `kubeify-agent` | systemd, host (D5) | enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, and executes typed commands: Docker rollouts and builds, the edge router, mesh and host firewall, k3s, backups, host maintenance, its own updates |
 | `kubeify` CLI | host binary | install, preflight, admin recovery, scripting against the public API |
+
+## Dashboard
+
+The web app (`web/`, Next.js) is built as a static export: one HTML page
+per route plus content-hashed assets (`web/out`), baked into the server
+image at `/usr/share/kubeify/web` (`server.web_root`). `kubeify-server`
+serves it for every path outside `/api` (`crates/server/src/http/ui.rs`), so
+no Node.js process runs in production:
+
+- **Routes with ids** (`/resources/<id>/logs`) are built once for the
+  placeholder id `_`. A path segment with no file or directory of its own
+  name falls back to the placeholder's (`/resources/_/logs.html`), static
+  names first, the way Next.js routes; the same mapping serves
+  client-navigation payloads (`.txt`). Pages read the real ids from the
+  address (`web/src/lib/route-params.ts`), not from the build's `params`.
+- `/` redirects to `/projects`; unknown paths get the export's `404.html`
+  with status 404 (HTML, not problem+json); `/api/*` never falls back.
+- **Content-Security-Policy**: every page response gets a fresh nonce, added
+  to each `<script>` and script preload as the page is served;
+  `script-src 'self' 'nonce-…' 'strict-dynamic'`, no inline script without
+  it and no `eval`, plus the rest of the policy (same-origin WebSockets,
+  `frame-ancestors 'none'`, …) that the Node.js server used to set.
+- **Caching**: `/_next/static/` is `immutable` for a year, everything else
+  `no-cache`; text assets ship precompressed (`.br`/`.gz`), pages are
+  compressed on the way out.
+- **Upgrades from 1.1** (`kubeify install`/`update`, which run the new
+  release's installer): Traefik keeps sending the dashboard to the old
+  `kubeify-web` container until the new server is ready, then the bootstrap
+  routes move it to the server and, once Traefik answers from there, the
+  old container is removed (its image stays, like every earlier release's,
+  so `kubeify rollback` can recreate it). Traefik's service keeps the name
+  `kubeify-web` (now pointing at the server): the control plane's panel
+  domain routes refer to it. Release manifests still list a `web` image
+  (the server image again) because 1.1 refuses a manifest without one.
 
 ## Workspace crates
 
@@ -1322,7 +1356,7 @@ edge network's container addresses, gateway excluded). The panel check
 tests `https://<panel>` on `deploy.edge_websecure_port` (443).
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
-host routes it on 443 (`/api` → `kubeify-server`, the rest → `kubeify-web`,
+host routes it on 443 (`/api` → `kubeify-server`, the rest → the dashboard, which the server serves too,
 the bootstrap certificate until the certificate side delivers one) and
 redirects it from 80. Disabling the bootstrap port needs the typed panel
 domain and a passing check (DNS hint, a valid certificate delivered to every

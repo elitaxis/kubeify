@@ -5,7 +5,9 @@
 # repairs it, uninstalls it keeping data, reinstalls, then purges everything.
 # Never run it on a workstation (decision D3).
 #
-#   KUBEIFY_E2E_DISPOSABLE_HOST=1 deploy/ci/install-e2e.sh <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]
+#   KUBEIFY_E2E_DISPOSABLE_HOST=1 deploy/ci/install-e2e.sh <server-image> <kubeify-binary> [<kubeify-agent-binary>]
+#
+# The server image carries the dashboard (there is no web image).
 #
 # With the agent binary, the release mirror carries it too: the installer
 # enrolls this host's own agent when systemd runs here, and a second
@@ -26,15 +28,14 @@ set -eu
   echo "Set KUBEIFY_E2E_DISPOSABLE_HOST=1 only on a throwaway host." >&2
   exit 2
 }
-[ $# -eq 3 ] || [ $# -eq 4 ] || {
-  echo "usage: $0 <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]" >&2
+[ $# -eq 2 ] || [ $# -eq 3 ] || {
+  echo "usage: $0 <server-image> <kubeify-binary> [<kubeify-agent-binary>]" >&2
   exit 2
 }
 SERVER_IMAGE=$1
-WEB_IMAGE=$2
-BIN=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+BIN=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 AGENT_BIN=
-if [ $# -eq 4 ]; then AGENT_BIN=$(cd "$(dirname "$4")" && pwd)/$(basename "$4"); fi
+if [ $# -eq 3 ]; then AGENT_BIN=$(cd "$(dirname "$3")" && pwd)/$(basename "$3"); fi
 NODE_IMAGE=mirror.gcr.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 XTASK=${XTASK:-cargo xtask}
@@ -72,8 +73,7 @@ push() { # <local-image> <repository path> -> prints digest
 }
 say "push Kubeify images"
 SERVER_DIGEST=$(push "$SERVER_IMAGE" elitaxis/kubeify-server)
-WEB_DIGEST=$(push "$WEB_IMAGE" elitaxis/kubeify-web)
-{ [ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ]; } || fail "could not determine pushed digests"
+[ -n "$SERVER_DIGEST" ] || fail "could not determine the pushed digest"
 
 say "mirror pinned third-party images (digests unchanged)"
 for dep in postgres traefik; do
@@ -93,8 +93,7 @@ if [ -n "$AGENT_BIN" ]; then cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-
 cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$ROOT" && $XTASK keygen --out "$WORK/key" --unencrypted)
 (cd "$ROOT" && $XTASK release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
-  --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
-  --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
+  --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" --out "$REL/manifest.json")
 (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
   $XTASK sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
 (cd "$REL" && sha256sum kubeify-x86_64-unknown-linux-musl install.sh manifest.json manifest.json.minisig > SHA256SUMS)
@@ -196,8 +195,18 @@ say "re-run is a no-op"
 sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR" | tee "$WORK/again.out"
 grep -q "up to date" "$WORK/again.out" || fail "second install was not a no-op"
 
+say "the dashboard is served by kubeify-server (static pages, CSP nonce, id routes)"
+[ -z "$(docker ps -aq --filter name=^/kubeify-web$)" ] || fail "a kubeify-web container exists"
+curl -fsS --cacert "$WORK/ca.pem" -D "$WORK/page.h" -o "$WORK/page.html" "https://localhost:$PORT/projects/0198c1f0-aaaa-7000-8000-000000000001"
+nonce=$(tr -d '\r' < "$WORK/page.h" | sed -n "s/^content-security-policy:.*'nonce-\([^']*\)'.*/\1/Ip")
+[ -n "$nonce" ] || fail "no CSP nonce on the dashboard page"
+grep -q "<script nonce=\"$nonce\"" "$WORK/page.html" || fail "the page's scripts lack the CSP nonce"
+tr -d '\r' < "$WORK/page.h" | grep -qi '^cache-control: no-cache' || fail "dashboard pages must not be cached"
+[ "$(curl -sS --cacert "$WORK/ca.pem" -o /dev/null -w '%{http_code} %{redirect_url}' "https://localhost:$PORT/")" = "307 https://localhost:$PORT/projects" ] \
+  || fail "/ does not redirect to /projects"
+
 say "repair after a container is removed"
-docker rm -f kubeify-web >/dev/null
+docker rm -f kubeify-traefik >/dev/null
 # shellcheck disable=SC2086
 sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
 sudo /usr/local/bin/kubeify status

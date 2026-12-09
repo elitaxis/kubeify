@@ -577,7 +577,7 @@ pub(crate) mod tests {
         let p = plan(&d, &s).await.unwrap();
         assert_eq!(p.create_networks.len(), 2);
         assert_eq!(p.create_volumes.len(), 2);
-        assert_eq!(p.pulls.len(), 4);
+        assert_eq!(p.pulls.len(), 3);
         assert!(
             p.containers
                 .iter()
@@ -594,7 +594,6 @@ pub(crate) mod tests {
             [
                 "start kubeify-postgres",
                 "start kubeify-server",
-                "start kubeify-web",
                 "start kubeify-traefik"
             ]
         );
@@ -641,11 +640,11 @@ pub(crate) mod tests {
         apply(&d, &s, &plan(&d, &s).await.unwrap(), FAST, &noop)
             .await
             .unwrap();
-        d.stop_container("kubeify-web", 1).await.unwrap();
+        d.stop_container("kubeify-traefik", 1).await.unwrap();
         let p = plan(&d, &s).await.unwrap();
         assert!(
             p.containers
-                .contains(&("kubeify-web".into(), ContainerAction::Start))
+                .contains(&("kubeify-traefik".into(), ContainerAction::Start))
         );
     }
 
@@ -662,9 +661,9 @@ pub(crate) mod tests {
         let d = FakeDocker::default();
         d.with(|st| {
             st.containers.insert(
-                "kubeify-web".into(),
+                "kubeify-traefik".into(),
                 ContainerInfo {
-                    name: "kubeify-web".into(),
+                    name: "kubeify-traefik".into(),
                     image: "nginx".into(),
                     labels: BTreeMap::new(),
                     state: RunState::Running,
@@ -701,6 +700,36 @@ pub(crate) mod tests {
         assert_eq!(p.remove_containers, vec!["kubeify-old".to_owned()]);
     }
 
+    /// An upgrade from 1.1: its dashboard container is no longer part of
+    /// the stack (the installer removes it once the server serves the
+    /// dashboard, `commands::install`).
+    #[tokio::test]
+    async fn the_old_dashboard_container_is_planned_for_removal() {
+        let d = FakeDocker::default();
+        let s = stack::build(&config("kubeify"), &images());
+        apply(&d, &s, &plan(&d, &s).await.unwrap(), FAST, &noop)
+            .await
+            .unwrap();
+        d.with(|st| {
+            st.containers.insert(
+                "kubeify-web".into(),
+                ContainerInfo {
+                    name: "kubeify-web".into(),
+                    image: "ghcr.io/elitaxis/kubeify-web@sha256:cc".into(),
+                    labels: BTreeMap::from([
+                        (LABEL_INSTANCE.into(), "kubeify".into()),
+                        (LABEL_MANAGED.into(), "true".into()),
+                    ]),
+                    state: RunState::Running,
+                    health: Health::None,
+                },
+            );
+        });
+        let p = plan(&d, &s).await.unwrap();
+        assert_eq!(p.remove_containers, vec!["kubeify-web".to_owned()]);
+        assert!(p.containers.iter().all(|(n, _)| n != "kubeify-web"));
+    }
+
     #[tokio::test]
     async fn unhealthy_container_fails_with_logs_and_stops_rollout() {
         let d = FakeDocker::default();
@@ -718,7 +747,7 @@ pub(crate) mod tests {
             "{msg}"
         );
         assert!(
-            d.with(|st| !st.containers.contains_key("kubeify-web")),
+            d.with(|st| !st.containers.contains_key("kubeify-traefik")),
             "later containers not started"
         );
     }
@@ -747,7 +776,7 @@ pub(crate) mod tests {
         let nets: Vec<String> = s.networks.iter().map(|n| n.name.clone()).collect();
         let vols: Vec<String> = s.volumes.iter().map(|v| v.name.clone()).collect();
         let r = remove_instance(&d, "kubeify", &nets, None).await.unwrap();
-        assert_eq!(r.containers.len(), 4);
+        assert_eq!(r.containers.len(), 3);
         assert_eq!(r.networks.len(), 2);
         assert!(r.volumes.is_empty());
         assert_eq!(d.with(|st| st.volumes.len()), 2);

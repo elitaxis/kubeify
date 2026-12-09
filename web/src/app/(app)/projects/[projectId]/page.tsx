@@ -1,14 +1,15 @@
 import type { Metadata } from "next"
 import { Suspense } from "react"
-import { ProjectCanvasScreen } from "@/features/canvas/canvas-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Project" }
+export const generateStaticParams = placeholderParams("projectId")
 
-export default async function Page({ params }: PageProps<"/projects/[projectId]">) {
-  const { projectId } = await params
+export default function Page() {
   return (
     <Suspense>
-      <ProjectCanvasScreen projectId={projectId} />
+      <Screen />
     </Suspense>
   )
 }

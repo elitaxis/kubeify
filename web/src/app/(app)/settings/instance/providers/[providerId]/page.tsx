@@ -1,9 +1,10 @@
 import type { Metadata } from "next"
-import { ProviderScreen } from "@/features/instance/providers-screen"
+import { placeholderParams } from "@/lib/static-params"
+import Screen from "./screen"
 
 export const metadata: Metadata = { title: "Sign-in provider" }
+export const generateStaticParams = placeholderParams("providerId")
 
-export default async function Page({ params }: PageProps<"/settings/instance/providers/[providerId]">) {
-  const { providerId } = await params
-  return <ProviderScreen providerId={providerId} />
+export default function Page() {
+  return <Screen />
 }
