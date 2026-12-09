@@ -420,10 +420,11 @@ pub fn server_offline(server: Uuid, name: &str) -> Event {
 /// the agents leader after its offline sweep.
 pub async fn announce_offline_servers(pool: &kubeify_db::PgPool, grace: std::time::Duration) {
     let r = async {
-        kubeify_db::notify::clear_online_servers(pool).await?;
         let before = time::OffsetDateTime::now_utc()
             - time::Duration::try_from(grace).unwrap_or(time::Duration::MINUTE);
+        // One transaction for both (fewer round trips on every sweep).
         let mut tx = pool.begin().await?;
+        kubeify_db::notify::clear_online_servers(&mut *tx).await?;
         let due = kubeify_db::notify::claim_offline_servers(&mut *tx, before).await?;
         for (id, name) in &due {
             tracing::info!(server = %id, %name, "announcing server offline");

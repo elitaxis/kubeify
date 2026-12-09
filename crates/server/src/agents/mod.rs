@@ -186,6 +186,10 @@ pub struct Inner {
     trust: Arc<TrustState>,
     listener_cert: Arc<ReloadableCert>,
     sessions: Mutex<HashMap<ServerId, SessionHandle>>,
+    /// A delivery attempt failed on a database error (the command stays
+    /// pending): housekeeping retries pending commands on its next tick
+    /// instead of its minute round.
+    delivery_retry: std::sync::atomic::AtomicBool,
     notices: broadcast::Sender<CommandNotice>,
     /// Changes that may alter routing documents (see [`RoutingEvent`]).
     routing_events: broadcast::Sender<RoutingEvent>,
@@ -317,6 +321,7 @@ impl AgentHub {
             trust: trust.clone(),
             listener_cert: listener_cert.clone(),
             sessions: Mutex::new(HashMap::new()),
+            delivery_retry: std::sync::atomic::AtomicBool::new(false),
             notices,
             routing_events,
             mesh,
@@ -829,6 +834,7 @@ impl AgentHub {
             Ok(_) => return,
             Err(e) => {
                 tracing::warn!(command = %id, error = %e, "cannot read agent command");
+                self.retry_delivery();
                 return;
             }
         };
@@ -844,6 +850,7 @@ impl AgentHub {
                 Ok(None) => return,
                 Err(e) => {
                     tracing::warn!(command = %id, error = %e, "cannot claim agent command");
+                    self.retry_delivery();
                     return;
                 }
             };
@@ -915,11 +922,22 @@ impl AgentHub {
                 .await
                 {
                     tracing::debug!(error = %e, "cannot publish a requeued command");
+                    self.retry_delivery();
                 }
             }
             Ok(false) => {}
-            Err(e) => tracing::warn!(command = %id, error = %e, "cannot requeue agent command"),
+            Err(e) => {
+                tracing::warn!(command = %id, error = %e, "cannot requeue agent command");
+                self.retry_delivery();
+            }
         }
+    }
+
+    /// Pending commands may be left undelivered here: retry on the next
+    /// housekeeping tick.
+    fn retry_delivery(&self) {
+        self.delivery_retry
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// A result the agent delivered for a command this stream does not
@@ -1203,7 +1221,10 @@ impl AgentHub {
                         self.try_deliver(id).await;
                     }
                 }
-                Err(e) => tracing::debug!(error = %e, "cannot list pending agent commands"),
+                Err(e) => {
+                    tracing::debug!(error = %e, "cannot list pending agent commands");
+                    self.retry_delivery();
+                }
             }
         }
     }
@@ -1254,8 +1275,16 @@ impl AgentHub {
         {
             tracing::warn!(error = %e, "cannot refresh the instance heartbeat");
         }
-        // Every tick (15 s): pending commands of local sessions.
-        self.deliver_pending().await;
+        // Pending commands of local sessions (a backstop: commands are
+        // delivered on their NOTIFY, on a new stream and after a listener
+        // reconnect): every minute, and on the next tick (15 s) after a
+        // delivery failed on a database error.
+        let retry = self
+            .delivery_retry
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if retry || tick.is_multiple_of(4) {
+            self.deliver_pending().await;
+        }
         // Every minute: revocations, CA changes, listener certificate.
         if tick.is_multiple_of(4) {
             self.refresh_revoked().await;
