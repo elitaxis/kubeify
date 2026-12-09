@@ -20,6 +20,7 @@
 //! - [`recovery`]: `kubeify-server admin reset`.
 
 pub mod cookies;
+pub mod live;
 pub mod login;
 pub mod oauth;
 pub mod passkey;

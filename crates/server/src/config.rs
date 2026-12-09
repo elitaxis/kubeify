@@ -155,6 +155,12 @@ pub const KEYS: &[Key] = &[
         "Maximum time to drain HTTP connections on shutdown.",
     ),
     key(
+        "server.stream_recheck_interval",
+        Kind::Duration,
+        "30s",
+        "How often open terminals, host shells, live log tails and deployment event streams re-check the caller's session or token, account and permission (1s-60s).",
+    ),
+    key(
         "server.dev_endpoints",
         Kind::Bool,
         "false",
@@ -1041,6 +1047,8 @@ pub struct ServerConfig {
     pub body_limit: usize,
     /// HTTP drain timeout on shutdown.
     pub shutdown_timeout: Duration,
+    /// How often long-lived streams re-check their caller.
+    pub stream_recheck_interval: Duration,
     /// Development-only, unauthenticated endpoints.
     pub dev_endpoints: bool,
     /// Rate limiting.
@@ -3195,6 +3203,13 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
             1024 * 1024 * 1024,
         ),
         shutdown_timeout: r.duration("server.shutdown_timeout", secs(30), Duration::ZERO),
+        stream_recheck_interval: {
+            let d = r.duration("server.stream_recheck_interval", secs(30), secs(1));
+            if d > secs(60) {
+                r.err("server.stream_recheck_interval", "must be at most 60s");
+            }
+            d
+        },
         dev_endpoints: r.bool("server.dev_endpoints", false),
         rate_limit: RateLimitConfig {
             enabled: r.bool("server.rate_limit.enabled", true),
