@@ -561,7 +561,13 @@ deployment (10 000 lines); config diffs compare snapshots
 Commands that carry secrets are **sealed**: their payload is stored
 encrypted with the instance data key (`agent_commands.payload_sealed`) and
 decrypted by the holding instance right before it goes onto the agent's
-mTLS stream. The agent finds everything by label (`kubeify.managed`,
+mTLS stream. Only `pending` and `running` rows keep a payload: a trigger
+(`agent_commands_drop_finished_payload`) empties it as a row reaches any
+terminal state, since only delivery reads it (retries queue a new
+command). Sealed commands record their org (`agent_commands.org_id`, from
+the workload, build, resource or backup they name); deleting the org
+cancels its pending commands and empties its running ones
+(`servers::purge_org_commands`). The agent finds everything by label (`kubeify.managed`,
 `kubeify.resource`, …; `kubeify_core::deploy::naming`) and never touches
 other Docker objects.
 
@@ -755,7 +761,10 @@ steps share the daemon's network), plus a second daemon per org for
 untrusted builds (pull requests from forks and fork preview
 environments), `kubeify-buildkitd-<org>-untrusted`, with its own state,
 socket volume and `kubeify-build-<org>-untrusted` network (labelled
-`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`),
+`kubeify.build-trust=untrusted`; the server sets `BuildImage.untrusted`,
+and places such builds only on agents announcing the `untrusted_builds`
+capability — an older agent ignores the flag, so the build fails there
+with `agent_outdated`),
 and once per build as
 `kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
 workspace volume and a tmpfs for credentials. A daemon starts on its org's

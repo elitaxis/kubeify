@@ -33,22 +33,27 @@ pub fn random_secret(len: usize) -> String {
     out
 }
 
-/// Fresh credentials for a database of `slug`.
+/// Fresh credentials for a database of `slug`: the app user's, and the
+/// password of the engine's administrator (PostgreSQL, MongoDB;
+/// [`catalogue::admin_user`]).
 #[must_use]
-pub fn credentials(engine: Engine, slug: &str) -> Credentials {
-    Credentials {
+pub fn credentials(engine: Engine, slug: &str) -> (Credentials, String) {
+    let database = if engine.has_user() {
+        catalogue::database_name(slug)
+    } else {
+        String::new()
+    };
+    let creds = Credentials {
         user: if engine.has_user() {
             "app".into()
         } else {
             String::new()
         },
         password: random_secret(32),
-        database: if engine.has_user() {
-            catalogue::database_name(slug)
-        } else {
-            String::new()
-        },
-    }
+        auth_database: (engine == Engine::Mongodb).then(|| database.clone()),
+        database,
+    };
+    (creds, random_secret(32))
 }
 
 /// Stores the database's variables on the resource (secrets encrypted with
@@ -126,6 +131,20 @@ pub async fn current_credentials(
             .map(|v| v.as_str().to_owned())
             .unwrap_or_default()
     };
+    // Created with a separate administrator: clients use the app user.
+    if values.contains_key(catalogue::APP_USER_VARIABLE) {
+        let database = value(match engine {
+            Engine::Mongodb => "MONGO_INITDB_DATABASE",
+            _ => "POSTGRES_DB",
+        });
+        return Ok(Credentials {
+            user: value(catalogue::APP_USER_VARIABLE),
+            password: value(catalogue::APP_PASSWORD_VARIABLE),
+            auth_database: (engine == Engine::Mongodb).then(|| database.clone()),
+            database,
+        });
+    }
+    // Created before: the engine's administrator is also the client user.
     let (u, p, d) = match engine {
         Engine::Postgres => ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"),
         Engine::Mysql => ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"),
@@ -141,6 +160,7 @@ pub async fn current_credentials(
         user: value(u),
         password: value(p),
         database: value(d),
+        auth_database: None,
     })
 }
 

@@ -110,7 +110,7 @@ async fn external(
     if !pinned(&src.image) {
         return Err("the Postgres image for external dumps must be pinned by digest".into());
     }
-    let (url, password) = kubeify_core::selfbackup::split_db_password(&src.url)?;
+    let split = kubeify_core::selfbackup::split_db_password(&src.url)?;
     let mut suffix = [0_u8; 5];
     let _ = getrandom::fill(&mut suffix);
     let name = format!(
@@ -158,15 +158,26 @@ async fn external(
         remove(docker, &name).await;
         return Err(format!("starting the dump helper: {e}"));
     }
-    let env = password
-        .map(|p| vec![format!("PGPASSWORD={p}")])
-        .unwrap_or_default();
-    let cmd = vec![
-        "pg_dump".to_owned(),
-        "-Fc".to_owned(),
-        "--no-password".to_owned(),
-        format!("--dbname={url}"),
-    ];
+    // Every secret of the URL (password, `?password=`, `?sslpassword=`)
+    // goes through the environment, never an argument (`ps`).
+    let mut env = split.env();
+    let root_cert = !src.root_cert_pem.is_empty();
+    if root_cert {
+        env.push(format!(
+            "{}={}",
+            kubeify_core::selfbackup::ROOT_CERT_ENV,
+            String::from_utf8_lossy(&src.root_cert_pem)
+        ));
+    }
+    let cmd = split.command_with_root_cert(
+        vec![
+            "pg_dump".to_owned(),
+            "-Fc".to_owned(),
+            "--no-password".to_owned(),
+            format!("--dbname={}", split.url),
+        ],
+        root_cert,
+    );
     match stream_exec(docker, &name, cmd, env, Some(name.clone())).await {
         Ok(r) => Ok(r),
         Err(e) => {

@@ -130,6 +130,8 @@ pub struct Target {
     pub port: u16,
     /// Database.
     pub database: DatabaseSetting,
+    /// `--database-allow-insecure-tls` (or remembered from an earlier run).
+    pub database_allow_insecure_tls: bool,
     /// `--kubeconfig`.
     pub kubeconfig: Option<PathBuf>,
 }
@@ -195,11 +197,15 @@ impl Target {
                 p.mesh.as_str()
             )));
         }
+        let database_allow_insecure_tls = matches!(database, DatabaseSetting::External { .. })
+            && (args.database_allow_insecure_tls
+                || previous.is_some_and(|p| p.database_allow_insecure_tls));
         Ok(Self {
             mode: args.mode.or(previous.map(|p| p.mode)).unwrap_or_default(),
             mesh: args.mesh.or(previous.map(|p| p.mesh)).unwrap_or_default(),
             port,
             database,
+            database_allow_insecure_tls,
             kubeconfig: args
                 .kubeconfig
                 .clone()
@@ -218,6 +224,7 @@ impl Target {
                 DatabaseSetting::Bundled => Database::Bundled,
                 DatabaseSetting::External { .. } => Database::External,
             },
+            database_allow_insecure_tls: self.database_allow_insecure_tls,
         }
     }
 
@@ -266,6 +273,9 @@ pub struct Settings {
     pub jobs_class_kinds: Vec<String>,
     /// The master key is wrapped by Vault Transit (`--master-key-provider`).
     pub vault_transit: Option<crate::kms::VaultTransitState>,
+    /// The server may connect to its external database without verified
+    /// TLS ([`Target::database_allow_insecure_tls`]).
+    pub database_allow_insecure_tls: bool,
 }
 
 impl Settings {
@@ -324,6 +334,7 @@ impl Settings {
             jobs_classes,
             jobs_class_kinds,
             vault_transit: previous.and_then(|p| p.vault_transit.clone()),
+            database_allow_insecure_tls: target.database_allow_insecure_tls,
             join_port,
             internal_subnet,
             edge_subnet,
@@ -373,6 +384,7 @@ impl Settings {
             jobs_classes: self.jobs_classes.clone(),
             jobs_class_kinds: self.jobs_class_kinds.clone(),
             vault_transit: self.vault_transit.clone(),
+            database_allow_insecure_tls: self.database_allow_insecure_tls,
         }
     }
 
@@ -752,14 +764,39 @@ pub fn write_host_files(
     match database {
         DatabaseSetting::Bundled => {
             writer.ensure_dir(&layout.postgres_secrets(), pg)?;
+            // The bootstrap superuser: only Postgres and the installer
+            // read it.
             let pg_file = layout.postgres_secrets().join("password");
-            let server_file = layout.server_secrets().join("database-password");
             let password = match host::read_optional(&pg_file)? {
                 Some(p) if !p.is_empty() => p,
                 _ => host::random_hex(24)?.into_bytes(),
             };
             writer.write(&pg_file, &password, 0o400, pg)?;
-            writer.write(&server_file, &password, 0o400, nonroot)?;
+            // The server's own non-superuser role (`stack::SERVER_ROLE`):
+            // a copy for the setup script inside the Postgres container
+            // and one for the server.
+            let role_pg = layout
+                .postgres_secrets()
+                .join(stack::SERVER_ROLE_PASSWORD_FILE);
+            let role_password = match host::read_optional(&role_pg)? {
+                Some(p) if !p.is_empty() => p,
+                _ => host::random_hex(24)?.into_bytes(),
+            };
+            writer.write(&role_pg, &role_password, 0o400, pg)?;
+            writer.write(
+                &layout
+                    .server_secrets()
+                    .join(stack::SERVER_ROLE_PASSWORD_FILE),
+                &role_password,
+                0o400,
+                nonroot,
+            )?;
+            writer.write(
+                &layout.postgres_secrets().join(stack::SERVER_ROLE_SQL_FILE),
+                stack::server_role_script().as_bytes(),
+                0o400,
+                pg,
+            )?;
         }
         DatabaseSetting::External { url } => {
             writer.write(
@@ -918,6 +955,7 @@ fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
                 && p.mesh == u.target.mesh
                 && p.kubeconfig == u.target.kubeconfig
                 && p.database == u.target.database.state()
+                && p.database_allow_insecure_tls == u.target.database_allow_insecure_tls
                 && p.master_key_created_at.is_some()
                 && p.tls
                     .as_ref()
@@ -1528,6 +1566,7 @@ async fn install(
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
         jobs_classes: settings.jobs_classes.clone(),
         jobs_class_kinds: settings.jobs_class_kinds.clone(),
+        database_allow_insecure_tls: target.database_allow_insecure_tls,
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
@@ -1602,6 +1641,28 @@ async fn install(
             Err(e)
         }
     }
+}
+
+/// Splits a plan into the bundled database's part (networks, volumes,
+/// removals and the Postgres container) and the rest of the containers, so
+/// the database role can be set up in between.
+fn split_database_first(plan: &Plan, instance: &str) -> (Plan, Plan) {
+    let postgres = stack::Names::new(instance).container("postgres");
+    let (db, others): (Vec<_>, Vec<_>) = plan
+        .containers
+        .iter()
+        .cloned()
+        .partition(|(name, _)| *name == postgres);
+    (
+        Plan {
+            containers: db,
+            ..plan.clone()
+        },
+        Plan {
+            containers: others,
+            ..Plan::default()
+        },
+    )
 }
 
 /// The non-container part of the plan.
@@ -1830,11 +1891,42 @@ async fn change_host(
         pulls: Vec::new(),
         ..replanned.unwrap_or_else(|| c.plan.clone())
     };
-    reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
-        ui::detail(m)
-    })
-    .await
-    .map_err(|e| e.in_step(s))?;
+    match c.database {
+        // The database first, then its least-privilege role (created, or
+        // repaired after an upgrade or a restore), then the server that
+        // logs in as that role.
+        DatabaseSetting::Bundled => {
+            let (database, others) = split_database_first(&rest, &c.desired.instance);
+            reconcile::apply(
+                docker,
+                c.desired,
+                &database,
+                ApplyOptions::default(),
+                &|m| ui::detail(m),
+            )
+            .await
+            .map_err(|e| e.in_step(s))?;
+            stack::ensure_server_role(docker, c.prefix)
+                .await
+                .map_err(|e| e.in_step(s))?;
+            ui::detail(&format!(
+                "the server uses the database role {} (no superuser rights)",
+                stack::SERVER_ROLE
+            ));
+            reconcile::apply(docker, c.desired, &others, ApplyOptions::default(), &|m| {
+                ui::detail(m)
+            })
+            .await
+            .map_err(|e| e.in_step(s))?;
+        }
+        DatabaseSetting::External { .. } => {
+            reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
+                ui::detail(m)
+            })
+            .await
+            .map_err(|e| e.in_step(s))?;
+        }
+    }
     let local = c.settings.local_url();
     ui::detail(&format!(
         "checking {local}/api/v1/ready and {local}/ through Traefik"
@@ -1846,6 +1938,18 @@ async fn change_host(
         .map_err(|e| Error::Invalid(format!("check task failed: {e}")).in_step(s))?
         .map_err(|e| e.in_step(s))?;
     ui::detail("the dashboard and API answer over HTTPS");
+    // The server now logs in as its own role: drop the copy of the
+    // superuser password older releases gave it.
+    if matches!(c.database, DatabaseSetting::Bundled) {
+        let legacy = layout
+            .server_secrets()
+            .join(stack::LEGACY_SERVER_DB_PASSWORD_FILE);
+        match std::fs::remove_file(&legacy) {
+            Ok(()) => ui::detail("removed the server's copy of the database superuser password"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => ui::warn(&format!("could not remove {}: {e}", legacy.display())),
+        }
+    }
     // The server runs with the new master key provider: drop the copy the
     // other provider used.
     crate::kms::cleanup_after_rollout(docker, layout, c.prefix, c.kms.target.is_some()).await;
@@ -2949,6 +3053,7 @@ mod tests {
             firewall_pending: false,
             jobs_classes: vec![],
             jobs_class_kinds: vec![],
+            database_allow_insecure_tls: false,
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
@@ -3180,11 +3285,36 @@ mod tests {
         )
         .unwrap();
         let pw = std::fs::read(layout.postgres_secrets().join("password")).unwrap();
-        assert_eq!(
-            pw,
-            std::fs::read(layout.server_secrets().join("database-password")).unwrap()
-        );
         assert_eq!(pw.len(), 48);
+        // The server gets its own role's password, never the superuser's.
+        let role_pw = std::fs::read(
+            layout
+                .server_secrets()
+                .join(stack::SERVER_ROLE_PASSWORD_FILE),
+        )
+        .unwrap();
+        assert_eq!(role_pw.len(), 48);
+        assert_ne!(role_pw, pw);
+        assert_eq!(
+            role_pw,
+            std::fs::read(
+                layout
+                    .postgres_secrets()
+                    .join(stack::SERVER_ROLE_PASSWORD_FILE)
+            )
+            .unwrap()
+        );
+        assert!(
+            !layout
+                .server_secrets()
+                .join(stack::LEGACY_SERVER_DB_PASSWORD_FILE)
+                .exists()
+        );
+        let script =
+            std::fs::read_to_string(layout.postgres_secrets().join(stack::SERVER_ROLE_SQL_FILE))
+                .unwrap();
+        assert!(script.contains("NOSUPERUSER"), "{script}");
+        assert!(!script.contains(std::str::from_utf8(&role_pw).unwrap()));
         let crt = std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap();
 
         let again = write_host_files(
@@ -3208,6 +3338,16 @@ mod tests {
             pw,
             "password kept"
         );
+        assert_eq!(
+            std::fs::read(
+                layout
+                    .server_secrets()
+                    .join(stack::SERVER_ROLE_PASSWORD_FILE)
+            )
+            .unwrap(),
+            role_pw,
+            "role password kept"
+        );
 
         let renamed = write_host_files(
             &w,
@@ -3222,6 +3362,29 @@ mod tests {
         .unwrap();
         assert_ne!(renamed.sha256_fingerprint, info.sha256_fingerprint);
         assert!(layout.traefik_dir().join("dynamic/bootstrap.yml").exists());
+    }
+
+    #[test]
+    fn the_database_starts_before_the_rest() {
+        let plan = Plan {
+            create_networks: vec![],
+            create_volumes: vec![],
+            pulls: vec![],
+            containers: vec![
+                ("kubeify-postgres".into(), ContainerAction::Keep),
+                ("kubeify-server".into(), ContainerAction::Create),
+                ("kubeify-web".into(), ContainerAction::Start),
+            ],
+            remove_containers: vec!["kubeify-old".into()],
+        };
+        let (db, rest) = split_database_first(&plan, "kubeify");
+        assert_eq!(
+            db.containers,
+            [("kubeify-postgres".to_owned(), ContainerAction::Keep)]
+        );
+        assert_eq!(db.remove_containers, ["kubeify-old"]);
+        assert_eq!(rest.containers.len(), 2);
+        assert!(rest.remove_containers.is_empty());
     }
 
     #[test]

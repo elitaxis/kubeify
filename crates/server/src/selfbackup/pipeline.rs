@@ -36,12 +36,15 @@ pub enum DatabaseSource {
         database: String,
     },
     /// An external server: `pg_dump` runs in a throwaway container of
-    /// `image` with the URL on stdin (never in argv or the environment).
+    /// `image`, its secrets in the environment, never in argv.
     External {
         /// Connection URL (secret; the agent command is sealed).
         url: SecretString,
         /// Postgres image (by digest) for the throwaway container.
         image: String,
+        /// The CA certificate the URL's `sslrootcert` names (read here,
+        /// where that path exists; the helper container gets the PEM).
+        root_cert_pem: Vec<u8>,
     },
 }
 
@@ -147,13 +150,19 @@ pub fn source_message(source: &DatabaseSource) -> pb::BackupControlPlaneDatabase
             database: database.clone(),
             url: String::new(),
             image: String::new(),
+            root_cert_pem: Vec::new(),
         },
-        DatabaseSource::External { url, image } => pb::BackupControlPlaneDatabase {
+        DatabaseSource::External {
+            url,
+            image,
+            root_cert_pem,
+        } => pb::BackupControlPlaneDatabase {
             container: String::new(),
             user: String::new(),
             database: String::new(),
             url: url.expose().to_owned(),
             image: image.clone(),
+            root_cert_pem: root_cert_pem.clone(),
         },
     }
 }

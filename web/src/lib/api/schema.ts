@@ -6903,10 +6903,11 @@ export interface components {
             version: string;
         };
         /**
-         * @description How Phase 7 backs a database up: a logical dump run inside the database
-         *     container (`docker exec`), streamed to the backup destinations, and the
-         *     matching restore. Nothing runs it yet; the API shows it as
-         *     `backup.method` so the UI can explain what a backup will be.
+         * @description How a database is backed up: a logical dump run inside the database
+         *     container (`docker exec` / `kubectl exec`), streamed to the backup
+         *     destinations, and the matching restore. The API shows it as `backup`;
+         *     these are the commands the backup runner executes ([`dump_command`],
+         *     [`restore_command`]).
          */
         BackupHook: {
             /** @description MIME type of the dump. */
@@ -6919,7 +6920,10 @@ export interface components {
             dump: string[];
             /** @description `pg_dump`, `mysqldump`, `mariadb-dump`, `mongodump`, `redis_rdb`. */
             method: string;
-            /** @description Restore command reading the dump from stdin. */
+            /**
+             * @description Restore command reading the dump from stdin (empty: Redis/Valkey
+             *     are restored through their stopped data volume).
+             */
             restore: string[];
         };
         /** @description Backups (Phase 7). */
@@ -7909,7 +7913,10 @@ export interface components {
             deploy?: boolean;
             /** @description Engine. */
             engine: components["schemas"]["Engine"];
-            /** @description CPU and memory limits. */
+            /**
+             * @description CPU and memory limits. Without `memory_mb` the database gets the
+             *     engine's default (1024 MiB; Redis/Valkey 512 MiB).
+             */
             limits?: components["schemas"]["Limits"];
             /** @description Display name. */
             name: string;
@@ -11526,6 +11533,13 @@ export interface components {
              * @description Memory limit per replica in MiB.
              */
             memory_mb?: number | null;
+            /**
+             * Format: int32
+             * @description Docker mode: the most processes/threads a replica may run
+             *     (unset: [`DEFAULT_PIDS_LIMIT`]). Kubernetes sets this per node, not
+             *     per pod, so it is ignored there.
+             */
+            pids?: number | null;
         };
         /** @description A port in use on the host. */
         ListeningPortView: {

@@ -796,7 +796,15 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   `secrets.previous_master_key_files`, restart (all data keys are
   re-wrapped), then remove the old key.
 - **Crypto-shredding**: deleting an org deletes its data keys and evicts
-  them from every instance's in-memory cache. The deleting transaction
+  them from every instance's in-memory cache. Agent commands carry an
+  org's resolved secrets sealed with the *instance* key, which an org's
+  deletion does not shred, so they are handled separately: a command
+  keeps its payload only while it is `pending` or `running` (a trigger
+  empties it as the row reaches any terminal state; results and logs are
+  kept for `agent.metrics_retention`, without the payload), and deleting
+  an org cancels its pending commands and empties its running ones
+  (`org_id` recorded per secret-carrying command). Nothing re-sends a
+  finished command: retries queue a new one. The deleting transaction
   sends `NOTIFY kubeify_keys, '<org id>'`; every control-plane instance
   `LISTEN`s and drops that org's unwrapped keys when it commits. Data-key
   rotation does the same for each rotated owner. An instance whose
@@ -813,7 +821,7 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   with `--master-key-provider vault-transit` there is no key file, see
   External KMS above): generate the key once with 32
   bytes from the OS CSPRNG, write it base64-encoded to
-  `/etc/kubeify/secrets/master.key` (mode `0400`, owned by the server
+  `/etc/kubeify/secrets/master-key` (mode `0400`, owned by the server
   container's user 65532), mount it read-only and set
   `KUBEIFY_SECRETS_MASTER_KEY_FILE`; never regenerate it on repair or
   upgrade. Kubeify self-backups carry it sealed to the offline recovery
@@ -909,7 +917,12 @@ schema than the restoring binary is refused.
 agent (`pg_dump` inside the stack's Postgres container — only a container
 labelled as Kubeify's own Postgres is accepted — or, for an external
 database, in a throwaway container with the password in the exec
-environment, never in an argument). The agent command is sealed (it carries
+environment, never in an argument: the userinfo password and a
+`?password=` query parameter become `PGPASSWORD`, a `?sslpassword=` (client
+key passphrase, which libpq reads from no environment variable) goes into
+a private service file the helper's shell writes from its environment and
+deletes afterwards; `kubeify restore` into an external database does the
+same). The agent command is sealed (it carries
 the CEK). The master key never reaches the agent: the server seals it to
 the recovery key in-process and hands the agent only the sealed bytes. On
 restore the decrypted dump streams from the destination into `pg_restore`'s
@@ -1362,6 +1375,51 @@ entrypoint starts as root to prepare the data directory, then runs as
 `postgres`), with `no-new-privileges`, on the internal network only.
 It is not tightened further (capabilities, read-only root).
 
+**Database roles of the control plane.** The bundled Postgres's bootstrap
+account (`POSTGRES_USER=kubeify`) is a superuser; only the installer uses
+it (setting up roles, `kubeify restore`). `kubeify-server` logs in as
+`kubeify_server`, a role without `SUPERUSER`, `CREATEDB`, `CREATEROLE`,
+`REPLICATION` or `BYPASSRLS` that owns the `kubeify` database, its schemas
+and every table, sequence, view, routine and type in it — all its
+migrations need (none creates extensions, roles or uses `ALTER SYSTEM`; a
+test runs every migration as such a role). Every `kubeify install`
+(first install, upgrade, repair, restore) re-runs the setup inside the
+Postgres container before the server starts, idempotently: create the role
+if missing, re-assert its attributes, give it the database, and move any
+object someone else created (an older release's migrations, a restore)
+over. Its password (24 random bytes, hex) is in
+`/etc/kubeify/secrets/postgres/server-role-password` (uid 70, 0400; read by
+psql itself from the setup script, never an argument) and
+`/etc/kubeify/secrets/server/server-role-password` (uid 65532, 0400). The
+server's old copy of the superuser password
+(`secrets/server/database-password`) is deleted once the upgraded server
+answers. Self-backups of the bundled database keep running `pg_dump`
+inside the Postgres container as the bootstrap superuser over its local
+socket (no password involved); `kubeify restore` loads as the superuser and
+the install that follows hands every restored object to `kubeify_server`.
+
+**User workloads (Docker mode).** Every container Kubeify runs for a
+resource — replicas, hooks, jobs — gets `no-new-privileges` (setuid and
+file capabilities cannot raise privileges; entrypoints that *drop*
+privileges with `gosu`/`su-exec`, like the database images', still work)
+and a PID limit: `limits.pids` from the spec, else 4096 (enough for any
+ordinary server, low enough to stop a fork bomb from exhausting the
+host's PIDs). Only a `privileged` container (instance admins allow those
+per org) is left without `no-new-privileges`: it is root on the host
+anyway, and tools inside it (sudo) rely on setuid. Kubernetes mode sets
+`allowPrivilegeEscalation: false` instead; pod PID limits are a node
+setting there, so `limits.pids` is ignored. One-click databases get a
+memory limit unless created with one (`limits.memory_mb`: 1024 MiB for
+PostgreSQL, MySQL, MariaDB and MongoDB, 512 MiB for Redis/Valkey);
+databases created before keep theirs (none) until their limits are
+changed. Restore-test containers (a throwaway database, or the helper
+that extracts a tenant's volume archive) run without network, with
+`no-new-privileges`, all capabilities dropped except what the entrypoint
+needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, and `SETUID`,
+`SETGID`, `KILL` for engines that drop to their own user; no `MKNOD`,
+`NET_RAW`, `SETFCAP`, `SYS_CHROOT`), and, for the volume-archive helper,
+a read-only root filesystem.
+
 No container mounts the Docker socket; all restart `unless-stopped` with
 bounded JSON logs.
 
@@ -1402,9 +1460,18 @@ Reveals (`POST /variables/{id}/reveal`, `POST
 /resources/{id}/files/reveal`, `GET …/variables/export?reveal=true`) need
 `env:read_secret` and record a `secret.read` audit event before returning
 anything. Variable history and audit entries never contain secret values;
-when a variable becomes secret its earlier history values are scrubbed.
-(Audit entries written while it was not secret keep the value: the audit
-log is append-only.) Registry passwords are write-only. A secret
+when a variable becomes secret its earlier history values are scrubbed, and
+so are the values stored in deployment snapshots (`GET
+/deployments/{id}`, deploy requests and their diffs, which show non-secret
+values to `env:read`): in every resource of every environment where the
+variable resolves (an environment's, a resource's, or — for a shared group
+— each environment of a resource it is attached to), the entry of that
+name, and any entry whose value contains the old value (a variable that
+embedded it through `${{ … }}`; matched when the old value has at least 4
+characters), lose their value. Rollbacks are unaffected: they use the
+encrypted runtime environment, not these display copies. (Audit entries
+written while it was not secret keep the value: the audit log is
+append-only.) Registry passwords are write-only. A secret
 variable or secret file becomes non-secret only with a new value or new
 content (`required` / `file_content_required`, 422): the stored secret is
 never unsealed into a value that `env:read` or `resource:read` shows. A
@@ -1414,7 +1481,11 @@ plain variable or file made secret is sealed in place.
 can run `docker inspect` (root). For values that must not be, set
 `secret_env: file`: secret variables are then delivered as
 `/run/secrets/<NAME>` (mode 0400) plus `<NAME>_FILE`, and are absent from
-the container's environment and `docker inspect`. Secret file mounts are
+the container's environment and `docker inspect`. In Docker mode the files
+belong to the container's `user` when it is numeric (`1000` → uid 1000,
+gid 0; `1000:1000`); with a user **name** (`node`, `app:app`) the agent
+cannot resolve it outside the image, so the files stay `root`-owned and
+only a container running as root can read them: use a numeric `user`. Secret file mounts are
 always files: written under the agent's state directory
 (`/var/lib/kubeify-agent/files/<container>/`, directory 0700, files with
 the configured mode and owner, default 0400) and bind-mounted read-only;
@@ -1610,7 +1681,15 @@ and registry credentials) on the agent before it leaves the build server
 (`kubeify_core::deploy::build::Scrubber`; values under four characters are
 not masked). Non-secret build variables become build arguments, which are
 visible in the image's history by design. The integration test checks the
-secret is neither in the logs nor in `docker history`/`inspect`.
+secret is neither in the logs nor in `docker history`/`inspect`. Railpack
+builds mount every build variable as a BuildKit secret and pass Railpack's
+`secrets-hash` build argument (it invalidates cached layers when a variable
+changes) on the `buildctl` command line, where it also lands in the build
+metadata: it is a SHA-256 over each variable's *revision fingerprint*
+(random, new on every write) and literal spec build arguments, never over
+a value, so it cannot be brute-forced back into a low-entropy secret.
+Agents given none by an older control plane use a random one (no cache for
+the layers that read variables, nothing derived from a value).
 
 **BuildKit: one daemon per org.** Each org builds on its own daemon,
 `kubeify-buildkitd-<org>`, with its own state volume: the layer cache and
@@ -1626,8 +1705,12 @@ fork's Dockerfile cannot write a cache mount or layer that a trusted
 build of the org later reuses, nor reach the trusted builds' network. The
 untrusted daemon follows the same idle-stop, eviction and GC rules
 (counted as its own entry). Agents of earlier releases ignore the flag and
-build untrusted code on the org's daemon: update the build servers'
-agents. The daemon is
+would build untrusted code on the org's daemon, so the control plane never
+sends them one: agents that isolate untrusted builds announce the
+`untrusted_builds` capability, the build-server choice prefers them, and an
+untrusted build placed on a server whose agent lacks it fails with
+`agent_outdated` ("update that agent, or choose another build server")
+before anything is sent. The daemon is
 started on the org's first build, stopped after 15 minutes without one
 (its state is kept), and beyond 8 orgs per build server the least recently
 used org's daemon and state are removed; each daemon garbage-collects its
@@ -1788,12 +1871,34 @@ from the command record after each operation.
 **Databases.** Credentials are generated (32 random characters from the
 OS RNG) and stored only as encrypted variables; API views mask them
 (`****`) and reveal needs `env:read_secret` (audited as `secret.read`).
+Clients never get the engine's administrator: PostgreSQL and MongoDB
+databases have two accounts — the administrator (`postgres` superuser /
+`admin` with `root`, random password in `POSTGRES_PASSWORD` /
+`MONGO_INITDB_ROOT_PASSWORD`), used only inside the container by
+Kubeify (initialization, backups, restores), and the app user (`app`,
+`KUBEIFY_APP_USER` / `KUBEIFY_APP_PASSWORD`), which the container's first
+start creates as a role without superuser rights that owns the app
+database and its `public` schema (PostgreSQL), or with `dbOwner` on the
+app database only (MongoDB, `authSource=<database>`). `DATABASE_URL`,
+`DATABASE_USER`/`DATABASE_PASSWORD` and the public URL name the app user.
+The init script reads the password from the environment (psql's
+backquoted `printf`, mongosh's `process.env`), never from an argument.
+MySQL and MariaDB already worked this way (`MYSQL_USER` next to a random
+root password). A restore into PostgreSQL runs as the superuser and then
+hands every object to the app user. **Databases created before** keep
+their single account (the administrator doubles as the client user;
+nothing about them changes on upgrade or redeploy — migrating the live
+credentials of a running app's database is left to its owner): to move
+one over, create a new database and restore a backup into it.
 Databases are **not published** by default: only resources of the same
 environment reach them, by name, on the environment network. Publishing
 requires `resource:update` + `deploy:create` and typing the slug; the
-answer carries a warning; the published port comes from the server's
-allocated range and the host firewall opens it (and closes it again when
-unpublished). Redis/Valkey passwords are passed through a config file, not
+answer carries a warning; the published port is the one requested (1024
+or above, not reserved, not taken on the server) or, when none is given,
+one from the server's allocated range (`ports.range`); either way the host
+firewall opens it (and closes it again when unpublished). Restricting
+explicit ports to the range would break existing publications, so the
+range governs only automatic allocation. Redis/Valkey passwords are passed through a config file, not
 the command line (visible in the host's process list). Database rollouts
 stop the old server before starting the new one (no two servers on one
 data directory).

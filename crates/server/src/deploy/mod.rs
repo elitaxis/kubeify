@@ -342,6 +342,7 @@ pub fn workload(
         replicas: u32::try_from(d.replicas.max(0)).unwrap_or(0),
         cpu_millicores: spec.limits.cpu_millicores.unwrap_or(0),
         memory_bytes: u64::from(spec.limits.memory_mb.unwrap_or(0)) * 1024 * 1024,
+        pids_limit: spec.limits.pids.unwrap_or(0),
         restart_policy: spec.restart.as_docker().to_owned(),
         health_check: hc,
         volumes,

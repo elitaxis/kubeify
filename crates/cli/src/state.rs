@@ -174,6 +174,10 @@ pub struct InstallState {
     /// `jobs.class_kinds`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs_class_kinds: Vec<String>,
+    /// The operator accepted an external database URL that may connect in
+    /// plaintext to a public host (`--database-allow-insecure-tls`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub database_allow_insecure_tls: bool,
     /// Prerequisites the installer installed (never removed by uninstall).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerequisites_installed: Vec<String>,
@@ -263,6 +267,7 @@ mod tests {
             firewall_pending: false,
             jobs_classes: vec!["workload=8/3".into()],
             jobs_class_kinds: vec![],
+            database_allow_insecure_tls: false,
             prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,
             updated_at: now,

@@ -799,6 +799,9 @@ message Workload {
   repeated string cap_drop = 63;
   bool read_only = 64;
   bool init = 65;
+  // Most processes/threads per container (Docker PidsLimit). 0: the
+  // agent's default (kubeify_core::deploy::spec::DEFAULT_PIDS_LIMIT).
+  uint32 pids_limit = 66;
   // Replace replicas stop-then-start instead of rolling (one-click
   // databases: two server processes must never share a data volume).
   // Tags 90+ are reserved for operations fields.
@@ -1152,6 +1155,11 @@ message BuildImageSpec {
   // Railpack overrides of the detected commands ("" = detected).
   string build_command = 8;
   string start_command = 9;
+  // Railpack's `secrets-hash`: a fingerprint of the build variables'
+  // revisions (kubeify_core::deploy::railpack::secrets_hash), never of
+  // their values. Empty from older control planes: the agent then uses a
+  // random value (no cached layers that read variables, no leak).
+  string secrets_hash = 10;
 }
 
 // A pinned tool archive (`.tar.gz` holding one binary).
@@ -1642,6 +1650,9 @@ message BackupControlPlaneDatabase {
   // External database: its URL (secret) and a pinned postgres image.
   string url = 4;
   string image = 5;
+  // The CA certificate (PEM) the URL's `sslrootcert` names, read by the
+  // control plane where that path exists; the helper gets it as a file.
+  bytes root_cert_pem = 6;
 }
 
 // Kubernetes mode: how the agent reaches a cluster's API server. The

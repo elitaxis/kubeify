@@ -260,6 +260,12 @@ pub const KEYS: &[Key] = &[
         "How long start-up keeps retrying to reach Postgres.",
     ),
     key(
+        "database.allow_insecure_tls",
+        Kind::Bool,
+        "false",
+        "Allow sslmode disable/allow/prefer (or none) to a database on a public network.",
+    ),
+    key(
         "database.run_migrations",
         Kind::Bool,
         "true",
@@ -2138,7 +2144,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
 
 fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let server = build_server(r, warnings);
-    let database = build_database(r);
+    let database = build_database(r, warnings);
     let log = build_log(r);
     let telemetry = TelemetryConfig {
         otlp_endpoint: r.string("telemetry.otlp_endpoint").and_then(|u| {
@@ -3220,8 +3226,12 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
     }
 }
 
-fn build_database(r: &mut Reader<'_>) -> Option<DatabaseConfig> {
+fn build_database(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<DatabaseConfig> {
     let url = database_url(r);
+    let allow_insecure_tls = r.bool("database.allow_insecure_tls", false);
+    if let Some(u) = &url {
+        check_database_tls(r, warnings, u.expose(), allow_insecure_tls);
+    }
     let max_connections = r.int("database.max_connections", 20_u32, 1, 10_000);
     let min_connections = r.int("database.min_connections", 0_u32, 0, 10_000);
     if min_connections > max_connections {
@@ -3245,6 +3255,30 @@ fn build_database(r: &mut Reader<'_>) -> Option<DatabaseConfig> {
         migration_lock_timeout: r.duration("database.migration_lock_timeout", secs(300), secs(1)),
     };
     Some(cfg)
+}
+
+/// Refuses a database URL that may fall back to plaintext towards a host
+/// on a public network (unless `database.allow_insecure_tls`), and warns
+/// when TLS is on but the server's certificate is not fully verified
+/// ([`kubeify_core::pgtls`]). The message never contains the password.
+fn check_database_tls(
+    r: &mut Reader<'_>,
+    warnings: &mut Vec<String>,
+    url: &str,
+    allow_insecure: bool,
+) {
+    use kubeify_core::pgtls::{TlsVerdict, assess};
+    match assess(url) {
+        TlsVerdict::Ok => {}
+        TlsVerdict::Weak(m) => warnings.push(format!("INSECURE DATABASE CONNECTION: {m}")),
+        TlsVerdict::Insecure(m) if allow_insecure => warnings.push(format!(
+            "INSECURE DATABASE CONNECTION (allowed by database.allow_insecure_tls): {m}"
+        )),
+        TlsVerdict::Insecure(m) => r.errors.push(format!(
+            "database: {m}. To accept this risk anyway, set database.allow_insecure_tls = true \
+             (KUBEIFY_DATABASE_ALLOW_INSECURE_TLS=true)"
+        )),
+    }
 }
 
 const PART_KEYS: &[&str] = &[
@@ -4055,6 +4089,73 @@ mod tests {
             let l = load_from(None, &env(&[DB, ("KUBEIFY_SERVER_LISTEN", addr)])).unwrap();
             assert!(l.warnings.is_empty(), "{addr}");
         }
+    }
+
+    #[test]
+    fn public_database_hosts_need_verified_tls() {
+        let url = |u: &str| env(&[("KUBEIFY_DATABASE_URL", u)]);
+        // Private networks: any mode, no warning.
+        for u in [
+            "postgres://k:pw@postgres:5432/k?sslmode=disable",
+            "postgres://k:pw@10.0.0.4/k",
+            "postgres://k:pw@db.internal/k?sslmode=prefer",
+        ] {
+            let l = load_from(None, &url(u)).unwrap();
+            assert!(l.warnings.is_empty(), "{u}: {:?}", l.warnings);
+        }
+        // Public host, verified TLS: fine.
+        let l = load_from(
+            None,
+            &url("postgres://k:pw@db.example.com/k?sslmode=verify-full&sslrootcert=/ca.pem"),
+        )
+        .unwrap();
+        assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+        // Encrypted but unverified: a loud warning.
+        let l = load_from(
+            None,
+            &url("postgres://k:pw@db.example.com/k?sslmode=require"),
+        )
+        .unwrap();
+        assert!(
+            l.warnings.iter().any(|w| w.contains("INSECURE DATABASE")
+                && w.contains("verify-full")
+                && !w.contains("pw@")),
+            "{:?}",
+            l.warnings
+        );
+        // Plaintext possible: refused, also when built from parts...
+        for e in [
+            url("postgres://k:topsecret@203.0.113.7/k?sslmode=prefer"),
+            url("postgres://k:topsecret@db.example.com/k"),
+            env(&[
+                ("KUBEIFY_DATABASE_HOST", "db.example.com"),
+                ("KUBEIFY_DATABASE_PASSWORD", "topsecret"),
+                ("KUBEIFY_DATABASE_SSLMODE", "disable"),
+            ]),
+        ] {
+            let errs = errors(load_from(None, &e)).join("\n");
+            assert!(errs.contains("allow_insecure_tls"), "{errs}");
+            assert!(!errs.contains("topsecret"), "{errs}");
+        }
+        // ...unless explicitly allowed, which still warns.
+        let l = load_from(
+            None,
+            &env(&[
+                (
+                    "KUBEIFY_DATABASE_URL",
+                    "postgres://k:pw@db.example.com/k?sslmode=disable",
+                ),
+                ("KUBEIFY_DATABASE_ALLOW_INSECURE_TLS", "true"),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("allowed by database.allow_insecure_tls")),
+            "{:?}",
+            l.warnings
+        );
     }
 
     #[test]

@@ -2562,10 +2562,7 @@ async fn build_in(
                 "--opt".into(),
                 "filename=railpack-plan.json".into(),
                 "--opt".into(),
-                format!(
-                    "build-arg:secrets-hash={}",
-                    kubeify_core::deploy::railpack::secrets_hash(&vars)
-                ),
+                format!("build-arg:secrets-hash={}", railpack_secrets_hash(img)),
                 "--opt".into(),
                 format!("build-arg:cache-key={resource}"),
             ]);
@@ -2850,6 +2847,19 @@ pub fn valid_tag(repository: &str, tag: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         && !tag.starts_with(['.', '-'])
+}
+
+/// Railpack's `secrets-hash` for an image: the control plane's fingerprint
+/// of the build variables' revisions; from an older control plane (none
+/// sent), a random one, so nothing derived from a value ever reaches the
+/// command line or the image's build metadata.
+fn railpack_secrets_hash(img: &pb::BuildImageSpec) -> String {
+    if !img.secrets_hash.is_empty() {
+        return img.secrets_hash.clone();
+    }
+    let mut b = [0_u8; 32];
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[cfg(test)]
