@@ -463,7 +463,7 @@ pub async fn archive(
     site: &Site,
     cancel: Option<&CancellationToken>,
 ) -> Result<AgentBackupOutcome, String> {
-    let runner = kube::runner(state, site.cluster(), Some(r)).await?;
+    let runner = kube::runner(state, site.cluster(), r.org_id, Some(r)).await?;
     let endpoint = kube::endpoint(state, site.cluster()).await?;
     let (mut src, mut labels) = run::source(state, r, &b.source_kind, b.volume.as_deref())
         .await

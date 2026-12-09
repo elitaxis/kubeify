@@ -2266,22 +2266,15 @@ pub async fn anchor_server(
         .into());
     }
     // Image sources only pin the image's digest: any server with Docker
-    // (a dedicated build server first).
+    // that may hold the org's registry credentials (a dedicated build
+    // server first).
     if !crate::deploy::snapshot::needs_build(spec) {
         let servers = kubeify_db::servers::list_servers(&state.pool, false).await?;
-        let mut ready: Vec<_> = servers
-            .iter()
-            .filter(|s| {
-                s.status == kubeify_db::servers::ServerStatus::Online
-                    && s.facts
-                        .as_ref()
-                        .is_some_and(|f| f["docker"]["state"] == "running")
-            })
-            .collect();
-        ready.sort_by_key(|s| s.purpose != kubeify_core::deploy::build::ServerPurpose::Builds);
-        return ready.first().map(|s| s.id).ok_or_else(|| {
+        return pick_pull_server(&servers, resource.org_id).ok_or_else(|| {
             crate::error::ApiError::from(CoreError::Conflict(
-                "no online server with Docker can resolve the image for the cluster".into(),
+                "no online server with Docker that is shared or dedicated to this org can \
+                 resolve the image for the cluster"
+                    .into(),
             ))
         });
     }
@@ -2292,6 +2285,29 @@ pub async fn anchor_server(
                 "no server can build or pull for the cluster ({code}): {msg}"
             )))
         })
+}
+
+/// The server that resolves an image's digest for a Kubernetes-mode
+/// release: online, Docker running, and shared or dedicated to `org` (it
+/// receives the org's registry credentials); dedicated build servers
+/// first.
+#[must_use]
+pub fn pick_pull_server(
+    servers: &[kubeify_db::servers::Server],
+    org: kubeify_core::OrgId,
+) -> Option<kubeify_core::ServerId> {
+    let mut ready: Vec<_> = servers
+        .iter()
+        .filter(|s| {
+            s.status == kubeify_db::servers::ServerStatus::Online
+                && s.dedicated_org_id.is_none_or(|o| o == org)
+                && s.facts
+                    .as_ref()
+                    .is_some_and(|f| f["docker"]["state"] == "running")
+        })
+        .collect();
+    ready.sort_by_key(|s| s.purpose != kubeify_core::deploy::build::ServerPurpose::Builds);
+    ready.first().map(|s| s.id)
 }
 
 /// Adds the Kubernetes parts of a new snapshot: the resource's override

@@ -324,7 +324,9 @@ pub async fn foreign_dedication(
         };
         return Ok(c.dedicated_org_id.filter(|o| *o != org).map(|_| {
             format!(
-                "the environment's cluster {} is dedicated to another org: its workloads no                  longer run there; bind the environment to another cluster (or ask an instance                  admin to change the dedication)",
+                "the environment's cluster {} is dedicated to another org: its workloads no \
+                longer run there; bind the environment to another cluster (or ask an instance \
+                admin to change the dedication)",
                 c.name
             )
         }));
@@ -337,7 +339,31 @@ pub async fn foreign_dedication(
     };
     Ok(s.dedicated_org_id.filter(|o| *o != org).map(|_| {
         format!(
-            "server {} is dedicated to another org: this resource no longer runs there; move it              to another server (change its placement) and deploy it again",
+            "server {} is dedicated to another org: this resource no longer runs there; move it \
+                to another server (change its placement) and deploy it again",
+            s.name
+        )
+    }))
+}
+
+/// Why a Kubernetes-mode release of `org` may not use `server`, the
+/// server that builds or resolves its image (`deployments.server_id`, which
+/// receives the org's registry credentials): it is dedicated to another
+/// org (`None`: it may). [`foreign_dedication`] checks only the cluster in
+/// Kubernetes mode; the server may have been dedicated elsewhere since the
+/// release was queued.
+pub async fn anchor_dedicated_elsewhere(
+    pool: &sqlx::PgPool,
+    org: OrgId,
+    server: ServerId,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    let Some(s) = kubeify_db::servers::get_server(pool, server).await? else {
+        return Ok(None);
+    };
+    Ok(s.dedicated_org_id.filter(|o| *o != org).map(|_| {
+        format!(
+            "server {}, which was to resolve this release's image for the cluster, is now \
+             dedicated to another org; deploy again to use another server",
             s.name
         )
     }))
@@ -394,7 +420,9 @@ pub async fn audit_conflicts(
     for c in db::server_conflicts(pool).await? {
         n += 1;
         let msg = format!(
-            "dedicated to one org, but resources of other orgs are placed here (from before the              dedication held on the hosts): {}. Their deploys here are refused; move or delete              them",
+            "dedicated to one org, but resources of other orgs are placed here (from before the \
+                dedication held on the hosts): {}. Their deploys here are refused; move or delete \
+                them",
             c.slugs.join(", ")
         );
         let id = ServerId::from_uuid(c.id);
@@ -410,7 +438,8 @@ pub async fn audit_conflicts(
     for c in db::cluster_conflicts(pool).await? {
         n += 1;
         let msg = format!(
-            "dedicated to one org, but environments of other orgs are bound here: {}. Their              deploys here are refused; bind them to another cluster",
+            "dedicated to one org, but environments of other orgs are bound here: {}. Their \
+                deploys here are refused; bind them to another cluster",
             c.slugs.join(", ")
         );
         let id = ClusterId::from_uuid(c.id);

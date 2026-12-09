@@ -60,7 +60,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, 
 use kube::api::{
     Api, ApiResource, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams,
 };
-use kubeify_core::{EnvironmentId, ServerId};
+use kubeify_core::{EnvironmentId, OrgId, ServerId};
 use kubeify_db::deploy::{self as ddb, Resource};
 use kubeify_db::servers::ServerStatus;
 use kubeify_proto::agent::v1 as pb;
@@ -180,53 +180,71 @@ pub fn agent_endpoint(e: &ApiEndpoint, token: &str) -> pb::KubeEndpoint {
     }
 }
 
-async fn online(state: &AppState, id: ServerId) -> bool {
+/// Whether `s` may run `org`'s Kubernetes-mode backup pipeline: online,
+/// not a dedicated build server (n54: those take builds only), and shared
+/// or dedicated to `org` (the runner receives the org's backup content
+/// key, the destination's credentials and a `pods/exec` token).
+#[must_use]
+pub fn may_run(s: &kubeify_db::servers::Server, org: OrgId) -> bool {
+    s.status == ServerStatus::Online
+        && s.purpose != kubeify_core::deploy::build::ServerPurpose::Builds
+        && s.dedicated_org_id.is_none_or(|o| o == org)
+}
+
+async fn eligible(state: &AppState, id: ServerId, org: OrgId) -> bool {
     matches!(
         kubeify_db::servers::get_server(&state.pool, id).await,
-        Ok(Some(s)) if s.status == ServerStatus::Online
+        Ok(Some(s)) if may_run(&s, org)
     )
 }
 
-/// The agent that runs a Kubernetes-mode pipeline for `cluster`.
+/// The agent that runs `org`'s Kubernetes-mode pipeline for `cluster`: a
+/// node of the cluster that is a Kubeify server (k3s servers first), else
+/// the server that pinned the resource's release, else any other server.
+/// Only servers that [`may_run`] it: never one dedicated to another org or
+/// a dedicated build server.
 pub async fn runner(
     state: &AppState,
     cluster: Uuid,
+    org: OrgId,
     resource: Option<&Resource>,
 ) -> Result<ServerId, String> {
-    // A node of the cluster that is a Kubeify server (k3s servers first).
     let mut nodes = kubeify_db::clusters::list_nodes(
         &state.pool,
         kubeify_core::cluster::ClusterId::from_uuid(cluster),
     )
     .await
-    .unwrap_or_default();
+    .map_err(|e| e.to_string())?;
     nodes.sort_by_key(|n| n.role != "server");
     for n in &nodes {
         if let Some(s) = n.server_id
             && n.state != "removed"
-            && online(state, s).await
+            && eligible(state, s, org).await
         {
             return Ok(s);
         }
     }
-    // The server that pinned the resource's release.
     if let Some(d) = resource.and_then(|r| r.current_deployment_id)
         && let Ok(Some(d)) = ddb::get_deployment(&state.pool, d).await
-        && online(state, d.server_id).await
+        && eligible(state, d.server_id, org).await
     {
         return Ok(d.server_id);
     }
-    // Any online server.
+    // Any other server that may run it (the org's own dedicated servers
+    // first, then shared ones): a restore into a new resource or a
+    // restore test has no release of its own, and an imported cluster's
+    // nodes are not Kubeify servers.
     let servers = kubeify_db::servers::list_servers(&state.pool, false)
         .await
         .map_err(|e| e.to_string())?;
-    servers
-        .into_iter()
-        .find(|s| s.status == ServerStatus::Online)
-        .map(|s| s.id)
-        .ok_or_else(|| {
-            "no online Kubeify server can run the backup pipeline for this cluster".to_owned()
-        })
+    let mut ready: Vec<_> = servers.iter().filter(|s| may_run(s, org)).collect();
+    ready.sort_by_key(|s| s.dedicated_org_id.is_none());
+    ready.first().map(|s| s.id).ok_or_else(|| {
+        "no online Kubeify server can run the backup pipeline for this cluster: the runner \
+         must be shared or dedicated to this org and not a dedicated build server; bring one \
+         online"
+            .to_owned()
+    })
 }
 
 // ------------------------------------------------------------------ access
