@@ -226,14 +226,19 @@ pub(crate) fn write_files(
         .map(|f| (f.path.clone(), f.content.clone(), f.mode, f.uid, f.gid))
         .collect();
     if w.secret_env_as_files {
+        // Readable only by the user the container runs as: a numeric
+        // `user` (`1000`, `1000:1000`) owns them; a named user cannot be
+        // resolved outside the image, so its files stay root's (the image
+        // must run as root, or use a numeric user).
+        let (uid, gid) = numeric_user(&w.user).unwrap_or((0, 0));
         for name in &w.secret_env {
             if let Some(v) = w.env.get(name) {
                 entries.push((
                     format!("/run/secrets/{name}"),
                     v.clone().into_bytes(),
                     0o400,
-                    0,
-                    0,
+                    uid,
+                    gid,
                 ));
             }
         }
@@ -269,6 +274,25 @@ pub(crate) fn write_files(
         });
     }
     Ok(mounts)
+}
+
+/// `uid` or `uid:gid` (numbers only) from a container `user`; the group is
+/// 0 when only a uid is given (what Docker uses for a uid without a
+/// passwd entry). `None` for names (`app`, `app:app`, `1000:staff`) and
+/// the default (empty).
+pub(crate) fn numeric_user(user: &str) -> Option<(u32, u32)> {
+    let user = user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let (u, g) = user.split_once(':').unwrap_or((user, ""));
+    let uid = u.parse::<u32>().ok()?;
+    let gid = if g.is_empty() {
+        0
+    } else {
+        g.parse::<u32>().ok()?
+    };
+    Some((uid, gid))
 }
 
 /// Removes a container's file mounts.
@@ -993,6 +1017,35 @@ mod tests {
             config_hash: "h".into(),
             labels: [("team".to_owned(), "a".to_owned())].into_iter().collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn numeric_users_own_their_secret_files() {
+        assert_eq!(numeric_user("1000"), Some((1000, 0)));
+        assert_eq!(numeric_user("1000:2000"), Some((1000, 2000)));
+        assert_eq!(numeric_user(" 0:0 "), Some((0, 0)));
+        assert_eq!(numeric_user(""), None);
+        assert_eq!(numeric_user("node"), None);
+        assert_eq!(numeric_user("1000:staff"), None);
+        assert_eq!(numeric_user("app:1000"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workload();
+        w.secret_env_as_files = true;
+        w.user = "1000:1000".into();
+        let mounts = write_files(dir.path(), "web-aa-0", &w).unwrap();
+        let m = mounts
+            .iter()
+            .find(|m| m.target.as_deref() == Some("/run/secrets/PASSWORD"))
+            .unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(m.source.as_ref().unwrap()).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o400);
+        // Only root can give a file away: as root the owner is the
+        // container's user.
+        if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+            assert_eq!((meta.uid(), meta.gid()), (1000, 1000));
         }
     }
 

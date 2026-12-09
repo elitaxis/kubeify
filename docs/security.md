@@ -1481,7 +1481,11 @@ plain variable or file made secret is sealed in place.
 can run `docker inspect` (root). For values that must not be, set
 `secret_env: file`: secret variables are then delivered as
 `/run/secrets/<NAME>` (mode 0400) plus `<NAME>_FILE`, and are absent from
-the container's environment and `docker inspect`. Secret file mounts are
+the container's environment and `docker inspect`. In Docker mode the files
+belong to the container's `user` when it is numeric (`1000` → uid 1000,
+gid 0; `1000:1000`); with a user **name** (`node`, `app:app`) the agent
+cannot resolve it outside the image, so the files stay `root`-owned and
+only a container running as root can read them: use a numeric `user`. Secret file mounts are
 always files: written under the agent's state directory
 (`/var/lib/kubeify-agent/files/<container>/`, directory 0700, files with
 the configured mode and owner, default 0400) and bind-mounted read-only;
