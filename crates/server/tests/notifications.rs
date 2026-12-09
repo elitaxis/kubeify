@@ -1733,3 +1733,101 @@ async fn queued_deliveries_recheck_authorization_before_sending() {
     assert!(rx.hits("/hook/b").is_empty(), "org B's channel was sent to");
     s.shutdown().await;
 }
+
+/// Security review (info): a Maintainer (`project:update`, no
+/// `notification:manage`) may add and widen a project's rules, but not
+/// mute or narrow an org default channel; an org admin may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowing_an_org_default_needs_notification_manage() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let org = org.to_string();
+    let (_rx, base) = Receiver::start(0).await;
+    let s = start(&db, &format!("{base}/telegram"), &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let project = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop"}),
+        )
+        .await,
+        201,
+    )["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let maint = common::user(&db, "maint@example.com").await;
+    member(
+        &o,
+        &org,
+        maint.id.as_uuid(),
+        BuiltinRole::Maintainer,
+        Some(&project),
+    )
+    .await;
+    let m = Api::new(&s, Some(&maint));
+    let id = |v: &Value| v["channel"]["id"].as_str().unwrap().to_owned();
+    let alerts = id(&channel(
+        &o,
+        &org,
+        "webhook",
+        "Alerts",
+        json!({"url": format!("{base}/hook/a")}),
+    )
+    .await);
+    let extra = id(&channel(
+        &o,
+        &org,
+        "webhook",
+        "Extra",
+        json!({"url": format!("{base}/hook/b")}),
+    )
+    .await);
+    expect(
+        &o.put(
+            &format!("/api/v1/orgs/{org}/notification-rules"),
+            json!({"rules": [{"channel_id": alerts, "events": ["deploy.*"]}]}),
+        )
+        .await,
+        200,
+    );
+    let path = format!("/api/v1/projects/{project}/notification-rules");
+    // Muting, fewer events, a higher severity: refused.
+    for rule in [
+        json!({"channel_id": alerts, "events": []}),
+        json!({"channel_id": alerts, "events": ["deploy.failed"]}),
+        json!({"channel_id": alerts, "events": ["deploy.*"], "min_severity": "error"}),
+    ] {
+        expect(&m.put(&path, json!({"rules": [rule.clone()]})).await, 403);
+    }
+    // Widening the default and adding a channel without one: allowed.
+    expect(
+        &m.put(
+            &path,
+            json!({"rules": [{"channel_id": alerts, "events": ["deploy.*", "backup.*"]},
+                             {"channel_id": extra, "events": []}]}),
+        )
+        .await,
+        200,
+    );
+    // The org admin may mute it; the Maintainer may then keep that rule
+    // unchanged while editing others, but not narrow it further.
+    expect(
+        &o.put(
+            &path,
+            json!({"rules": [{"channel_id": alerts, "events": []}]}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &m.put(
+            &path,
+            json!({"rules": [{"channel_id": alerts, "events": []},
+                             {"channel_id": extra, "events": ["deploy.failed"]}]}),
+        )
+        .await,
+        200,
+    );
+    s.shutdown().await;
+}

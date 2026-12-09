@@ -4,7 +4,8 @@
 //! before trusting the request: per-client-IP rate limit → the app must
 //! exist (its webhook secret is cached decrypted for a minute) → the body
 //! is streamed (at most GitHub's 25 MB; `server.body_limit` does not apply
-//! here, a few deliveries are read at a time) through HMAC-SHA256 with the
+//! here, a few deliveries are read at a time, two per client address, and
+//! each body must arrive within 15 seconds) through HMAC-SHA256 with the
 //! app's webhook secret → `X-Hub-Signature-256` compared in constant time →
 //! per-app rate limit (signed deliveries only, so unsigned junk cannot use
 //! up GitHub's budget) → header and JSON checks → the delivery is recorded
@@ -54,6 +55,13 @@ use crate::state::AppState;
 pub const MAX_BODY: usize = 25 * 1024 * 1024;
 /// Deliveries read at the same time (bounds memory: each may be 25 MB).
 const CONCURRENT_READS: usize = 8;
+/// Deliveries read at the same time from one client address (IPv6: one
+/// /64), so a few slow senders cannot hold every read slot.
+const PER_CLIENT_READS: usize = 2;
+/// The whole body must arrive within this time once its read starts
+/// (`server.request_timeout` alone would let a slow sender hold a read
+/// slot far longer). GitHub sends a 25 MB payload in well under that.
+pub const READ_DEADLINE: Duration = Duration::from_secs(15);
 /// How long a decrypted webhook secret is cached.
 const SECRET_TTL: Duration = Duration::from_secs(60);
 
@@ -97,6 +105,43 @@ fn ip_limiter() -> &'static KeyedLimiter<IpAddr> {
 fn reads() -> &'static tokio::sync::Semaphore {
     static S: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     S.get_or_init(|| tokio::sync::Semaphore::new(CONCURRENT_READS))
+}
+
+fn client_reads() -> &'static Mutex<HashMap<IpAddr, usize>> {
+    static C: OnceLock<Mutex<HashMap<IpAddr, usize>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One of a client's [`PER_CLIENT_READS`] read slots, released on drop.
+struct ClientRead(IpAddr);
+
+impl ClientRead {
+    /// A slot for `client`, `None` when it already reads its share.
+    fn take(client: IpAddr) -> Option<Self> {
+        let mut m = client_reads()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = m.entry(client).or_insert(0);
+        if *n >= PER_CLIENT_READS {
+            return None;
+        }
+        *n += 1;
+        Some(Self(client))
+    }
+}
+
+impl Drop for ClientRead {
+    fn drop(&mut self) {
+        let mut m = client_reads()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
 }
 
 struct CachedSecret {
@@ -180,9 +225,10 @@ fn rate_limited(after: u64) -> ApiError {
         (status = 202, description = "Queued for processing.", body = WebhookAck),
         (status = 401, description = "Missing or invalid signature.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such app.", body = Problem, content_type = "application/problem+json"),
+        (status = 408, description = "The body did not arrive within 15 seconds.", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Body too large.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Malformed headers or payload, or an event older than 90 days.", body = Problem, content_type = "application/problem+json"),
-        (status = 429, description = "Too many deliveries from this address or for this app.", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "Too many deliveries from this address or for this app, or too many being read from this address.", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "Too many deliveries being read; retry.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -226,7 +272,15 @@ pub async fn receive(
         return Err(signature_invalid(&app));
     };
     drop(secret);
-    // Read (and hash) the body, a bounded number of deliveries at a time.
+    // Read (and hash) the body, a bounded number of deliveries at a time,
+    // at most PER_CLIENT_READS of them from one address, each within
+    // READ_DEADLINE.
+    let _client_slot = ClientRead::take(client).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::RateLimited,
+            "too many deliveries being read from this address; retry the delivery",
+        )
+    })?;
     let _permit = tokio::time::timeout(Duration::from_secs(10), reads().acquire())
         .await
         .ok()
@@ -234,18 +288,32 @@ pub async fn receive(
         .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "busy; retry the delivery"))?;
     let mut raw = Vec::new();
     let mut digest = Sha256::new();
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
-            ApiError::invalid_field("body", "body_invalid", "the body could not be read")
-        })?;
-        if raw.len() + chunk.len() > MAX_BODY {
-            return Err(too_large());
+    let read = async {
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| {
+                ApiError::invalid_field("body", "body_invalid", "the body could not be read")
+            })?;
+            if raw.len() + chunk.len() > MAX_BODY {
+                return Err(too_large());
+            }
+            mac.update(&chunk);
+            digest.update(&chunk);
+            raw.extend_from_slice(&chunk);
         }
-        mac.update(&chunk);
-        digest.update(&chunk);
-        raw.extend_from_slice(&chunk);
-    }
+        Ok::<(), ApiError>(())
+    };
+    tokio::time::timeout(READ_DEADLINE, read)
+        .await
+        .map_err(|_| {
+            ApiError::http(
+                StatusCode::REQUEST_TIMEOUT,
+                Some(format!(
+                    "the delivery did not arrive within {}s",
+                    READ_DEADLINE.as_secs()
+                )),
+            )
+        })??;
     if !events::verify_mac(mac, header(&headers, "x-hub-signature-256")) {
         return Err(signature_invalid(&app));
     }
@@ -717,5 +785,23 @@ mod tests {
         assert!(!is_webhook_path("/api/v1/github/webhooks/"));
         assert!(!is_webhook_path("/api/v1/github/webhooks/x/y"));
         assert!(!is_webhook_path("/api/v1/github/apps"));
+    }
+
+    #[test]
+    fn each_client_reads_at_most_its_share() {
+        let a: IpAddr = "203.0.113.70".parse().unwrap();
+        let b: IpAddr = "203.0.113.71".parse().unwrap();
+        let held: Vec<ClientRead> = (0..PER_CLIENT_READS)
+            .map(|_| ClientRead::take(a).unwrap())
+            .collect();
+        assert!(ClientRead::take(a).is_none());
+        // Another address is not affected.
+        let other = ClientRead::take(b).unwrap();
+        drop(held);
+        // Released on drop, and the entry removed.
+        let again = ClientRead::take(a).unwrap();
+        drop((again, other));
+        let m = client_reads().lock().unwrap();
+        assert!(!m.contains_key(&a) && !m.contains_key(&b));
     }
 }

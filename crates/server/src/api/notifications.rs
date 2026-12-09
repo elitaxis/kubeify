@@ -813,6 +813,21 @@ pub async fn set_org_rules(
     }))
 }
 
+/// Whether a project rule (`events`, `severity`) delivers less than the
+/// org default it replaces: an event the default sends that the rule does
+/// not (an empty list mutes the channel), or a higher lowest severity.
+fn narrows(
+    default_events: &[String],
+    default_severity: Severity,
+    events: &[String],
+    severity: Severity,
+) -> bool {
+    severity > default_severity
+        || event::CATALOGUE
+            .iter()
+            .any(|k| event::selected(default_events, k.kind) && !event::selected(events, k.kind))
+}
+
 fn may_edit_project(caller: &Caller, target: &Target) -> bool {
     caller
         .authorize(Permission::NotificationManage, target)
@@ -848,14 +863,17 @@ pub async fn get_project_rules(
 /// Replaces a project's rules (`notification:manage` or `project:update`
 /// on the project). For each channel listed, the project rule replaces
 /// the org default for this project's events; an empty `events` list
-/// mutes the channel for the project.
+/// mutes the channel for the project. Muting or narrowing an org default
+/// (fewer events or a higher severity than the default) needs
+/// `notification:manage`; a narrowing rule already stored may be kept
+/// unchanged.
 #[utoipa::path(
     put, path = "/api/v1/projects/{project_id}/notification-rules", tag = "notifications", operation_id = "setProjectNotificationRules",
     params(("project_id" = Uuid, Path, description = "Project ID")),
     request_body = RulesInput,
     responses(
         (status = 200, description = "Stored.", body = RulesView),
-        (status = 403, description = "Missing notification:manage / project:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing notification:manage / project:update, or notification:manage to mute or narrow an org default.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such project (or no access).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Unknown channel or event.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -873,6 +891,32 @@ pub async fn set_project_rules(
     }
     let org = p.org_id.as_uuid();
     let rules = validate_rules(&state, org, &req.rules, true).await?;
+    // With `project:update` alone a project may add channels and widen
+    // the org defaults, but muting or narrowing an org default (fewer
+    // events, a higher severity) needs `notification:manage`: the org's
+    // alerting is not the project's to switch off. A narrowing rule stored
+    // earlier may be kept as it is.
+    if caller
+        .authorize(Permission::NotificationManage, &target)
+        .is_err()
+    {
+        let defaults = db::list_rules(&state.pool, org, None).await?;
+        let stored = db::list_rules(&state.pool, org, Some(p.id.as_uuid())).await?;
+        for r in &req.rules {
+            let Some(d) = defaults.iter().find(|d| d.channel_id == r.channel_id) else {
+                continue;
+            };
+            let unchanged = stored.iter().any(|s| {
+                s.channel_id == r.channel_id
+                    && s.events == r.events
+                    && Severity::parse(&s.min_severity) == Some(r.min_severity)
+            });
+            let default_severity = Severity::parse(&d.min_severity).unwrap_or(Severity::Info);
+            if !unchanged && narrows(&d.events, default_severity, &r.events, r.min_severity) {
+                caller.authorize(Permission::NotificationManage, &target)?;
+            }
+        }
+    }
     let before = rule_views(&state, org, Some(p.id.as_uuid())).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::replace_rules(
@@ -1282,4 +1326,40 @@ pub async fn list_my_deliveries(
         ..DeliveryFilter::default()
     };
     Ok(Json(deliveries(&state, f, &q).await?))
+}
+
+#[cfg(test)]
+mod narrowing_tests {
+    use super::*;
+
+    fn ev(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn muting_and_narrowing_are_detected() {
+        let all = ev(&["*"]);
+        let deploys = ev(&["deploy.*"]);
+        // Muting.
+        assert!(narrows(&deploys, Severity::Info, &[], Severity::Info));
+        // Fewer events.
+        assert!(narrows(
+            &deploys,
+            Severity::Info,
+            &ev(&["deploy.failed"]),
+            Severity::Info
+        ));
+        assert!(narrows(&all, Severity::Info, &deploys, Severity::Info));
+        // A higher severity.
+        assert!(narrows(&deploys, Severity::Info, &deploys, Severity::Error));
+        // The same or more.
+        assert!(!narrows(&deploys, Severity::Info, &deploys, Severity::Info));
+        assert!(!narrows(&deploys, Severity::Warning, &all, Severity::Info));
+        assert!(!narrows(
+            &ev(&["deploy.failed"]),
+            Severity::Info,
+            &deploys,
+            Severity::Info
+        ));
+    }
 }
