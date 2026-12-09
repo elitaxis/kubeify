@@ -1362,6 +1362,29 @@ entrypoint starts as root to prepare the data directory, then runs as
 `postgres`), with `no-new-privileges`, on the internal network only.
 It is not tightened further (capabilities, read-only root).
 
+**Database roles of the control plane.** The bundled Postgres's bootstrap
+account (`POSTGRES_USER=kubeify`) is a superuser; only the installer uses
+it (setting up roles, `kubeify restore`). `kubeify-server` logs in as
+`kubeify_server`, a role without `SUPERUSER`, `CREATEDB`, `CREATEROLE`,
+`REPLICATION` or `BYPASSRLS` that owns the `kubeify` database, its schemas
+and every table, sequence, view, routine and type in it — all its
+migrations need (none creates extensions, roles or uses `ALTER SYSTEM`; a
+test runs every migration as such a role). Every `kubeify install`
+(first install, upgrade, repair, restore) re-runs the setup inside the
+Postgres container before the server starts, idempotently: create the role
+if missing, re-assert its attributes, give it the database, and move any
+object someone else created (an older release's migrations, a restore)
+over. Its password (24 random bytes, hex) is in
+`/etc/kubeify/secrets/postgres/server-role-password` (uid 70, 0400; read by
+psql itself from the setup script, never an argument) and
+`/etc/kubeify/secrets/server/server-role-password` (uid 65532, 0400). The
+server's old copy of the superuser password
+(`secrets/server/database-password`) is deleted once the upgraded server
+answers. Self-backups of the bundled database keep running `pg_dump`
+inside the Postgres container as the bootstrap superuser over its local
+socket (no password involved); `kubeify restore` loads as the superuser and
+the install that follows hands every restored object to `kubeify_server`.
+
 No container mounts the Docker socket; all restart `unless-stopped` with
 bounded JSON logs.
 

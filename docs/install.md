@@ -308,8 +308,17 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 - Host files:
   - `/etc/kubeify/install.json`: install state
   - `/etc/kubeify/release/`: the verified manifest and its signature
-  - `/etc/kubeify/secrets/`: the generated database password (or the
-    external database URL), readable only by the consuming container's user
+  - `/etc/kubeify/secrets/`: the generated database passwords (or the
+    external database URL), readable only by the consuming container's user:
+    `postgres/password` is the bundled Postgres's bootstrap superuser
+    (only the installer uses it), `postgres/server-role-password` and
+    `server/server-role-password` the password of `kubeify_server`, the
+    non-superuser role that owns the `kubeify` database and that the
+    server logs in as. Every `kubeify install` (first install, upgrade,
+    repair, restore) creates or repairs that role before the server starts
+    and moves any object someone else created over to it; an upgrade from
+    a release before it also deletes the server's old copy of the superuser
+    password (`server/database-password`) once the new server answers
   - `/etc/kubeify/secrets/master-key`: the secrets-encryption master key
     (below; absent with `--master-key-provider vault-transit`, whose Vault
     credentials live in `/etc/kubeify/secrets/server/vault-*`)

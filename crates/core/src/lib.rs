@@ -10,6 +10,7 @@
 //!   [`authz::Actor`] and the central policy function [`authz::authorize`].
 //! - [`cluster`]: Kubernetes clusters (Phase 6): the pinned k3s catalogue,
 //!   node configuration, kubeconfig validation, upgrade and drain planning.
+//! - [`dbrole`]: the control plane's least-privilege database role.
 //! - [`deploy`]: Docker-mode deployments (resource spec and validation,
 //!   environment variable references, `.env`, the deployment state machine,
 //!   runtime policies, port allocation, placement).
@@ -31,6 +32,7 @@
 
 pub mod authz;
 pub mod cluster;
+pub mod dbrole;
 pub mod deploy;
 pub mod error;
 pub mod hostmaint;
