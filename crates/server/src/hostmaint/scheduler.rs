@@ -79,13 +79,17 @@ pub async fn run(state: AppState, leadership: Leadership) {
 ///
 /// Database errors.
 pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubeify_core::Error> {
+    let waiting = db::waiting_runs(&state.pool).await?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
     let policy = db::policy(&state.pool).await?;
     let concurrency = i64::from(policy.concurrency.max(1));
     let mut running: HashMap<String, i64> = db::running_per_group(&state.pool)
         .await?
         .into_iter()
         .collect();
-    for r in db::waiting_runs(&state.pool).await? {
+    for r in waiting {
         if r.timing == "window" {
             let m = membership(state, ServerId::from_uuid(r.server_id)).await?;
             let (stored, _) = effective_windows(state, r.server_id, m.cluster_id).await?;

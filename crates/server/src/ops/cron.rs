@@ -51,9 +51,12 @@ use crate::state::AppState;
 pub const TICK: Duration = Duration::from_secs(60);
 /// Shortest pause between two passes.
 const MIN_TICK: Duration = Duration::from_secs(1);
-/// How often the minute housekeeping runs (stuck runs, log store,
-/// terminals).
+/// How often runs whose job died are failed.
 const HOUSEKEEPING: Duration = Duration::from_secs(60);
+/// How often the log store (partitions, retention, size caps) and terminal
+/// sessions (lost ones closed, recordings past retention) are maintained:
+/// all day- or minutes-scale limits.
+const STORE_HOUSEKEEPING: Duration = Duration::from_secs(300);
 
 fn scheduler_wake() -> &'static tokio::sync::Notify {
     static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -274,16 +277,32 @@ pub async fn fail_stuck_runs(state: &AppState) -> Result<(), kubeify_db::DbError
 /// The scheduler loop (run while holding the `scheduler` leader role).
 pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) {
     let mut last_housekeeping: Option<tokio::time::Instant> = None;
+    let mut last_store: Option<tokio::time::Instant> = None;
+    // The first pass (taking the role) and every wake-up run the pass
+    // whatever the next slot says; otherwise it runs only when one is due.
+    let mut woken = true;
     loop {
-        if let Err(e) = tick(&state).await {
-            tracing::warn!(error = %e, "cron scheduler pass failed");
+        let mut next_due = db::next_cron_due(&state.pool).await;
+        let due = match &next_due {
+            Ok(at) => at.is_some_and(|at| at <= OffsetDateTime::now_utc()),
+            Err(_) => true,
+        };
+        if woken || due {
+            if let Err(e) = tick(&state).await {
+                tracing::warn!(error = %e, "cron scheduler pass failed");
+            }
+            next_due = db::next_cron_due(&state.pool).await;
         }
-        // Every minute: stuck runs, log store and terminal housekeeping.
+        // Every minute: stuck runs; every 5 minutes: log store and
+        // terminal housekeeping.
         if last_housekeeping.is_none_or(|t| t.elapsed() >= HOUSEKEEPING) {
             last_housekeeping = Some(tokio::time::Instant::now());
             if let Err(e) = fail_stuck_runs(&state).await {
                 tracing::warn!(error = %e, "cron stuck-run check failed");
             }
+        }
+        if last_store.is_none_or(|t| t.elapsed() >= STORE_HOUSEKEEPING) {
+            last_store = Some(tokio::time::Instant::now());
             if let Err(e) = super::logs::maintain(&state.pool).await {
                 tracing::warn!(error = %e, "log store housekeeping failed");
             }
@@ -296,7 +315,7 @@ pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) 
         if let Some(t) = last_housekeeping {
             wait = wait.min(HOUSEKEEPING.saturating_sub(t.elapsed()));
         }
-        match db::next_cron_due(&state.pool).await {
+        match next_due {
             Ok(Some(at)) => {
                 let left = Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or_default();
                 wait = wait.min(left);
@@ -305,9 +324,10 @@ pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) 
             Err(e) => tracing::debug!(error = %e, "cron: next due slot"),
         }
         let wait = wait.max(MIN_TICK);
+        woken = false;
         tokio::select! {
             () = leadership.lost() => return,
-            () = scheduler_wake().notified() => {}
+            () = scheduler_wake().notified() => woken = true,
             () = tokio::time::sleep(wait) => {}
         }
     }

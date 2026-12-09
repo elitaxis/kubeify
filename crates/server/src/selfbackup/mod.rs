@@ -67,8 +67,10 @@ pub use pipeline::{AgentPipeline, DatabaseSource, DestinationOutcome, Outcome, P
 
 /// Leader role of the self-backup scheduler.
 pub const ROLE: &str = "self-backup";
-/// How often the scheduler looks at the schedule.
-pub const TICK: Duration = Duration::from_secs(30);
+/// How often the scheduler looks at the schedule (a slot runs at most this
+/// late; slots are at least hourly apart in practice and count as missed
+/// only after [`MISSED_AFTER`]).
+pub const TICK: Duration = Duration::from_secs(60);
 /// A scheduled slot found later than this is recorded as missed instead
 /// of run (the control plane was down).
 pub const MISSED_AFTER: Duration = Duration::from_secs(3600);
