@@ -459,23 +459,26 @@ pub(crate) async fn rebase_release(
     Ok(())
 }
 
-/// Before a deploy of a database builds its snapshot: a database published
-/// before public databases served TLS is switched to TLS (same host port,
-/// audited as `database.tls_enable`), and a TLS database gets a current
-/// certificate ([`ensure_tls`]). Returns the resource as it now stands
-/// when its spec changed.
+/// Before a deploy of a database builds its snapshot: a TLS database gets
+/// a current certificate ([`ensure_tls`]), and a database published before
+/// public databases served TLS is prepared for the switch to TLS on the
+/// same host port. Nothing about that switch is stored here: it comes back
+/// as the resource with the switched spec (to build the snapshot from) and
+/// the exposure change that makes it, which the deploy applies in its own
+/// transaction ([`crate::deploy::ops::Request::exposure`], audited as
+/// `database.tls_enable`), so a freeze, quota or approval refusal leaves it
+/// unchanged. Only the certificate files are written ahead (inert while
+/// the spec serves no TLS; the next deploy reuses them).
 pub async fn prepare_deploy(
     state: &AppState,
-    caller: &crate::actor::Caller,
     r: &Resource,
-) -> Result<Option<Resource>, ApiError> {
+) -> Result<(Option<Resource>, Option<crate::deploy::ops::Exposure>), ApiError> {
     use kubeify_core::deploy::spec::ResourceSpec;
     let Some((_, engine)) = settings(state, r).await? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone())
         .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
-    let mut upgraded = None;
     if !catalogue::tls_enabled(&spec) && spec.ports.iter().any(|p| p.publish.is_some()) {
         // The host port it has (or asked for) stays its public port.
         let host_port = ddb::resource_ports(&state.pool, r.id)
@@ -490,46 +493,46 @@ pub async fn prepare_deploy(
                     .and_then(|p| p.publish.as_ref())
                     .and_then(|p| p.host_port)
             });
-        let mut next = spec.clone();
+        let mut next = spec;
         catalogue::set_public(&mut next, engine, Some(host_port));
-        let value = serde_json::to_value(&next)
+        let mut prospective = r.clone();
+        prospective.spec = serde_json::to_value(&next)
             .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
-        let mut m = crate::audit::Mutation::begin(&state.pool, caller).await?;
-        ddb::set_spec(m.conn(), r.id, &value).await?;
-        crate::deploy::placement::sync_ports(m.conn(), r.id, r.server_id, &next).await?;
-        let allocated = ddb::resource_ports(m.conn(), r.id)
-            .await?
-            .iter()
-            .find(|p| p.container_port == i32::from(engine.public_port()))
-            .and_then(|p| u16::try_from(p.host_port).ok());
-        let public_url = match (r.server_id, allocated) {
-            (Some(server), Some(p)) => {
-                let creds = current_credentials(state, engine, r.id).await?;
-                let addr = server_address(state, server).await;
-                Some(catalogue::public_connection_url(engine, &addr, p, &creds))
-            }
-            _ => None,
+        ensure_tls(state, &prospective).await?;
+        let upgrade = crate::deploy::ops::Exposure {
+            public: true,
+            host_port,
+            tls_upgrade: true,
         };
-        set_public_url(state, m.conn(), r, public_url.as_deref()).await?;
-        m.commit(
-            crate::audit::AuditEntry::new(
-                "database.tls_enable",
-                crate::deploy::ops::resource_audit(r),
-            )
-            .metadata(json!({"engine": engine, "host_port": host_port})),
-        )
-        .await?;
-        let mut fresh = r.clone();
-        fresh.spec = value;
-        upgraded = Some(fresh);
+        return Ok((Some(prospective), Some(upgrade)));
     }
-    let current = upgraded.as_ref().unwrap_or(r);
-    let spec: ResourceSpec = serde_json::from_value(current.spec.clone())
-        .map_err(|e| ApiError::from(kubeify_core::Error::internal(e)))?;
-    if catalogue::tls_enabled(&spec) && ensure_tls(state, current).await? {
-        crate::ops::database_tls::refresh_public_url(state, current, engine).await?;
+    if catalogue::tls_enabled(&spec) && ensure_tls(state, r).await? {
+        crate::ops::database_tls::refresh_public_url(state, r, engine).await?;
     }
-    Ok(upgraded)
+    Ok((None, None))
+}
+
+/// The audit entry of the TLS switch of a database published before
+/// public databases served TLS (`database.tls_enable`), with `extra`
+/// metadata.
+pub(crate) async fn tls_upgrade_audit(
+    conn: &mut sqlx::PgConnection,
+    r: &Resource,
+    e: crate::deploy::ops::Exposure,
+    extra: serde_json::Value,
+) -> Result<crate::audit::AuditEntry, ApiError> {
+    let engine = db::get_database(&mut *conn, r.id.as_uuid())
+        .await?
+        .map(|s| s.engine)
+        .unwrap_or_default();
+    let mut meta = json!({"engine": engine, "host_port": e.host_port});
+    if let (Some(m), serde_json::Value::Object(x)) = (meta.as_object_mut(), extra) {
+        m.extend(x);
+    }
+    Ok(
+        crate::audit::AuditEntry::new("database.tls_enable", crate::deploy::ops::resource_audit(r))
+            .metadata(meta),
+    )
 }
 
 #[cfg(test)]

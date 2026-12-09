@@ -1277,6 +1277,30 @@ dedicated to one organization counts only for it; an install with a shared
 Kubernetes cluster can make every Docker server a build server, its apps
 run on the cluster).
 
+**Public databases after the update to 1.2 (TLS).** Public one-click
+databases now serve TLS with a certificate from Kubeify's CA (or the
+linked domain's Let's Encrypt certificate). A database made public under
+1.1 keeps running as it is after the update; its **next deploy** switches
+it to TLS on the same host port (audited as `database.tls_enable`; a
+deploy refused by a freeze window, quota or approval leaves it unswitched
+until one goes through):
+
+- **Redis and Valkey become TLS-only on their public port.** Plain
+  `redis://` clients connecting from outside stop working: use
+  `rediss://` and verify against the Kubeify CA (Database page →
+  *Download CA*, or `connection.tls.ca_certificate`), or link a domain so
+  the server presents a publicly trusted certificate. The new
+  `DATABASE_PUBLIC_URL` is already in that form. Resources inside the
+  environment keep connecting without TLS on the unpublished port.
+- **PostgreSQL, MySQL, MariaDB and MongoDB start offering TLS** on the
+  same port and still accept unencrypted connections, so existing clients
+  keep working; switch them to the new `DATABASE_PUBLIC_URL`
+  (`sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`, `tls=true`) to get
+  verified encryption.
+
+Deploy each public database when its external clients are ready (Redis
+and Valkey above all), or make it private first.
+
 **Self-backup first.** By default an update refuses to start without a
 Kubeify self-backup from the last 24 hours (Settings → Updates; the
 dashboard lets an administrator go ahead with a reason, which is audited;

@@ -81,6 +81,11 @@ pub struct Exposure {
     pub public: bool,
     /// Requested host port.
     pub host_port: Option<u16>,
+    /// The switch of a database published before public databases served
+    /// TLS to TLS on the same host port, made by its next deploy (audited
+    /// as `database.tls_enable` instead of an exposure change).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_upgrade: bool,
 }
 
 impl Request {
@@ -329,7 +334,7 @@ async fn start_fresh(
     resource: &Resource,
     project: &Project,
     env: &Environment,
-    req: Request,
+    mut req: Request,
 ) -> Result<Outcome, ApiError> {
     check_request(caller, resource, &req)?;
     if env.deleted_at.is_some() || resource.deleted_at.is_some() {
@@ -390,11 +395,17 @@ async fn start_fresh(
             ));
         }
     }
-    // A public database's deploy carries a current TLS certificate (and a
-    // database published before TLS is switched to it).
+    // A public database's deploy carries a current TLS certificate. A
+    // database published before TLS is switched to it on the same host
+    // port: an exposure change applied with the deployment below (or with
+    // the deployment request), so a refused deploy leaves it as it was.
     let prepared;
     let resource = if req.trigger == Trigger::Deploy && kind == ResourceKind::Database {
-        match crate::ops::databases::prepare_deploy(state, caller, resource).await? {
+        let (upgraded, upgrade) = crate::ops::databases::prepare_deploy(state, resource).await?;
+        if req.exposure.is_none() {
+            req.exposure = upgrade;
+        }
+        match upgraded {
             Some(r) => {
                 prepared = r;
                 &prepared
@@ -601,6 +612,13 @@ async fn start_fresh(
         // The host port was allocated just now: the snapshot publishes it.
         source.config["ports"] = snapshot::ports_of(m.conn(), locked.id).await?;
         source.config_hash = snapshot::hash_config(&source.config);
+        // An exposure change the caller asked for is audited by it; the
+        // TLS switch of an old public database here.
+        if e.tls_upgrade {
+            entries.push(
+                crate::ops::databases::tls_upgrade_audit(m.conn(), &locked, e, Value::Null).await?,
+            );
+        }
     }
     // An emergency rollback replaces whatever approved or pending requests
     // of the resource would have deployed next: they are superseded (and

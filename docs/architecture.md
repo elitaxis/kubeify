@@ -1058,7 +1058,10 @@ secure. Compression is left to Postgres (TOAST for long lines).
   MySQL, Kubernetes mode and failed reloads, a system redeploy through
   `deploy::ops::start`. What runs is tracked in `database_tls` (migration
   `20280108120000_database_tls.sql`) against the current deployment's
-  snapshot fingerprints. Deployments that reuse a stored release
+  snapshot fingerprints. A database published before TLS is switched by
+  its next deploy: `ops::databases::prepare_deploy` returns the switched
+  spec and an `Exposure { tls_upgrade }` that `deploy::ops::start` (or
+  the request dispatch) applies with the deployment. Deployments that reuse a stored release
   (redeploy, rollback, restart, start, stop, scale; approved rollbacks at
   dispatch) go through `ops::databases::rebase_release`, which swaps in
   the current spec's command, ports and TLS mounts, the current port

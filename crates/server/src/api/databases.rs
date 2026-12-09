@@ -847,6 +847,7 @@ pub async fn set_exposure(
     let exposure = deploy_ops::Exposure {
         public: req.public,
         host_port: req.host_port,
+        tls_upgrade: false,
     };
     // The deploy is built from the spec the change gives; the change itself
     // is stored in the deploy's transaction (resource row locked, no

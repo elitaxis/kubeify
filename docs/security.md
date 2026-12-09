@@ -2052,7 +2052,12 @@ network as the environment's own resources:
   [Known residual risks](#tenancy-and-workloads).
 
 A database published by an earlier release (no TLS) is switched to TLS on
-the same host port by its next deploy (audited as `database.tls_enable`).
+the same host port by its next deploy (audited as `database.tls_enable`):
+the switch is an exposure change applied in the deployment's transaction
+(or with its deployment request, when that is dispatched), so a deploy
+refused by a freeze window, quota, policy or approval leaves the database
+as it was. Redis/Valkey become TLS-only on that port; the other engines
+start offering TLS (see the upgrade notes in [install.md](install.md#updating-kubeify)).
 Public access needs the agent listeners (the CA); with them disabled, a
 publish is refused.
 

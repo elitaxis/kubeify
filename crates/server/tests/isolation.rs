@@ -3149,3 +3149,177 @@ async fn database_rollback_keeps_the_current_exposure() {
     assert!(print(&cfg).is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty())));
     c.s.shutdown().await;
 }
+
+/// A database published by 1.1 (no TLS) is switched to TLS by its next
+/// deploy together with that deployment (council round 4 #2): a deploy
+/// refused by a freeze window leaves it unswitched and unaudited; one
+/// waiting for approval switches it only when dispatched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn old_public_database_switches_to_tls_only_with_its_deploy() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Upgrade").await;
+    // Two Redis databases as 1.1 left them: the plain port published.
+    let mut ids = Vec::new();
+    for (slug, port) in [("cache", 21235), ("queue", 21236)] {
+        let id = expect(
+            &owner
+                .post(
+                    &format!("/api/v1/environments/{env}/databases"),
+                    json!({"name": slug, "slug": slug, "engine": "redis", "deploy": false,
+                           "placement": {"server_id": c.server_id}}),
+                )
+                .await,
+            201,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uuid = Uuid::parse_str(&id).unwrap();
+        sqlx::query(
+            "UPDATE resources SET spec = jsonb_set(spec, '{ports,0,publish}', jsonb_build_object('host_port', $2::int))
+              WHERE id = $1",
+        )
+        .bind(uuid)
+        .bind(port)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE database_settings SET public = true WHERE resource_id = $1")
+            .bind(uuid)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let state = |id: &str| {
+        let pool = c.db.pool.clone();
+        let id = Uuid::parse_str(id).unwrap();
+        async move {
+            let spec: Value = sqlx::query_scalar("SELECT spec FROM resources WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let ports: Vec<(i32, i32)> = sqlx::query_as(
+                "SELECT container_port, host_port FROM port_allocations WHERE resource_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let url: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM variables WHERE resource_id = $1 AND name = 'DATABASE_PUBLIC_URL'",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (spec, ports, url)
+        }
+    };
+    let tls = |spec: &Value| {
+        spec["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "/etc/kubeify-tls/server.key")
+    };
+    let (cache, queue) = (ids[0].clone(), ids[1].clone());
+    let before = state(&cache).await;
+    assert!(!tls(&before.0));
+
+    // A freeze window refuses the deploy: nothing switched, nothing audited.
+    let now = time::OffsetDateTime::now_utc();
+    let fmt = |t: time::OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let w = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/freeze-windows"),
+                json!({"name": "Freeze", "schedule": {"kind": "one_off",
+                       "starts_at": fmt(now - time::Duration::hours(1)),
+                       "ends_at": fmt(now + time::Duration::hours(1))}}),
+            )
+            .await,
+        201,
+    );
+    let deploy = |id: &str| format!("/api/v1/resources/{id}/deploy");
+    let frozen = expect(&owner.post(&deploy(&cache), json!({})).await, 412);
+    assert_eq!(frozen["reason"], "frozen");
+    assert_eq!(state(&cache).await, before, "the switch was applied");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 0);
+    assert_eq!(deployment_count(&c.db, &cache).await, 0);
+    expect(
+        &owner
+            .delete(
+                &format!("/api/v1/freeze-windows/{}", w["id"].as_str().unwrap()),
+                None,
+            )
+            .await,
+        204,
+    );
+
+    // The deploy that starts switches it with its deployment: the TLS-only
+    // listener on the same host port, `rediss://`, audited once.
+    expect(&owner.post(&deploy(&cache), json!({})).await, 202);
+    let (spec, ports, url) = state(&cache).await;
+    assert!(tls(&spec), "{spec}");
+    assert_eq!(spec["ports"][1]["container_port"], 6380, "{spec}");
+    assert_eq!(spec["ports"][1]["publish"]["host_port"], 21235, "{spec}");
+    assert!(spec["ports"][0]["publish"].is_null(), "{spec}");
+    assert_eq!(ports, vec![(6380, 21235)]);
+    assert_eq!(url, 1);
+    let (_, cfg) = latest_config(&c.db, &cache).await;
+    assert_eq!(cfg["ports"][0]["host_port"], 21235, "{cfg}");
+    assert_eq!(cfg["ports"][0]["container_port"], 6380, "{cfg}");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    let v = expect(&owner.get(&format!("/api/v1/databases/{cache}")).await, 200);
+    assert!(
+        v["connection"]["public_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("rediss://"),
+        "{v}"
+    );
+
+    // Protected environment: the deploy waits for approval unswitched; the
+    // dispatched request switches it (audited with the request).
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1}),
+            )
+            .await,
+        200,
+    );
+    let before = state(&queue).await;
+    let waiting = expect(&owner.post(&deploy(&queue), json!({})).await, 201);
+    let req = Uuid::parse_str(waiting["id"].as_str().unwrap()).unwrap();
+    assert_eq!(state(&queue).await, before, "switched before approval");
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 1);
+    approve_sql(&c.db, req).await;
+    let d = kubeify_server::deploy::controls::requests::dispatch(c.s.state(), req, None)
+        .await
+        .unwrap();
+    assert!(d.is_some(), "dispatched");
+    let (spec, ports, _) = state(&queue).await;
+    assert!(tls(&spec), "{spec}");
+    assert_eq!(ports, vec![(6380, 21236)]);
+    assert_eq!(audit_count(&c.db, "database.tls_enable").await, 2);
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'database.tls_enable'
+          ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(meta["engine"], "redis", "{meta}");
+    assert_eq!(meta["host_port"], 21236, "{meta}");
+    assert_eq!(meta["deployment_request_id"], json!(req), "{meta}");
+    c.s.shutdown().await;
+}

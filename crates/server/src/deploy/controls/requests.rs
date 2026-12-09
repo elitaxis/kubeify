@@ -832,14 +832,15 @@ async fn try_dispatch(
         return Err(Blocked::Gone);
     }
     if let Some(e) = exposure {
-        record(
-            &mut *conn,
-            actor,
-            crate::api::databases::exposure_audit(&locked, was_public, e)
-                .metadata(json!({"deployment_request_id": r.id, "deployment_id": d.id})),
-        )
-        .await
-        .map_err(db_fail)?;
+        let ids = json!({"deployment_request_id": r.id, "deployment_id": d.id});
+        let entry = if e.tls_upgrade {
+            crate::ops::databases::tls_upgrade_audit(&mut *conn, &locked, e, ids)
+                .await
+                .map_err(api_fail)?
+        } else {
+            crate::api::databases::exposure_audit(&locked, was_public, e).metadata(ids)
+        };
+        record(&mut *conn, actor, entry).await.map_err(db_fail)?;
     }
     let approvers = dc::approvals(&mut *conn, r.id)
         .await
