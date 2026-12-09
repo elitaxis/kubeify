@@ -11,9 +11,11 @@
 //!    └─ deliver, unless the running container already serves the stored material:
 //!         Docker + engine can reload ─▶ DockerReloadFiles (sealed): files replaced in
 //!         │                             place, engine reloads (no restart)
-//!         else / reload failed ───────▶ redeploy through deploy::ops::start (system
-//!                                       caller: freeze windows refuse, protected
-//!                                       environments wait for approval)
+//!         else / reload failed ───────▶ redeploy of the running release with the
+//!                                       stored TLS files swapped in (deploy::ops::
+//!                                       start, Trigger::Redeploy, system caller:
+//!                                       freeze windows refuse it; staged changes
+//!                                       stay staged)
 //! ```
 //!
 //! What the container serves is known from the current deployment's
@@ -727,9 +729,16 @@ async fn reload_live(
     }
 }
 
-/// Redeploys the database through the deploy controls as the system
-/// (freeze windows refuse it; a protected environment gets a deployment
-/// request that waits for approval, like every system-triggered deploy).
+/// Redeploys the database's running release with only the stored TLS
+/// material swapped in, through the deploy controls as the system: a
+/// `Redeploy` of the current deployment, which
+/// [`crate::ops::databases::rebase_release`] gives the current TLS files,
+/// ports and command (everything else stays the release's: variables,
+/// limits or a version saved since but not deployed are not shipped under
+/// `system:database-tls`). Freeze windows refuse it (retried with backoff);
+/// like any redeploy it needs no approval, as it deploys nothing new. Its
+/// snapshot records the new files' fingerprints, so [`delivered`] sees the
+/// material as served once it runs.
 async fn redeploy(
     state: &AppState,
     r: &Resource,
@@ -748,7 +757,7 @@ async fn redeploy(
     let req = Request {
         idempotency_key: Some(format!("database-tls:{print}:{attempt}")),
         reason: Some("renewed TLS certificate".to_owned()),
-        ..Request::new(Trigger::Deploy)
+        ..Request::new(Trigger::Redeploy)
     };
     let now = OffsetDateTime::now_utc();
     match start(state, &caller, r, &project, &env, req).await? {

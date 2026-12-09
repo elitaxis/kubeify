@@ -1971,11 +1971,13 @@ Redis/Valkey `CONFIG SET tls-*-file` to fresh copies. MySQL (its
 password is random and unknown to Kubeify), Kubernetes mode (file mounts
 are `subPath` mounts of Secrets, which do not change in a running pod), a
 failed reload and agents without the command get a **redeploy** through
-the deploy entry point as the system (`system:database-tls`): freeze
-windows refuse it (retried with backoff), and in a protected environment
-it becomes a deployment request awaiting approval, like every
-system-triggered deploy; a database redeploy restarts it (stop, then
-start). What the container serves is tracked from the current
+the deploy entry point as the system (`system:database-tls`): a
+`redeploy` of the running release with only the TLS files (and the
+exposure, see below) taken from what is stored now, so variables,
+limits or a version saved but not deployed are never shipped under the
+system's name; freeze windows refuse it (retried with backoff), and like
+any redeploy it needs no approval (it deploys nothing new); a database
+redeploy restarts it (stop, then start). What the container serves is tracked from the current
 deployment's snapshot (file fingerprints) or the last live reload, so a
 rollback to an older release is caught up again. Renewals are audited
 (`database.tls_renew`, `database.tls_deliver`, `database.tls_renew_failed`

@@ -43196,7 +43196,7 @@
         "properties": {
           "queued": {
             "type": "boolean",
-            "description": "The check runs in the background: a new certificate (the linked\ndomain's public one when usable, else one from Kubeify's CA) is\ndelivered to the running database by a live reload where the engine\nsupports it, else by a redeploy (subject to freeze windows and\napprovals). `connection.tls` shows the outcome."
+            "description": "The check runs in the background: a new certificate (the linked\ndomain's public one when usable, else one from Kubeify's CA) is\ndelivered to the running database by a live reload where the engine\nsupports it, else by a redeploy of the running release with only\nthe certificate files swapped (subject to freeze windows; changes\nsaved but not deployed stay staged). `connection.tls` shows the\noutcome."
           }
         }
       },

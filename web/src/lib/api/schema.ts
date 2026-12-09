@@ -15952,8 +15952,10 @@ export interface components {
              * @description The check runs in the background: a new certificate (the linked
              *     domain's public one when usable, else one from Kubeify's CA) is
              *     delivered to the running database by a live reload where the engine
-             *     supports it, else by a redeploy (subject to freeze windows and
-             *     approvals). `connection.tls` shows the outcome.
+             *     supports it, else by a redeploy of the running release with only
+             *     the certificate files swapped (subject to freeze windows; changes
+             *     saved but not deployed stay staged). `connection.tls` shows the
+             *     outcome.
              */
             queued: boolean;
         };

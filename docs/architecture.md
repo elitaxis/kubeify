@@ -1055,8 +1055,9 @@ secure. Compression is left to Postgres (TOAST for long lines).
   container by the sealed agent command `DockerReloadFiles` (files
   rewritten in place in the host files already bind-mounted, then
   `catalogue::tls_reload_command` run as root in the container) or, for
-  MySQL, Kubernetes mode and failed reloads, a system redeploy through
-  `deploy::ops::start`. What runs is tracked in `database_tls` (migration
+  MySQL, Kubernetes mode and failed reloads, a system `Redeploy` of the
+  running release through `deploy::ops::start` (rebased on the stored TLS
+  files, so staged changes are not shipped). What runs is tracked in `database_tls` (migration
   `20280108120000_database_tls.sql`) against the current deployment's
   snapshot fingerprints. A database published before TLS is switched by
   its next deploy: `ops::databases::prepare_deploy` returns the switched

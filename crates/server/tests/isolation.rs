@@ -3323,3 +3323,141 @@ async fn old_public_database_switches_to_tls_only_with_its_deploy() {
     assert_eq!(meta["deployment_request_id"], json!(req), "{meta}");
     c.s.shutdown().await;
 }
+
+/// A certificate renewal that falls back to a redeploy ships the running
+/// release with only the new TLS files (council round 4 #3): a variable
+/// saved but not deployed stays staged instead of going out under
+/// `system:database-tls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn renewal_redeploys_do_not_ship_staged_changes() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Renewal").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres", "deploy": false,
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/databases/{pg}/exposure"),
+                json!({"public": true, "confirm": "main"}),
+            )
+            .await,
+        200,
+    );
+    let running = succeed_latest(&c.db, &pg).await;
+    let (_, running_cfg) = latest_config(&c.db, &pg).await;
+    // Saved, not deployed.
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{pg}/variables"),
+                json!({"name": "STAGED_ONLY", "value": "not-yet"}),
+            )
+            .await,
+        201,
+    );
+    let print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    // A forced renewal: the agent never answers here, so the live reload
+    // fails and the job falls back to a redeploy.
+    expect(
+        &owner
+            .post(&format!("/api/v1/databases/{pg}/tls/renew"), json!({}))
+            .await,
+        202,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    while deployment_count(&c.db, &pg).await < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the renewal did not redeploy"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (id, cfg) = latest_config(&c.db, &pg).await;
+    let (trigger, label, source, sealed): (String, String, Option<Uuid>, Vec<u8>) = sqlx::query_as(
+        "SELECT trigger, requested_label, source_deployment_id, secrets_ciphertext
+               FROM deployments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(label, "system:database-tls");
+    assert_eq!(trigger, "redeploy", "a redeploy of the running release");
+    assert_eq!(source, Some(running));
+    // The staged variable is in neither the snapshot nor its bundle.
+    let names = |cfg: &Value| -> Vec<String> {
+        cfg["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(!names(&cfg).contains(&"STAGED_ONLY".to_owned()), "{cfg}");
+    assert_eq!(names(&cfg), names(&running_cfg));
+    let bundle = kubeify_server::deploy::snapshot::open_bundle(
+        &c.s.state().keyring,
+        OrgId::from_uuid(c.org),
+        ResourceId::from_uuid(pg_uuid),
+        &sealed,
+    )
+    .await
+    .unwrap();
+    assert!(!bundle.env.contains_key("STAGED_ONLY"));
+    // Only the certificate changed: the new one, as stored now.
+    assert_ne!(print(&cfg), print(&running_cfg), "the renewed certificate");
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM resource_files WHERE resource_id = $1 AND path = '/etc/kubeify-tls/server.crt'",
+    )
+    .bind(pg_uuid)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        print(&cfg),
+        Some(json!(kubeify_server::ops::database_tls::file_print(
+            &stored
+        )))
+    );
+    let pem = bundle
+        .files
+        .iter()
+        .find(|f| f.path == "/etc/kubeify-tls/server.crt")
+        .unwrap();
+    assert_eq!(pem.content, stored, "the bundle carries the stored chain");
+    assert_eq!(cfg["spec"], {
+        // The spec is the running release's (the TLS mounts are the same).
+        running_cfg["spec"].clone()
+    });
+    assert_eq!(cfg["ports"], running_cfg["ports"]);
+    // Still staged for the next deploy.
+    let vars = expect(
+        &owner
+            .get(&format!("/api/v1/resources/{pg}/variables"))
+            .await,
+        200,
+    );
+    assert!(vars.to_string().contains("STAGED_ONLY"), "{vars}");
+    c.s.shutdown().await;
+}
