@@ -117,6 +117,25 @@ pub struct Relays {
     waiting: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
 }
 
+/// Shown inline in a relayed terminal whose traffic may have been lost.
+pub const MISSED_NOTICE: &[u8] =
+    b"\r\n[kubeify: the terminal relay was interrupted; some output or input may be missing]\r\n";
+
+impl Relays {
+    /// Tells every relayed terminal this instance shows that traffic may
+    /// have been lost (never blocks: a full terminal skips the notice).
+    fn notice_missed(&self) {
+        let waiting: Vec<mpsc::Sender<Event>> = self
+            .waiting
+            .lock()
+            .map(|w| w.values().cloned().collect())
+            .unwrap_or_default();
+        for tx in waiting {
+            let _ = tx.try_send(Event::Output(MISSED_NOTICE.to_vec()));
+        }
+    }
+}
+
 fn b64(d: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(d)
 }
@@ -159,7 +178,15 @@ async fn run_local(
         tokio::select! {
             f = frames.recv() => match f {
                 Some(Frame::Log(chunk)) => {
-                    if events.send(Event::Output(chunk.data)).await.is_err() {
+                    // Notices (output dropped on the way) go inline, on a
+                    // line of their own.
+                    let data = if chunk.stream == i32::from(pb::log_chunk::Stream::System) {
+                        let text = String::from_utf8_lossy(&chunk.data).replace('\n', "\r\n");
+                        format!("\r\n{text}").into_bytes()
+                    } else {
+                        chunk.data
+                    };
+                    if events.send(Event::Output(data)).await.is_err() {
                         handle.cancel(&request_id, "the client went away").await;
                         handle.detach(&request_id);
                         return;
@@ -371,10 +398,17 @@ pub async fn listen(hub: AgentHub, relays: Relays, stop: CancellationToken) {
         loop {
             let n = tokio::select! {
                 () = stop.cancelled() => return,
-                n = l.recv() => n,
+                n = l.try_recv() => n,
             };
             let n = match n {
-                Ok(n) => n,
+                Ok(Some(n)) => n,
+                // The shared connection reconnected or this listener fell
+                // behind: relayed traffic may be lost (it is not stored).
+                // Say so in every relayed terminal this instance shows.
+                Ok(None) => {
+                    relays.notice_missed();
+                    continue;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "terminal relay listener failed; reconnecting");
                     break;

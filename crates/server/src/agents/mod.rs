@@ -1326,8 +1326,25 @@ fn join_address_of(config: &AgentConfig, public_base_url: Option<&str>) -> Optio
     ))
 }
 
+/// Catches up on notifications this instance may have missed: removed
+/// servers and every pending command of the streams held here. Runs off the
+/// listener task (which must keep draining its subscription, or it falls
+/// behind again); requests while one runs coalesce into one more run.
+async fn catch_up_loop(hub: AgentHub, wake: Arc<tokio::sync::Notify>) {
+    loop {
+        tokio::select! {
+            () = hub.stop.cancelled() => return,
+            () = wake.notified() => {}
+        }
+        hub.refresh_revoked().await;
+        hub.deliver_pending().await;
+    }
+}
+
 async fn listen_loop(hub: AgentHub) {
     let mut backoff = Duration::from_millis(200);
+    let catch_up = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(catch_up_loop(hub.clone(), catch_up.clone()));
     loop {
         let listener = tokio::select! {
             () = hub.stop.cancelled() => return,
@@ -1347,8 +1364,7 @@ async fn listen_loop(hub: AgentHub) {
         };
         backoff = Duration::from_millis(200);
         // Catch up on anything missed while disconnected.
-        hub.refresh_revoked().await;
-        hub.deliver_pending().await;
+        catch_up.notify_one();
         loop {
             let n = tokio::select! {
                 () = hub.stop.cancelled() => return,
@@ -1356,10 +1372,14 @@ async fn listen_loop(hub: AgentHub) {
             };
             match n {
                 // The shared connection reconnected, or this subscriber fell
-                // behind: catch up as after connecting.
+                // behind: catch up as after connecting, and re-sync routing
+                // (a mesh or `routing` notification may be among the lost;
+                // the routing module debounces). Lost command events need
+                // nothing: waiters re-read the command every 2 s, and output
+                // followers poll the stored log.
                 Ok(None) => {
-                    hub.refresh_revoked().await;
-                    hub.deliver_pending().await;
+                    hub.routing_changed(RoutingEvent::Changed);
+                    catch_up.notify_one();
                 }
                 Ok(Some(n)) => match n.channel() {
                     c if c == db::CHANNEL_COMMANDS => {

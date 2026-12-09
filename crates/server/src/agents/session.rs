@@ -60,7 +60,43 @@ pub const MAX_QUEUED_OUTPUT: usize = 8 * 1024 * 1024;
 struct FrameTx {
     tx: mpsc::UnboundedSender<Frame>,
     queued: Arc<AtomicUsize>,
-    dropped: bool,
+    /// Output dropped since the consumer last kept up: (chunks, bytes).
+    dropped: (u64, u64),
+}
+
+impl FrameTx {
+    /// Queues an output frame (counted against [`MAX_QUEUED_OUTPUT`]).
+    fn send_output(&self, chunk: pb::LogChunk) {
+        self.queued.fetch_add(chunk.data.len(), Ordering::AcqRel);
+        let _ = self.tx.send(Frame::Log(chunk));
+    }
+
+    /// Queues the notice about output dropped so far, if any, and resets
+    /// the count.
+    fn flush_dropped(&mut self, server: ServerId, request_id: &str) {
+        let (chunks, bytes) = std::mem::take(&mut self.dropped);
+        if bytes == 0 && chunks == 0 {
+            return;
+        }
+        tracing::info!(server = %server, request_id, chunks, bytes,
+            "command output is stored again after dropping some");
+        self.send_output(dropped_notice(chunks, bytes));
+    }
+}
+
+/// The output line marking a gap in a request's output (a `System` chunk,
+/// like the agent's own notice when its outbox overflows).
+#[must_use]
+pub fn dropped_notice(chunks: u64, bytes: u64) -> pb::LogChunk {
+    pb::LogChunk {
+        stream: pb::log_chunk::Stream::System.into(),
+        data: format!(
+            "[kubeify: {chunks} chunk(s), {bytes} byte(s) of output dropped: the control plane \
+             could not store it as fast as it arrived]\n"
+        )
+        .into_bytes(),
+        offset: 0,
+    }
 }
 
 /// The frames of one request (see [`SessionHandle::start`]).
@@ -157,7 +193,7 @@ impl SessionHandle {
                 FrameTx {
                     tx,
                     queued: queued.clone(),
-                    dropped: false,
+                    dropped: (0, 0),
                 },
             );
         }
@@ -262,19 +298,29 @@ impl SessionHandle {
         };
         match r.get_mut(request_id) {
             Some(tx) => {
-                if let Frame::Log(c) = &frame {
-                    let len = c.data.len();
-                    if tx.queued.load(Ordering::Acquire) + len > MAX_QUEUED_OUTPUT {
-                        if !tx.dropped {
-                            tx.dropped = true;
-                            tracing::warn!(server = %self.server_id, request_id,
-                                "command output arrives faster than it is stored; dropping output");
+                match frame {
+                    Frame::Log(c) => {
+                        let len = c.data.len();
+                        if tx.queued.load(Ordering::Acquire) + len > MAX_QUEUED_OUTPUT {
+                            if tx.dropped == (0, 0) {
+                                tracing::warn!(server = %self.server_id, request_id,
+                                    "command output arrives faster than it is stored; dropping output");
+                            }
+                            tx.dropped.0 += 1;
+                            tx.dropped.1 += u64::try_from(len).unwrap_or(u64::MAX);
+                            return true;
                         }
-                        return true;
+                        // Output fits again: mark the gap first.
+                        tx.flush_dropped(self.server_id, request_id);
+                        tx.send_output(c);
                     }
-                    tx.queued.fetch_add(len, Ordering::AcqRel);
+                    frame => {
+                        if terminal {
+                            tx.flush_dropped(self.server_id, request_id);
+                        }
+                        let _ = tx.tx.send(frame);
+                    }
                 }
-                let _ = tx.tx.send(frame);
                 if terminal {
                     r.remove(request_id);
                 }
@@ -1284,6 +1330,55 @@ mod renewal_tests {
 mod decommission_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn chunk(len: usize) -> pb::LogChunk {
+        pb::LogChunk {
+            stream: pb::log_chunk::Stream::Stdout.into(),
+            data: vec![b'x'; len],
+            offset: 0,
+        }
+    }
+
+    /// Output beyond [`MAX_QUEUED_OUTPUT`] is dropped, and once output fits
+    /// again a notice says how much went missing (each gap counted on its
+    /// own); a gap at the end is reported before the result.
+    #[test]
+    fn dropped_output_is_counted_and_reported_when_output_resumes() {
+        let (tx, _rx) = mpsc::channel(4);
+        let h = SessionHandle::new(ServerId::from_uuid(Uuid::now_v7()), tx);
+        let mut frames = h.attach("r".into());
+        let half = MAX_QUEUED_OUTPUT / 2;
+        assert!(h.route("r", Frame::Log(chunk(half))));
+        assert!(h.route("r", Frame::Log(chunk(half))));
+        // Full: two chunks are dropped.
+        assert!(h.route("r", Frame::Log(chunk(10))));
+        assert!(h.route("r", Frame::Log(chunk(20))));
+        let text = |f: Option<Frame>| match f {
+            Some(Frame::Log(c)) => (c.stream, String::from_utf8_lossy(&c.data).into_owned()),
+            other => panic!("expected output, got {other:?}"),
+        };
+        assert_eq!(text(frames.try_recv()).1.len(), half);
+        // The consumer catches up; the next chunk comes after the notice.
+        assert!(h.route("r", Frame::Log(chunk(5))));
+        assert_eq!(text(frames.try_recv()).1.len(), half);
+        let (stream, notice) = text(frames.try_recv());
+        assert_eq!(stream, i32::from(pb::log_chunk::Stream::System));
+        assert!(
+            notice.contains("2 chunk(s), 30 byte(s) of output dropped"),
+            "{notice}"
+        );
+        assert_eq!(text(frames.try_recv()).1, "xxxxx");
+        assert!(frames.try_recv().is_none());
+
+        // A second gap is counted afresh and reported before the result.
+        assert!(h.route("r", Frame::Log(chunk(MAX_QUEUED_OUTPUT))));
+        assert!(h.route("r", Frame::Log(chunk(7))));
+        assert!(h.route("r", Frame::Result(Box::default())));
+        assert_eq!(text(frames.try_recv()).1.len(), MAX_QUEUED_OUTPUT);
+        let (_, notice) = text(frames.try_recv());
+        assert!(notice.contains("1 chunk(s), 7 byte(s)"), "{notice}");
+        assert!(matches!(frames.try_recv(), Some(Frame::Result(_))));
+    }
 
     /// The API handler and the NOTIFY listener revoke a removed server at
     /// the same time: exactly one of them ends the live stream (and so

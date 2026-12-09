@@ -352,6 +352,11 @@ pub async fn ingest(
 }
 
 /// Fans `kubeify_logs` notifications out to this instance's live tails.
+///
+/// Notifications lost to a reconnect of the shared `LISTEN` connection, or
+/// because this listener fell behind, are harmless: each tail also reads
+/// the stored log every 2 s (`api::logs`), so a missed wake-up only delays
+/// lines by that much.
 pub async fn listen(pool: PgPool, tx: broadcast::Sender<Uuid>, stop: CancellationToken) {
     let mut backoff = Duration::from_millis(200);
     loop {

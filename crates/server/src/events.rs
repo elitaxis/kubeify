@@ -3,7 +3,10 @@
 //! One `LISTEN` connection per server instance ([`JobEventListener`])
 //! feeds a broadcast channel; each WebSocket subscribes and filters by job.
 //! Delivery is best-effort (Postgres `NOTIFY` is not durable), so consumers
-//! re-read the job row after lag and periodically.
+//! re-read the job row after lag and periodically. That covers events lost
+//! upstream too (a reconnect of the shared `LISTEN` connection, or this
+//! listener falling behind it): the job and deployment streams re-read
+//! every second or few, and the GitHub reporter keeps its periodic pass.
 
 use std::sync::Arc;
 use std::time::Duration;
