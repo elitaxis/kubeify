@@ -41,6 +41,8 @@
 //! finds less (no `SSH_CONNECTION` in a service, sshd not running yet).
 
 pub mod plan;
+/// When the service re-checks the policy.
+pub mod watch;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -519,7 +521,13 @@ pub struct Manager {
     /// re-read `agent.toml`.
     pinned: std::sync::atomic::AtomicBool,
     lock: Mutex<()>,
+    /// The backend detected last, and when (see [`BACKEND_RECHECK`]).
+    detected: std::sync::Mutex<Option<(std::time::Instant, Backend)>>,
 }
+
+/// How long an automatically detected backend is reused before it is
+/// detected again (detection runs `ufw status` and `firewall-cmd --state`).
+pub const BACKEND_RECHECK: Duration = Duration::from_secs(600);
 
 fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -565,6 +573,7 @@ impl Manager {
             settings: Mutex::new(settings),
             pinned: std::sync::atomic::AtomicBool::new(false),
             lock: Mutex::new(()),
+            detected: std::sync::Mutex::new(None),
         }
     }
 
@@ -635,6 +644,19 @@ impl Manager {
         {
             return Ok(b);
         }
+        if let Some((at, b)) = self.detected.lock().ok().and_then(|d| *d)
+            && at.elapsed() < BACKEND_RECHECK
+        {
+            return Ok(b);
+        }
+        let b = self.detect_backend_now().await?;
+        if let Ok(mut d) = self.detected.lock() {
+            *d = Some((std::time::Instant::now(), b));
+        }
+        Ok(b)
+    }
+
+    async fn detect_backend_now(&self) -> Result<Backend, FirewallError> {
         if self.exec.which("ufw")
             && self
                 .exec
