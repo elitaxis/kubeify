@@ -6,6 +6,7 @@ import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, 
 import { api, onApiProblem, rememberCsrfToken } from "./api"
 import type { SessionUser, SessionView, SetupStatusView } from "./api/types"
 import { clearCache } from "./data"
+import { DEFAULT_ROUTE, safeReturnTo } from "./return-to"
 
 export type SessionState =
   | { status: "loading" }
@@ -20,15 +21,8 @@ interface SessionContextValue {
 
 const SessionContext = createContext<SessionContextValue | null>(null)
 
-export const DEFAULT_ROUTE = "/projects" as Route
+export { DEFAULT_ROUTE, safeReturnTo }
 export const TWO_FACTOR_ROUTE = "/account/security" as Route
-
-// Only same-origin paths: "/x" but never "//host" or "/\host".
-export function safeReturnTo(value: string | null | undefined): Route {
-  if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return DEFAULT_ROUTE
-  if (value.startsWith("/login") || value.startsWith("/setup") || value.startsWith("/signup")) return DEFAULT_ROUTE
-  return value as Route
-}
 
 export function loginRoute(returnTo?: string): Route {
   if (!returnTo || returnTo === DEFAULT_ROUTE || returnTo === "/") return "/login" as Route

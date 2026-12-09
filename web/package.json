@@ -16,7 +16,8 @@
     "check:contrast": "node scripts/check-contrast.mjs",
     "gen:api": "node scripts/gen-api.mjs",
     "test:e2e": "playwright test",
-    "test:e2e:core": "playwright test -c playwright.core-flows.config.ts"
+    "test:e2e:core": "playwright test -c playwright.core-flows.config.ts",
+    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test \"tests/unit/**/*.test.mjs\""
   },
   "dependencies": {
     "@fontsource-variable/geist": "5.3.0",
