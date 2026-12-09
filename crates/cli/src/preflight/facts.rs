@@ -141,6 +141,8 @@ pub struct DatabaseFacts {
     pub redacted_url: String,
     /// Result of connecting (`Err`: why not, password never included).
     pub result: Result<DbInfo, String>,
+    /// How well the URL protects the connection in transit.
+    pub tls: kubeify_core::pgtls::TlsVerdict,
 }
 
 /// Everything the preflight evaluates.
@@ -259,6 +261,7 @@ pub async fn gather(p: &dyn Probe, opts: &GatherOptions) -> Facts {
         Some(url) => Some(DatabaseFacts {
             redacted_url: extdb::redact(url),
             result: p.postgres(url).await,
+            tls: kubeify_core::pgtls::assess(url),
         }),
         None => None,
     };

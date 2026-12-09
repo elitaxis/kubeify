@@ -502,6 +502,7 @@ impl Host for RealHost<'_> {
                 port: Some(st.port),
                 database_url: None,
                 database_url_file: external_file,
+                database_allow_insecure_tls: st.database_allow_insecure_tls,
                 kubeconfig: None,
             },
             domain: st.panel_domain.clone(),

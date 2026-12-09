@@ -210,6 +210,9 @@ pub struct StackConfig {
     pub jobs_class_kinds: Vec<String>,
     /// The master key is wrapped by Vault/OpenBao Transit (no key file).
     pub vault_transit: Option<crate::kms::VaultTransitState>,
+    /// External database: the operator accepted a URL that may connect in
+    /// plaintext to a public host (`database.allow_insecure_tls`).
+    pub database_allow_insecure_tls: bool,
 }
 
 /// Mesh part of the stack configuration.
@@ -491,6 +494,9 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             env.push(format!(
                 "KUBEIFY_DATABASE_URL_FILE={SECRETS_MOUNT}/{DATABASE_URL_FILE}"
             ));
+            if cfg.database_allow_insecure_tls {
+                env.push("KUBEIFY_DATABASE_ALLOW_INSECURE_TLS=true".to_owned());
+            }
         }
     }
     env.sort();
@@ -718,6 +724,7 @@ pub(crate) mod tests {
             jobs_classes: Vec::new(),
             jobs_class_kinds: Vec::new(),
             vault_transit: None,
+            database_allow_insecure_tls: false,
         }
     }
 

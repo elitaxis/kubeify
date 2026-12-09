@@ -652,6 +652,7 @@ pub fn restored_state(
         firewall_pending: false,
         jobs_classes: install.jobs_classes.clone(),
         jobs_class_kinds: install.jobs_class_kinds.clone(),
+        database_allow_insecure_tls: false,
         prerequisites_installed: Vec::new(),
         installed_at: now,
         updated_at: now,

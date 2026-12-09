@@ -13,6 +13,8 @@
 //! - [`deploy`]: Docker-mode deployments (resource spec and validation,
 //!   environment variable references, `.env`, the deployment state machine,
 //!   runtime policies, port allocation, placement).
+//! - [`pgtls`]: how well a `postgres://` URL protects the connection
+//!   (`sslmode` against public/private hosts).
 //! - [`registration`]: who may create an account.
 //! - [`routing`]: domains, redirects, middlewares and the Traefik dynamic
 //!   configuration generated per server (Phase 5).
@@ -37,6 +39,7 @@ pub mod join_token;
 pub mod mesh;
 pub mod node;
 pub mod ops;
+pub mod pgtls;
 pub mod registration;
 pub mod routing;
 pub mod secret;

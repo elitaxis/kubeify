@@ -130,6 +130,8 @@ pub struct Target {
     pub port: u16,
     /// Database.
     pub database: DatabaseSetting,
+    /// `--database-allow-insecure-tls` (or remembered from an earlier run).
+    pub database_allow_insecure_tls: bool,
     /// `--kubeconfig`.
     pub kubeconfig: Option<PathBuf>,
 }
@@ -195,11 +197,15 @@ impl Target {
                 p.mesh.as_str()
             )));
         }
+        let database_allow_insecure_tls = matches!(database, DatabaseSetting::External { .. })
+            && (args.database_allow_insecure_tls
+                || previous.is_some_and(|p| p.database_allow_insecure_tls));
         Ok(Self {
             mode: args.mode.or(previous.map(|p| p.mode)).unwrap_or_default(),
             mesh: args.mesh.or(previous.map(|p| p.mesh)).unwrap_or_default(),
             port,
             database,
+            database_allow_insecure_tls,
             kubeconfig: args
                 .kubeconfig
                 .clone()
@@ -218,6 +224,7 @@ impl Target {
                 DatabaseSetting::Bundled => Database::Bundled,
                 DatabaseSetting::External { .. } => Database::External,
             },
+            database_allow_insecure_tls: self.database_allow_insecure_tls,
         }
     }
 
@@ -266,6 +273,9 @@ pub struct Settings {
     pub jobs_class_kinds: Vec<String>,
     /// The master key is wrapped by Vault Transit (`--master-key-provider`).
     pub vault_transit: Option<crate::kms::VaultTransitState>,
+    /// The server may connect to its external database without verified
+    /// TLS ([`Target::database_allow_insecure_tls`]).
+    pub database_allow_insecure_tls: bool,
 }
 
 impl Settings {
@@ -324,6 +334,7 @@ impl Settings {
             jobs_classes,
             jobs_class_kinds,
             vault_transit: previous.and_then(|p| p.vault_transit.clone()),
+            database_allow_insecure_tls: target.database_allow_insecure_tls,
             join_port,
             internal_subnet,
             edge_subnet,
@@ -373,6 +384,7 @@ impl Settings {
             jobs_classes: self.jobs_classes.clone(),
             jobs_class_kinds: self.jobs_class_kinds.clone(),
             vault_transit: self.vault_transit.clone(),
+            database_allow_insecure_tls: self.database_allow_insecure_tls,
         }
     }
 
@@ -918,6 +930,7 @@ fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
                 && p.mesh == u.target.mesh
                 && p.kubeconfig == u.target.kubeconfig
                 && p.database == u.target.database.state()
+                && p.database_allow_insecure_tls == u.target.database_allow_insecure_tls
                 && p.master_key_created_at.is_some()
                 && p.tls
                     .as_ref()
@@ -1528,6 +1541,7 @@ async fn install(
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
         jobs_classes: settings.jobs_classes.clone(),
         jobs_class_kinds: settings.jobs_class_kinds.clone(),
+        database_allow_insecure_tls: target.database_allow_insecure_tls,
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
@@ -2949,6 +2963,7 @@ mod tests {
             firewall_pending: false,
             jobs_classes: vec![],
             jobs_class_kinds: vec![],
+            database_allow_insecure_tls: false,
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),

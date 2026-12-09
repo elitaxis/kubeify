@@ -165,6 +165,7 @@ async fn reconcile_real_stack_against_docker() {
         jobs_classes: Vec::new(),
         jobs_class_kinds: Vec::new(),
         vault_transit: None,
+        database_allow_insecure_tls: false,
     };
 
     let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))
