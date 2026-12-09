@@ -715,13 +715,13 @@ pub const KEYS: &[Key] = &[
         "leader.retry_interval",
         Kind::Duration,
         "5s",
-        "How often followers retry leader election.",
+        "How often an instance campaigns for the leader roles it does not hold (one statement for all of them).",
     ),
     key(
         "leader.check_interval",
         Kind::Duration,
         "5s",
-        "How often a leader verifies its lock connection.",
+        "How often an instance holding leader roles verifies its leader session (one connection for all its roles).",
     ),
     key(
         "deploy.edge_image",

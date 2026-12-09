@@ -1355,7 +1355,8 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
   renew its lease stops the handler before another worker may reclaim the
   job; cancellation is never undone by a retry.
 - Leadership: Postgres ends a vanished leader's session within
-  `3 × check_interval + op_timeout` (default 20 s), releasing its lock.
+  `3 × check_interval + op_timeout` (default 20 s), releasing its locks
+  (one session holds all of an instance's roles).
 
 ## Deployments (Phase 3): secrets, workloads, runtime policies
 

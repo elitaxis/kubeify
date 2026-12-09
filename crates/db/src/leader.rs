@@ -1,30 +1,42 @@
 //! Leader election for singleton work (schedulers, reconcilers, cert
 //! renewal, job pruning).
 //!
-//! Each role is a session-level `pg_try_advisory_lock` held on a **dedicated,
-//! non-pooled** connection: the lock lives exactly as long as that session,
-//! so an instance loses leadership as soon as Postgres ends the session, and
-//! a healthy leader keeps it without renewals.
+//! Each role is a session-level `pg_try_advisory_lock`. All roles of one
+//! instance (one `holder`) share a **single dedicated, non-pooled
+//! connection**, the *leader session*: every lock the instance holds lives
+//! exactly as long as that session, so an instance loses leadership as soon
+//! as Postgres ends the session, and a healthy leader keeps it without
+//! renewals. Roles are still independent: each is its own lock, so in HA
+//! every instance may win a different subset of them, and one role steps
+//! down (`pg_advisory_unlock`) without touching the others.
 //!
-//! The elector pings its connection every [`LeaderConfig::check_interval`].
-//! If a ping fails or times out it steps down immediately (cancelling the
-//! current [`Leadership`] token), reconnects and campaigns again.
+//! The session runs one statement per tick: while some role is not held it
+//! campaigns for all of them at once (`pg_try_advisory_lock` per role and
+//! the fencing-term bump of every role won, in one statement), which also
+//! proves the connection alive; otherwise it pings. Ticks come every
+//! [`LeaderConfig::retry_interval`] while a role is unheld and every
+//! [`LeaderConfig::check_interval`] while any is held (the shorter when
+//! both). If a statement fails or times out, **every** role the session
+//! held steps down at once (cancelling each current [`Leadership`] token);
+//! the session reconnects and campaigns again — the same as a role losing
+//! its own connection before, only for all of the instance's roles
+//! together.
 //!
 //! # Failover bound
 //!
 //! A cleanly stopped or crashed *process* closes its socket, so Postgres
-//! releases the lock at once. A crashed or partitioned *host* sends nothing,
-//! so the election connection sets server-side session limits (see
+//! releases the locks at once. A crashed or partitioned *host* sends
+//! nothing, so the session sets server-side limits (see
 //! [`session_settings`]): `idle_session_timeout` of
 //! `3 × check_interval + op_timeout` (a live leader is never idle longer
 //! than about one `check_interval`), plus TCP keepalives and
 //! `tcp_user_timeout` for a session stuck mid-statement. Postgres therefore
-//! ends a vanished leader's session — releasing the lock — within that
+//! ends a vanished leader's session — releasing its locks — within that
 //! timeout, and a follower takes over at its next attempt: **at most
 //! `3 × check_interval + op_timeout + retry_interval`** (25 s with the
 //! defaults) instead of the kernel's ~2 h TCP keepalive default.
 //!
-//! A partitioned leader notices on its next ping (bounded by `op_timeout`),
+//! A partitioned leader notices on its next tick (bounded by `op_timeout`),
 //! so singleton work must tolerate a brief overlap: make it idempotent,
 //! and/or use [`Leadership::term`] as a fencing token (it increases on every
 //! acquisition and is recorded in `leader_terms`).
@@ -37,20 +49,28 @@
 //! })
 //! .await;
 //! ```
+//!
+//! Elections are matched to a session by holder, database and
+//! [`LeaderConfig`]: every [`LeaderElection`] of the process with the same
+//! three shares one (started by the first, closed after the last stops).
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use crate::{DbError, LockKey};
 
 /// Election timing.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeaderConfig {
     /// How often a follower retries the lock.
     pub retry_interval: Duration,
@@ -143,18 +163,18 @@ pub struct LeaderElection {
     name: String,
     holder: String,
     key: LockKey,
-    options: PgConnectOptions,
+    /// The pool's connect options (no leader settings yet).
+    base: PgConnectOptions,
     config: LeaderConfig,
 }
 
 /// Postgres keeps at most 63 bytes of `application_name` and logs a notice
-/// on every connect when it has to cut it (seen in the Phase 10 load test:
-/// role names like `host_maintenance` plus a UUID holder are longer).
+/// on every connect when it has to cut it (seen in the Phase 10 load test).
 const MAX_APPLICATION_NAME: usize = 63;
 
-/// `kubeify-leader:<name>:<holder>`, cut to what Postgres keeps.
-fn application_name(name: &str, holder: &str) -> String {
-    let mut s = format!("kubeify-leader:{name}:{holder}");
+/// `kubeify-leader:<holder>`, cut to what Postgres keeps.
+fn application_name(holder: &str) -> String {
+    let mut s = format!("kubeify-leader:{holder}");
     if s.len() > MAX_APPLICATION_NAME {
         let mut end = MAX_APPLICATION_NAME;
         while !s.is_char_boundary(end) {
@@ -168,20 +188,17 @@ fn application_name(name: &str, holder: &str) -> String {
 impl LeaderElection {
     /// Elects a leader for `name` (e.g. `"scheduler"`). `holder` identifies
     /// this instance in `leader_terms` and `pg_stat_activity`. Connection
-    /// settings are copied from `pool`, but a separate connection is used.
+    /// settings are copied from `pool`, but the instance's leader session
+    /// (shared by its roles) is a separate connection.
     #[must_use]
     pub fn new(pool: &PgPool, name: impl Into<String>, holder: impl Into<String>) -> Self {
         let name = name.into();
-        let holder = holder.into();
         let key = LockKey::named(&format!("kubeify.leader.{name}"));
-        let options = (*pool.connect_options())
-            .clone()
-            .application_name(&application_name(&name, &holder));
         Self {
             name,
-            holder,
+            holder: holder.into(),
             key,
-            options,
+            base: (*pool.connect_options()).clone(),
             config: LeaderConfig::default(),
         }
     }
@@ -199,163 +216,60 @@ impl LeaderElection {
         self.key
     }
 
-    /// Connect options of the election connection, including the session
-    /// limits from [`session_settings`].
+    /// Connect options of the leader session, including the session limits
+    /// from [`session_settings`].
     #[must_use]
     pub fn connect_options(&self) -> PgConnectOptions {
-        self.options.clone().options(session_settings(&self.config))
+        self.base
+            .clone()
+            .application_name(&application_name(&self.holder))
+            .options(session_settings(&self.config))
     }
 
     /// Starts campaigning. The task ends (stepping down cleanly and
     /// unlocking) when `shutdown` is cancelled.
     pub fn spawn(self, shutdown: CancellationToken) -> (LeaderHandle, JoinHandle<()>) {
         let (tx, rx) = watch::channel(None);
-        let task = tokio::spawn(self.run(tx, shutdown));
+        let task = tokio::spawn(self.run(Arc::new(tx), shutdown));
         (LeaderHandle { rx }, task)
     }
 
-    async fn run(self, tx: watch::Sender<Option<Leadership>>, shutdown: CancellationToken) {
-        let role = self.name.as_str();
+    async fn run(self, tx: Arc<watch::Sender<Option<Leadership>>>, shutdown: CancellationToken) {
         loop {
             if shutdown.is_cancelled() {
                 break;
             }
-            let mut conn = match self.connect().await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(role, error = %e, "leader election: connect failed");
-                    if self.pause(&shutdown, self.config.retry_interval).await {
-                        break;
-                    }
-                    continue;
-                }
-            };
-
-            // Campaign.
-            let term = loop {
-                match self.try_acquire(&mut conn).await {
-                    Ok(Some(term)) => break Some(term),
-                    Ok(None) => {
-                        if self.pause(&shutdown, self.config.retry_interval).await {
-                            close(conn).await;
-                            let _ = tx.send(None);
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(role, error = %e, "leader election: campaign failed");
-                        break None;
-                    }
-                }
-            };
-            let Some(term) = term else {
-                drop(conn);
-                if self.pause(&shutdown, self.config.retry_interval).await {
+            let session = Session::of(&self);
+            let registration = session.register(&self, tx.clone());
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    registration.step_down().await;
                     break;
                 }
-                continue;
-            };
-
-            let leadership = Leadership {
-                term,
-                token: CancellationToken::new(),
-            };
-            tracing::info!(role, term, holder = %self.holder, "acquired leadership");
-            let _ = tx.send(Some(leadership.clone()));
-
-            // Hold.
-            loop {
-                if self.pause(&shutdown, self.config.check_interval).await {
-                    leadership.token.cancel();
-                    let _ = tx.send(None);
-                    let _ = tokio::time::timeout(
-                        self.config.op_timeout,
-                        sqlx::query_scalar!(
-                            r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
-                            self.key.namespace,
-                            self.key.id
-                        )
-                        .fetch_one(&mut conn),
-                    )
-                    .await;
-                    close(conn).await;
-                    tracing::info!(role, term, "stepped down (shutdown)");
-                    return;
-                }
-                let ping = tokio::time::timeout(self.config.op_timeout, conn.ping()).await;
-                if !matches!(ping, Ok(Ok(()))) {
-                    leadership.token.cancel();
-                    let _ = tx.send(None);
-                    tracing::warn!(role, term, "lost leadership: connection check failed");
-                    break;
+                // The session task ended under us (its runtime shut down):
+                // campaign on a fresh one.
+                () = session.ended() => {
+                    drop(registration);
+                    tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(self.config.retry_interval) => {}
+                    }
                 }
             }
-            drop(conn);
         }
-        let _ = tx.send(None);
-    }
-
-    /// Sleeps; returns `true` if shutdown was requested.
-    async fn pause(&self, shutdown: &CancellationToken, d: Duration) -> bool {
-        tokio::select! {
-            () = shutdown.cancelled() => true,
-            () = tokio::time::sleep(d) => false,
-        }
-    }
-
-    async fn connect(&self) -> Result<PgConnection, DbError> {
-        match tokio::time::timeout(
-            self.config.op_timeout,
-            PgConnection::connect_with(&self.connect_options()),
-        )
-        .await
-        {
-            Ok(r) => Ok(r?),
-            Err(_) => Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
-        }
-    }
-
-    /// Tries the lock once; on success bumps and returns the fencing term.
-    async fn try_acquire(&self, conn: &mut PgConnection) -> Result<Option<i64>, DbError> {
-        let attempt = async {
-            let got = sqlx::query_scalar!(
-                r#"SELECT pg_try_advisory_lock($1, $2) AS "locked!""#,
-                self.key.namespace,
-                self.key.id
-            )
-            .fetch_one(&mut *conn)
-            .await?;
-            if !got {
-                return Ok::<_, DbError>(None);
-            }
-            let term = sqlx::query_scalar!(
-                r#"INSERT INTO leader_terms (name, term, holder) VALUES ($1, 1, $2)
-                   ON CONFLICT (name) DO UPDATE
-                   SET term = leader_terms.term + 1, holder = EXCLUDED.holder, acquired_at = now()
-                   RETURNING term"#,
-                self.name,
-                self.holder,
-            )
-            .fetch_one(&mut *conn)
-            .await?;
-            Ok(Some(term))
-        };
-        match tokio::time::timeout(self.config.op_timeout, attempt).await {
-            Ok(r) => r,
-            Err(_) => Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
-        }
+        tx.send_replace(None);
     }
 }
 
-/// Server-side settings of the election connection, so Postgres ends the
-/// session (releasing the lock) soon after the leader's host vanishes. See
-/// the module docs for the resulting failover bound.
+/// Server-side settings of the leader session, so Postgres ends the session
+/// (releasing the locks) soon after the leader's host vanishes. See the
+/// module docs for the resulting failover bound.
 #[must_use]
 pub fn session_settings(config: &LeaderConfig) -> Vec<(&'static str, String)> {
     let idle = idle_session_timeout(config);
     let keepalive_secs = config.check_interval.as_secs().clamp(1, 60);
     vec![
-        // PG 14+. A live leader pings every `check_interval`.
+        // PG 14+. A live leader runs a statement every `check_interval`.
         ("idle_session_timeout", format!("{}ms", idle.as_millis())),
         // Dead-peer detection while a statement is in flight.
         ("tcp_keepalives_idle", keepalive_secs.to_string()),
@@ -374,6 +288,393 @@ fn idle_session_timeout(config: &LeaderConfig) -> Duration {
 
 async fn close(conn: PgConnection) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
+}
+
+// ---------------------------------------------------------------------------
+// The shared leader session.
+
+/// Which elections share a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    holder: String,
+    host: String,
+    port: u16,
+    socket: Option<std::path::PathBuf>,
+    database: Option<String>,
+    username: String,
+    config: LeaderConfig,
+}
+
+impl SessionKey {
+    fn of(e: &LeaderElection) -> Self {
+        Self {
+            holder: e.holder.clone(),
+            host: e.base.get_host().to_owned(),
+            port: e.base.get_port(),
+            socket: e.base.get_socket().cloned(),
+            database: e.base.get_database().map(str::to_owned),
+            username: e.base.get_username().to_owned(),
+            config: e.config,
+        }
+    }
+}
+
+static SESSIONS: LazyLock<Mutex<HashMap<SessionKey, Weak<Session>>>> =
+    LazyLock::new(Mutex::default);
+static NEXT_ROLE: AtomicU64 = AtomicU64::new(1);
+
+enum Cmd {
+    Register(Role),
+    /// Step down (if leading), forget the role, then ack.
+    StepDown {
+        id: u64,
+        ack: oneshot::Sender<()>,
+    },
+}
+
+/// Handle on a session task; role tasks hold it, the registry a `Weak`.
+#[derive(Debug)]
+struct Session {
+    cmds: mpsc::UnboundedSender<Cmd>,
+    /// Cancelled when the session task ends.
+    ended: CancellationToken,
+}
+
+impl Session {
+    /// The running session for `e`'s holder, database and timing; started
+    /// on the current runtime if there is none.
+    fn of(e: &LeaderElection) -> Arc<Self> {
+        let key = SessionKey::of(e);
+        let mut sessions = SESSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = sessions.get(&key).and_then(Weak::upgrade)
+            && !s.ended.is_cancelled()
+        {
+            return s;
+        }
+        sessions.retain(|_, w| w.strong_count() > 0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ended = CancellationToken::new();
+        let session = Arc::new(Self {
+            cmds: tx,
+            ended: ended.clone(),
+        });
+        let actor = Actor {
+            holder: e.holder.clone(),
+            options: e.connect_options(),
+            config: e.config,
+            conn: None,
+            roles: Vec::new(),
+            ended,
+        };
+        tokio::spawn(actor.run(rx));
+        sessions.insert(key, Arc::downgrade(&session));
+        session
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        e: &LeaderElection,
+        tx: Arc<watch::Sender<Option<Leadership>>>,
+    ) -> Registration {
+        let id = NEXT_ROLE.fetch_add(1, Ordering::Relaxed);
+        let _ = self.cmds.send(Cmd::Register(Role {
+            id,
+            name: e.name.clone(),
+            key: e.key,
+            tx,
+            held: None,
+        }));
+        Registration {
+            id,
+            session: Some(self.clone()),
+        }
+    }
+
+    fn ended(&self) -> WaitForCancellationFuture<'_> {
+        self.ended.cancelled()
+    }
+}
+
+/// A role registered with a session. Dropping it (e.g. the role task was
+/// aborted) steps the role down too, without waiting.
+struct Registration {
+    id: u64,
+    session: Option<Arc<Session>>,
+}
+
+impl Registration {
+    /// Steps down and waits until the lock is released.
+    async fn step_down(mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let (ack, done) = oneshot::channel();
+        if session
+            .cmds
+            .send(Cmd::StepDown { id: self.id, ack })
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let (ack, _) = oneshot::channel();
+            let _ = session.cmds.send(Cmd::StepDown { id: self.id, ack });
+        }
+    }
+}
+
+struct Role {
+    id: u64,
+    name: String,
+    key: LockKey,
+    tx: Arc<watch::Sender<Option<Leadership>>>,
+    held: Option<Leadership>,
+}
+
+impl Role {
+    /// Ends the current leadership, if any; `true` if there was one.
+    fn lose(&mut self) -> Option<Leadership> {
+        let l = self.held.take()?;
+        l.token.cancel();
+        self.tx.send_replace(None);
+        Some(l)
+    }
+}
+
+/// Owns the leader session connection and every role's state.
+struct Actor {
+    holder: String,
+    options: PgConnectOptions,
+    config: LeaderConfig,
+    conn: Option<PgConnection>,
+    roles: Vec<Role>,
+    ended: CancellationToken,
+}
+
+impl Actor {
+    async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+        let mut due = Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmds.recv() => match cmd {
+                    // Every role task is gone.
+                    None => break,
+                    Some(Cmd::Register(role)) => {
+                        self.roles.push(role);
+                        // Campaign for it right away.
+                        due = Instant::now();
+                    }
+                    Some(Cmd::StepDown { id, ack }) => {
+                        self.step_down(id).await;
+                        let _ = ack.send(());
+                    }
+                },
+                () = tokio::time::sleep_until(due) => due = self.tick().await,
+            }
+        }
+        if let Some(conn) = self.conn.take() {
+            close(conn).await;
+        }
+    }
+
+    /// One campaign or ping. Returns when the next is due.
+    async fn tick(&mut self) -> Instant {
+        let now = Instant::now();
+        if self.roles.is_empty() {
+            if let Some(conn) = self.conn.take() {
+                close(conn).await;
+            }
+            return now + self.config.retry_interval;
+        }
+        if self.conn.is_none() {
+            match self.connect().await {
+                Ok(c) => self.conn = Some(c),
+                Err(e) => {
+                    tracing::warn!(holder = %self.holder, error = %e, "leader election: connect failed");
+                    return now + self.config.retry_interval;
+                }
+            }
+        }
+        let candidates = self.candidates();
+        let Some(conn) = self.conn.as_mut() else {
+            return now + self.config.retry_interval;
+        };
+        if candidates.is_empty() {
+            let ping = tokio::time::timeout(self.config.op_timeout, conn.ping()).await;
+            if !matches!(ping, Ok(Ok(()))) {
+                self.lose_all("connection check failed");
+                // Reconnect and campaign right away.
+                return Instant::now();
+            }
+            return now + self.config.check_interval;
+        }
+        match self.campaign(&candidates).await {
+            Ok(won) => {
+                for (idx, term) in won {
+                    let role = &mut self.roles[idx];
+                    let leadership = Leadership {
+                        term,
+                        token: CancellationToken::new(),
+                    };
+                    tracing::info!(role = %role.name, term, holder = %self.holder, "acquired leadership");
+                    role.held = Some(leadership.clone());
+                    role.tx.send_replace(Some(leadership));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(holder = %self.holder, error = %e, "leader election: campaign failed");
+                self.lose_all("campaign failed");
+                return now + self.config.retry_interval;
+            }
+        }
+        let leading = self.roles.iter().any(|r| r.held.is_some());
+        let campaigning = !self.candidates().is_empty();
+        now + match (leading, campaigning) {
+            (true, true) => self.config.check_interval.min(self.config.retry_interval),
+            (true, false) => self.config.check_interval,
+            (false, _) => self.config.retry_interval,
+        }
+    }
+
+    /// Indexes of the roles to campaign for: unheld, one per lock, and not
+    /// a lock this session already holds for another registration (advisory
+    /// locks are re-entrant within a session).
+    fn candidates(&self) -> Vec<usize> {
+        let held: HashSet<LockKey> = self
+            .roles
+            .iter()
+            .filter(|r| r.held.is_some())
+            .map(|r| r.key)
+            .collect();
+        let mut seen = HashSet::new();
+        self.roles
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.held.is_none() && !held.contains(&r.key) && seen.insert(r.key))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Tries every candidate's lock and bumps the term of each one won, in
+    /// one statement. Returns `(role index, term)` of the roles won.
+    async fn campaign(&mut self, candidates: &[usize]) -> Result<Vec<(usize, i64)>, DbError> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or(DbError::Sqlx(sqlx::Error::PoolTimedOut))?;
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|&i| self.roles[i].name.clone())
+            .collect();
+        let namespaces: Vec<i32> = candidates
+            .iter()
+            .map(|&i| self.roles[i].key.namespace)
+            .collect();
+        let ids: Vec<i32> = candidates.iter().map(|&i| self.roles[i].key.id).collect();
+        // A role's term only moves when its lock was won in this statement.
+        // Should the statement fail after taking a lock, the caller drops
+        // the connection, which releases it.
+        let attempt = sqlx::query!(
+            r#"WITH won AS (
+                   SELECT c.name FROM unnest($1::text[], $2::int4[], $3::int4[]) AS c(name, namespace, id)
+                   WHERE pg_try_advisory_lock(c.namespace, c.id)
+               )
+               INSERT INTO leader_terms (name, term, holder)
+               SELECT name, 1, $4 FROM won
+               ON CONFLICT (name) DO UPDATE
+               SET term = leader_terms.term + 1, holder = EXCLUDED.holder, acquired_at = now()
+               RETURNING name AS "name!", term AS "term!""#,
+            &names,
+            &namespaces,
+            &ids,
+            self.holder,
+        )
+        .fetch_all(&mut *conn);
+        let rows = match tokio::time::timeout(self.config.op_timeout, attempt).await {
+            Ok(r) => r?,
+            Err(_) => return Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let pos = names.iter().position(|n| *n == row.name)?;
+                Some((candidates[pos], row.term))
+            })
+            .collect())
+    }
+
+    /// The session is gone (or suspect): every role it held steps down, and
+    /// the connection is dropped (releasing anything still locked).
+    fn lose_all(&mut self, why: &str) {
+        self.conn = None;
+        for role in &mut self.roles {
+            if let Some(l) = role.lose() {
+                tracing::warn!(role = %role.name, term = l.term, "lost leadership: {why}");
+            }
+        }
+    }
+
+    async fn step_down(&mut self, id: u64) {
+        let Some(pos) = self.roles.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let mut role = self.roles.remove(pos);
+        let Some(l) = role.lose() else {
+            return;
+        };
+        let unlocked = match self.conn.as_mut() {
+            Some(conn) => matches!(
+                tokio::time::timeout(
+                    self.config.op_timeout,
+                    sqlx::query_scalar!(
+                        r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
+                        role.key.namespace,
+                        role.key.id
+                    )
+                    .fetch_one(&mut *conn),
+                )
+                .await,
+                Ok(Ok(true))
+            ),
+            None => true,
+        };
+        if !unlocked {
+            // Unsure whether the lock is still held: drop the session.
+            self.lose_all("unlock failed");
+        }
+        tracing::info!(role = %role.name, term = l.term, "stepped down (shutdown)");
+    }
+
+    async fn connect(&self) -> Result<PgConnection, DbError> {
+        match tokio::time::timeout(
+            self.config.op_timeout,
+            PgConnection::connect_with(&self.options),
+        )
+        .await
+        {
+            Ok(r) => Ok(r?),
+            Err(_) => Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        }
+    }
+}
+
+impl Drop for Actor {
+    fn drop(&mut self) {
+        // However the task ends (also when its runtime shuts down), nobody
+        // may keep believing they lead.
+        for role in &mut self.roles {
+            role.lose();
+        }
+        self.ended.cancel();
+    }
 }
 
 /// Runs `task` whenever this instance leads, until `shutdown`.
@@ -417,10 +718,10 @@ mod tests {
 
     #[test]
     fn application_name_fits_postgres() {
-        let n = application_name("host_maintenance", "01a23f70-c7f5-71a8-987d-0591ac434998");
+        let n = application_name("01a23f70-c7f5-71a8-987d-0591ac434998-and-a-long-suffix");
         assert_eq!(n.len(), MAX_APPLICATION_NAME);
-        assert!(n.starts_with("kubeify-leader:host_maintenance:01a23f70"));
-        assert_eq!(application_name("agents", "x"), "kubeify-leader:agents:x");
+        assert!(n.starts_with("kubeify-leader:01a23f70"));
+        assert_eq!(application_name("x"), "kubeify-leader:x");
     }
 
     #[test]
