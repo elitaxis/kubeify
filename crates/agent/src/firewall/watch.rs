@@ -11,7 +11,8 @@
 //!   k3s's state (modification times and sizes, compared every
 //!   [`FILES_EVERY`]; no process is started for that);
 //! - every [`FILES_EVERY`] while the last refresh failed (the previous
-//!   rules stay; the apply is retried);
+//!   rules stay; the apply is retried) or an unconfirmed apply is pending
+//!   (settled once it outlived its revert timer);
 //! - and every [`BACKSTOP_EVERY`] regardless (sshd restarted on another
 //!   port without a configuration change, anything missed).
 //!
@@ -186,7 +187,9 @@ pub async fn run(fw: Arc<Manager>, paths: Paths, stop: CancellationToken) {
             }
             _ = poll.tick() => {
                 let now = fingerprint(&files);
-                if now == last_files && !failing {
+                // An unconfirmed apply is settled by a refresh once it
+                // outlived its revert timer: check as often as before.
+                if now == last_files && !failing && fw.pending().is_none() {
                     continue;
                 }
                 let changed = now != last_files;
