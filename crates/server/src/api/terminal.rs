@@ -22,10 +22,11 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use super::logs::check_origin;
-use super::resources::load_authorized;
+use super::resources::{load_authorized, resource_target};
 use crate::actor::Caller;
 use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
+use crate::auth::live::{Need, StreamAuth};
 use crate::auth::login::Reauth;
 use crate::auth::session::{MaybeSession, SessionCaller};
 use crate::deploy::ops::resource_audit;
@@ -289,6 +290,11 @@ pub async fn open_terminal(
         org: Some(r.org_id),
         title: format!("{} / {container}", r.slug),
         preopened: None,
+        auth: StreamAuth::new(
+            &caller,
+            session.as_ref().map(|s| s.id),
+            Need::Permission(Permission::TerminalOpen, resource_target(&r)),
+        ),
     };
     Ok(ws.on_upgrade(move |socket| term::run(socket, bridge)))
 }
@@ -297,16 +303,7 @@ pub async fn open_terminal(
 /// pool) who also holds `host_shell:open` at org scope somewhere.
 pub fn authorize_host_shell(caller: &Caller) -> Result<(), ApiError> {
     caller.authorize_instance(InstancePermission::Servers)?;
-    let held = caller.actor.grants().iter().any(|g| {
-        let target = Target::Org {
-            org_id: g.scope.org_id(),
-        };
-        caller
-            .actor
-            .permissions_at(&target)
-            .contains(Permission::HostShellOpen)
-    });
-    if held {
+    if crate::auth::live::host_shell_allowed(&caller.actor) {
         Ok(())
     } else {
         Err(ApiError::from(CoreError::from(
@@ -547,6 +544,7 @@ pub async fn open_host_shell(
         org: None,
         title: format!("host shell on {name}"),
         preopened: None,
+        auth: StreamAuth::new(&sc.caller, Some(sc.session.id), Need::HostShell),
     };
     Ok(ws.on_upgrade(move |socket| term::run(socket, bridge)))
 }

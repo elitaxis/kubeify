@@ -8,7 +8,9 @@
 
 use kubeify_core::authz::{BuiltinRole, Grant, PermissionSet, Scope};
 use kubeify_core::registration::RegistrationMode;
-use kubeify_core::{EnvironmentId, InviteId, MembershipId, OrgId, ProjectId, RoleId, UserId};
+use kubeify_core::{
+    ApiTokenId, EnvironmentId, InviteId, MembershipId, OrgId, ProjectId, RoleId, SessionId, UserId,
+};
 use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
 
@@ -288,28 +290,100 @@ pub async fn load_grants<'e>(e: impl PgExecutor<'e>, user: UserId) -> Result<Vec
     )
     .fetch_all(e)
     .await?;
-    let mut grants = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Some(scope) = scope_of(r.org_id, r.project_id, r.environment_id) else {
-            continue;
-        };
-        if r.builtin {
-            match BuiltinRole::from_id(r.role_id) {
-                Some(role) => grants.push(Grant::builtin(scope, role)),
-                // A built-in role added by a newer release: grants nothing here.
-                None => {
-                    tracing::warn!(role_id = %r.role_id, "unknown built-in role; ignoring grant")
-                }
-            }
-        } else {
-            let (perms, unknown) = PermissionSet::parse_lenient(&r.permissions);
-            if !unknown.is_empty() {
-                tracing::debug!(role_id = %r.role_id, ?unknown, "ignoring unknown permissions");
-            }
-            grants.push(Grant::custom(scope, r.role_id, perms));
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            grant_of(
+                r.org_id,
+                r.project_id,
+                r.environment_id,
+                r.role_id,
+                r.builtin,
+                &r.permissions,
+            )
+        })
+        .collect())
+}
+
+/// One membership row as a [`Grant`] (`None`: an invalid scope, or a
+/// built-in role added by a newer release, which grants nothing here).
+fn grant_of(
+    org_id: OrgId,
+    project_id: Option<ProjectId>,
+    environment_id: Option<EnvironmentId>,
+    role_id: RoleId,
+    builtin: bool,
+    permissions: &[String],
+) -> Option<Grant> {
+    let scope = scope_of(org_id, project_id, environment_id)?;
+    if builtin {
+        let role = BuiltinRole::from_id(role_id);
+        if role.is_none() {
+            tracing::warn!(role_id = %role_id, "unknown built-in role; ignoring grant");
         }
+        role.map(|role| Grant::builtin(scope, role))
+    } else {
+        let (perms, unknown) = PermissionSet::parse_lenient(permissions);
+        if !unknown.is_empty() {
+            tracing::debug!(role_id = %role_id, ?unknown, "ignoring unknown permissions");
+        }
+        Some(Grant::custom(scope, role_id, perms))
     }
-    Ok(grants)
+}
+
+/// What a long-lived stream (terminal, live logs, deployment events)
+/// re-checks on its tick, in one query: whether `user` is still active
+/// and the browser `session` or API `token` it authenticated with (when
+/// given) is still live — not revoked, not expired, not idle-expired.
+/// `Some((instance_admin, grants))` while it is, `None` once it is not.
+pub async fn live_principal<'e>(
+    e: impl PgExecutor<'e>,
+    user: UserId,
+    session: Option<SessionId>,
+    token: Option<ApiTokenId>,
+) -> Result<Option<(bool, Vec<Grant>)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT u.instance_admin,
+                  m.org_id AS "org_id?: OrgId", m.project_id AS "project_id?: ProjectId",
+                  m.environment_id AS "environment_id?: EnvironmentId",
+                  m.role_id AS "role_id?: RoleId", r.builtin AS "builtin?",
+                  r.permissions AS "permissions?"
+           FROM users u
+           LEFT JOIN memberships m ON m.user_id = u.id
+           LEFT JOIN roles r ON r.id = m.role_id
+           WHERE u.id = $1 AND u.status = 'active' AND u.deleted_at IS NULL
+             AND ($2::uuid IS NULL OR EXISTS (
+                   SELECT 1 FROM sessions s
+                   WHERE s.id = $2 AND s.user_id = u.id AND s.revoked_at IS NULL
+                     AND s.expires_at > now() AND s.idle_expires_at > now()))
+             AND ($3::uuid IS NULL OR EXISTS (
+                   SELECT 1 FROM api_tokens t
+                   WHERE t.id = $3 AND t.user_id = u.id AND t.revoked_at IS NULL
+                     AND t.expires_at > now()))"#,
+        user as UserId,
+        session.map(|s| s.as_uuid()),
+        token.map(|t| t.as_uuid()),
+    )
+    .fetch_all(e)
+    .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let instance_admin = first.instance_admin;
+    let grants = rows
+        .iter()
+        .filter_map(|r| {
+            grant_of(
+                r.org_id?,
+                r.project_id,
+                r.environment_id,
+                r.role_id?,
+                r.builtin?,
+                r.permissions.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    Ok(Some((instance_admin, grants)))
 }
 
 /// Builds a [`Scope`] from nullable scope columns.

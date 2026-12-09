@@ -22,7 +22,7 @@ import { repositoryOf } from "./model"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
 import { draftFromSource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
-import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
+import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, unsealedWithoutContent, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
 
 const READ_ONLY = "Only people who can change this resource can edit these."
@@ -467,10 +467,12 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
   const { resource, perms } = useResource()
   const initial: FileDraft[] = (resource.spec.files ?? []).map((mount) => {
     const view = resource.files.find((file) => file.path === mount.path)
-    return { ...mount, content: view?.secret ? "" : (view?.content ?? ""), stored: true }
+    return { ...mount, content: view?.secret ? "" : (view?.content ?? ""), stored: true, storedSecret: Boolean(view?.secret) }
   })
   const [files, setFiles] = useState(initial)
-  const { save, errors, pending } = useSpecSave()
+  const { save, errors: saveErrors, pending } = useSpecSave()
+  const [localErrors, setLocalErrors] = useState<FieldErrors>({})
+  const errors = { ...saveErrors, ...localErrors }
   const secrets = resource.files.filter((file) => file.secret)
   const dirty = JSON.stringify(files) !== JSON.stringify(initial)
   return (
@@ -479,6 +481,9 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
+          const unsealed = unsealedWithoutContent(files)
+          setLocalErrors(unsealed)
+          if (Object.keys(unsealed).length > 0) return
           void save(
             { files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) },
             { files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) },

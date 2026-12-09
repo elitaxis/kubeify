@@ -306,6 +306,14 @@ pub async fn open(
         org: Some(r.org_id),
         title: format!("{} / {pod}", r.slug),
         preopened: Some(channel),
+        auth: crate::auth::live::StreamAuth::new(
+            caller,
+            req.session.map(kubeify_core::SessionId::from_uuid),
+            crate::auth::live::Need::Permission(
+                Permission::TerminalOpen,
+                crate::api::resources::resource_target(r),
+            ),
+        ),
     };
     Ok(ws.on_upgrade(move |socket| term::run(socket, bridge)))
 }

@@ -282,6 +282,8 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
             ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
             ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
             ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+            // Open terminals re-check their caller every second.
+            ("KUBEIFY_SERVER_STREAM_RECHECK_INTERVAL", "1s"),
         ],
     )
     .await;
@@ -679,6 +681,70 @@ async fn operations_end_to_end() {
         actions.contains(&"terminal.open") && actions.contains(&"terminal.close"),
         "{audit}"
     );
+
+    // A terminal closes once its user loses `terminal:open` (membership
+    // removed), within a re-check interval.
+    let member = common::user(&ctx._db, "terminal-member@example.com").await;
+    let joined = common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": member.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
+    let mut term = ws(
+        &api,
+        &member.id.to_string(),
+        &format!("/api/v1/resources/{app_id}/terminal?cols=80&rows=24"),
+    )
+    .await;
+    let mut out = String::new();
+    read_until(&mut term, &mut out, "\"opened\"").await;
+    term.send(Message::Binary(b"echo still-$((20+1))\n".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut term, &mut out, "still-21").await;
+    expect(
+        &api.delete(
+            &format!("/api/v1/memberships/{}", joined["id"].as_str().unwrap()),
+            None,
+        )
+        .await,
+        204,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let close = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "terminal stayed open: {out}"
+        );
+        match tokio::time::timeout(Duration::from_secs(5), term.next()).await {
+            Ok(Some(Ok(Message::Close(f)))) => break f,
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("terminal ended without a close frame: {out}"),
+        }
+    };
+    let close = close.expect("a close frame");
+    assert_eq!(u16::from(close.code), 1008, "{close:?}");
+    assert!(close.reason.contains("revoked"), "{close:?}");
+    assert!(out.contains("access revoked"), "closed message: {out}");
+    wait_for(
+        "revoked terminal recorded",
+        Duration::from_secs(20),
+        || async {
+            let reason: Option<String> = sqlx::query_scalar(
+            "SELECT close_reason FROM terminal_sessions WHERE user_id = $1 AND state = 'closed'",
+        )
+        .bind(member.id.as_uuid())
+        .fetch_optional(&ctx._db.pool)
+        .await
+        .unwrap()
+        .flatten();
+            reason.is_some_and(|r| r.contains("revoked"))
+        },
+    )
+    .await;
 
     // ------------------------------------------------- file browser
     let vols = expect(
@@ -1400,5 +1466,63 @@ async fn host_shell_needs_reauth_and_is_recorded() {
     ] {
         assert!(audit.iter().any(|x| x == a), "{a} missing: {audit:?}");
     }
+
+    // An open host shell closes when its browser session ends (signed
+    // out), within a re-check interval.
+    let t = b
+        .post(&tickets, json!({"current_password": PW}))
+        .await
+        .expect(201);
+    let shell_session = t["session_id"].as_str().unwrap().to_owned();
+    let (mut sh, _) = open(t["ticket"].as_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    let mut out = String::new();
+    sh.send(Message::Binary(b"echo open-$((3+4))\n".to_vec().into()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !out.contains("open-7") {
+        assert!(tokio::time::Instant::now() < deadline, "{out}");
+        match tokio::time::timeout(Duration::from_secs(5), sh.next()).await {
+            Ok(Some(Ok(Message::Binary(d)))) => out.push_str(&String::from_utf8_lossy(&d)),
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("host shell ended early: {out}"),
+        }
+    }
+    b.post("/api/v1/auth/logout", json!({})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let close = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host shell stayed open: {out}"
+        );
+        match tokio::time::timeout(Duration::from_secs(5), sh.next()).await {
+            Ok(Some(Ok(Message::Close(f)))) => break f,
+            Ok(Some(Ok(Message::Text(t)))) => out.push_str(&t),
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("host shell ended without a close frame: {out}"),
+        }
+    };
+    let close = close.expect("a close frame");
+    assert_eq!(u16::from(close.code), 1008, "{close:?}");
+    assert!(close.reason.contains("signed out"), "{close:?}");
+    wait_for(
+        "signed-out host shell recorded",
+        Duration::from_secs(20),
+        || async {
+            let reason: Option<String> = sqlx::query_scalar(
+            "SELECT close_reason FROM terminal_sessions WHERE id = $1::uuid AND state = 'closed'",
+        )
+        .bind(&shell_session)
+        .fetch_optional(&ctx._db.pool)
+        .await
+        .unwrap()
+        .flatten();
+            reason.is_some_and(|r| r.contains("signed out"))
+        },
+    )
+    .await;
     ctx.finish().await;
 }

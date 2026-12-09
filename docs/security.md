@@ -1049,7 +1049,7 @@ decides. Everything below produces that identity.
   add/remove and linking a sign-in provider; other sessions are revoked on
   password change and reset.
   Role and instance-admin changes need no rotation: grants are loaded on
-  every request.
+  every request (and re-read by open streams, below).
 - **Session management**: `GET /me/sessions` (device, IP, sign-in methods,
   last seen), `DELETE /me/sessions/{id}` (remote revoke),
   `POST /me/sessions/revoke-all` (sign out everywhere, optionally keeping
@@ -1057,6 +1057,29 @@ decides. Everything below produces that identity.
   API token; the dashboard offers that checked; the count is returned and
   audited as `tokens_revoked`), `POST /auth/logout`. Disabled users' sessions and
   tokens stop working immediately.
+- **Open streams re-check their caller.** A WebSocket is authorized at
+  its handshake; terminals, host shells, live log tails and deployment
+  event streams then re-check the caller every
+  `server.stream_recheck_interval` (30 s by default, at most 60 s) with one
+  query: the browser session or API token the handshake used must still be
+  live (not revoked, not expired, not idle-expired), the user active and
+  not deleted, and the stream's permission (`terminal:open`, host-shell
+  access, `log:read`, `resource:read`) must still hold on its target with
+  the user's current grants. Otherwise the stream closes with WebSocket
+  code 1008 and the reason (`signed out: …` or `access revoked: …`;
+  terminals also send a `closed` message and record it as the session's
+  close reason and in `terminal.close`). A deployment event stream that
+  loses only `log:read` stays open without log lines. The check reads the
+  database, so a revocation on any control-plane instance reaches streams
+  held by every other one within an interval. Three failed checks in a row
+  (database errors) also close the stream.
+- **Return paths after sign-in** (`return_to`) are same-origin paths only:
+  the server refuses anything else; the dashboard refuses values with a
+  control character or a backslash (browsers drop tab and newline from
+  URLs, so `/%09/evil.example` would become `//evil.example`), resolves the
+  rest against its own origin, keeps it only when the origin is unchanged
+  and the path does not start with `//`, and navigates to the normalised
+  path.
 - **Mandatory 2FA** (`require_two_factor`, instance setting): a session of
   a user without TOTP or a passkey may only reach sign-in, session and
   enrollment routes (`403`, `reason: two_factor_setup_required`); that
@@ -1381,7 +1404,11 @@ Reveals (`POST /variables/{id}/reveal`, `POST
 anything. Variable history and audit entries never contain secret values;
 when a variable becomes secret its earlier history values are scrubbed.
 (Audit entries written while it was not secret keep the value: the audit
-log is append-only.) Registry passwords are write-only.
+log is append-only.) Registry passwords are write-only. A secret
+variable or secret file becomes non-secret only with a new value or new
+content (`required` / `file_content_required`, 422): the stored secret is
+never unsealed into a value that `env:read` or `resource:read` shows. A
+plain variable or file made secret is sealed in place.
 
 **Secrets on the server.** Environment variables are visible to whoever
 can run `docker inspect` (root). For values that must not be, set
@@ -1404,16 +1431,25 @@ command ends — by the request, by a guard when the request is dropped
 first, or by housekeeping after a crash.
 
 **Shared variable groups.** `${{ shared.GROUP.NAME }}` resolves only
-through a group attached to the resource being resolved (attaching needs
-`env:read` on the group); otherwise it is `reference_group_not_attached`
-(a warning when written, a refused deploy). Writing a reference to a group
-the author cannot read is refused outright (`reference_group_forbidden`,
-on create, update and `.env` import), so a later attachment by someone
-else does not hand the author a group they were never allowed to see. An
-attached group is visible to whoever controls the resource it is attached
-to (they can reference it from the resource's own variables and read the
-running container's environment): attach a group only where its readers
-should be.
+through a group attached to the resource being resolved; otherwise it is
+`reference_group_not_attached` (a warning when written, a refused
+deploy). Attaching hands the resource every variable of the group, so it
+needs `env:read` on the group and, when the group holds any secret
+variable, `env:read_secret` on it too (`group_forbidden`, 422); groups
+already attached stay when someone edits the list. Writing a reference to
+a group the author cannot read, or to a **secret** variable of a group
+where the author lacks `env:read_secret`, is refused outright
+(`reference_group_forbidden`, on create, update and `.env` import), so a
+later attachment by someone else does not hand the author secrets they
+were never allowed to see. An attached group is visible to whoever
+controls the resource it is attached to (they can reference it from the
+resource's own variables and read the running container's environment):
+attach a group only where its readers should be. Attachments are checked
+when made: a secret added to (or a variable made secret in) a group that
+is already attached reaches those resources' controllers like the rest of
+the group; the write's response warns how many resources the group is
+attached to, so the group's writers decide what goes where it is
+attached.
 
 **Workload isolation.** Each environment gets its own Docker bridge
 network; Docker isolates bridge networks from each other, so projects and
@@ -1679,7 +1715,11 @@ collection deletes only images no current, in-flight or kept release runs.
   entries (host-shell tickets: `host_shell.ticket`). Sessions close after
   15 minutes without input and after 8 hours; at most 5 per user (the
   count and the new session's insert run under a per-user lock, so
-  concurrent opens cannot exceed it).
+  concurrent opens cannot exceed it). An open session closes within
+  `server.stream_recheck_interval` (30 s) once its browser session or API
+  token ends, its user is disabled, or `terminal:open` (host shells: the
+  host-shell access above) is removed — see "Open streams re-check their
+  caller".
 - **Recording** is off by default (`terminal_recording`). When on, it
   covers **both kinds, host shells included** — the most privileged
   sessions; an instance admin turns it on knowingly. Output
@@ -3095,7 +3135,10 @@ you apply on your installation.
   recovery key, which therefore decrypts everything without Vault. AWS KMS
   and GCP KMS are not built. ([n44](decisions.md#n44))
 - **Whoever controls a resource reads its attached variable groups**
-  (through its own variables or the running container). ([n7](decisions.md#n7))
+  (through its own variables or the running container). Attaching a group
+  that holds secrets needs `env:read_secret` on it, but the check is made
+  when attaching: a secret written later into an already-attached group
+  reaches those resources too (the writer is warned). ([n7](decisions.md#n7))
 - **Crypto-shredding is as fast as the eviction notification.** Another
   control-plane instance drops a deleted org's unwrapped data keys when it
   receives the `kubeify_keys` notification, normally within milliseconds of

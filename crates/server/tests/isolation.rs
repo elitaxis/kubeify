@@ -42,21 +42,20 @@ struct Ctx {
 }
 
 async fn setup() -> Ctx {
+    setup_with(&[]).await
+}
+
+async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let enroll = free_port();
-    let s = common::start_with_key(
-        &db,
-        &common::master_key(),
-        &[
-            (
-                "KUBEIFY_AGENT_ENROLL_LISTEN",
-                &format!("127.0.0.1:{enroll}"),
-            ),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
-        ],
-    )
-    .await;
+    let enroll_listen = format!("127.0.0.1:{enroll}");
+    let mut overrides = vec![
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll_listen.as_str()),
+        ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll_listen.as_str()),
+    ];
+    overrides.extend_from_slice(extra);
+    let s = common::start_with_key(&db, &common::master_key(), &overrides).await;
     let api = Api::new(&s, Some(&owner));
     let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
         .as_str()
@@ -1983,5 +1982,516 @@ async fn cron_runs_send_registry_credentials_only_to_their_registry() {
     // An image in registry B (the release changed source): nothing of A's.
     assert!(auth("registry-b.test/acme/jobs:2").await.is_none());
     assert!(auth("nginx:1").await.is_none());
+    c.s.shutdown().await;
+}
+
+/// Unticking `secret` on a stored secret file needs new content: the
+/// stored secret is never unsealed into a file anyone with
+/// `resource:read` can see (security review: secret files flipped to
+/// non-secret). Sealing a plain file stays a flag change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_files_are_not_unsealed_by_a_flag_change() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Files").await;
+    let role = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/roles"),
+                json!({"name": "Resource Editor", "permissions": [
+                    "org:read", "project:read", "resource:read", "resource:update", "env:read"]}),
+            )
+            .await,
+        201,
+    );
+    let editor_user = common::user(&c.db, "files-editor@example.com").await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": editor_user.id, "role_id": role["id"], "project_id": p1}),
+    )
+    .await;
+    let editor = Api::new(&c.s, Some(&editor_user));
+    let image = json!({"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"});
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env1}/resources"),
+                json!({"name": "app", "slug": "app", "kind": "app",
+                       "placement": {"server_id": c.server_id},
+                       "spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": true},
+                                          {"path": "/etc/app/plain.txt"}]},
+                       "files": [{"path": "/etc/app/key.pem", "content": "file-s3cret-KEY"},
+                                 {"path": "/etc/app/plain.txt", "content": "plain-text"}]}),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let unsealed = json!({"source": image,
+                          "files": [{"path": "/etc/app/key.pem", "secret": false},
+                                    {"path": "/etc/app/plain.txt"}]});
+
+    // The flag alone is refused (and changes nothing).
+    let refused = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "file_content_required");
+    assert_eq!(refused["errors"][0]["field"], "spec/files/0/secret");
+    let view = expect(&editor.get(&format!("/api/v1/resources/{rid}")).await, 200);
+    assert!(!view.to_string().contains("file-s3cret-KEY"), "{view}");
+    let key = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "/etc/app/key.pem")
+        .unwrap()
+        .clone();
+    assert_eq!(key["secret"], true, "{key}");
+    // Even the owner (who may read secrets) must give the content.
+    expect(
+        &owner
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed}),
+            )
+            .await,
+        422,
+    );
+
+    // With new content it is allowed, and the new content is what's kept.
+    let view = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": unsealed,
+                       "files": [{"path": "/etc/app/key.pem", "content": "replaced"}]}),
+            )
+            .await,
+        200,
+    );
+    assert!(!view.to_string().contains("file-s3cret-KEY"), "{view}");
+    let key = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "/etc/app/key.pem")
+        .unwrap()
+        .clone();
+    assert_eq!(key["secret"], false, "{key}");
+    assert_eq!(key["content"], "replaced", "{key}");
+
+    // Sealing a plain file is a flag change; its content is then hidden.
+    let view = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": false},
+                                          {"path": "/etc/app/plain.txt", "secret": true}]}}),
+            )
+            .await,
+        200,
+    );
+    assert!(!view.to_string().contains("plain-text"), "{view}");
+    let revealed = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/files/reveal"),
+                json!({"path": "/etc/app/plain.txt"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(revealed["content"], "plain-text");
+    // A flag change together with new content keeps the new content.
+    expect(
+        &owner
+            .patch(
+                &format!("/api/v1/resources/{rid}"),
+                json!({"spec": {"source": image,
+                                "files": [{"path": "/etc/app/key.pem", "secret": true},
+                                          {"path": "/etc/app/plain.txt", "secret": true}]},
+                       "files": [{"path": "/etc/app/key.pem", "content": "sealed-new"}]}),
+            )
+            .await,
+        200,
+    );
+    let revealed = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/files/reveal"),
+                json!({"path": "/etc/app/key.pem"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(revealed["content"], "sealed-new");
+    c.s.shutdown().await;
+}
+
+/// A group's secrets need `env:read_secret` on the group: attaching a
+/// group that holds secrets, and referencing one of its secret variables,
+/// are refused without it (security review: an org-level Viewer who
+/// maintains one project attached an org group of secrets to their app).
+/// A secret added to a group that is already attached is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn group_secrets_need_read_secret_to_attach_or_reference() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Mixed").await;
+    let user = common::user(&c.db, "viewer-maint@example.com").await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user.id, "role_id": role_id(BuiltinRole::Viewer)}),
+    )
+    .await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user.id, "role_id": role_id(BuiltinRole::Maintainer),
+               "project_id": p1}),
+    )
+    .await;
+    let vm = Api::new(&c.s, Some(&user));
+    let group = |name: &'static str| {
+        let owner = owner.clone();
+        let org = org.clone();
+        async move {
+            expect(
+                &owner
+                    .post(
+                        &format!("/api/v1/orgs/{org}/variable-groups"),
+                        json!({"name": name}),
+                    )
+                    .await,
+                201,
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let secrets = group("prod-secrets").await;
+    let plain = group("plain-config").await;
+    for (g, name, value, secret) in [
+        (&secrets, "DB_PASSWORD", "prod-db-s3cret", true),
+        (&secrets, "REGION", "eu-west", false),
+        (&plain, "MODE", "fast", false),
+    ] {
+        expect(
+            &owner
+                .post(
+                    &format!("/api/v1/variable-groups/{g}/variables"),
+                    json!({"name": name, "value": value, "secret": secret}),
+                )
+                .await,
+            201,
+        );
+    }
+    // The org Viewer reads the group (secrets masked) ...
+    let seen = expect(
+        &vm.get(&format!("/api/v1/variable-groups/{secrets}/variables"))
+            .await,
+        200,
+    );
+    assert!(!seen.to_string().contains("prod-db-s3cret"), "{seen}");
+    let app = expect(
+        &vm.post(
+            &format!("/api/v1/environments/{env1}/resources"),
+            image_app(
+                "app",
+                &c.server_id,
+                "mirror.gcr.io/library/nginx:1.29-alpine",
+            ),
+        )
+        .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let attach = format!("/api/v1/resources/{rid}/variable-groups");
+
+    // ... but cannot attach it to their app.
+    let refused = expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 422);
+    assert_eq!(refused["errors"][0]["code"], "group_forbidden", "{refused}");
+    assert_eq!(refused["errors"][0]["field"], "group_ids/0");
+    assert!(
+        expect(&vm.get(&attach).await, 200)["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // A group without secrets attaches.
+    expect(&vm.put(&attach, json!({"group_ids": [plain]})).await, 200);
+
+    // References: a secret variable of the group is refused (create,
+    // import, update); a non-secret one is fine.
+    let refused = expect(
+        &vm.post(
+            &format!("/api/v1/resources/{rid}/variables"),
+            json!({"name": "LEAK", "value": "${{ shared.prod-secrets.DB_PASSWORD }}"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+    let refused = expect(
+        &vm.post(
+            &format!("/api/v1/environments/{env1}/variables/import"),
+            json!({"dotenv": "OK=1\nLEAK=${{ shared.prod-secrets.DB_PASSWORD }}\n"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+    assert_eq!(refused["errors"][0]["field"], "dotenv/1");
+    let region = expect(
+        &vm.post(
+            &format!("/api/v1/resources/{rid}/variables"),
+            json!({"name": "REGION", "value": "${{ shared.prod-secrets.REGION }}"}),
+        )
+        .await,
+        201,
+    );
+    let var_id = region["items"][0]["id"].as_str().unwrap().to_owned();
+    let refused = expect(
+        &vm.patch(
+            &format!("/api/v1/variables/{var_id}"),
+            json!({"value": "${{ shared.prod-secrets.DB_PASSWORD }}"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_group_forbidden");
+
+    // Attached by the owner, the group stays when the maintainer edits the
+    // list (attachments are checked when made).
+    expect(
+        &owner
+            .put(&attach, json!({"group_ids": [plain, secrets]}))
+            .await,
+        200,
+    );
+    expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 200);
+    expect(
+        &vm.put(&attach, json!({"group_ids": [plain, secrets]}))
+            .await,
+        200,
+    );
+
+    // A secret added to an attached group is reported to its writer.
+    let added = expect(
+        &owner
+            .post(
+                &format!("/api/v1/variable-groups/{plain}/variables"),
+                json!({"name": "API_KEY", "value": "late-s3cret-key", "secret": true}),
+            )
+            .await,
+        201,
+    );
+    assert!(
+        added["warnings"]
+            .to_string()
+            .contains("attached to 1 resource"),
+        "{added}"
+    );
+    // Detached and attached again, it now needs `env:read_secret`.
+    expect(&vm.put(&attach, json!({"group_ids": [secrets]})).await, 200);
+    let refused = expect(
+        &vm.put(&attach, json!({"group_ids": [secrets, plain]}))
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["field"], "group_ids/1", "{refused}");
+    c.s.shutdown().await;
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a WebSocket as `user` (test identity) or with a session cookie.
+async fn open_ws(api: &Api, path: &str, auth: (&str, &str)) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = api.url(path).replacen("http://", "ws://", 1);
+    let mut req = url.into_client_request().unwrap();
+    let name =
+        tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(auth.0.as_bytes()).unwrap();
+    req.headers_mut().insert(name, auth.1.parse().unwrap());
+    // Cookie-authenticated handshakes must come from the dashboard's origin.
+    req.headers_mut()
+        .insert("origin", "https://kubeify.test".parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws
+}
+
+/// Reads until the server closes the socket; returns the close code and
+/// reason (panics after `within`).
+async fn closed_by_server(ws: &mut Ws, within: std::time::Duration) -> (u16, String) {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => panic!("the stream stayed open"),
+            Ok(Some(Ok(Message::Close(Some(f))))) => {
+                return (u16::from(f.code), f.reason.to_string());
+            }
+            Ok(Some(Ok(Message::Close(None))) | None | Some(Err(_))) => {
+                return (0, String::new());
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// The stream is still open after `wait` (messages are drained).
+async fn still_open(ws: &mut Ws, wait: std::time::Duration) {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, ws.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(Message::Close(f)))) => panic!("closed: {f:?}"),
+            Ok(None | Some(Err(_))) => panic!("stream ended"),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// Open live log tails and deployment event streams re-check their caller
+/// on a timer (`server.stream_recheck_interval`, 1 s here): they close
+/// (1008, with the reason) once the browser session is revoked, the
+/// membership removed or the user disabled — and stay open otherwise
+/// (security review: streams survived revocation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn open_streams_close_when_access_ends() {
+    use kubeify_db::auth as adb;
+    let c = setup_with(&[("KUBEIFY_SERVER_STREAM_RECHECK_INTERVAL", "1s")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Streams").await;
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env1}/resources"),
+                image_app(
+                    "app",
+                    &c.server_id,
+                    "mirror.gcr.io/library/nginx:1.29-alpine",
+                ),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    // The agent never runs: the deployment stays in progress.
+    let d = expect(
+        &owner
+            .post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let deployment = d["id"].as_str().unwrap().to_owned();
+    let viewer = |email: &'static str| {
+        let (owner, org, p1, db) = (owner.clone(), org.clone(), p1.clone(), &c.db);
+        async move {
+            let u = common::user(db, email).await;
+            let m = common::add_member(
+                &owner,
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": u.id, "role_id": role_id(BuiltinRole::Viewer),
+                       "project_id": p1}),
+            )
+            .await;
+            (u, m["id"].as_str().unwrap().to_owned())
+        }
+    };
+    let header = common::TEST_USER_HEADER;
+    let logs = format!("/api/v1/resources/{rid}/logs/live?tail=0");
+    let events = format!("/api/v1/deployments/{deployment}/events");
+
+    // A membership removed mid-stream: live logs and deployment events.
+    let (removed, membership) = viewer("removed@example.com").await;
+    let removed_id = removed.id.to_string();
+    let mut tail = open_ws(&owner, &logs, (header, &removed_id)).await;
+    let mut evs = open_ws(&owner, &events, (header, &removed_id)).await;
+    let mut owner_tail = open_ws(&owner, &logs, (header, &c.owner.id.to_string())).await;
+    still_open(&mut tail, std::time::Duration::from_millis(2500)).await;
+    expect(
+        &owner
+            .delete(&format!("/api/v1/memberships/{membership}"), None)
+            .await,
+        204,
+    );
+    let (code, why) = closed_by_server(&mut tail, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008, "{why}");
+    assert!(why.contains("revoked"), "{why}");
+    let (code, why) = closed_by_server(&mut evs, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008, "{why}");
+    // Everyone else's streams stay open.
+    still_open(&mut owner_tail, std::time::Duration::from_millis(2500)).await;
+
+    // A revoked browser session.
+    let (signed_in, _) = viewer("session@example.com").await;
+    let (token, hash) =
+        kubeify_server::auth::tokens::generate(kubeify_server::auth::tokens::SESSION).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let session = adb::create_session(
+        &c.db.pool,
+        &adb::NewSession {
+            user_id: signed_in.id,
+            token_hash: &hash,
+            auth_methods: &["password".to_owned()],
+            ip: None,
+            user_agent: None,
+            idle_expires_at: now + time::Duration::hours(1),
+            expires_at: now + time::Duration::hours(2),
+        },
+    )
+    .await
+    .unwrap();
+    let cookie = format!("__Host-kubeify_session={}", token.expose());
+    let mut tail = open_ws(&owner, &logs, ("cookie", &cookie)).await;
+    let mut evs = open_ws(&owner, &events, ("cookie", &cookie)).await;
+    still_open(&mut tail, std::time::Duration::from_millis(2500)).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1")
+        .bind(session.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    for ws in [&mut tail, &mut evs] {
+        let (code, why) = closed_by_server(ws, std::time::Duration::from_secs(10)).await;
+        assert_eq!(code, 1008, "{why}");
+        assert!(why.contains("signed out"), "{why}");
+    }
+
+    // A disabled user.
+    let (disabled, _) = viewer("disabled@example.com").await;
+    let disabled_id = disabled.id.to_string();
+    let mut tail = open_ws(&owner, &logs, (header, &disabled_id)).await;
+    still_open(&mut tail, std::time::Duration::from_millis(1500)).await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(disabled.id.as_uuid())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let (code, _) = closed_by_server(&mut tail, std::time::Duration::from_secs(10)).await;
+    assert_eq!(code, 1008);
+    still_open(&mut owner_tail, std::time::Duration::from_millis(1500)).await;
     c.s.shutdown().await;
 }

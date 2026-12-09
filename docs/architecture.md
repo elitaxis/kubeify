@@ -897,6 +897,15 @@ secure. Compression is left to Postgres (TOAST for long lines).
   (`/instance/operations`). Optional recording (asciicast v2) in 64 KiB
   chunks, encrypted with the org data key (container) or instance key
   (host shell), kept for the configured days.
+- **Re-checks**: the bridge's periodic tick (`server.stream_recheck_interval`,
+  30 s by default, at most 60 s) touches the session row and re-checks the
+  caller (`auth::live::StreamAuth`, one query,
+  `tenancy::live_principal`): session or token still live, user active,
+  permission still held with the current grants. A failed check closes
+  the channel and the socket (`1008`, reason recorded on the row and in
+  `terminal.close`). Live log tails and deployment event streams use the
+  same check on their own tick. The check reads Postgres, so it works the
+  same on every control-plane instance.
 
 ### Containers and files
 
