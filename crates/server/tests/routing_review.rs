@@ -1511,6 +1511,9 @@ async fn removing_a_preview_name_repoints_the_preview_url() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    // The preview below is written by hand, outside its template's
+    // settings: the maintenance leader's sweep would close it mid-test.
+    let _maintenance = common::hold_role(&db, kubeify_server::maintenance::ROLE).await;
     let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
     let api = Api::new(&s, Some(&owner));
     let server = add_server(&db, "edge-1").await;
@@ -1622,6 +1625,9 @@ async fn a_preview_url_names_the_first_app() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let _routing = common::hold_role(&db, kubeify_server::routing::ROLE).await;
+    // The preview below is written by hand, outside its template's
+    // settings: the maintenance leader's sweep would close it mid-test.
+    let _maintenance = common::hold_role(&db, kubeify_server::maintenance::ROLE).await;
     let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
     let api = Api::new(&s, Some(&owner));
     expect(

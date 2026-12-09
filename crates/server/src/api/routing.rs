@@ -300,7 +300,9 @@ pub async fn generate_domain(
         return Err(not_found("resource", r.id));
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    db::set_generated_declined(m.conn(), r.id, false).await?;
+    // Named first, then the resource row: naming a preview's resource
+    // updates the preview's row, and closing a preview locks the preview
+    // before its resources (`github::preview::close_previews`).
     let Some(g) = crate::routing::insert_generated(&state, m.conn(), &c, &base, port).await? else {
         drop(m);
         if let Some(d) = db::list_for_resource(&state.pool, r.id)
@@ -318,6 +320,7 @@ pub async fn generate_domain(
             ),
         ));
     };
+    db::set_generated_declined(m.conn(), r.id, false).await?;
     let d = db::get(&mut *m.conn(), g.id)
         .await?
         .ok_or_else(|| not_found("domain", g.id))?;
@@ -533,9 +536,12 @@ pub async fn delete_domain(
     // a preview's app could not be taken offline). The preview's URL must
     // not keep naming the removed host: it moves to the environment's next
     // generated name, or is cleared.
+    //
+    // The preview row before the resource row: closing a preview locks
+    // them in that order (`github::preview::close_previews`).
     if d.kind != "custom" {
-        db::set_generated_declined(m.conn(), r.id, true).await?;
         db::repoint_preview_url(m.conn(), d.environment_id, &d.hostname).await?;
+        db::set_generated_declined(m.conn(), r.id, true).await?;
     }
     m.commit(
         AuditEntry::new("domain.delete", domain_audit(&d))
