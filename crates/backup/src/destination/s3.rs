@@ -837,6 +837,53 @@ async fn text_capped(mut resp: reqwest::Response, cap: usize) -> Result<String, 
 mod tests {
     use super::*;
 
+    /// A multipart upload (three parts, the last one short) against a real
+    /// S3 server reads back byte for byte. Runs when
+    /// `KUBEIFY_TEST_S3=<endpoint>|<bucket>|<key id>|<secret>` names one
+    /// (e.g. MinIO with the bucket created).
+    #[tokio::test]
+    async fn multipart_round_trip() {
+        let Ok(spec) = std::env::var("KUBEIFY_TEST_S3") else {
+            eprintln!("KUBEIFY_TEST_S3 unset; skipping");
+            return;
+        };
+        let f: Vec<&str> = spec.split('|').collect();
+        let cfg = S3Config {
+            endpoint: f[0].into(),
+            region: "us-east-1".into(),
+            bucket: f[1].into(),
+            prefix: "multipart-test".into(),
+            path_style: true,
+            access_key_id: f[2].into(),
+            secret_access_key: f[3].into(),
+            ca_pem: None,
+        };
+        let ctx = super::super::OpenContext {
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        let dest = super::super::open(&super::super::DestinationConfig::S3(cfg), &ctx)
+            .await
+            .unwrap();
+        let data: Vec<u8> = (0..(2 * PART_SIZE + 12_345))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let n = dest
+            .put("big.bin", Box::pin(std::io::Cursor::new(data.clone())))
+            .await
+            .unwrap();
+        assert_eq!(n, data.len() as u64);
+        let mut back = Vec::new();
+        dest.get("big.bin")
+            .await
+            .unwrap()
+            .read_to_end(&mut back)
+            .await
+            .unwrap();
+        assert!(back == data, "the object read back differs");
+        dest.delete("big.bin").await.unwrap();
+    }
+
     /// Parts are read into a buffer of exactly their size, which is
     /// reused (never grown while read).
     #[tokio::test]
