@@ -373,6 +373,33 @@ pub fn inject_port(bundle: &mut SecretBundle, spec: &ResourceSpec) -> bool {
 
 /// Runs the build stage. `Ok(Err(end))` ends the deployment.
 #[allow(clippy::too_many_lines)]
+/// Whether a deployment's snapshot names a pull request from a fork as
+/// its origin.
+fn origin_is_fork(config: &Value) -> bool {
+    serde_json::from_value::<kubeify_core::deploy::DeployOrigin>(config["origin"].clone())
+        .is_ok_and(|o| o.kind == kubeify_core::deploy::OriginKind::PullRequest && o.fork)
+}
+
+/// Whether a deployment builds untrusted code: a pull request from a fork
+/// (its origin says so), or anything deployed in the preview environment
+/// of a fork's pull request (a manual deploy there builds the fork's code
+/// too). Untrusted builds never share a BuildKit daemon — its layer cache
+/// and `RUN --mount=type=cache` store — with the org's trusted builds.
+pub async fn untrusted_build(
+    state: &AppState,
+    resource: &Resource,
+    config: &Value,
+) -> Result<bool, kubeify_db::DbError> {
+    if origin_is_fork(config) {
+        return Ok(true);
+    }
+    Ok(
+        kubeify_db::github::preview_of_environment(&state.pool, resource.environment_id)
+            .await?
+            .is_some_and(|p| p.fork),
+    )
+}
+
 pub async fn run(
     state: &AppState,
     hub: &AgentHub,
@@ -650,6 +677,19 @@ pub async fn run(
             Ok(t) => t,
             Err(e) => return fail("registry_unavailable".into(), e.to_string()),
         };
+        // Untrusted code builds on the org's separate untrusted daemon.
+        let untrusted = untrusted_build(state, resource, &d.config)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        if untrusted {
+            log(
+                state,
+                d.id,
+                "system",
+                "untrusted code (a pull request from a fork): building on the org's separate untrusted builder",
+            )
+            .await;
+        }
         let tag = d.id.as_uuid().simple().to_string();
         let repos: Vec<String> = builds
             .iter()
@@ -739,6 +779,7 @@ pub async fn run(
             registry: Some(reg),
             cache_key: cache_key.unwrap_or_default(),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
+            untrusted,
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
             railpack: builds
@@ -1644,6 +1685,20 @@ pub fn is_github(spec: &ResourceSpec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_pull_requests_are_untrusted() {
+        let origin = |kind: &str, fork: bool| {
+            serde_json::json!({"origin": {"kind": kind, "provider": "github",
+                "repository": "acme/web", "branch": "f", "commit": "a".repeat(40),
+                "fork": fork}})
+        };
+        assert!(origin_is_fork(&origin("pull_request", true)));
+        assert!(!origin_is_fork(&origin("pull_request", false)));
+        assert!(!origin_is_fork(&origin("push", true)));
+        assert!(!origin_is_fork(&serde_json::json!({"origin": null})));
+        assert!(!origin_is_fork(&serde_json::json!({})));
+    }
 
     #[test]
     fn own_registry_credentials_go_only_to_their_registry() {

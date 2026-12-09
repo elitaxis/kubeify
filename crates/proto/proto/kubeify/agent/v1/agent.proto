@@ -1218,6 +1218,10 @@ message BuildImage {
   string org_id = 12;
   // Needed when an image's builder is "auto" or "railpack".
   RailpackTools railpack = 13;
+  // Untrusted code (a pull request from a fork): built on the org's
+  // separate untrusted BuildKit daemon (own state, cache mounts, socket
+  // and network), never the daemon trusted builds use.
+  bool untrusted = 14;
 }
 
 message BuiltImage {

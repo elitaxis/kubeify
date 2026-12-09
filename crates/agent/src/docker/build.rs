@@ -3,7 +3,10 @@
 //! ```text
 //!  kubeify-buildkitd-<org>  one BuildKit daemon per org (privileged,
 //!                           Kubeify-managed, pinned image), started on the
-//!                           org's first build, stopped when idle
+//!                           org's first build, stopped when idle; untrusted
+//!                           builds (pull requests from forks) run on the
+//!                           org's separate `…-<org>-untrusted` daemon with
+//!                           its own state, socket and network
 //!    state volume      the org's layer cache and `RUN --mount=type=cache`
 //!                      store (garbage-collected to a size; least recently
 //!                      used orgs' state is dropped beyond a count)
@@ -279,11 +282,14 @@ fn buildkitd_config(registry: Option<&pb::BuildRegistry>) -> String {
     out
 }
 
-/// The BuildKit daemon of one org and its volumes.
+/// The BuildKit daemon of one org (trusted or untrusted builds) and its
+/// volumes.
 #[derive(Debug, Clone)]
 pub(crate) struct Builder {
     /// Org (hyphenated UUID, label value).
     pub(crate) org: String,
+    /// Serves untrusted builds (pull requests from forks).
+    pub(crate) untrusted: bool,
     /// Daemon container.
     pub(crate) container: String,
     /// State volume.
@@ -295,32 +301,73 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    pub(crate) fn of(org: &str) -> Result<Self, RuntimeError> {
+    /// The daemon an org's build uses: untrusted builds (pull requests
+    /// from forks) never share the daemon — its layer cache and
+    /// `RUN --mount=type=cache` store — of the org's trusted builds.
+    pub(crate) fn of(org: &str, untrusted: bool) -> Result<Self, RuntimeError> {
         let id = uuid::Uuid::parse_str(org)
             .map_err(|_| RuntimeError::new("invalid_command", "the build names no valid org"))?;
-        Ok(Self {
-            org: id.to_string(),
-            container: naming::buildkit_container(id),
-            state: naming::buildkit_state_volume(id),
-            socket: naming::buildkit_socket_volume(id),
-            network: naming::build_network(id),
+        Ok(if untrusted {
+            Self {
+                org: id.to_string(),
+                untrusted,
+                container: naming::untrusted_buildkit_container(id),
+                state: naming::untrusted_buildkit_state_volume(id),
+                socket: naming::untrusted_buildkit_socket_volume(id),
+                network: naming::untrusted_build_network(id),
+            }
+        } else {
+            Self {
+                org: id.to_string(),
+                untrusted,
+                container: naming::buildkit_container(id),
+                state: naming::buildkit_state_volume(id),
+                socket: naming::buildkit_socket_volume(id),
+                network: naming::build_network(id),
+            }
         })
+    }
+
+    /// The key of this daemon in the usage record (`<org>` or
+    /// `<org>:untrusted`).
+    pub(crate) fn key(&self) -> String {
+        if self.untrusted {
+            format!("{}:{}", self.org, naming::BUILD_TRUST_UNTRUSTED)
+        } else {
+            self.org.clone()
+        }
+    }
+
+    /// The daemon a usage-record key names.
+    fn of_key(key: &str) -> Result<Self, RuntimeError> {
+        match key.split_once(':') {
+            Some((org, naming::BUILD_TRUST_UNTRUSTED)) => Self::of(org, true),
+            Some(_) => Err(RuntimeError::new("invalid_command", "unknown builder key")),
+            None => Self::of(key, false),
+        }
+    }
+
+    /// The labels of this daemon's container, volumes, network and build
+    /// containers.
+    pub(crate) fn own_labels(&self) -> Vec<(&'static str, &str)> {
+        let mut l = vec![
+            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+            (naming::LABEL_BUILD_ORG, self.org.as_str()),
+        ];
+        if self.untrusted {
+            l.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UNTRUSTED));
+        }
+        l
     }
 
     /// Labels of the org's build network (the host firewall treats it as
     /// a build network).
     pub(crate) fn network_labels(&self) -> HashMap<String, String> {
-        labels(&[
-            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
-            (naming::LABEL_BUILD_ORG, &self.org),
-        ])
+        labels(&self.own_labels())
     }
 
     fn labels(&self, extra: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut l = labels(&[
-            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
-            (naming::LABEL_BUILD_ORG, &self.org),
-        ]);
+        let mut l = labels(&self.own_labels());
         for (k, v) in extra {
             l.insert((*k).to_owned(), (*v).to_owned());
         }
@@ -352,10 +399,7 @@ async fn ensure_buildkitd(
     report: &dyn Report,
 ) -> Result<(), RuntimeError> {
     super::ensure_network(docker, &b.network, b.network_labels()).await?;
-    let own = [
-        (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
-        (naming::LABEL_BUILD_ORG, b.org.as_str()),
-    ];
+    let own = b.own_labels();
     ensure_volume(docker, &b.state, &own).await?;
     ensure_volume(docker, &b.socket, &own).await?;
     let config = buildkitd_config(registry);
@@ -583,15 +627,25 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let idle = i64::try_from(BUILDER_IDLE_STOP.as_secs()).unwrap_or(900);
     let mut out = Vec::new();
-    // Every org with a daemon or state volume here.
+    // Every daemon (an org's trusted and untrusted ones) with a container
+    // or state volume here, by usage-record key.
+    let key_of = |l: &HashMap<String, String>| {
+        let org = l.get(naming::LABEL_BUILD_ORG)?;
+        Some(
+            if l.get(naming::LABEL_BUILD_TRUST).map(String::as_str)
+                == Some(naming::BUILD_TRUST_UNTRUSTED)
+            {
+                format!("{org}:{}", naming::BUILD_TRUST_UNTRUSTED)
+            } else {
+                org.clone()
+            },
+        )
+    };
     let mut orgs: BTreeMap<String, i64> = BTreeMap::new();
     for c in list_managed(&docker, &[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]).await? {
-        if let Some(org) = c
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(naming::LABEL_BUILD_ORG))
-        {
-            orgs.insert(org.clone(), used.get(org).copied().unwrap_or(0));
+        if let Some(key) = c.labels.as_ref().and_then(key_of) {
+            let t = used.get(&key).copied().unwrap_or(0);
+            orgs.insert(key, t);
         }
     }
     let vols = docker
@@ -607,15 +661,16 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
         .await
         .map_err(|e| RuntimeError::docker("builder_failed", "listing volumes", &e))?;
     for v in vols.volumes.unwrap_or_default() {
-        if let Some(org) = v.labels.get(naming::LABEL_BUILD_ORG) {
-            orgs.insert(org.clone(), used.get(org).copied().unwrap_or(0));
+        if let Some(key) = key_of(&v.labels) {
+            let t = used.get(&key).copied().unwrap_or(0);
+            orgs.insert(key, t);
         }
     }
     let mut by_age: Vec<(i64, String)> = orgs.into_iter().map(|(o, t)| (t, o)).collect();
     by_age.sort();
     let excess = by_age.len().saturating_sub(MAX_ORG_BUILDERS);
-    for (i, (last, org)) in by_age.iter().enumerate() {
-        let Ok(b) = Builder::of(org) else {
+    for (i, (last, key)) in by_age.iter().enumerate() {
+        let Ok(b) = Builder::of_key(key) else {
             continue;
         };
         if b.busy(&docker).await? {
@@ -828,12 +883,16 @@ impl Workspace {
         // Leftovers of an interrupted attempt.
         force_remove(docker, &container).await;
         let org = with.builder.as_ref().map(|b| b.org.clone());
+        let untrusted = with.builder.as_ref().is_some_and(|b| b.untrusted);
         let mut own: Vec<(&str, &str)> = vec![
             (naming::LABEL_ROLE, naming::ROLE_BUILD),
             (naming::LABEL_BUILD, id),
         ];
         if let Some(o) = &org {
             own.push((naming::LABEL_BUILD_ORG, o));
+        }
+        if untrusted {
+            own.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UNTRUSTED));
         }
         if with.limited {
             own.push((naming::LABEL_SCRATCH, naming::SCRATCH_DETECT));
@@ -1967,7 +2026,7 @@ pub async fn build(
         )
         .await?;
     }
-    let builder = Builder::of(&cmd.org_id)?;
+    let builder = Builder::of(&cmd.org_id, cmd.untrusted)?;
     // `<resource>/<branch>`: the resource names the cache volume, the
     // branch the directory inside it.
     let cache: Option<(String, String, String)> = (!cmd.cache_key.is_empty()
@@ -1994,7 +2053,7 @@ pub async fn build(
     let docker = rt.client()?;
 
     stage(report, 5, "build", "preparing the builder");
-    touch_builder(rt.state_dir(), &builder.org);
+    touch_builder(rt.state_dir(), &builder.key());
     ensure_buildkitd(
         &docker,
         &builder,
@@ -2035,7 +2094,7 @@ pub async fn build(
         evict_cache(&docker, &ws, branch, cmd.cache_max_bytes, &never, report).await;
     }
     ws.close(&docker).await;
-    touch_builder(rt.state_dir(), &builder.org);
+    touch_builder(rt.state_dir(), &builder.key());
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -2943,6 +3002,52 @@ mod tests {
             "kubeify-build-ccabc",
             &[role, (naming::LABEL_BUILD, "ccabc")]
         )));
+    }
+
+    /// Fork pull requests build on the org's separate untrusted daemon:
+    /// another container, state volume (layer cache and cache mounts),
+    /// socket and network than the org's trusted builds, labelled so the
+    /// sweeper and the firewall know it.
+    #[test]
+    fn untrusted_builds_get_their_own_daemon() {
+        let id = uuid::Uuid::now_v7();
+        let org = id.to_string();
+        let t = Builder::of(&org, false).unwrap();
+        let u = Builder::of(&org, true).unwrap();
+        assert_eq!(t.container, naming::buildkit_container(id));
+        assert_eq!(t.state, naming::buildkit_state_volume(id));
+        assert_eq!(t.network, naming::build_network(id));
+        for (a, b) in [
+            (&t.container, &u.container),
+            (&t.state, &u.state),
+            (&t.socket, &u.socket),
+            (&t.network, &u.network),
+        ] {
+            assert_ne!(a, b);
+            assert!(b.ends_with("-untrusted"), "{b}");
+        }
+        // Network names stay short (the existing per-org bound).
+        assert!(u.network.len() <= 64, "{}", u.network);
+        assert_eq!(
+            u.network_labels()
+                .get(naming::LABEL_BUILD_TRUST)
+                .map(String::as_str),
+            Some(naming::BUILD_TRUST_UNTRUSTED)
+        );
+        assert!(!t.network_labels().contains_key(naming::LABEL_BUILD_TRUST));
+        assert_eq!(
+            u.network_labels()
+                .get(naming::LABEL_ROLE)
+                .map(String::as_str),
+            Some(naming::ROLE_BUILDKIT),
+            "still a build bridge for the firewall"
+        );
+        // The usage record tells the two apart.
+        assert_ne!(t.key(), u.key());
+        assert_eq!(Builder::of_key(&u.key()).unwrap().container, u.container);
+        assert_eq!(Builder::of_key(&t.key()).unwrap().container, t.container);
+        assert!(Builder::of_key(&format!("{org}:other")).is_err());
+        assert!(Builder::of("not-an-org", true).is_err());
     }
 
     #[test]
