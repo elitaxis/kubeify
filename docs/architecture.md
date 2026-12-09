@@ -179,7 +179,15 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
 - **Long operations** are durable jobs (`kubeify_db::queue`): idempotency
   keys, leases with heartbeats, retries with backoff, dead-lettering,
   cooperative cancellation. Any instance may enqueue; any instance's worker
-  may run a job.
+  may run a job. Each worker pass starts with one read of the queue's
+  outlook (which kinds have claimable jobs, when the next queued job is
+  due, when the earliest lease expires, whether a queued job carries a
+  cancellation request) and runs the reaper and a class's claim only when
+  that read says they can do something. An idle worker sleeps until the
+  next due job or lease expiry, at most 30 s (`poll_interval` × 6); an
+  enqueue wakes it through `NOTIFY kubeify_jobs_available`. While jobs
+  flow (the previous pass claimed some) passes skip that read, claim in
+  every class with free slots and reap every `reap_interval`.
 - **Progress** is persisted on the job row and published with `pg_notify`.
   Each server instance holds one `LISTEN` connection and fans events out to
   WebSocket clients (`GET /api/v1/jobs/{id}/events`). NOTIFY is
@@ -442,15 +450,17 @@ instance still holding a stale stream cannot take work it cannot deliver —
 sends the command, writes progress/output/result into the row and
 `NOTIFY`s `kubeify_agent_command_events`; waiters on any instance wake up
 (and poll every 2 s, since NOTIFY is best-effort). Cancellation flags the
-row and notifies the holder. Holders also rescan pending commands every
-15 s. If the stream ends before the agent acknowledged a command (any
+row and notifies the holder. Holders also rescan pending commands of their
+streams every minute, and on their next 15 s tick after a delivery failed
+on a database error. If the stream ends before the agent acknowledged a command (any
 frame for it), the command goes back to `pending`; an acknowledged one is
 marked detached. When an agent reconnects (to any instance), that instance
 re-attaches the in-flight commands the agent reports (also requeued ones)
 and fails `running` ones the agent no longer has (`agent_lost_command`);
 results the agent finished while disconnected arrive from its outbox and
 are still recorded. Each instance heartbeats its `control_plane_instances`
-row every 15 s; the `agents` leader (every 30 s) marks servers offline whose holder
+row every 15 s (an instance counts as gone after 60 s, i.e. four missed
+heartbeats; its row is deleted after 120 s, checked every minute); the `agents` leader (every 30 s) marks servers offline whose holder
 stopped heartbeating or that went silent (a stream records the agent's heartbeat in
 `servers.last_seen_at` every sixth heartbeat), fails commands nobody can
 deliver (`agent_unavailable`), whose holder died, or whose stream ended
@@ -913,7 +923,7 @@ secure. Compression is left to Postgres (TOAST for long lines).
 - **Search**: filters in SQL; substring with `ILIKE` (escaped); regular
   expressions are evaluated in Rust (`regex`, linear time, size limits)
   over at most 50 000 rows per request; 10 s statement timeout.
-- **Retention** (scheduler leader, every minute): partitions for today and
+- **Retention** (scheduler leader, every 5 minutes): partitions for today and
   the next two days exist; partitions older than the instance retention
   (default 7 days, max 90) are dropped; a resource's own shorter
   retention and its size cap (default 256 MiB) delete its oldest days
@@ -1001,7 +1011,8 @@ secure. Compression is left to Postgres (TOAST for long lines).
   files, volumes, environment network) on the app's server, so deploying
   the app updates what its jobs run.
 - **Scheduling**: the `scheduler` leader sleeps until the earliest
-  `next_run_at` (at most 60 s; a cron job change on the instance wakes it), locks due jobs
+  `next_run_at` (at most 60 s; a cron job change on any instance wakes it); a
+  wake-up without a due slot reads only that slot, otherwise it locks due jobs
   (`FOR UPDATE SKIP LOCKED`), applies the missed-run policy (after downtime
   only the latest missed slot runs, and only if at most
   `starting_deadline_seconds` late; the rest is recorded as one `skipped`
@@ -1243,7 +1254,9 @@ day after expiry.
  API: a resource moved to another server (or to Kubernetes) ─▶ kick(old), kick(new);
       resource / environment / project deleted or restored ─▶ kick(server) / every server
  deployment succeeded ─▶ sync its server (a fresh push when a route waited for its network)
- `routing` leader (every 15 s): generated + preview domains, preview URLs (kick the servers they touch);
+ `routing` leader (on every kick, resource created or deployment, on any instance via
+                  NOTIFY kubeify_wake; at least every 60 s): generated + preview domains,
+                  preview URLs (kick the servers they touch);
                   (every 3 min, a backstop): sync_server(every server that routes)
  every instance: an agent (re)connecting ─▶ kick(server); mesh change,
                  `admin open-bootstrap`, `kubeify restore` adopting a host, or
@@ -1988,7 +2001,7 @@ deletion is refused while the org owns live dedicated targets, and the
           └─ `cluster.operation` job (any instance, not retried: re-run resumes)
                provision · add_nodes · remove_node · drain · upgrade · addons · reconfigure · uninstall
                  └─ sealed agent commands K3sInstall / K3sUninstall / K3sStatus (tags 90-99)
- `clusters` leader, every clusters.health_interval (30 s):
+ `clusters` leader, every clusters.health_interval (30 s; 60 s while no cluster exists):
      API version, nodes (conditions, versions, taints) → cluster_nodes,
      RBAC self-check (every 10th round), Traefik's address, Longhorn ready,
      status ready / degraded / unreachable + events on change;
@@ -2479,7 +2492,11 @@ time (a second is refused, a due slot is reported missed).
 an IANA time zone (or none: on demand), destinations, retention, restore
 test flag and `missed_after_seconds`. The `backups` leader
 (`crate::backup::schedule`) wakes at the earliest due slot (at least every 30 s,
-and when a policy changes), locks due policies and
+and when a policy changes); each wake-up reads the earliest slot and
+whether any backup, restore, restore test or prune is in flight in one
+statement, runs the policy pass only when a slot is due (or after a
+change) and the crash-recovery sweeps only while something is in flight
+(archives left without copies are pruned every 10 min). It locks due policies and
 applies the cron missed-run policy with `missed_after_seconds` as the
 deadline: the latest slot runs if it is late by at most that much; every
 other slot is reported as `backup.missed` (with the count and reason),
@@ -2639,7 +2656,7 @@ feed and the input of Phase 9 notifications: `backup.succeeded`,
 ## Kubeify self-backups and disaster recovery (Phase 7, control-plane half)
 
 ```text
- scheduler leader "self-backup" (30 s tick) ── due slot ──▶ self_backups row + job self_backup.run
+ scheduler leader "self-backup" (60 s tick) ── due slot ──▶ self_backups row + job self_backup.run
  API POST /instance/self-backups, kubeify backup create ──────────────────────┘
                                                                               │ (any instance's worker)
  server: preflight (recovery key, destinations, local master key, online CP agent)
