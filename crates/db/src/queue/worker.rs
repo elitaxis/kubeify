@@ -551,7 +551,11 @@ impl Worker {
         }
         if let Some(left) = o.lease_expiry_in {
             // `reap_expired` takes leases strictly past their expiry.
-            let left = if left.is_zero() { poll } else { left + LEASE_SLACK };
+            let left = if left.is_zero() {
+                poll
+            } else {
+                left + LEASE_SLACK
+            };
             wait = wait.min(left).min(self.config.reap_interval);
         }
         wait.max(Duration::from_millis(10))

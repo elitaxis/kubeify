@@ -339,7 +339,11 @@ pub async fn woken() {
 ///
 /// Database and keyring failures.
 pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
-    maintain_clusters(state, &kubeify_db::clusters::list_clusters(&state.pool).await?).await
+    maintain_clusters(
+        state,
+        &kubeify_db::clusters::list_clusters(&state.pool).await?,
+    )
+    .await
 }
 
 /// [`maintain`] over `clusters` (as listed).
