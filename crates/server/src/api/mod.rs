@@ -514,6 +514,7 @@ fn operations_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(databases::get_database))
         .routes(routes!(databases::reveal_connection))
         .routes(routes!(databases::set_exposure))
+        .routes(routes!(databases::renew_certificate))
         .routes(routes!(cron::list_cron_jobs, cron::create_cron_job))
         .routes(routes!(
             cron::get_cron_job,
@@ -950,6 +951,7 @@ mod tests {
             "/api/v1/databases/{resource_id}",
             "/api/v1/databases/{resource_id}/connection/reveal",
             "/api/v1/databases/{resource_id}/exposure",
+            "/api/v1/databases/{resource_id}/tls/renew",
             "/api/v1/resources/{resource_id}/cron-jobs",
             "/api/v1/cron-jobs/{cron_job_id}",
             "/api/v1/cron-jobs/{cron_job_id}/run",

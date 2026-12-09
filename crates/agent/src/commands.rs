@@ -654,6 +654,7 @@ impl Executor {
                 k @ (Kind::OpenChannel(_)
                 | Kind::DockerContainerAction(_)
                 | Kind::DockerVolumeFiles(_)
+                | Kind::DockerReloadFiles(_)
                 | Kind::DockerRunJob(_)),
             ) => self.execute_ops(request_id, k, cancel).await,
             Some(Kind::ApplyCertificates(c)) => self.apply_certificates(&c).await,

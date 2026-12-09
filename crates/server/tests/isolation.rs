@@ -2758,6 +2758,97 @@ async fn public_databases_serve_tls_from_the_internal_ca() {
     );
     assert_eq!(tls_files(&pg).await[1].2, files[1].2, "not reissued");
     finish_deployments(&c.db, &pg).await;
+    // Renewal without a deploy (secfix-d #1): a renewal issues a new
+    // certificate in the background; with no agent to reload it live, the
+    // job redeploys the database through the deploy controls as the system.
+    let pg_uuid = Uuid::parse_str(&pg).unwrap();
+    sqlx::query(
+        "UPDATE deployments SET state = 'succeeded' WHERE id =
+           (SELECT id FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1)",
+    )
+    .bind(pg_uuid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE resources SET current_deployment_id =
+           (SELECT id FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1)
+         WHERE id = $1",
+    )
+    .bind(pg_uuid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let deployments = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id = $1")
+            .bind(pg_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = deployments(c.db.pool.clone()).await;
+    expect(
+        &owner
+            .post(&format!("/api/v1/databases/{pg}/tls/renew"), json!({}))
+            .await,
+        202,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while tls_files(&pg).await[1].2 == files[1].2 || deployments(c.db.pool.clone()).await == before
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewal and redeploy did not happen"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (label, cfg): (String, Value) = sqlx::query_as(
+        "SELECT requested_label, config FROM deployments WHERE resource_id = $1
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(pg_uuid)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(label, "system:database-tls");
+    let renewed_print = |cfg: &Value| {
+        cfg["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/etc/kubeify-tls/server.crt")
+            .map(|f| f["fingerprint"].clone())
+    };
+    let first_print = renewed_print(
+        &serde_json::from_value::<Value>(
+            sqlx::query_scalar::<_, Value>(
+                "SELECT config FROM deployments WHERE resource_id = $1 ORDER BY created_at LIMIT 1",
+            )
+            .bind(pg_uuid)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_ne!(
+        renewed_print(&cfg),
+        first_print,
+        "the redeploy carries the renewed certificate"
+    );
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'database.tls_renew' ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(meta["reason"], "requested", "{meta}");
+    assert_eq!(meta["delivery"], "redeploy", "{meta}");
+    assert!(meta["reload_error"].is_string(), "{meta}");
+    let v = expect(&owner.get(&format!("/api/v1/databases/{pg}")).await, 200);
+    assert_eq!(v["connection"]["tls"]["last_delivery"], "redeploy", "{v}");
+    assert_eq!(v["connection"]["tls"]["issuer"], "kubeify", "{v}");
+    finish_deployments(&c.db, &pg).await;
     // Private again: no TLS material, nothing published.
     expect(
         &owner

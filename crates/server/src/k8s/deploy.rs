@@ -247,7 +247,8 @@ impl Context {
         // Kubernetes mode).
         let mut routes = Vec::new();
         for d in kubeify_db::routing::list_for_resource(&state.pool, resource.id).await? {
-            if d.component.is_empty() {
+            // A database's domain is never an HTTP route.
+            if d.component.is_empty() && resource.kind != "database" {
                 let route = crate::routing::http_route(state, &d).await?;
                 match route.validate() {
                     Ok(()) => routes.push(route),

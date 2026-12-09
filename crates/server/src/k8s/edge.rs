@@ -240,7 +240,7 @@ pub async fn routed_hosts(state: &AppState, cluster: Uuid) -> Result<Vec<RoutedH
         let Some(r) = kubeify_db::deploy::get_resource(&state.pool, w.resource_id).await? else {
             continue;
         };
-        if r.deleted_at.is_some() {
+        if r.deleted_at.is_some() || r.kind == "database" {
             continue;
         }
         for d in kubeify_db::routing::list_for_resource(&state.pool, r.id).await? {

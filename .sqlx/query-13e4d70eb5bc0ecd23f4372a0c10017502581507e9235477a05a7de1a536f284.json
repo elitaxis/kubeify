@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO database_tls (resource_id, attempted_at, next_attempt_at, failures,\n                                   last_error)\n         VALUES ($1, now(), $3, 1, $2)\n         ON CONFLICT (resource_id) DO UPDATE SET attempted_at = now(), next_attempt_at = $3,\n             failures = database_tls.failures + 1, last_error = $2, updated_at = now()\n         RETURNING failures",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "failures"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "13e4d70eb5bc0ecd23f4372a0c10017502581507e9235477a05a7de1a536f284"
+}

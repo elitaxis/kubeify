@@ -14,6 +14,8 @@
 //!    │    that serves it (their edge routers load it; routing NOTIFYs on confirm)
 //!    ├─ renewals due (renew_before_days, jittered) ───────────────────────▶ cert.issue job
 //!    ├─ expiry alerts (21/7/3/1 days) ─▶ audit `certificate.expiring` (Activity, Phase 9)
+//!    ├─ public databases (hourly, and on their domain's certificate) ─▶ database.tls job
+//!    │    (`ops::database_tls`: renew without a deploy, live reload or redeploy)
 //!    └─ desired set per (server, Traefik) changed ─▶ revision + 1 ─▶ cert.distribute job
 //!                                                                       │ sealed ApplyCertificates
 //!  cert.issue (any instance):                                           ▼
@@ -74,6 +76,12 @@ pub fn register(
     ))?;
     registry.register(Instrumented::new(
         reconcile::DistributeHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        crate::ops::database_tls::RenewHandler {
             state: state.clone(),
         },
         metrics.clone(),

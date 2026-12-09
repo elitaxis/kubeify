@@ -253,6 +253,16 @@ pub(crate) fn write_files(
         .create(&dir)
         .map_err(io)?;
     let mut mounts = Vec::new();
+    // Which file backs which mount path (`<index>\t<path>` lines): a live
+    // file replacement (`super::reload`) finds the host file by it.
+    let manifest: String = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("{i}\t{}\n", e.0))
+        .collect();
+    let mf = dir.join(super::reload::MANIFEST);
+    std::fs::write(&mf, manifest).map_err(io)?;
+    std::fs::set_permissions(&mf, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
     for (i, (path, content, mode, uid, gid)) in entries.into_iter().enumerate() {
         let src = dir.join(i.to_string());
         std::fs::write(&src, &content).map_err(io)?;

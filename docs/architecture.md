@@ -984,9 +984,22 @@ secure. Compression is left to Postgres (TOAST for long lines).
   plane issues a server certificate from the internal CA (SANs: the
   server's public address and the slug) and stores chain, sealed key and
   CA certificate as the resource's files under `/etc/kubeify-tls`
-  (`ops::databases::ensure_tls`, run by every deploy, renewing 30 days
-  ahead); the container copies the key to a private directory owned by the
-  server's user and starts the engine with TLS. Redis/Valkey publish a
+  (`ops::database_tls::ensure`, run by deploys and by the `database.tls`
+  job the certificates leader queues hourly per public database: renewing
+  30 days ahead, on new names and after an intermediate rotation); the
+  container copies the key to a private directory owned by the server's
+  user and starts the engine with TLS. A renewal reaches the running
+  container by the sealed agent command `DockerReloadFiles` (files
+  rewritten in place in the host files already bind-mounted, then
+  `catalogue::tls_reload_command` run as root in the container) or, for
+  MySQL, Kubernetes mode and failed reloads, a system redeploy through
+  `deploy::ops::start`. What runs is tracked in `database_tls` (migration
+  `20280108120000_database_tls.sql`) against the current deployment's
+  snapshot fingerprints. A public database may have one domain
+  ([n57](decisions.md#n57)): routing lists it as a TLS name only (no
+  HTTP route), the certificates leader issues its Let's Encrypt
+  certificate, and `ensure` installs it (the org's own certificates
+  only) in place of the internal one. Redis/Valkey publish a
   TLS-only listener (container port 6380) and keep 6379 plain and
   unpublished; Postgres, MySQL, MariaDB and MongoDB publish their one port
   with TLS offered but not required (the edge forwards public clients over

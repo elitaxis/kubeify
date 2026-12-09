@@ -9,6 +9,8 @@
 //! - [`probe`]: health probes (HTTP/TCP from the `kubeify-probe` helper on
 //!   the environment network, commands inside the replica).
 //! - [`ops`]: status, stop, remove and image housekeeping.
+//! - [`reload`]: file mounts replaced in place in running containers (a
+//!   database's renewed TLS certificate) and a reload command run in them.
 //!
 //! The agent only touches Docker objects labelled `kubeify.managed=true`
 //! (see `kubeify_core::deploy::naming`); everything is found by label, so
@@ -24,6 +26,7 @@ pub mod logs;
 pub mod ops;
 pub mod probe;
 pub mod registry;
+pub mod reload;
 pub mod rollout;
 
 use std::collections::HashMap;
@@ -279,6 +282,17 @@ pub async fn exec(
     cmd: Vec<String>,
     timeout: Duration,
 ) -> Result<ExecOutput, RuntimeError> {
+    exec_as(docker, container, cmd, None, timeout).await
+}
+
+/// [`exec`] as `user` (`None`: the container's user).
+pub async fn exec_as(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    user: Option<&str>,
+    timeout: Duration,
+) -> Result<ExecOutput, RuntimeError> {
     let work = async {
         let created = docker
             .create_exec(
@@ -287,6 +301,7 @@ pub async fn exec(
                     cmd: Some(cmd),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
+                    user: user.map(str::to_owned),
                     ..Default::default()
                 },
             )

@@ -1172,6 +1172,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/databases/{resource_id}/tls/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renews a public database's certificate now (`resource:operate`;
+         *     audited as `database.tls_renew_request`, and `database.tls_renew` by
+         *     the system when it runs). Normally
+         *     not needed: certificates renew 30 days before expiry, when the
+         *     server's address or the linked domain changes, and when Kubeify's
+         *     intermediate CA rotates.
+         */
+        post: operations["renewDatabaseCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/deployment-requests/{request_id}": {
         parameters: {
             query?: never;
@@ -7778,7 +7802,10 @@ export interface components {
             public_port?: number | null;
             /**
              * @description Public connection string while exposed (masked unless revealed):
-             *     TLS with the certificate verified against `tls.ca_certificate`.
+             *     TLS with the certificate verified against `tls.ca_certificate`, or
+             *     against the system's public roots while the linked domain's public
+             *     certificate is installed (`tls.issuer = "public"`; the host is then
+             *     the domain).
              */
             public_url?: string | null;
             /** @description How other resources reference it. */
@@ -15853,20 +15880,50 @@ export interface components {
         TimeSyncState: "synchronized" | "not_synchronized" | "unknown";
         /**
          * @description TLS of a public database: the server presents a certificate issued by
-         *     Kubeify's internal CA for the server's public address (and the slug).
+         *     Kubeify's internal CA for the server's public address (its linked
+         *     domain and its slug), or, once issued, the public (Let's Encrypt)
+         *     certificate of its linked domain.
          */
         TlsInfo: {
             /**
              * @description Kubeify's root CA certificate(s), PEM: what clients verify the
-             *     server certificate against (not a secret).
+             *     server certificate against while `issuer` is `kubeify` (not a
+             *     secret).
              */
             ca_certificate: string;
+            /** @description The linked domain (`POST /resources/{id}/domains`), if any. */
+            domain?: string | null;
             /**
              * Format: date-time
-             * @description When the server certificate expires (a deploy renews it 30 days
-             *     ahead; set when the database has been deployed public).
+             * @description When the server certificate expires (renewed automatically 30 days
+             *     ahead, without a deploy; set when the database has been deployed
+             *     public).
              */
             expires_at?: string | null;
+            /**
+             * @description Who issued the server certificate: `kubeify` (the internal CA;
+             *     verify against `ca_certificate`) or `public` (the linked domain's
+             *     certificate, verified against the system's roots).
+             */
+            issuer: string;
+            /**
+             * @description How the last renewal reached the running database: `reload` (live,
+             *     no restart), `redeploy`, `approval` (a deployment request waits).
+             */
+            last_delivery?: string | null;
+            /** @description The last renewal or delivery failure (retried automatically). */
+            last_error?: string | null;
+            /**
+             * @description Why the linked domain's public certificate is not in use yet
+             *     (issuing, waiting for the order, failed); the internal certificate
+             *     serves meanwhile.
+             */
+            public_pending?: string | null;
+            /**
+             * Format: date-time
+             * @description When the certificate was last renewed (stored).
+             */
+            renewed_at?: string | null;
             /**
              * @description The public listener refuses connections without TLS (Redis, Valkey:
              *     a separate TLS-only listener). `false`: the server offers TLS on its
@@ -15875,7 +15932,25 @@ export interface components {
              *     public connection string does).
              */
             required: boolean;
+            /** @description What clients verify against: `kubeify` or `system`. */
+            roots: components["schemas"]["TlsRoots"];
         };
+        /** @description Queued renewal. */
+        TlsRenewal: {
+            /**
+             * @description The check runs in the background: a new certificate (the linked
+             *     domain's public one when usable, else one from Kubeify's CA) is
+             *     delivered to the running database by a live reload where the engine
+             *     supports it, else by a redeploy (subject to freeze windows and
+             *     approvals). `connection.tls` shows the outcome.
+             */
+            queued: boolean;
+        };
+        /**
+         * @description What a public client verifies the server certificate against.
+         * @enum {string}
+         */
+        TlsRoots: "kubeify" | "system";
         /** @description A single-use token from an emailed link. */
         TokenRequest: {
             /**
@@ -17328,6 +17403,8 @@ export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
 export type SchemaTestOutcome = components['schemas']['TestOutcome'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
 export type SchemaTlsInfo = components['schemas']['TlsInfo'];
+export type SchemaTlsRenewal = components['schemas']['TlsRenewal'];
+export type SchemaTlsRoots = components['schemas']['TlsRoots'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
 export type SchemaToleration = components['schemas']['Toleration'];
 export type SchemaTolerationOperator = components['schemas']['TolerationOperator'];
@@ -19879,6 +19956,47 @@ export interface operations {
             };
             /** @description Missing confirmation. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    renewDatabaseCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Database (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TlsRenewal"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The database is not public (`reason`: `database_private`) or a renewal reached it less than a minute ago (`renewed_recently`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

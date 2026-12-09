@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n57](#n57) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -2048,3 +2048,28 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   of resources the caller may read) count them, the actions say "publishes
   nothing now" or ask "This publishes N apps in M environments now: …"
   first.
+
+- <a id="n57"></a>**2026-12-09, spec §6 "Domains" and §3 one-click
+  databases (a public database may have a domain with a Let's Encrypt
+  certificate).** A public database (exposure on) in a Docker environment
+  may have one custom domain. The domain names the database's public
+  port (TCP through the edge, the same host port), never an HTTP route;
+  only the host name is configurable. While the database is public the
+  name is a TLS name of the server's routing, so the certificates leader
+  orders and renews its certificate like any routed name (HTTP-01 when
+  the name resolves to the server, DNS-01 with the org's DNS provider),
+  and the database installs it as its server certificate once usable,
+  only if the certificate belongs to the database's own org. Kubeify's
+  internal certificate (naming the domain too) serves while issuance is
+  pending or failing and is the fallback when the public certificate
+  stops being usable. The public connection string then uses the domain,
+  verified against the system's roots. *Unexposing keeps the domain* (the
+  user's configuration, like a stopped app's domains) but takes it out of
+  the routing and drops the TLS material, so a private database neither
+  advertises the name nor keeps renewing its certificate; publishing
+  again restores both. Generated names (and sslip.io-style names) are not
+  given to databases (`kind_not_routed`), and Kubernetes environments
+  refuse database domains for now (`database_domain_unsupported`).
+  Renewal of database certificates no longer waits for a deploy: a live
+  reload where the engine supports it, else a system redeploy through the
+  deploy controls (see security.md, "Databases").

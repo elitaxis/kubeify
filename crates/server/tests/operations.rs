@@ -1722,5 +1722,109 @@ async fn public_databases_serve_tls_under_a_strict_policy() {
             assert!(ok, "postgres over TLS: {last}");
         }
     }
+    // Renewal without a deploy (secfix-d #1): a renewal issues a new
+    // certificate, the agent replaces the mounted files in place and the
+    // engine reloads them. No deployment, no restart.
+    for (engine, slug, view) in &dbs {
+        let id = view["id"].as_str().unwrap().to_owned();
+        let c = &view["connection"];
+        let port = u16::try_from(c["public_port"].as_i64().unwrap()).unwrap();
+        let ca = c["tls"]["ca_certificate"].as_str().unwrap().to_owned();
+        let before = served_leaf(engine, port, slug, &ca).await.unwrap();
+        let count = |v: &Value| v["items"].as_array().map_or(0, Vec::len);
+        let deployments = count(&expect(
+            &api.get(&format!("/api/v1/resources/{id}/deployments"))
+                .await,
+            200,
+        ));
+        let started = container_started_at(&id);
+        let r = api
+            .post(&format!("/api/v1/databases/{id}/tls/renew"), json!({}))
+            .await;
+        expect(&r, 202);
+        let engine: &str = engine;
+        wait_for(
+            "the renewed certificate is served",
+            Duration::from_secs(180),
+            || {
+                let (slug, ca, before) = (slug.clone(), ca.clone(), before.clone());
+                async move {
+                    served_leaf(engine, port, &slug, &ca)
+                        .await
+                        .is_ok_and(|l| l != before)
+                }
+            },
+        )
+        .await;
+        let v = expect(&api.get(&format!("/api/v1/databases/{id}")).await, 200);
+        let tls = &v["connection"]["tls"];
+        assert_eq!(tls["last_delivery"], "reload", "{engine}: {tls}");
+        assert_eq!(tls["issuer"], "kubeify", "{engine}: {tls}");
+        assert!(tls["last_error"].is_null(), "{engine}: {tls}");
+        assert_eq!(
+            count(&expect(
+                &api.get(&format!("/api/v1/resources/{id}/deployments"))
+                    .await,
+                200,
+            )),
+            deployments,
+            "{engine}: no deployment"
+        );
+        assert_eq!(container_started_at(&id), started, "{engine}: no restart");
+        // Renewing again right away is refused.
+        let again = api
+            .post(&format!("/api/v1/databases/{id}/tls/renew"), json!({}))
+            .await;
+        assert_eq!(again.0, 409, "{}", again.1);
+    }
     ctx.finish().await;
+}
+
+/// When the database container of `resource` started (Docker).
+fn container_started_at(resource: &str) -> String {
+    let out = std::process::Command::new("docker")
+        .args([
+            "ps",
+            "-q",
+            "--filter",
+            &format!("label=kubeify.resource={resource}"),
+        ])
+        .output()
+        .unwrap();
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(!id.is_empty() && !id.contains('\n'), "one container: {id}");
+    let out = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.StartedAt}}", &id])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The leaf certificate (DER) a public database presents, verified against
+/// `ca` for `name` (Postgres after its `SSLRequest`).
+async fn served_leaf(engine: &str, port: u16, name: &str, ca: &str) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    if engine == "postgres" {
+        tcp.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut b = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut b))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if b[0] != b'S' {
+            return Err(format!("answer {b:?}"));
+        }
+    }
+    let s = tls_to(tcp, name, ca).await?;
+    s.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| "no certificate".to_owned())
 }

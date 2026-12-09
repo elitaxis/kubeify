@@ -344,12 +344,39 @@ pub async fn routed_on_server<'e>(
            JOIN environments en ON en.id = r.environment_id
            JOIN projects p ON p.id = r.project_id
            WHERE r.server_id = $1 AND r.deleted_at IS NULL AND en.deleted_at IS NULL
-             AND p.deleted_at IS NULL
+             AND p.deleted_at IS NULL AND r.kind <> 'database'
            ORDER BY d.hostname, d.path_prefix, d.id"#,
         server as ServerId,
     )
     .fetch_all(e)
     .await?)
+}
+
+/// A public database's domain on a server: `(domain, org, resource,
+/// hostname)`. Routed as a TLS name only (its certificate is installed in
+/// the database, the edge forwards its public port as TCP).
+pub async fn database_domains_on_server<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Vec<(Uuid, OrgId, ResourceId, String)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT d.id, d.org_id AS "org_id: OrgId", d.resource_id AS "resource_id: ResourceId",
+           d.hostname
+           FROM domains d
+           JOIN resources r ON r.id = d.resource_id
+           JOIN database_settings ds ON ds.resource_id = r.id
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE r.server_id = $1 AND r.kind = 'database' AND ds.public
+             AND r.deleted_at IS NULL AND en.deleted_at IS NULL AND p.deleted_at IS NULL
+           ORDER BY d.hostname, d.id"#,
+        server as ServerId,
+    )
+    .fetch_all(e)
+    .await?
+    .into_iter()
+    .map(|r| (r.id, r.org_id, r.resource_id, r.hostname))
+    .collect())
 }
 
 /// Servers that route any domain or may need routing (every server with a

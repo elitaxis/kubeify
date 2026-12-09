@@ -1,0 +1,196 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT resource_id, issuer, certificate_id, certificate_fingerprint, delivered_print,\n                delivered_deployment_id, renewed_at, last_delivery, attempted_at, next_attempt_at,\n                failures, last_error, public_pending, alerted_not_after, alerted_threshold\n         FROM database_tls WHERE resource_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "issuer",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "issuer"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "certificate_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "certificate_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "certificate_fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "certificate_fingerprint"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "delivered_print",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "delivered_print"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "delivered_deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "delivered_deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "renewed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "renewed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_delivery",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "last_delivery"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "attempted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "attempted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "next_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "next_attempt_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "public_pending",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "public_pending"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "alerted_not_after",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "alerted_not_after"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "alerted_threshold",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "database_tls",
+            "name": "alerted_threshold"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "8fff6934da20d44743fd5a7050a01aafbf2d86563dbd60151ea5b99622e3dbab"
+}
