@@ -274,6 +274,7 @@ fn pod(d: &Value) -> &Value {
 fn environment_objects() {
     let mut c = cluster();
     c.egress_blocked.push("10.213.128.0/17".into());
+    c.egress_blocked.push("fd7a:115c:a1e0::/48".into());
     let objs = environment(&EnvironmentInput {
         org: ORG,
         project: PROJECT,
@@ -333,6 +334,9 @@ fn environment_objects() {
         "169.254.0.0/16",
         "168.63.129.16/32",
         "100.100.100.200/32",
+        // Docker's address pools (Docker-mode workloads on the nodes).
+        "172.16.0.0/12",
+        "192.168.0.0/16",
     ] {
         assert!(
             v4["except"]
@@ -345,7 +349,12 @@ fn environment_objects() {
     }
     let v6 = &rules[2]["to"][1]["ipBlock"];
     assert_eq!(v6["cidr"], "::/0");
-    for blocked in ["fd00:ec2::254/128", "fd20:ce::/48", "fe80::/10"] {
+    for blocked in [
+        "fd00:ec2::254/128",
+        "fd20:ce::/48",
+        "fe80::/10",
+        "fd7a:115c:a1e0::/48",
+    ] {
         assert!(
             v6["except"]
                 .as_array()
