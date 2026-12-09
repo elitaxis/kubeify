@@ -1548,6 +1548,8 @@ pub struct NewCommand<'a> {
     pub deadline: Option<OffsetDateTime>,
     /// The payload is encrypted (instance data key).
     pub sealed: bool,
+    /// The org whose data the payload carries (purged with the org).
+    pub org_id: Option<OrgId>,
 }
 
 /// Queues a command, or returns the existing one with the same
@@ -1559,8 +1561,8 @@ pub async fn insert_command(
     let inserted = sqlx::query_as!(
         CommandRow,
         r#"INSERT INTO agent_commands (id, server_id, kind, payload, idempotency_key,
-                                       requested_by, deliver_by, deadline, payload_sealed)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                       requested_by, deliver_by, deadline, payload_sealed, org_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            ON CONFLICT (server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
            RETURNING id AS "id: AgentCommandId", server_id AS "server_id: ServerId", kind, payload,
            idempotency_key, state, holder_instance AS "holder_instance: InstanceId", requested_by,
@@ -1576,6 +1578,7 @@ pub async fn insert_command(
         c.deliver_by,
         c.deadline,
         c.sealed,
+        c.org_id.map(|o| o.as_uuid()),
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -2097,6 +2100,37 @@ pub async fn expire_commands<'e>(
         hold_secs,
     )
     .fetch_all(e)
+    .await?)
+}
+
+/// An org is being deleted: its pending commands are cancelled (never
+/// delivered) and its running ones lose their payload and are asked to
+/// stop, so none of its secrets outlive it in `agent_commands` (finished
+/// commands keep no payload at all: a trigger empties it). Returns the
+/// running commands to signal.
+pub async fn purge_org_commands(
+    conn: &mut PgConnection,
+    org_id: OrgId,
+) -> Result<Vec<AgentCommandId>, DbError> {
+    sqlx::query!(
+        r#"UPDATE agent_commands
+           SET state = 'cancelled', error_code = 'org_deleted',
+               error_message = 'the organization was deleted', finished_at = now()
+           WHERE org_id = $1 AND state = 'pending'"#,
+        org_id.as_uuid(),
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(sqlx::query_scalar!(
+        r#"UPDATE agent_commands
+           SET payload = ''::bytea,
+               cancel_requested_at = COALESCE(cancel_requested_at, now()),
+               cancel_reason = COALESCE(cancel_reason, 'the organization was deleted')
+           WHERE org_id = $1 AND state = 'running'
+           RETURNING id AS "id: AgentCommandId""#,
+        org_id.as_uuid(),
+    )
+    .fetch_all(&mut *conn)
     .await?)
 }
 

@@ -796,7 +796,15 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   `secrets.previous_master_key_files`, restart (all data keys are
   re-wrapped), then remove the old key.
 - **Crypto-shredding**: deleting an org deletes its data keys and evicts
-  them from every instance's in-memory cache. The deleting transaction
+  them from every instance's in-memory cache. Agent commands carry an
+  org's resolved secrets sealed with the *instance* key, which an org's
+  deletion does not shred, so they are handled separately: a command
+  keeps its payload only while it is `pending` or `running` (a trigger
+  empties it as the row reaches any terminal state; results and logs are
+  kept for `agent.metrics_retention`, without the payload), and deleting
+  an org cancels its pending commands and empties its running ones
+  (`org_id` recorded per secret-carrying command). Nothing re-sends a
+  finished command: retries queue a new one. The deleting transaction
   sends `NOTIFY kubeify_keys, '<org id>'`; every control-plane instance
   `LISTEN`s and drops that org's unwrapped keys when it commits. Data-key
   rotation does the same for each rotated owner. An instance whose

@@ -499,6 +499,10 @@ pub async fn delete_org(
             "dedicated_targets_remain",
         ));
     }
+    // Its secrets leave the agent command queue with it: pending commands
+    // are cancelled, running ones lose their payload and are asked to
+    // stop (finished ones keep no payload at all).
+    let stopping = kubeify_db::servers::purge_org_commands(m.conn(), org.id).await?;
     tenancy::delete_org(&mut *m.conn(), org.id).await?;
     // Every other instance drops the org's cached data keys when this
     // commits (crypto-shredding across control-plane instances).
@@ -515,6 +519,14 @@ pub async fn delete_org(
         .diff::<_, ()>(Some(&before), None),
     );
     m.commit_many(entries).await?;
+    for id in stopping {
+        let _ = crate::agents::commands::request_cancel(
+            &state.pool,
+            id,
+            "the organization was deleted",
+        )
+        .await;
+    }
     // Its data keys are gone from the database; drop them from memory too.
     state
         .keyring
