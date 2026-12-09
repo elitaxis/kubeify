@@ -570,7 +570,9 @@ The agent converges a resource to N healthy replicas of a release
 3. start the new replicas under **unique container names only** (they are
    on the environment network but do not answer to the service name yet);
 4. **health gate**: HTTP/TCP probes run from `kubeify-probe` (a busybox
-   helper on the environment network), command probes inside the replica;
+   helper on the environment network; HTTP is one fixed `GET … HTTP/1.0`
+   through `nc`, reading only the status line: 2xx/3xx are healthy and
+   redirects are never followed), command probes inside the replica;
    failures count once per interval after the start period; a replica that
    exits or restarts fails at once. Failure → the new replicas are removed
    and the old ones never stopped serving (`kept_previous`);
@@ -721,7 +723,13 @@ show `commit` old → new.
 [n54](decisions.md#n54)): the resource's `build.server_id`, else the least
 busy online dedicated build server (`servers.purpose = 'builds'`) other than
 the app's own server, else the app's own server (Kubernetes mode, which has
-none: the least busy ready server). An environment that requires a build
+none: the least busy ready server). Like every builder, it is shared or
+dedicated to the resource's org. In Kubernetes mode an image source is
+only pinned to a digest, on a server that is online with Docker running and
+shared or dedicated to the org (dedicated build servers first;
+`k8s::deploy::pick_pull_server`): it receives the org's registry
+credentials. Nothing usable refuses the deploy (`409`), and the worker
+checks the queued server's dedication again (`target_dedicated_elsewhere`). An environment that requires a build
 server (`builds_on_app_servers = false`) stops at the build servers, and a
 chosen server must be one (`build_server_required`); nothing usable fails
 the deploy with `no_build_server`. Source detection follows the same rule.
@@ -2330,8 +2338,12 @@ Resources in an environment bound to a cluster (StatefulSet databases,
 PersistentVolumeClaims) use the same pipeline, run by an agent, the
 **runner** (`backup::kube::runner`: a Kubeify server that is a node of the
 cluster, k3s servers first; else the server that pinned the resource's
-release; else any online server — it must reach the API server at the
-address Kubeify uses, `ClusterAccess::api_endpoint`).
+release; else any other server, the org's own dedicated ones first — it
+must reach the API server at the address Kubeify uses,
+`ClusterAccess::api_endpoint`). Only an online server that is shared or
+dedicated to the resource's org and is not a dedicated build server runs
+it (`backup::kube::may_run`: it receives the content key, destination
+credentials and a `pods/exec` token); with none the run fails.
 
 ```text
  control plane (cluster admin)                      runner agent
