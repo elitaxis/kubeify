@@ -27,6 +27,13 @@
 //!   observe the flag as a last resort).
 //! - **Progress**: handlers call [`JobContext::progress`], which persists it
 //!   and publishes a [`JobEvent`] (see [`JobEventListener`]).
+//! - **Idle cost**: each worker pass first reads the queue's outlook in one
+//!   statement (kinds with claimable jobs, the next `run_at`, the earliest
+//!   lease expiry, queued jobs with a cancellation request) and runs the
+//!   reaper or a class's claim only when that read says it can find
+//!   something. An idle worker sleeps until the next job is due or a lease
+//!   expires, at most `poll_interval` × [`IDLE_POLL_FACTOR`]; enqueues and
+//!   finished jobs wake it through `NOTIFY`.
 //!
 //! [`CancellationToken`]: tokio_util::sync::CancellationToken
 
@@ -340,6 +347,32 @@ pub(crate) struct ClaimedJob {
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
     pub(crate) lease_id: Uuid,
+}
+
+/// What a worker could do now ([`JobQueue::outlook`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Outlook {
+    /// Kinds (of those asked about) with at least one claimable job.
+    pub(crate) due_kinds: Vec<String>,
+    /// Until the earliest queued job of those kinds is due (zero: due).
+    pub(crate) next_run_in: Option<Duration>,
+    /// Until the earliest lease of a running job (any kind) expires
+    /// (zero: expired).
+    pub(crate) lease_expiry_in: Option<Duration>,
+    /// A queued job carries a cancellation request.
+    pub(crate) stray: bool,
+}
+
+impl Outlook {
+    /// Whether [`JobQueue::reap_expired`] has something to do.
+    pub(crate) fn reap_due(&self) -> bool {
+        self.stray || self.lease_expiry_in.is_some_and(|d| d.is_zero())
+    }
+
+    /// Whether any of `kinds` has a claimable job.
+    pub(crate) fn any_due(&self, kinds: &[String]) -> bool {
+        kinds.iter().any(|k| self.due_kinds.contains(k))
+    }
 }
 
 /// How a claimed job ends.
@@ -660,22 +693,38 @@ impl JobQueue {
         Ok(res.rows_affected())
     }
 
-    /// Claims up to `limit` due jobs of the given kinds.
-    /// When the earliest queued job of `kinds` becomes claimable (`None`:
-    /// none is queued). The idle worker sleeps until then.
-    pub(crate) async fn next_run_at(
-        &self,
-        kinds: &[String],
-    ) -> Result<Option<time::OffsetDateTime>, DbError> {
-        Ok(sqlx::query_scalar!(
-            r#"SELECT min(run_at) FROM jobs
-               WHERE state = 'queued' AND kind = ANY($1) AND cancel_requested_at IS NULL"#,
+    /// What the worker loop could do now, in one cheap read: which of
+    /// `kinds` have claimable jobs, when the next queued one of them
+    /// becomes claimable, when the earliest lease (of any kind) expires,
+    /// and whether a queued job carries a cancellation request (all that
+    /// `reap_expired` acts on). Times are relative to the database clock.
+    pub(crate) async fn outlook(&self, kinds: &[String]) -> Result<Outlook, DbError> {
+        let r = sqlx::query!(
+            r#"SELECT
+                   COALESCE(array_agg(DISTINCT kind) FILTER (
+                       WHERE run_at <= now() AND cancel_requested_at IS NULL
+                         AND kind = ANY($1)), '{}') AS "due_kinds!",
+                   EXTRACT(EPOCH FROM min(run_at) FILTER (
+                       WHERE cancel_requested_at IS NULL AND kind = ANY($1)) - now())::float8
+                       AS next_run_in,
+                   COALESCE(bool_or(cancel_requested_at IS NOT NULL), FALSE) AS "stray!",
+                   (SELECT EXTRACT(EPOCH FROM min(lease_expires_at) - now())::float8
+                    FROM jobs WHERE state = 'running') AS lease_expiry_in
+               FROM jobs WHERE state = 'queued'"#,
             kinds,
         )
         .fetch_one(&self.pool)
-        .await?)
+        .await?;
+        let dur = |s: Option<f64>| s.map(|s| Duration::try_from_secs_f64(s).unwrap_or_default());
+        Ok(Outlook {
+            due_kinds: r.due_kinds,
+            next_run_in: dur(r.next_run_in),
+            lease_expiry_in: dur(r.lease_expiry_in),
+            stray: r.stray,
+        })
     }
 
+    /// Claims up to `limit` due jobs of the given kinds.
     pub(crate) async fn claim(
         &self,
         kinds: &[String],
