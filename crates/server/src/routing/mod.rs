@@ -222,6 +222,18 @@ pub async fn document(
         }
         routes.push(r);
     }
+    // Public databases' domains: no HTTP route (the edge forwards their
+    // public port as TCP), but a TLS name, so the certificates leader
+    // orders and renews their certificate (HTTP-01 reaches the challenge
+    // route on port 80, which serves every name) and the database installs
+    // it (`ops::database_tls`).
+    for (domain, org, _, hostname) in db::database_domains_on_server(&mut *conn, server).await? {
+        edge_hosts.push(RoutedHost {
+            hostname,
+            org_id: Some(org),
+            domain_id: Some(domain),
+        });
+    }
     let (acme, control_plane, control_plane_hosts) = if srv.is_control_plane {
         let mut keep: Vec<String> = public_base_host(state).into_iter().collect();
         keep.retain(|h| {

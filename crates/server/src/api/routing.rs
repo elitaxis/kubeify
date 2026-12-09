@@ -333,6 +333,7 @@ pub async fn generate_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
@@ -392,7 +393,23 @@ pub async fn create_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// A database's domain changed: its certificate is checked now (names,
+/// the domain's public certificate) instead of at the next hourly pass.
+async fn database_domain_changed(state: &AppState, r: &kubeify_db::deploy::Resource) {
+    if r.kind != "database" {
+        return;
+    }
+    let key = format!(
+        "domain:{}",
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    if let Err(e) = crate::ops::database_tls::enqueue(state, r.id.as_uuid(), &key, false).await {
+        tracing::warn!(resource = %r.id, error = %e, "queueing a database certificate check");
+    }
 }
 
 /// Loads a domain and authorizes `permission` on its resource.
@@ -487,6 +504,7 @@ pub async fn update_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok(Json(view))
 }
 
@@ -525,6 +543,7 @@ pub async fn delete_domain(
     if let Some(s) = r.server_id {
         crate::routing::kick(&state, s);
     }
+    database_domain_changed(&state, &r).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

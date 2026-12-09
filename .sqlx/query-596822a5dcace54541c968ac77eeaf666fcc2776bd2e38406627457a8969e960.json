@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO database_tls (resource_id, issuer, certificate_id, certificate_fingerprint,\n                                   renewed_at)\n         VALUES ($1, $2, $3, $4, now())\n         ON CONFLICT (resource_id) DO UPDATE SET issuer = $2, certificate_id = $3,\n             certificate_fingerprint = $4, renewed_at = now(), updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "596822a5dcace54541c968ac77eeaf666fcc2776bd2e38406627457a8969e960"
+}
