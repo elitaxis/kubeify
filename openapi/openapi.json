@@ -3411,6 +3411,59 @@
         }
       }
     },
+    "/api/v1/databases/{resource_id}/tls/renew": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Renews a public database's certificate now (`resource:operate`;\naudited as `database.tls_renew_request`, and `database.tls_renew` by\nthe system when it runs). Normally\nnot needed: certificates renew 30 days before expiry, when the\nserver's address or the linked domain changes, and when Kubeify's\nintermediate CA rotates.",
+        "operationId": "renewDatabaseCertificate",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Database (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TlsRenewal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The database is not public (`reason`: `database_private`) or a renewal reached it less than a minute ago (`renewed_recently`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/deployment-requests/{request_id}": {
       "get": {
         "tags": [
@@ -26265,7 +26318,7 @@
               "string",
               "null"
             ],
-            "description": "Public connection string while exposed (masked unless revealed):\nTLS with the certificate verified against `tls.ca_certificate`."
+            "description": "Public connection string while exposed (masked unless revealed):\nTLS with the certificate verified against `tls.ca_certificate`, or\nagainst the system's public roots while the linked domain's public\ncertificate is installed (`tls.issuer = \"public\"`; the host is then\nthe domain)."
           },
           "reference": {
             "type": "string",
@@ -43035,15 +43088,24 @@
       },
       "TlsInfo": {
         "type": "object",
-        "description": "TLS of a public database: the server presents a certificate issued by\nKubeify's internal CA for the server's public address (and the slug).",
+        "description": "TLS of a public database: the server presents a certificate issued by\nKubeify's internal CA for the server's public address (its linked\ndomain and its slug), or, once issued, the public (Let's Encrypt)\ncertificate of its linked domain.",
         "required": [
           "required",
+          "issuer",
+          "roots",
           "ca_certificate"
         ],
         "properties": {
           "ca_certificate": {
             "type": "string",
-            "description": "Kubeify's root CA certificate(s), PEM: what clients verify the\nserver certificate against (not a secret)."
+            "description": "Kubeify's root CA certificate(s), PEM: what clients verify the\nserver certificate against while `issuer` is `kubeify` (not a\nsecret)."
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The linked domain (`POST /resources/{id}/domains`), if any."
           },
           "expires_at": {
             "type": [
@@ -43051,13 +43113,71 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the server certificate expires (a deploy renews it 30 days\nahead; set when the database has been deployed public)."
+            "description": "When the server certificate expires (renewed automatically 30 days\nahead, without a deploy; set when the database has been deployed\npublic)."
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Who issued the server certificate: `kubeify` (the internal CA;\nverify against `ca_certificate`) or `public` (the linked domain's\ncertificate, verified against the system's roots)."
+          },
+          "last_delivery": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the last renewal reached the running database: `reload` (live,\nno restart), `redeploy`, `approval` (a deployment request waits)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last renewal or delivery failure (retried automatically)."
+          },
+          "public_pending": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the linked domain's public certificate is not in use yet\n(issuing, waiting for the order, failed); the internal certificate\nserves meanwhile."
+          },
+          "renewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the certificate was last renewed (stored)."
           },
           "required": {
             "type": "boolean",
             "description": "The public listener refuses connections without TLS (Redis, Valkey:\na separate TLS-only listener). `false`: the server offers TLS on its\none port, which the environment's resources share, and also accepts\nunencrypted connections — clients must require TLS themselves (the\npublic connection string does)."
+          },
+          "roots": {
+            "$ref": "#/components/schemas/TlsRoots",
+            "description": "What clients verify against: `kubeify` or `system`."
           }
         }
+      },
+      "TlsRenewal": {
+        "type": "object",
+        "description": "Queued renewal.",
+        "required": [
+          "queued"
+        ],
+        "properties": {
+          "queued": {
+            "type": "boolean",
+            "description": "The check runs in the background: a new certificate (the linked\ndomain's public one when usable, else one from Kubeify's CA) is\ndelivered to the running database by a live reload where the engine\nsupports it, else by a redeploy (subject to freeze windows and\napprovals). `connection.tls` shows the outcome."
+          }
+        }
+      },
+      "TlsRoots": {
+        "type": "string",
+        "description": "What a public client verifies the server certificate against.",
+        "enum": [
+          "kubeify",
+          "system"
+        ]
       },
       "TokenRequest": {
         "type": "object",
