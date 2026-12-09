@@ -19,6 +19,7 @@
 //! - [`setup`]: first-admin setup with the installer's one-time token.
 //! - [`recovery`]: `kubeify-server admin reset`.
 
+pub mod account_mail;
 pub mod cookies;
 pub mod live;
 pub mod login;
@@ -67,6 +68,25 @@ pub mod paths {
     pub const SESSIONS: &str = "/account/sessions";
     /// API tokens.
     pub const TOKENS: &str = "/account/tokens";
+}
+
+/// Registers the account mail job ([`account_mail::AccountMailJob`]).
+///
+/// # Errors
+///
+/// Duplicate registration.
+pub fn register(
+    registry: &mut kubeify_db::queue::JobRegistry,
+    state: &AppState,
+    metrics: &Arc<Metrics>,
+) -> Result<(), kubeify_db::DbError> {
+    registry.register(crate::jobs::Instrumented::new(
+        account_mail::AccountMailHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    Ok(())
 }
 
 /// Validity of password reset links.

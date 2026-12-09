@@ -165,6 +165,9 @@ pub fn check_pod(pod: &Value, base: &str, policy: &RuntimePolicy) -> Vec<Violati
             ));
         }
     }
+    if policy.block_privileged {
+        check_pod_privileges(pod, base, &mut out);
+    }
     let pod_non_root = is_true(pod, "/securityContext/runAsNonRoot");
     for list in ["initContainers", "containers", "ephemeralContainers"] {
         let Some(cs) = pod.get(list).and_then(Value::as_array) else {
@@ -328,8 +331,73 @@ pub fn images_of(objects: &[super::render::Object]) -> Vec<String> {
     out
 }
 
+/// Sysctls the Pod Security baseline allows (namespaced, safe).
+const SAFE_SYSCTLS: &[&str] = &[
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+];
+
+/// Pod-level privileges `block_privileged` refuses (defense in depth next
+/// to Pod Security Admission): an unconfined seccomp or AppArmor profile
+/// for every container, sysctls outside the baseline's safe set, and
+/// Windows host-process pods.
+fn check_pod_privileges(pod: &Value, base: &str, out: &mut Vec<Violation>) {
+    if pod
+        .pointer("/securityContext/seccompProfile/type")
+        .and_then(Value::as_str)
+        == Some("Unconfined")
+    {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/seccompProfile"),
+            "an unconfined seccomp profile is blocked by the runtime policy",
+        ));
+    }
+    if pod
+        .pointer("/securityContext/appArmorProfile/type")
+        .and_then(Value::as_str)
+        == Some("Unconfined")
+    {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/appArmorProfile"),
+            "an unconfined AppArmor profile is blocked by the runtime policy",
+        ));
+    }
+    if let Some(sysctls) = pod
+        .pointer("/securityContext/sysctls")
+        .and_then(Value::as_array)
+    {
+        for (i, s) in sysctls.iter().enumerate() {
+            let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !SAFE_SYSCTLS.contains(&name) {
+                out.push(v(
+                    "block_privileged",
+                    format!("{base}/securityContext/sysctls/{i}"),
+                    &format!("the sysctl {name} is blocked by the runtime policy"),
+                ));
+            }
+        }
+    }
+    if is_true(pod, "/securityContext/windowsOptions/hostProcess") {
+        out.push(v(
+            "block_privileged",
+            format!("{base}/securityContext/windowsOptions/hostProcess"),
+            "host-process pods are blocked by the runtime policy",
+        ));
+    }
+}
+
 /// Names of the Secrets a pod spec references (volumes, projected
-/// volumes, environment, pull secrets).
+/// volumes, volume plugins' credentials, environment, pull secrets).
 fn secret_refs(pod: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |v: Option<&Value>| {
@@ -344,6 +412,20 @@ fn secret_refs(pod: &Value) -> Vec<String> {
         .flatten()
     {
         push(v.pointer("/secret/secretName"));
+        // Volume plugins that read credentials from a Secret of the
+        // namespace.
+        for ptr in [
+            "/csi/nodePublishSecretRef/name",
+            "/cephfs/secretRef/name",
+            "/rbd/secretRef/name",
+            "/flexVolume/secretRef/name",
+            "/iscsi/secretRef/name",
+            "/scaleIO/secretRef/name",
+            "/storageos/secretRef/name",
+            "/azureFile/secretName",
+        ] {
+            push(v.pointer(ptr));
+        }
         for s in v
             .pointer("/projected/sources")
             .and_then(Value::as_array)
@@ -432,6 +514,23 @@ fn check_container(
                 "block_privileged",
                 format!("{base}/securityContext/seccompProfile"),
                 "an unconfined seccomp profile is blocked by the runtime policy",
+            ));
+        }
+        if c.pointer("/securityContext/appArmorProfile/type")
+            .and_then(Value::as_str)
+            == Some("Unconfined")
+        {
+            out.push(v(
+                "block_privileged",
+                format!("{base}/securityContext/appArmorProfile"),
+                "an unconfined AppArmor profile is blocked by the runtime policy",
+            ));
+        }
+        if is_true(c, "/securityContext/windowsOptions/hostProcess") {
+            out.push(v(
+                "block_privileged",
+                format!("{base}/securityContext/windowsOptions/hostProcess"),
+                "host-process containers are blocked by the runtime policy",
             ));
         }
     }
@@ -592,6 +691,63 @@ mod tests {
             ]
         );
         assert!(check_object("Service", &cron, &strict).is_empty());
+    }
+
+    /// Security review (info): pod-level privileges are refused like the
+    /// container-level ones (defense in depth next to Pod Security).
+    #[test]
+    fn pod_level_privileges() {
+        let obj = json!({"spec": {"template": {"spec": {
+            "securityContext": {
+                "seccompProfile": {"type": "Unconfined"},
+                "appArmorProfile": {"type": "Unconfined"},
+                "sysctls": [
+                    {"name": "net.ipv4.tcp_syncookies", "value": "1"},
+                    {"name": "kernel.msgmax", "value": "65536"}
+                ],
+                "windowsOptions": {"hostProcess": true}
+            },
+            "containers": [{"name": "app", "securityContext": {
+                "appArmorProfile": {"type": "Unconfined"},
+                "windowsOptions": {"hostProcess": true}
+            }}]
+        }}}});
+        let r = rules(&check_object("Deployment", &obj, &RuntimePolicy::default()));
+        let p = "block_privileged@/spec/template/spec";
+        for want in [
+            format!("{p}/securityContext/seccompProfile"),
+            format!("{p}/securityContext/appArmorProfile"),
+            format!("{p}/securityContext/sysctls/1"),
+            format!("{p}/securityContext/windowsOptions/hostProcess"),
+            format!("{p}/containers/0/securityContext/appArmorProfile"),
+            format!("{p}/containers/0/securityContext/windowsOptions/hostProcess"),
+        ] {
+            assert!(r.contains(&want), "missing {want} in {r:?}");
+        }
+        // The safe sysctl passes.
+        assert!(!r.iter().any(|x| x.ends_with("sysctls/0")), "{r:?}");
+        // Runtime-default profiles pass.
+        let ok = json!({"spec": {"template": {"spec": {
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"},
+                                "appArmorProfile": {"type": "RuntimeDefault"}},
+            "containers": [{"name": "app"}]
+        }}}});
+        assert!(check_object("Deployment", &ok, &RuntimePolicy::default()).is_empty());
+    }
+
+    /// Security review (info): Secrets named by volume plugins (CSI
+    /// `nodePublishSecretRef` and the in-tree plugins) count as references.
+    #[test]
+    fn volume_plugin_secrets_are_references() {
+        let pod = json!({"volumes": [
+            {"name": "a", "csi": {"driver": "x", "nodePublishSecretRef": {"name": "other-csi"}}},
+            {"name": "b", "cephfs": {"monitors": [], "secretRef": {"name": "other-ceph"}}},
+            {"name": "c", "azureFile": {"secretName": "other-azure", "shareName": "s"}}
+        ], "containers": [{"name": "app"}]});
+        let refs = secret_refs(&pod);
+        for n in ["other-csi", "other-ceph", "other-azure"] {
+            assert!(refs.contains(&n.to_owned()), "{n} in {refs:?}");
+        }
     }
 
     /// Final checks: foreign images, unpinned images, foreign Secrets and

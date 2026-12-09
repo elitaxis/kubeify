@@ -869,7 +869,10 @@ pub struct EnvironmentBuildSettings {
 #[utoipa::path(
     get, path = "/api/v1/environments/{environment_id}/build-settings", tag = "builds", operation_id = "getEnvironmentBuildSettings",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
-    responses((status = 200, description = "Settings.", body = EnvironmentBuildSettings)),
+    responses(
+        (status = 200, description = "Settings.", body = EnvironmentBuildSettings),
+        (status = 403, description = "Missing project:read on the environment.", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 pub async fn get_environment_build_settings(
     State(state): State<AppState>,
@@ -883,6 +886,10 @@ pub async fn get_environment_build_settings(
         false,
     )
     .await?;
+    // Visibility alone also admits members granted only a resource inside
+    // the environment; the environment's settings need `project:read` on
+    // it, like its other reads.
+    caller.authorize(Permission::ProjectRead, &environment_target(&env))?;
     Ok(Json(EnvironmentBuildSettings {
         builds_on_app_servers: db::builds_on_app_servers(&state.pool, env.id).await?,
     }))

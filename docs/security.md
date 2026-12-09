@@ -570,15 +570,29 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
 ## Release signing and verification (D6)
 
 ```text
-install.sh ──SHA-256 (SHA256SUMS)──▶ kubeify CLI binary ──(+ cosign keyless, if cosign installed)
+install.sh ──minisign (key inline in the script)──▶ SHA256SUMS ──SHA-256──▶ kubeify CLI binary
+                                                    (+ cosign keyless, if cosign installed)
 kubeify CLI ──minisign (embedded public key)──▶ manifest.json ──SHA-256──▶ binaries
                                                            └──digest──▶ images (pulled by digest only)
 ```
 
-1. `install.sh` downloads the CLI over **HTTPS only** (redirects included;
-   `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts into plain HTTP for a trusted mirror)
-   and checks it against `SHA256SUMS`. With `cosign` installed it also
-   verifies the keyless signature against the release workflow identity.
+1. `install.sh` downloads the CLI over **HTTPS only** (redirects included,
+   also with the wget fallback, which follows each redirect itself;
+   `KUBEIFY_ALLOW_INSECURE_HTTP=1` opts into plain HTTP for a trusted
+   mirror) and checks it against `SHA256SUMS`. `SHA256SUMS` carries a
+   minisign signature by the release key (`SHA256SUMS.minisig`, trusted
+   comment `kubeify-release-sums version=<v>`), checked against the public
+   key written into the script — with `minisign` when installed, otherwise
+   with OpenSSL 3 alone (Ed25519 over the BLAKE2b-512 hash, minisign's
+   default "ED" form; the global signature over the trusted comment too;
+   the legacy unhashed form is refused). A mirror (`KUBEIFY_DOWNLOAD_URL`)
+   therefore cannot change what is installed. For an explicit
+   `--version`, the signed version must match. When neither tool is there
+   (or the release predates 1.2 and has no signature), the default GitHub
+   source falls back to HTTPS + `SHA256SUMS` with a warning, and a mirror
+   is refused unless cosign is installed. With `cosign` installed the
+   binary's keyless signature is also verified against the release
+   workflow identity.
 2. The CLI verifies `manifest.json` with **minisign** against the public key
    embedded at build time (`deploy/release/minisign.pub`), including the
    signed trusted comment (version and channel). This works offline and does
@@ -1002,7 +1016,11 @@ decides. Everything below produces that identity.
   them too.
 - **Reset**: `POST /auth/password/forgot` always answers `202`; when the
   account exists a single-use link (`/reset-password#token=kbr_...`, 1 hour,
-  SHA-256 at rest, earlier links invalidated) is mailed. Using it sets the
+  SHA-256 at rest, earlier links invalidated) is mailed. The request only
+  checks the send limits and queues an `auth.account_mail` job — the same
+  work for every address — and the job looks the account up, issues the
+  token and queues the mail (so the response time does not tell whether
+  the account exists); resend-verification works the same way. Using it sets the
   password, signs out everywhere, **revokes every live API token** (whoever
   had the account before recovery may have minted them; audited as
   `tokens_revoked`) and clears the account lockout (not the second-factor
@@ -1281,7 +1299,12 @@ decides. Everything below produces that identity.
   for capping mail bombing of any one inbox. Sign-up never signs in and answers the same status and body for
   new and existing addresses in every registration mode (`202`,
   `verification_required` or `sign_in`, decided only by the instance's
-  settings and the invite). Token comparisons
+  settings and the invite), and takes as long: the password is hashed
+  first either way, and for an existing address the writes of a new
+  account (user, password hash, audit record, verification token and mail)
+  are made for a throwaway address inside a savepoint that is rolled back
+  (accepting an invite is not rehearsed; an invite names its address
+  already). Token comparisons
   (setup, CSRF, TOTP, binding cookie) are constant time.
 
 ### Security notifications
@@ -2156,8 +2179,11 @@ why.
   and unauthenticated by design. Before anything else it applies a per
   client address limit (600/min, burst 300; IPv6 by /64, `X-Forwarded-For`
   only from `server.rate_limit.trusted_proxies`), then streams the body —
-  at most GitHub's 25 MB, eight deliveries read at a time; the router-wide
-  `server.body_limit` does not apply to this route — through HMAC-SHA256
+  at most GitHub's 25 MB, eight deliveries read at a time and at most two
+  of them from one client address (`429` beyond), each body within 15
+  seconds of its read starting (`408` after that, so slow uploads cannot
+  hold the read slots); the router-wide `server.body_limit` does not apply
+  to this route — through HMAC-SHA256
   with the app's webhook secret (decrypted at most once a minute and again
   whenever the app changes) and compares `X-Hub-Signature-256` in constant
   time (`Mac::verify_slice`). Unsigned or mis-signed deliveries get `401`
@@ -2325,6 +2351,20 @@ What changes in exposure:
   80 and, through PROXY v2, on 443 of a control-plane host). They are
   checked before basic auth. A CDN or load balancer in front makes its
   addresses the clients: allow those ranges, or leave the allowlist empty.
+  The edge sits on every environment network of its server, so another
+  tenant's container there reaches it with a private address that an
+  allowlist (`10.0.0.0/8`, `172.16.0.0/12`, ...) may cover: a route with an
+  allowlist never serves this server's own containers. The agent renders
+  it as an exclusive pair of routers with the same rule and priority —
+  `… && !ClientIP(<local ranges>)` with the allowlist, and
+  `… && ClientIP(<local ranges>)` answering `403` — where the local ranges
+  are the subnets of every Docker bridge network on the server and
+  loopback (any co-located container connects from one of them, directly
+  or through a bridge gateway). A network created later (another tenant's
+  first deploy) re-renders the routing at that rollout. Residual: a
+  container started on a brand-new network between its creation and that
+  rollout's edge update (seconds); Kubernetes ingress allowlists are not
+  covered (pods reach the cluster's Traefik from the pod network).
 - **Input that reaches Traefik rules** is validated at the API: host names
   (LDH, lowercase, punycode), path prefixes (`[A-Za-z0-9._~-]` segments),
   header names and printable header values (no CR/LF, no `{`, `}` or
@@ -2510,7 +2550,9 @@ blocks:
 2. *Kubeify's own check* of every pod template it applies (after override
    patches), the same rules as Docker mode read from the pod spec:
    `privileged`, added capabilities outside the `baseline` set, unmasked
-   `/proc`, unconfined seccomp (`block_privileged`); `hostNetwork`,
+   `/proc`, unconfined seccomp or AppArmor (pod or container level),
+   sysctls outside the `baseline` safe set, Windows `hostProcess`
+   (`block_privileged`); `hostNetwork`,
    `hostPID`, `hostIPC`, `hostPort` (`block_host_network`); `hostPath`
    volumes (`block_host_path_mounts`) and runtime sockets
    (`block_docker_socket_mounts`, checked separately); `runAsUser: 0`,
@@ -2670,6 +2712,9 @@ path, header or auth line cannot change a rule or add a route.
 TLS keys and pull credentials become Kubernetes Secrets (stored as the
 cluster stores Secrets — encrypt them at rest in the cluster if that
 matters). The YAML view and the API never return their values (redacted).
+Without `env:read` the YAML view also hides the values of the ConfigMaps
+that become environment variables (`envFrom` / `configMapKeyRef`), as
+deployment snapshots do; names stay visible.
 Pod logs read from the cluster and collected into the store are scrubbed of
 the release's secret values like agent logs.
 
@@ -2994,13 +3039,15 @@ What protects a backup of a database or volume (`docs/architecture.md`,
 | A restore overwrites live data by mistake | `backup:restore` on the target, typing the target's slug, a safety backup of the target first (default on), audit entries for the request and the outcome. The target volume is resolved once, when the restore is requested (one of the target's own volumes, stored on the restore), and both the safety backup and the write use it (n48) |
 | A restore reads or overwrites another resource's volume with a colliding name | Docker volume names carry the resource ID and the agent checks the volume's `kubeify.resource` label before reading or writing. Kubernetes claim names are built from slug and mount name (`web` + `cache-data` = `web-cache` + `data`), so archive backups, the safety backup and the restore refuse a claim without the target's `kubeify.dev/resource-id` label, before anything changes (n48) |
 | A control-plane crash in the middle of a Kubernetes restore | The restore records its plan before the first change — the original replica counts, the helper and grant names, for CSI restores the replacement claim with its snapshot source — and each step when done (`scaled`, `helper`, `grant`, `claim_deleted`, `claim_created`). A re-run resumes from the steps (never reads replica counts of 0 from the first attempt, never reads a claim it deleted); the sweep's cleanup creates the recorded claim when the original is gone and scales back to the recorded counts (n48) |
-| A restore copies data where its readers should not see it | Restoring into **another** or a **new** resource needs `backup:restore` on the backup's own resource (its environment once the resource was deleted) as well as on the target: a Viewer of production who administers staging cannot copy production data into staging. In-place restores need it on the target, which is the source |
+| A restore copies data where its readers should not see it | Restoring into **another** or a **new** resource needs `backup:restore` on the backup's own resource (its environment once the resource was deleted) as well as on the target: a Viewer of production who administers staging cannot copy production data into staging. For a **new** resource it is checked on the target environment *before* the database or volume is created, so a refusal leaves nothing behind (a Maintainer of the target, who may create resources but not restore, gets 403 and no new database). In-place restores need it on the target, which is the source |
 | Retention deletes a backup that is being restored | Retention takes a backup out of service under its row lock before deleting its copies and skips backups with a queued or running restore or restore test; restores and restore tests are queued under the same lock and refused while a backup is being pruned. Retention counts copies per destination, so `partial` backups that reached one destination never push the last copies off another |
 | Destination credentials leak | S3 secret keys, SFTP passwords and private keys, mesh tokens: encrypted with the org's data key (instance key for instance-scope destinations), bound to the destination row; write-only in the API (the view shows `<field>_set`); omitted on update means "keep"; never logged. They reach agents only in sealed commands |
-| SSRF through a destination | S3 endpoints and SFTP hosts are resolved and every address checked before connecting; the connection goes to the checked addresses (no second lookup), redirects are not followed, and proxy settings from the environment are ignored (`no_proxy`: a proxy would connect elsewhere and resolve the name again). Cloud metadata, link-local, unspecified and multicast addresses are always refused; loopback, RFC 1918, CGNAT and ULA only with the instance setting `backup.allow_private_endpoints` (instance admins; off by default) |
+| SSRF through a destination | S3 endpoints and SFTP hosts are resolved and every address checked before connecting; the connection goes to the checked addresses (no second lookup), redirects are not followed, and proxy settings from the environment are ignored (`no_proxy`: a proxy would connect elsewhere and resolve the name again). Cloud metadata, link-local, unspecified and multicast addresses are always refused; loopback, RFC 1918, CGNAT and ULA only with the instance setting `backup.allow_private_endpoints` (instance admins; off by default). Without that setting, the machine's own addresses are refused too: on agents their interface addresses, and in the control plane (whose container cannot see the host's) the control-plane hosts' addresses as their agents report them, the mesh and the stack's Docker networks — the same list as the Git, GitHub and notification guards (`internal_networks`); a destination test or backup fails closed when it cannot be loaded |
 | SFTP man-in-the-middle | The host key is pinned per destination; nothing authenticates until it is. The connection test of an unpinned destination only reports the key and its SHA-256 fingerprint (the handshake is aborted before authentication); pinning is an explicit update by a `provider:manage` user. A changed key fails every operation |
-| Another tenant's agent reads mesh backups | The mesh store accepts only node certificates of the Kubeify CA **and** the destination's token (stored as SHA-256 on the storing server); clients pin the store's identity URI. Objects are ciphertext anyway |
-| Local destinations used to write into system paths or other users' files | Absolute, normalized paths; `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`, `/run`, `/sbin`, `/sys`, `/usr`, `/var/lib/{docker,containerd,kubelet,rancher,kubeify-agent}`, `/var/run` and `/` are refused, and so are home, temporary and other services' directories (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/spool`, `/var/mail`, `/var/cache`, `/var/lib/{postgresql,mysql,redis,mongodb,kubeify,systemd,apt,dpkg}`, `/opt/kubeify`). The agent opening the destination also refuses a symlink or a world-writable directory anywhere from `/` to the root (another local user could redirect or replace the backups). Objects are written as root with 0600 files in 0700 directories, under keys Kubeify generates (`workloads/<resource>/<backup>/...`). Disaster recovery only *reads* a copy and accepts any non-system path |
+| Another tenant's agent reads mesh backups | The mesh store accepts only node certificates of the Kubeify CA **and** the destination's token (stored as SHA-256 on the storing server); clients pin the store's identity URI. The control plane records every server it hands a namespace's token to (`backup_destination_holders`: backup runs, restores, prunes) and the store serves the namespace only to those servers and itself (by the identity URI of the presented certificate); certificates of removed servers are refused whatever token they bring. Removing a server rotates the token of every mesh destination it held and pushes the new state to every store. Objects are ciphertext anyway |
+| A mesh store kept busy or stuck | At most 64 connections at once and 8 per address (more are closed at once); the request line must arrive within 30 s and a connection without progress for 120 s is closed; frames stay capped at 1 MiB and lines at 4 MiB |
+| A store serving an expired certificate | The store's certificate and CA bundle follow the node identity: re-read at most every minute on a new connection, so a renewal (about every two weeks) or CA rotation needs no agent restart |
+| Local destinations used to write into system paths or other users' files | Absolute, normalized paths; `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`, `/run`, `/sbin`, `/sys`, `/usr`, `/var/lib/{docker,containerd,kubelet,rancher,kubeify-agent}`, `/var/run` and `/` are refused, and so are home, temporary and other services' directories (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/spool`, `/var/mail`, `/var/cache`, `/var/lib/{postgresql,mysql,redis,mongodb,kubeify,systemd,apt,dpkg}`, `/opt/kubeify`). The agent refuses a symlink, a directory owned by a user other than root, a world-writable directory or one writable by a group other than root's anywhere from `/` to the root (such a user could swap a directory for a link and redirect root's writes) — checked again on **every** operation, walking from `/` with `openat(O_NOFOLLOW)` and checking each directory it opened, and every key below the root is walked the same way (a link planted inside the destination is refused, never followed; files are created `O_EXCL|O_NOFOLLOW`, read only when they are regular files). Objects are written as root with 0600 files in 0700 directories, under keys Kubeify generates (`workloads/<resource>/<backup>/...`). Disaster recovery only *reads* a copy and accepts any non-system path (still without following links below it) |
 | Org admins writing to any pool server's disk | Servers are a shared pool (no server belongs to an org), so creating or re-configuring a `local` or `mesh` destination in an org also needs the instance permission `instance:servers`; instance-scope destinations need `instance:settings` |
 | Plaintext on disk | Dumps stream from the container's stdout into the encryptor and restores stream from the decryptor into the container's stdin. Restores spool **ciphertext** (0600, removed afterwards). Exceptions: Redis restores write the RDB into the (stopped) database's own data volume, where the data lives anyway; restore tests write into a throwaway volume that is removed |
 | Credentials in process lists | Dump/restore commands run `sh -c` in the database container and read credentials from its environment (`MYSQL_PWD`, `REDISCLI_AUTH`, MongoDB's password in a private config file). Throwaway restore-test containers use generated passwords that die with them, kept in their environment (the MongoDB check authenticates from `process.env` inside `mongosh`, never with `-p`) |
@@ -3126,7 +3173,9 @@ self-backup and its reason; `self_update.available` is a system event
 the agent verified the manifest itself; the run ID is restricted to
 `[A-Za-z0-9-]`. `ReleaseFetch` serves only `channel/{stable,beta}.json`
 and `v<semver>/manifest.json(.minisig)` under the base URL (no arbitrary
-host files). A compromised control plane can already run commands on
+host files), and only from a local `file://` mirror: the control plane
+fetches HTTP(S) sources itself, so an agent never requests a URL it is
+handed. A compromised control plane can already run commands on
 agents; these commands add no new capability beyond installing a release
 the embedded key signed.
 
@@ -3185,7 +3234,11 @@ other hosts still on the old release.
 **Who configures what.** Channels and org rules need `notification:manage`
 (owners and admins); project rules `notification:manage` or
 `project:update` on the project, and may only name channels of the same
-org. Members with `org:read` see channel names and kinds, not where they
+org. With `project:update` alone (Maintainers) a project may add channels
+and widen an org default, but muting or narrowing an org default for the
+project (fewer events, a higher lowest severity) needs
+`notification:manage`: the org's alerting is not a project's to switch
+off (`403`). A narrowing rule stored earlier may be kept unchanged. Members with `org:read` see channel names and kinds, not where they
 send, their errors or their delivery health (failure count, last
 failure, last success, why Kubeify turned one off: `notification:manage`
 only). Every

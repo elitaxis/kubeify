@@ -15,8 +15,10 @@ export interface paths {
         put?: never;
         /**
          * Re-sends the verification email. Always `202` (never reveals whether
-         *     the account exists). At most 5 per address and 30 per client network
-         *     per hour; requests beyond that are answered the same but send nothing.
+         *     the account exists, neither by the answer nor by its timing: the mail
+         *     is prepared by a queued job). At most 5 per address and 30 per client
+         *     network per hour; requests beyond that are answered the same but send
+         *     nothing.
          */
         post: operations["resendVerification"];
         delete?: never;
@@ -209,9 +211,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Emails a password reset link. Always `202`. At most 5 per address and
-         *     30 per client network per hour; requests beyond that are answered the
-         *     same but send nothing.
+         * Emails a password reset link. Always `202`, and the same work for every
+         *     address (the token and the mail are prepared by a queued job, so the
+         *     timing does not tell whether the account exists). At most 5 per
+         *     address and 30 per client network per hour; requests beyond that are
+         *     answered the same but send nothing.
          */
         post: operations["forgotPassword"];
         delete?: never;
@@ -4424,7 +4428,10 @@ export interface paths {
          * Replaces a project's rules (`notification:manage` or `project:update`
          *     on the project). For each channel listed, the project rule replaces
          *     the org default for this project's events; an empty `events` list
-         *     mutes the channel for the project.
+         *     mutes the channel for the project. Muting or narrowing an org default
+         *     (fewer events or a higher severity than the default) needs
+         *     `notification:manage`; a narrowing rule already stored may be kept
+         *     unchanged.
          */
         put: operations["setProjectNotificationRules"];
         post?: never;
@@ -4959,9 +4966,10 @@ export interface paths {
         };
         /**
          * The YAML Kubeify generates for the resource's current release (with
-         *     its override patches applied; Secret values redacted). Before the
-         *     first deploy: what the saved spec would render, without variables
-         *     (`resource:read`).
+         *     its override patches applied; Secret values redacted, and the values
+         *     of the ConfigMaps holding variables too unless the caller has
+         *     `env:read`). Before the first deploy: what the saved spec would
+         *     render, without variables (`resource:read`).
          */
         get: operations["getKubernetesManifests"];
         put?: never;
@@ -21036,6 +21044,15 @@ export interface operations {
                     "application/json": components["schemas"]["EnvironmentBuildSettings"];
                 };
             };
+            /** @description Missing project:read on the environment. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     setEnvironmentBuildSettings: {
@@ -22613,6 +22630,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The body did not arrive within 15 seconds. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Body too large. */
             413: {
                 headers: {
@@ -22631,7 +22657,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Too many deliveries from this address or for this app. */
+            /** @description Too many deliveries from this address or for this app, or too many being read from this address. */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -29373,7 +29399,7 @@ export interface operations {
                     "application/json": components["schemas"]["NotificationRules"];
                 };
             };
-            /** @description Missing notification:manage / project:update. */
+            /** @description Missing notification:manage / project:update, or notification:manage to mute or narrow an org default. */
             403: {
                 headers: {
                     [name: string]: unknown;

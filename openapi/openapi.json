@@ -18,7 +18,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists). At most 5 per address and 30 per client network\nper hour; requests beyond that are answered the same but send nothing.",
+        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists, neither by the answer nor by its timing: the mail\nis prepared by a queued job). At most 5 per address and 30 per client\nnetwork per hour; requests beyond that are answered the same but send\nnothing.",
         "operationId": "resendVerification",
         "requestBody": {
           "content": {
@@ -493,7 +493,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Emails a password reset link. Always `202`. At most 5 per address and\n30 per client network per hour; requests beyond that are answered the\nsame but send nothing.",
+        "summary": "Emails a password reset link. Always `202`, and the same work for every\naddress (the token and the mail are prepared by a queued job, so the\ntiming does not tell whether the account exists). At most 5 per\naddress and 30 per client network per hour; requests beyond that are\nanswered the same but send nothing.",
         "operationId": "forgotPassword",
         "requestBody": {
           "content": {
@@ -4834,6 +4834,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Missing project:read on the environment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       },
@@ -6995,6 +7005,16 @@
               }
             }
           },
+          "408": {
+            "description": "The body did not arrive within 15 seconds.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Body too large.",
             "content": {
@@ -7016,7 +7036,7 @@
             }
           },
           "429": {
-            "description": "Too many deliveries from this address or for this app.",
+            "description": "Too many deliveries from this address or for this app, or too many being read from this address.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -15743,7 +15763,7 @@
         "tags": [
           "notifications"
         ],
-        "summary": "Replaces a project's rules (`notification:manage` or `project:update`\non the project). For each channel listed, the project rule replaces\nthe org default for this project's events; an empty `events` list\nmutes the channel for the project.",
+        "summary": "Replaces a project's rules (`notification:manage` or `project:update`\non the project). For each channel listed, the project rule replaces\nthe org default for this project's events; an empty `events` list\nmutes the channel for the project. Muting or narrowing an org default\n(fewer events or a higher severity than the default) needs\n`notification:manage`; a narrowing rule already stored may be kept\nunchanged.",
         "operationId": "setProjectNotificationRules",
         "parameters": [
           {
@@ -15779,7 +15799,7 @@
             }
           },
           "403": {
-            "description": "Missing notification:manage / project:update.",
+            "description": "Missing notification:manage / project:update, or notification:manage to mute or narrow an org default.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17682,7 +17702,7 @@
         "tags": [
           "kubernetes"
         ],
-        "summary": "The YAML Kubeify generates for the resource's current release (with\nits override patches applied; Secret values redacted). Before the\nfirst deploy: what the saved spec would render, without variables\n(`resource:read`).",
+        "summary": "The YAML Kubeify generates for the resource's current release (with\nits override patches applied; Secret values redacted, and the values\nof the ConfigMaps holding variables too unless the caller has\n`env:read`). Before the first deploy: what the saved spec would\nrender, without variables (`resource:read`).",
         "operationId": "getKubernetesManifests",
         "parameters": [
           {

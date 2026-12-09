@@ -368,6 +368,33 @@ pub(crate) fn sign(manifest_path: &Path, pubkey: &Path) -> XResult<()> {
     Ok(())
 }
 
+/// The trusted comment of a `SHA256SUMS` signature (`install.sh` checks it:
+/// the signature is for the checksums of this release, not another signed
+/// file).
+pub(crate) fn sums_trusted_comment(version: &Version) -> String {
+    format!("kubeify-release-sums version={version}")
+}
+
+/// `cargo xtask sign-sums`.
+pub(crate) fn sign_sums(file: &Path, version: &str, pubkey: &Path) -> XResult<()> {
+    let version = Version::parse(version.trim_start_matches('v')).ctx("--version")?;
+    let bytes = fs::read(file).ctx(file.display())?;
+    let sk = secret_key()?;
+    let sig = sign_bytes(&sk, &bytes, &sums_trusted_comment(&version))?;
+    let pk = read_pubkey(pubkey)?;
+    let decoded = minisign_verify::Signature::decode(&sig).ctx("decode the signature")?;
+    pk.verify(&bytes, &decoded, false)
+        .ctx("the signature does not verify with the committed public key")?;
+    let sig_path = PathBuf::from(format!("{}.minisig", file.display()));
+    fs::write(&sig_path, &sig).ctx(sig_path.display())?;
+    eprintln!(
+        "wrote {} (verified with {})",
+        sig_path.display(),
+        pubkey.display()
+    );
+    Ok(())
+}
+
 /// `cargo xtask verify-manifest`.
 pub(crate) fn verify(manifest_path: &Path, pubkey: &Path) -> XResult<()> {
     let bytes = fs::read(manifest_path).ctx(manifest_path.display())?;
@@ -392,6 +419,116 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// Runs `script` in `sh` with `install.sh`'s functions loaded.
+    fn install_sh(script: &str, args: &[&str]) -> std::process::Output {
+        let install = workspace_root().join("deploy/install/install.sh");
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(". '{}'\n{script}", install.display()))
+            .arg("sh")
+            .args(args)
+            .env("KUBEIFY_INSTALL_SH_FUNCTIONS_ONLY", "1")
+            .output()
+            .unwrap()
+    }
+
+    /// The key `install.sh` checks `SHA256SUMS` with is the release key.
+    #[test]
+    fn install_sh_embeds_the_release_key() {
+        let committed = fs::read_to_string(workspace_root().join(PUBKEY_PATH)).unwrap();
+        let key = committed.lines().nth(1).unwrap().trim();
+        let script =
+            fs::read_to_string(workspace_root().join("deploy/install/install.sh")).unwrap();
+        assert!(
+            script.contains(&format!("RELEASE_PUBKEY='{key}'")),
+            "install.sh must embed {key} (deploy/release/minisign.pub)"
+        );
+    }
+
+    /// `install.sh` checks minisign signatures with OpenSSL alone (no
+    /// minisign on the host): the signatures `sign-sums` writes verify,
+    /// anything else does not.
+    #[test]
+    fn install_sh_verifies_minisign_signatures_with_openssl() {
+        let probe = install_sh("openssl_can_verify", &[]);
+        if !probe.status.success() {
+            eprintln!("skipped: this host's OpenSSL cannot verify Ed25519 (needs OpenSSL 3)");
+            return;
+        }
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = |k: &minisign::KeyPair| {
+            k.pk.to_box()
+                .unwrap()
+                .into_string()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_owned()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sums = dir.path().join("SHA256SUMS");
+        let body = "0123  kubeify-x86_64-unknown-linux-musl\n";
+        fs::write(&sums, body).unwrap();
+        let comment = sums_trusted_comment(&Version::parse("1.2.0").unwrap());
+        let sig = sign_bytes(&kp.sk, body.as_bytes(), &comment).unwrap();
+        let sig_path = dir.path().join("SHA256SUMS.minisig");
+        fs::write(&sig_path, &sig).unwrap();
+        let (f, s) = (sums.to_str().unwrap(), sig_path.to_str().unwrap());
+        let run = |k: &str| install_sh("minisig_verify \"$1\" \"$2\" \"$3\"", &[f, s, k]);
+
+        let ok = run(&key(&kp));
+        assert!(ok.status.success(), "{ok:?}");
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), comment);
+        // Another key.
+        assert!(!run(&key(&other)).status.success());
+        // A changed file.
+        fs::write(&sums, "9999  kubeify-x86_64-unknown-linux-musl\n").unwrap();
+        assert!(!run(&key(&kp)).status.success());
+        fs::write(&sums, body).unwrap();
+        // A changed trusted comment (the global signature covers it).
+        let forged = sig.replace(&comment, "kubeify-release-sums version=9.9.9");
+        fs::write(&sig_path, forged).unwrap();
+        assert!(!run(&key(&kp)).status.success());
+        // Garbage.
+        fs::write(&sig_path, "untrusted comment: x\nAAAA\n").unwrap();
+        assert!(!run(&key(&kp)).status.success());
+    }
+
+    /// The wget fallback follows redirects itself and refuses a hop to
+    /// plain http (a stand-in `wget` answers with the redirects).
+    #[test]
+    fn install_sh_wget_refuses_insecure_redirects() {
+        let fake = r#"
+wget() {
+  for a; do u=$a; done
+  case $u in
+    https://a.example/x) echo '  Location: https://b.example/y' >&2; return 8 ;;
+    https://b.example/y) echo '  location: /z' >&2; return 8 ;;
+    https://b.example/z) echo ok >"$5"; return 0 ;;
+    https://c.example/x) echo '  Location: http://evil.example/x' >&2; return 8 ;;
+    *) return 4 ;;
+  esac
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let o = out.to_str().unwrap();
+        let ok = install_sh(
+            &format!("{fake}wget_fetch https://a.example/x \"$1\""),
+            &[o],
+        );
+        assert!(ok.status.success(), "{ok:?}");
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "ok");
+        let bad = install_sh(
+            &format!("{fake}wget_fetch https://c.example/x \"$1\""),
+            &[o],
+        );
+        assert!(!bad.status.success());
+        let plain = install_sh(&format!("{fake}wget_fetch http://a.example/x \"$1\""), &[o]);
+        assert!(!plain.status.success());
+    }
 
     #[test]
     fn tags() {

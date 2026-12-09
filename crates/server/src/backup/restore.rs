@@ -518,14 +518,9 @@ async fn dispatch_restore(
     let cek = run::unwrap_cek(state, Some(b.org_id), b.id, &manifest.key_wraps)
         .await
         .map_err(|e| e.to_string())?;
-    let spec = destinations::spec(state, source)
+    let spec = destinations::synced_spec(state, source, server)
         .await
         .map_err(|e| e.to_string())?;
-    if source.kind == "mesh"
-        && let destinations::Site::Agent(store) = destinations::site(source)
-    {
-        let _ = destinations::sync_store(state, store).await;
-    }
     let cmd = AgentCommand::BackupRestore(Box::new(pb::BackupRestore {
         backup_id: b.id.to_string(),
         dir: b.dir.clone(),

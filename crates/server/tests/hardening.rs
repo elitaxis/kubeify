@@ -868,6 +868,24 @@ async fn the_default_org_needs_a_successor_before_deletion() {
 
 // ------------------------------------------------- mail throttling (#8)
 
+/// Waits until every queued account mail job (`auth.account_mail`) ran.
+async fn account_mails_done(db: &TestDatabase) {
+    for _ in 0..300 {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'auth.account_mail'
+               AND state IN ('queued', 'running')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if pending == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("account mail jobs did not finish");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reset_and_verification_mails_are_throttled() {
     let db = TestDatabase::migrated().await.unwrap();
@@ -884,6 +902,7 @@ async fn reset_and_verification_mails_are_throttled() {
             .await
             .expect(202);
     }
+    account_mails_done(&db).await;
     let account: Vec<i32> =
         sqlx::query_scalar("SELECT failures FROM auth_throttle WHERE key LIKE 'send:reset:%'")
             .fetch_all(&db.pool)
@@ -934,6 +953,8 @@ async fn reset_and_verification_mails_are_throttled() {
         .await
         .expect(202);
     }
+    // The requests queued the work; the jobs look the accounts up.
+    account_mails_done(&db).await;
     let requested = audit_rows(&db, "auth.password_reset_requested").await;
     // 3 before mail was set up (nothing sent), then 5 of the 8.
     assert_eq!(requested.len(), 8, "{requested:?}");

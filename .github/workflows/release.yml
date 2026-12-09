@@ -3,7 +3,7 @@
 #   ci-passed ─┐
 #   prepare ───┴▶ binaries (x86_64, aarch64) ─▶ images (per arch, native runners)
 #                                             ─▶ publish-images (index, cosign sign, SBOM, provenance)
-#                                                  ─▶ release (manifest + minisign, SHA256SUMS,
+#                                                  ─▶ release (manifest + minisign, SHA256SUMS (+ minisign),
 #                                                     cosign bundles, GitHub Release, channel tags)
 #
 # `-alpha`, `-beta` and `-rc` tags are pre-releases on the beta channel; plain
@@ -344,6 +344,13 @@ jobs:
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
           cat SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      # install.sh checks this signature (key embedded in the script) before it trusts
+      # SHA256SUMS, so a mirror or a compromised download host cannot swap the binary.
+      - name: Sign SHA256SUMS (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: cargo xtask sign-sums --file dist/SHA256SUMS --version "$VERSION"
       - name: SLSA provenance for release files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

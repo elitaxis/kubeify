@@ -1899,6 +1899,16 @@ message BackupStoreConfigure {
   uint32 port = 2;
   // Namespace (destination) → SHA-256 hex of its token.
   map<string, string> namespaces = 3;
+  // Namespace → identity URIs of the nodes it is served to (the storing
+  // server and every server handed its token). A namespace missing here (a
+  // control plane before 1.2) is served to every node with the token.
+  map<string, BackupStoreIdentities> allowed = 4;
+  // Identity URIs of removed servers: refused whatever they present.
+  repeated string revoked = 5;
+}
+
+message BackupStoreIdentities {
+  repeated string uris = 1;
 }
 
 message BackupStoreStatus {

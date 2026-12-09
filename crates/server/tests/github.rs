@@ -299,6 +299,61 @@ fn github_app_body(
 
 // ------------------------------------------------------------------ tests
 
+/// Starts a webhook delivery whose body never finishes (`Content-Length`
+/// promises more than is sent). Returns the open connection.
+async fn stalled_delivery(url: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt as _;
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let mut s = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\
+         x-github-event: push\r\nx-github-delivery: {}\r\n\
+         x-hub-signature-256: sha256=00\r\ncontent-length: 1000\r\n\r\n{{",
+        Uuid::new_v4()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    s
+}
+
+/// Security review (low): slow senders cannot hold the webhook's read
+/// slots. One address reads at most two deliveries at a time (the third
+/// is refused at once), and a body must arrive within the read deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_webhook_deliveries_are_bounded() {
+    use tokio::io::AsyncReadExt as _;
+    let c = setup().await;
+    let mut a = stalled_delivery(&c.hook.url).await;
+    let mut b = stalled_delivery(&c.hook.url).await;
+    // Both hold a read slot.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (st, v, _) = c.hook.send("push", &push_payload("main", SHA1, "x")).await;
+    assert_eq!(st, 429, "{v}");
+    // The deadline ends both reads with 408.
+    let started = std::time::Instant::now();
+    for conn in [&mut a, &mut b] {
+        let mut buf = vec![0_u8; 512];
+        let n = tokio::time::timeout(
+            kubeify_server::github::webhook::READ_DEADLINE + Duration::from_secs(10),
+            conn.read(&mut buf),
+        )
+        .await
+        .expect("the server answers within the read deadline")
+        .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    }
+    assert!(
+        started.elapsed() < kubeify_server::github::webhook::READ_DEADLINE + Duration::from_secs(5)
+    );
+    drop((a, b));
+    // The slots are free again.
+    let (st, v, _) = c.hook.send("ping", &json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    c.s.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn webhooks_sources_and_push_deploys() {

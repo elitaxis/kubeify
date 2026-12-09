@@ -89,6 +89,7 @@ pub async fn run(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode> {
             allow_private_endpoints: args.allow_private_endpoints,
             mesh_tls: None,
             read_only: true,
+            refused_networks: Vec::new(),
         },
     )
     .await

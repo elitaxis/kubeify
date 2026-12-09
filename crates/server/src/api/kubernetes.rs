@@ -164,22 +164,90 @@ pub struct Manifests {
     pub objects: Vec<ManifestView>,
 }
 
-fn views(scope: &str, objs: &[Object]) -> Vec<ManifestView> {
+/// What a manifest view hides beyond Secret values: the ConfigMaps that
+/// feed container environments (non-secret variable values), unless the
+/// caller has `env:read`, as deployment snapshots do.
+#[derive(Debug, Default)]
+struct Hide {
+    env_config_maps: std::collections::BTreeSet<String>,
+}
+
+impl Hide {
+    /// For a caller on `r`: nothing beyond Secret values with `env:read`,
+    /// otherwise the environment ConfigMaps referenced in `sets`.
+    fn for_caller(caller: &Caller, r: &Resource, sets: &[&[Object]]) -> Self {
+        if caller
+            .authorize(Permission::EnvRead, &super::resources::resource_target(r))
+            .is_ok()
+        {
+            return Self::default();
+        }
+        let mut env_config_maps = std::collections::BTreeSet::new();
+        for o in sets.iter().flat_map(|s| s.iter()) {
+            env_config_map_refs(&o.body, &mut env_config_maps);
+        }
+        Self { env_config_maps }
+    }
+
+    fn apply(&self, o: &Object) -> Value {
+        let mut b = o.redacted();
+        if o.kind == crate::k8s::render::Kind::ConfigMap && self.env_config_maps.contains(&o.name) {
+            for field in ["data", "binaryData"] {
+                if let Some(Value::Object(m)) = b.get_mut(field) {
+                    for v in m.values_mut() {
+                        *v = json!("<redacted: needs env:read>");
+                    }
+                }
+            }
+        }
+        b
+    }
+}
+
+/// Collects the ConfigMaps a pod spec turns into environment variables
+/// (`envFrom[].configMapRef`, `env[].valueFrom.configMapKeyRef`).
+fn env_config_map_refs(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for key in ["configMapRef", "configMapKeyRef"] {
+                if let Some(name) = m
+                    .get(key)
+                    .and_then(|r| r.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.insert(name.to_owned());
+                }
+            }
+            for v in m.values() {
+                env_config_map_refs(v, out);
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                env_config_map_refs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn views(scope: &str, objs: &[Object], hide: &Hide) -> Vec<ManifestView> {
     objs.iter()
         .map(|o| ManifestView {
             scope: scope.into(),
             kind: o.kind.as_str().into(),
             name: o.name.clone(),
             target: o.key(),
-            yaml: serde_yaml_ng::to_string(&o.redacted()).unwrap_or_default(),
+            yaml: serde_yaml_ng::to_string(&hide.apply(o)).unwrap_or_default(),
         })
         .collect()
 }
 
 /// The YAML Kubeify generates for the resource's current release (with
-/// its override patches applied; Secret values redacted). Before the
-/// first deploy: what the saved spec would render, without variables
-/// (`resource:read`).
+/// its override patches applied; Secret values redacted, and the values
+/// of the ConfigMaps holding variables too unless the caller has
+/// `env:read`). Before the first deploy: what the saved spec would
+/// render, without variables (`resource:read`).
 #[utoipa::path(
     get, path = "/api/v1/resources/{resource_id}/kubernetes/manifests", tag = "kubernetes", operation_id = "getKubernetesManifests",
     params(("resource_id" = Uuid, Path, description = "Resource ID")),
@@ -203,8 +271,9 @@ pub async fn get_manifests(
             ))
         })?;
     let (_, env, objs) = deploy::current_objects(&state, &r, t.clone(), None).await?;
-    let mut objects = views("environment", &env);
-    objects.extend(views("resource", &objs));
+    let hide = Hide::for_caller(&caller, &r, &[&env, &objs]);
+    let mut objects = views("environment", &env, &hide);
+    objects.extend(views("resource", &objs, &hide));
     Ok(Json(Manifests {
         namespace: t.namespace,
         objects,
@@ -273,6 +342,7 @@ pub struct OverridesValidation {
 /// addresses), then a server-side `dryRun=All` apply.
 async fn validate(
     state: &AppState,
+    caller: &Caller,
     r: &Resource,
     patches: &[OverridePatch],
 ) -> Result<OverridesValidation, ApiError> {
@@ -331,8 +401,9 @@ async fn validate(
         }])
         .into());
     }
+    let hide = Hide::for_caller(caller, r, &[&after]);
     Ok(OverridesValidation {
-        objects: views("resource", &changed),
+        objects: views("resource", &changed, &hide),
         server_validated: exists,
     })
 }
@@ -355,7 +426,7 @@ pub async fn validate_overrides(
     ApiJson(body): ApiJson<OverridesInput>,
 ) -> Result<Response, ApiError> {
     let r = load(&state, &caller, id, Permission::ResourceUpdate).await?;
-    let mut response = Json(validate(&state, &r, &body.patches).await?).into_response();
+    let mut response = Json(validate(&state, &caller, &r, &body.patches).await?).into_response();
     // A dry run: nothing changes, so there is nothing to audit.
     response.extensions_mut().insert(crate::audit::AuditExempt);
     Ok(response)
@@ -385,7 +456,7 @@ pub async fn set_overrides(
     // A color's or the canary's workload is stored as the main workload:
     // the patch follows every track and survives a change of strategy.
     let patches = deploy::normalize_targets(&body.patches, &r.slug);
-    validate(&state, &r, &patches).await?;
+    validate(&state, &caller, &r, &patches).await?;
     let before = kubeify_db::k8s::overrides(&state.pool, r.id).await?;
     let value =
         serde_json::to_value(&patches).map_err(|e| ApiError::from(CoreError::internal(e)))?;
@@ -978,4 +1049,84 @@ pub async fn storage_classes(
             })
             .collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::render::Kind;
+
+    fn obj(kind: Kind, name: &str, body: Value) -> Object {
+        Object {
+            kind,
+            name: name.into(),
+            namespace: Some("ns".into()),
+            body,
+            sensitive: kind == Kind::Secret,
+        }
+    }
+
+    /// Security review (low): without `env:read` the manifest view hides
+    /// the values of the ConfigMaps that become environment variables,
+    /// like deployment snapshots; file ConfigMaps and Secrets keep their
+    /// usual handling.
+    #[test]
+    fn env_config_maps_are_hidden_without_env_read() {
+        let deployment = obj(
+            Kind::Deployment,
+            "web",
+            json!({"spec": {"template": {"spec": {"containers": [{
+                "name": "web",
+                "envFrom": [{"configMapRef": {"name": "web-env"}},
+                            {"secretRef": {"name": "web-secret-env"}}],
+                "env": [{"name": "X", "valueFrom": {"configMapKeyRef": {"name": "extra", "key": "x"}}}],
+            }]}}}}),
+        );
+        let env_cm = obj(
+            Kind::ConfigMap,
+            "web-env",
+            json!({"data": {"LOG_LEVEL": "debug", "API_URL": "https://internal"}}),
+        );
+        let extra = obj(
+            Kind::ConfigMap,
+            "extra",
+            json!({"binaryData": {"x": "AAEC"}}),
+        );
+        let files = obj(
+            Kind::ConfigMap,
+            "web-files",
+            json!({"data": {"app.conf": "a=1"}}),
+        );
+        let secret = obj(
+            Kind::Secret,
+            "web-secret-env",
+            json!({"data": {"P": "cGFzcw=="}}),
+        );
+        let all = vec![deployment, env_cm, extra, files, secret];
+
+        let mut names = std::collections::BTreeSet::new();
+        for o in &all {
+            env_config_map_refs(&o.body, &mut names);
+        }
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["extra", "web-env"]);
+        let hide = Hide {
+            env_config_maps: ["extra".to_owned(), "web-env".to_owned()].into(),
+        };
+        let shown = |h: &Hide, i: usize| serde_yaml_ng::to_string(&h.apply(&all[i])).unwrap();
+        let env_yaml = shown(&hide, 1);
+        assert!(
+            !env_yaml.contains("debug") && !env_yaml.contains("internal"),
+            "{env_yaml}"
+        );
+        assert!(env_yaml.contains("LOG_LEVEL"), "names stay: {env_yaml}");
+        assert!(!shown(&hide, 2).contains("AAEC"));
+        assert!(shown(&hide, 3).contains("a=1"), "file ConfigMaps are kept");
+        assert!(
+            !shown(&hide, 4).contains("cGFzcw=="),
+            "Secrets stay redacted"
+        );
+        // With env:read (an empty set) the values are shown.
+        assert!(shown(&Hide::default(), 1).contains("debug"));
+        assert!(!shown(&Hide::default(), 4).contains("cGFzcw=="));
+    }
 }

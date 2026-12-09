@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.server_id FROM backup_destination_holders h\n           JOIN servers s ON s.id = h.server_id\n          WHERE h.destination_id = $1 AND s.removed_at IS NULL\n          ORDER BY h.server_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_destination_holders",
+            "name": "server_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b7af267de6f47ce5c800799c880c5728875246eccbe3cd1080fdc7e9ca273bcc"
+}
