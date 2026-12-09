@@ -365,6 +365,16 @@ pub async fn installation_by_github_id<'e>(
     .await?)
 }
 
+/// Whether any GitHub App installation exists (the reporter idles
+/// otherwise).
+pub async fn any_installation<'e>(e: impl PgExecutor<'e>) -> Result<bool, DbError> {
+    Ok(
+        sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM github_installations) AS "any!""#)
+            .fetch_one(e)
+            .await?,
+    )
+}
+
 /// Installations of an org (optionally of one app).
 pub async fn list_installations<'e>(
     e: impl PgExecutor<'e>,

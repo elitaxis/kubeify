@@ -1,6 +1,7 @@
 //! Job workers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,10 @@ impl ClassSpec {
     }
 }
 
+/// An idle worker with a live LISTEN connection looks for due jobs at least
+/// every `poll_interval` × this (a safety net for wake-ups that never came).
+pub const IDLE_POLL_FACTOR: u32 = 6;
+
 /// Name of the class running kinds that no [`ClassSpec`] lists.
 pub const GENERAL_CLASS: &str = "general";
 
@@ -75,7 +80,10 @@ pub struct WorkerConfig {
     /// Concurrency classes (see [`ClassSpec`]). A kind may appear in at
     /// most one class.
     pub classes: Vec<ClassSpec>,
-    /// Fallback polling interval when no notification arrives.
+    /// Polling interval while the LISTEN connection is down, or while due
+    /// jobs wait for a free slot. While it is up, an idle worker sleeps
+    /// until the earliest queued job's `run_at`, at most
+    /// [`IDLE_POLL_FACTOR`] × this (enqueues wake it at once).
     pub poll_interval: Duration,
     /// Lease length; a job whose worker stops heartbeating for this long is
     /// recovered by other workers.
@@ -314,14 +322,17 @@ impl Worker {
         let wake = Arc::new(Notify::new());
         let listener_stop = CancellationToken::new();
         let listening = CancellationToken::new();
+        let connected = Arc::new(AtomicBool::new(false));
         let mut listener = AbortOnDrop(tokio::spawn(listen(
             self.queue.clone(),
             self.registry.clone(),
             inflight.clone(),
             wake.clone(),
             listening.clone(),
+            connected.clone(),
             listener_stop.clone(),
         )));
+        let all_kinds: Vec<String> = lanes.iter().flat_map(|l| l.kinds.iter().cloned()).collect();
         let heartbeat_pool = heartbeat_pool(self.queue.pool(), &self.config);
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut last_reap: Option<Instant> = None;
@@ -455,6 +466,8 @@ impl Worker {
 
             let idle = if db_errors > 0 {
                 (self.config.poll_interval * db_errors.min(6)).min(Duration::from_secs(30))
+            } else if connected.load(Ordering::Acquire) {
+                self.idle_wait(&all_kinds, last_reap).await
             } else {
                 self.config.poll_interval
             };
@@ -471,6 +484,32 @@ impl Worker {
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut listener.0).await;
         heartbeat_pool.close().await;
         tracing::info!(worker = %self.config.name, "job worker stopped");
+    }
+
+    /// How long an idle worker with a live listener sleeps: until the
+    /// earliest queued job is due (enqueues and finished jobs wake it
+    /// earlier), the next reap, or `poll_interval` × [`IDLE_POLL_FACTOR`].
+    /// Due jobs left unclaimed (no free slot, per-key limits) are looked at
+    /// again after `poll_interval`, as before.
+    async fn idle_wait(&self, kinds: &[String], last_reap: Option<Instant>) -> Duration {
+        let poll = self.config.poll_interval;
+        let mut wait = poll * IDLE_POLL_FACTOR;
+        if let Some(t) = last_reap {
+            wait = wait.min(self.config.reap_interval.saturating_sub(t.elapsed()));
+        }
+        match self.queue.next_run_at(kinds).await {
+            Ok(None) => {}
+            Ok(Some(at)) => {
+                let left = at - time::OffsetDateTime::now_utc();
+                let left = Duration::try_from(left).unwrap_or(Duration::ZERO);
+                wait = wait.min(if left.is_zero() { poll } else { left });
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "looking up the next due job failed");
+                wait = wait.min(poll);
+            }
+        }
+        wait.max(Duration::from_millis(10))
     }
 
     async fn drain(&self, tasks: &mut JoinSet<()>, inflight: &InFlight) {
@@ -545,12 +584,15 @@ async fn listen(
     inflight: InFlight,
     wake: Arc<Notify>,
     listening: CancellationToken,
+    connected: Arc<AtomicBool>,
     stop: CancellationToken,
 ) {
     loop {
+        connected.store(false, Ordering::Release);
         let Some(mut listener) = connect_listener(queue.pool(), &stop).await else {
             return;
         };
+        connected.store(true, Ordering::Release);
         resync(&queue, &inflight, &wake).await;
         listening.cancel();
         loop {
@@ -582,6 +624,7 @@ async fn listen(
                 Err(e) => {
                     // Start over with a fresh listener (and resync once it is up).
                     tracing::warn!(error = %e, "job listener error; reconnecting");
+                    connected.store(false, Ordering::Release);
                     drop(listener);
                     tokio::select! {
                         () = stop.cancelled() => return,

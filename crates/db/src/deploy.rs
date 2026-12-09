@@ -561,6 +561,34 @@ pub async fn list_files<'e>(
     .await?)
 }
 
+/// File contents of several resources (resource, file), by path.
+pub async fn list_files_of<'e>(
+    e: impl PgExecutor<'e>,
+    resources: &[ResourceId],
+) -> Result<Vec<(ResourceId, StoredFile)>, DbError> {
+    let ids: Vec<Uuid> = resources.iter().map(|r| r.as_uuid()).collect();
+    let rows = sqlx::query!(
+        r#"SELECT resource_id AS "resource_id: ResourceId", path, secret, content
+           FROM resource_files WHERE resource_id = ANY($1) ORDER BY resource_id, path"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.resource_id,
+                StoredFile {
+                    path: r.path,
+                    secret: r.secret,
+                    content: r.content,
+                },
+            )
+        })
+        .collect())
+}
+
 /// Stores one file's content.
 pub async fn put_file(
     conn: &mut PgConnection,
@@ -1768,6 +1796,24 @@ pub async fn resource_ports<'e>(
     .await?)
 }
 
+/// Host ports of several resources.
+pub async fn resource_ports_of<'e>(
+    e: impl PgExecutor<'e>,
+    resources: &[ResourceId],
+) -> Result<Vec<PortAllocation>, DbError> {
+    let ids: Vec<Uuid> = resources.iter().map(|r| r.as_uuid()).collect();
+    Ok(sqlx::query_as!(
+        PortAllocation,
+        r#"SELECT server_id AS "server_id: ServerId", protocol, host_port,
+                  resource_id AS "resource_id: ResourceId", container_port, created_at
+           FROM port_allocations WHERE resource_id = ANY($1)
+           ORDER BY resource_id, host_port, protocol"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Locks a server's allocations (serializes allocation on that server).
 pub async fn lock_server_ports(conn: &mut PgConnection, server: ServerId) -> Result<(), DbError> {
     sqlx::query!(
@@ -1843,4 +1889,112 @@ pub async fn set_port_range<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+// ------------------------------------------------------------ retention
+
+/// Resources with more than `keep` deployments (retention candidates).
+pub async fn resources_over_deployment_cap<'e>(
+    e: impl PgExecutor<'e>,
+    keep: i64,
+) -> Result<Vec<ResourceId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT resource_id AS "resource_id!: ResourceId" FROM deployments
+           GROUP BY resource_id HAVING count(*) > $1"#,
+        keep,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Deletes up to `limit` finished deployments of `resource` (their logs
+/// cascade) outside its newest `keep`. Never deleted: deployments in
+/// flight, the current one and its release, releases in `protect` (the
+/// rollback window), anything a Kubernetes workload, an open deployment
+/// request or a commit status still to report refers to, the release or
+/// source of the newest ones and of those in flight, and deployments whose
+/// managed-registry images were not collected yet (the registry collector
+/// finds images through them).
+pub async fn prune_deployments<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+    keep: i64,
+    protect: &[DeploymentId],
+    limit: i64,
+) -> Result<u64, DbError> {
+    let protect: Vec<Uuid> = protect.iter().map(|d| d.as_uuid()).collect();
+    Ok(sqlx::query!(
+        r#"WITH newest AS (
+               SELECT id, release_id, source_deployment_id FROM deployments
+               WHERE resource_id = $1 ORDER BY number DESC LIMIT $2),
+           cur AS (
+               SELECT d.id, d.release_id FROM resources r
+               JOIN deployments d ON d.id = r.current_deployment_id
+               WHERE r.id = $1),
+           victims AS (
+               SELECT d.id FROM deployments d
+               WHERE d.resource_id = $1
+                 AND d.state IN ('succeeded', 'failed', 'cancelled')
+                 AND d.id <> ALL($3::uuid[])
+                 AND NOT EXISTS (SELECT 1 FROM newest n
+                                 WHERE d.id IN (n.id, n.release_id, n.source_deployment_id))
+                 AND NOT EXISTS (SELECT 1 FROM cur c WHERE d.id IN (c.id, c.release_id))
+                 AND NOT EXISTS (SELECT 1 FROM deployments k
+                                 WHERE k.resource_id = $1
+                                   AND k.state IN ('queued', 'building', 'pushing', 'deploying')
+                                   AND d.id IN (k.release_id, k.source_deployment_id))
+                 AND NOT EXISTS (SELECT 1 FROM k8s_workloads w
+                                 WHERE w.resource_id = $1
+                                   AND d.id IN (w.release_id, w.deployment_id, w.standby_release_id))
+                 AND NOT EXISTS (SELECT 1 FROM deployment_requests q
+                                 WHERE q.resource_id = $1 AND q.state IN ('pending', 'approved')
+                                   AND d.id IN (q.rollback_to, q.release_id,
+                                                q.source_deployment_id, q.base_deployment_id))
+                 AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s
+                                 WHERE s.deployment_id = d.id AND s.attempts < 10
+                                   AND (s.reported_state IS DISTINCT FROM s.desired_state
+                                        OR s.reported_description IS DISTINCT FROM s.desired_description))
+                 AND NOT (d.built_images IS NOT NULL AND d.images_retired_at IS NULL
+                          AND d.built_images @> '[{"registry": "managed"}]'::jsonb)
+               ORDER BY d.number LIMIT $4)
+           DELETE FROM deployments WHERE id IN (SELECT id FROM victims)"#,
+        resource as ResourceId,
+        keep,
+        &protect,
+        limit,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
+}
+
+/// Deletes the logs of up to `limit` deployments of `resource` that
+/// finished more than `days` days ago, outside its newest `keep` and not
+/// current (deployments kept as rollback targets do not need their logs).
+pub async fn prune_old_deployment_logs<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+    keep: i64,
+    days: i32,
+    limit: i64,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"DELETE FROM deployment_logs WHERE deployment_id IN (
+               SELECT d.id FROM deployments d
+               WHERE d.resource_id = $1
+                 AND d.finished_at < now() - make_interval(days => $3)
+                 AND d.id NOT IN (SELECT id FROM deployments WHERE resource_id = $1
+                                  ORDER BY number DESC LIMIT $2)
+                 AND d.id IS DISTINCT FROM (SELECT current_deployment_id FROM resources
+                                            WHERE id = $1)
+                 AND EXISTS (SELECT 1 FROM deployment_logs l WHERE l.deployment_id = d.id)
+               ORDER BY d.number LIMIT $4)"#,
+        resource as ResourceId,
+        keep,
+        days,
+        limit,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }
