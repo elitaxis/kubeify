@@ -474,8 +474,8 @@ pub async fn create_database(
         version.version,
     )
     .await?;
-    let creds = dbs::credentials(req.engine, slug.as_str());
-    let vars = catalogue::variables(req.engine, slug.as_str(), &creds);
+    let (creds, admin_password) = dbs::credentials(req.engine, slug.as_str());
+    let vars = catalogue::variables(req.engine, slug.as_str(), &creds, &admin_password);
     dbs::store_variables(&state, m.conn(), &r, &vars, caller.user_id(), &caller.label).await?;
     m.commit(
         AuditEntry::new("database.create", resource_audit(&r)).metadata(json!({

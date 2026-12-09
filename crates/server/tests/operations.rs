@@ -841,7 +841,7 @@ async fn operations_end_to_end() {
                 "name": "Check deps",
                 "schedule": "* * * * *",
                 "timezone": "Europe/Berlin",
-                "command": ["sh", "-c", format!("psql \"$DATABASE_URL\" -tAc 'select 40+2' && printf 'AUTH %s\\r\\nPING\\r\\n' \"$REDIS_PW\" | nc -w 3 {cache_slug} 6379; echo token=$API_TOKEN")],
+                "command": ["sh", "-c", format!("psql \"$DATABASE_URL\" -tAc \"select 40+2, (select 'super=' || rolsuper from pg_roles where rolname = current_user), 'owner=' || pg_get_userbyid(datdba) from pg_database where datname = current_database()\" && printf 'AUTH %s\\r\\nPING\\r\\n' \"$REDIS_PW\" | nc -w 3 {cache_slug} 6379; echo token=$API_TOKEN")],
                 "timeout_seconds": 60
             }),
         )
@@ -875,8 +875,10 @@ async fn operations_end_to_end() {
     assert_eq!(done["state"], "succeeded", "{done}\n{logs}");
     assert_eq!(done["exit_code"], 0);
     assert!(done["duration_ms"].as_i64().unwrap() > 0);
-    // Postgres and Redis answered the app's job by name.
-    assert!(logs.contains("42"), "{logs}");
+    // Postgres and Redis answered the app's job by name; the app's
+    // DATABASE_URL is the app user, not the superuser, and owns its
+    // database.
+    assert!(logs.contains("42|super=false|owner=app"), "{logs}");
     assert!(logs.contains("+PONG"), "{logs}");
     assert!(
         logs.contains("token=[redacted]") && !logs.contains(SECRET),
@@ -1197,8 +1199,9 @@ async fn other_database_engines_accept_connections_by_name() {
         ),
         (
             "mongodb",
-            "mongosh \"$URL\" --quiet --eval 'db.runCommand({ping: 1}).ok + 41'",
-            "42",
+            // The app user: dbOwner on its own database, nothing else.
+            "mongosh \"$URL\" --quiet --eval 'const r = db.runCommand({connectionStatus: 1}).authInfo.authenticatedUserRoles.map(x => x.role + \"@\" + x.db).join(\",\"); print((db.runCommand({ping: 1}).ok + 41) + \" roles=\" + r)'",
+            "42 roles=dbOwner@",
         ),
         (
             "valkey",

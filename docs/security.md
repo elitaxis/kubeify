@@ -1833,6 +1833,25 @@ from the command record after each operation.
 **Databases.** Credentials are generated (32 random characters from the
 OS RNG) and stored only as encrypted variables; API views mask them
 (`****`) and reveal needs `env:read_secret` (audited as `secret.read`).
+Clients never get the engine's administrator: PostgreSQL and MongoDB
+databases have two accounts — the administrator (`postgres` superuser /
+`admin` with `root`, random password in `POSTGRES_PASSWORD` /
+`MONGO_INITDB_ROOT_PASSWORD`), used only inside the container by
+Kubeify (initialization, backups, restores), and the app user (`app`,
+`KUBEIFY_APP_USER` / `KUBEIFY_APP_PASSWORD`), which the container's first
+start creates as a role without superuser rights that owns the app
+database and its `public` schema (PostgreSQL), or with `dbOwner` on the
+app database only (MongoDB, `authSource=<database>`). `DATABASE_URL`,
+`DATABASE_USER`/`DATABASE_PASSWORD` and the public URL name the app user.
+The init script reads the password from the environment (psql's
+backquoted `printf`, mongosh's `process.env`), never from an argument.
+MySQL and MariaDB already worked this way (`MYSQL_USER` next to a random
+root password). A restore into PostgreSQL runs as the superuser and then
+hands every object to the app user. **Databases created before** keep
+their single account (the administrator doubles as the client user;
+nothing about them changes on upgrade or redeploy — migrating the live
+credentials of a running app's database is left to its owner): to move
+one over, create a new database and restore a backup into it.
 Databases are **not published** by default: only resources of the same
 environment reach them, by name, on the environment network. Publishing
 requires `resource:update` + `deploy:create` and typing the slug; the
