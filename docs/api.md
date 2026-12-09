@@ -581,7 +581,7 @@ audited.
 | Route | Permission | Notes |
 |---|---|---|
 | `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `files [{path, content}]` |
-| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; DELETE needs `{"confirm": "<slug>"}` |
+| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; a file mount whose `secret` changes from true to false needs new content in `files` (`file_content_required` at `spec/files/{i}/secret`, 422); false to true seals the stored content; DELETE needs `{"confirm": "<slug>"}` |
 | `PUT/DELETE /resources/{id}/registry-credentials` | `resource:update` | password write-only |
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
@@ -599,7 +599,7 @@ audited.
 | `PATCH/DELETE /variables/{id}`, `POST …/reveal` | `env:write` / `env:read_secret` | reveal audited |
 | `GET /resources/{id}/variables/resolved` | `env:read` | effective set with sources + errors |
 | `GET/POST /orgs/{id}/variable-groups`, `GET/PATCH/DELETE /variable-groups/{id}` | `env:read` / `env:write` at the group's level | DELETE needs `confirm` |
-| `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids` |
+| `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids`; each newly attached group needs `env:read` on it, and `env:read_secret` too when it holds a secret variable (`group_forbidden`, 422); groups already attached stay |
 | `GET /servers/{id}/ports`, `PUT …/port-range` | pool read / `instance:servers` | owners named only when visible |
 
 ### Builds (Phase 3): routes
@@ -652,7 +652,7 @@ GitHub App installation ([GitHub](#github-phase-4-routes)). Errors: `git_url_*`,
 |---|---|
 | `${{ NAME }}` | `NAME` in the effective set of the resource being deployed (falls back to the defining group/environment) |
 | `${{ environment.NAME }}` | the environment-level `NAME` |
-| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read is refused (`reference_group_forbidden`) |
+| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read, or to a secret variable of a group without `env:read_secret` on it, is refused (`reference_group_forbidden`) |
 | `${{ RESOURCE.NAME }}` (access) | needs `env:read` on that resource, plus `env:read_secret` when the value is secret: refused when written (`reference_resource_forbidden`), and at deploy time unless the variable's last writer or the deploy initiator still has that access; built-ins need none |
 | `${{ RESOURCE.NAME }}` | `NAME` of another resource in the environment, e.g. `${{ api.PORT }}`, `${{ api.KUBEIFY_HOSTNAME }}` |
 | `$${{` | a literal `${{` |
@@ -741,7 +741,8 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
   menu, not separate pages. Show `warnings` after writes.
 - **Settings tab**: placement, limits, restart policy, health check,
   volumes, file mounts (secret toggle; contents of secrets are write-only
-  in forms, reveal on demand), labels, hooks, drain/stop grace, rollback
+  in forms, reveal on demand; unticking "Secret" on a stored secret file
+  requires typing new contents), labels, hooks, drain/stop grace, rollback
   window, registry credentials (write-only password), and the type-the-
   slug delete. The policy-gated fields (privileged, host network, host
   mounts) belong in an "Advanced" disclosure and fail the deploy with
@@ -1825,6 +1826,16 @@ permission_denied`. A handshake that carries the session cookie must send
 handshakes). Non-browser clients without a cookie send no `Origin` and are
 unaffected.
 
+Live logs, deployment events, terminals and host shells re-check the
+caller every `server.stream_recheck_interval` (30 s by default): once the
+session or API token that opened the stream is revoked or expired, the
+user is disabled, or the stream's permission (`log:read`,
+`resource:read`, `terminal:open`, host-shell access) is removed, the
+server closes it with `1008` and a reason starting `signed out:` or
+`access revoked:` (terminals send a `closed` message first). Clients
+should not reconnect automatically after a `1008`. A deployment event
+stream that loses only `log:read` keeps going without `logs` messages.
+
 Every WebSocket message type is a documented component of the OpenAPI
 document (for generated client types): `JobStreamMessage`,
 `DeploymentStreamMessage` (log lines: `DeploymentLogLine`),
@@ -1844,8 +1855,8 @@ Text frames, JSON `LogStreamMessage`:
 - `{"type": "gap", "skipped": N}` — reserved for when the server could not
   keep up.
 
-The server pings every 30 s; client messages are ignored (close to
-stop). Lines are filtered like the search; secret values of the
+The server pings every 30 s (`server.stream_recheck_interval`, when the
+caller is re-checked); client messages are ignored (close to stop). Lines are filtered like the search; secret values of the
 resource's releases are already replaced by `[redacted]`.
 
 ### Terminals (`GET /resources/{id}/terminal`, `GET /servers/{id}/host-shell`)
@@ -1865,8 +1876,9 @@ resource's releases are already replaced by `[redacted]`.
   opened or failed.
 
 The session closes after 15 minutes without input, after 8 hours, when the
-client disconnects (the PTY is closed), or when the server's agent
-disconnects. Output is throttled (1 MiB/s; 256 KiB/s when the agent is
+client disconnects (the PTY is closed), when the server's agent
+disconnects, or when the caller's access ends (`closed` with
+`exit_code: -1` and the reason, then close code `1008`; see above). Output is throttled (1 MiB/s; 256 KiB/s when the agent is
 connected to another control-plane instance and traffic is relayed).
 
 ## Health, readiness and metrics
