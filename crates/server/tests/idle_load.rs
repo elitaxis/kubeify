@@ -7,6 +7,12 @@
 //! KUBEIFY_TEST_DATABASE_URL=postgres://... IDLE_SECS=120 \
 //!   cargo test -p kubeify-server --test idle_load -- --ignored --nocapture
 //! ```
+//!
+//! `SETTLE_SECS` (default 60) is how long it waits before measuring. Each
+//! pooled connection prepares a statement the first time it runs it, and
+//! Postgres commits a transaction per prepare, so the first minutes also
+//! count statement-cache warm-up; a longer settle (e.g. 600) measures the
+//! steady state.
 
 #![allow(
     clippy::unwrap_used,
@@ -112,7 +118,11 @@ async fn idle_transaction_rate() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // Start-up work (first passes of every loop) settles.
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    let settle: u64 = std::env::var("SETTLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    tokio::time::sleep(Duration::from_secs(settle)).await;
     let before = xact_commit(&db.pool).await;
     tokio::time::sleep(Duration::from_secs(secs)).await;
     let after = xact_commit(&db.pool).await;
