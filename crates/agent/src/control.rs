@@ -90,7 +90,7 @@ impl Default for Timing {
 }
 
 /// A random factor in [0.5, 1.5).
-fn jitter() -> f64 {
+pub(crate) fn jitter() -> f64 {
     let mut b = [0_u8; 4];
     let _ = getrandom::fill(&mut b);
     0.5 + f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0)

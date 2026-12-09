@@ -294,8 +294,9 @@ impl Exec for HostExec {
         if !std::path::Path::new(socket).exists() {
             return None;
         }
-        let client =
-            bollard::Docker::connect_with_unix(socket, 10, bollard::API_DEFAULT_VERSION).ok()?;
+        let client = crate::docker::shared_client(socket)
+            .ok()?
+            .with_timeout(Duration::from_secs(10));
         let opts = bollard::query_parameters::ListNetworksOptions {
             filters: Some([("driver".to_owned(), vec!["bridge".to_owned()])].into()),
         };
@@ -320,8 +321,9 @@ impl Exec for HostExec {
         if !std::path::Path::new(socket).exists() {
             return None;
         }
-        let client =
-            bollard::Docker::connect_with_unix(socket, 10, bollard::API_DEFAULT_VERSION).ok()?;
+        let client = crate::docker::shared_client(socket)
+            .ok()?
+            .with_timeout(Duration::from_secs(10));
         let opts = bollard::query_parameters::ListNetworksOptions {
             filters: Some(
                 [

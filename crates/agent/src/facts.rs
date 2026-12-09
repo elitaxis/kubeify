@@ -274,14 +274,11 @@ pub async fn time_sync() -> pb::TimeSync {
 
 fn docker(socket: &str) -> Result<bollard::Docker, String> {
     // A throwaway Engine over TCP (tests only; agents use the socket).
-    if let Some(addr) = socket.strip_prefix("tcp://") {
-        return bollard::Docker::connect_with_http(addr, 20, bollard::API_DEFAULT_VERSION)
-            .map_err(|e| e.to_string());
-    }
-    if !Path::new(socket).exists() {
+    if !socket.starts_with("tcp://") && !Path::new(socket).exists() {
         return Err("no Docker socket".to_owned());
     }
-    bollard::Docker::connect_with_unix(socket, 20, bollard::API_DEFAULT_VERSION)
+    crate::docker::shared_client(socket)
+        .map(|d| d.with_timeout(std::time::Duration::from_secs(20)))
         .map_err(|e| e.to_string())
 }
 

@@ -844,8 +844,9 @@ secure. Compression is left to Postgres (TOAST for long lines).
 
 - **Shipping** (`kubeify_agent::docker::logs`): the agent follows the
   Docker logs (`--timestamps`) of every managed container with role
-  `replica`, `hook` or `job`, buffers at most 50 000 lines while the
-  control plane is unreachable (oldest dropped), limits each container to
+  `replica`, `hook` or `job` (found on Docker container events, with a
+  full re-list every 60 s as a backstop), buffers at most 8 MiB of lines
+  while the control plane is unreachable (oldest dropped), limits each container to
   1000 lines/s (burst 5000), cuts lines at 16 KiB and sends batches (≤
   1000 lines / 1 MiB, every 0.5 s) as `LogBatch` frames on its control
   stream. Per-container cursors advance only when the control plane acks a
