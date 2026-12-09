@@ -244,6 +244,18 @@ pub async fn pass(state: &AppState, cursors: &mut Cursors) -> bool {
     let Ok(clusters) = access.clusters().await else {
         return true;
     };
+    pass_over(state, cursors, &clusters).await
+}
+
+/// [`pass`] over `clusters` (those that run workloads, already listed).
+pub(crate) async fn pass_over(
+    state: &AppState,
+    cursors: &mut Cursors,
+    clusters: &[crate::k8s::access::ClusterTarget],
+) -> bool {
+    let Some(access) = state.k8s.access() else {
+        return false;
+    };
     let any = !clusters.is_empty();
     for c in clusters {
         let Ok(client) = access.client(c.cluster_id).await else {
