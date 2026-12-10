@@ -2414,7 +2414,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   declared one) before the switch, at most 60 s; past that the rollout
   switches anyway and says so in the log (the app may listen elsewhere;
   failing those deploys would break apps that worked). Before, two seconds
-  of running counted as healthy. (2) **Stop-first** stays for one-click
+  of running counted as healthy. That wait runs from the probe helper;
+  when the helper cannot start (its image cannot be pulled on a fresh
+  server, say) the rollout gates on the container running instead and the
+  deploy log says so (Sol review R2 #7); an explicit HTTP or TCP health
+  check still fails the rollout without it. (2) **Stop-first** stays for one-click
   databases (two servers must never share a data volume) and host-network
   apps (their replicas hold the host's ports, so a second copy cannot
   start); it now has its own `stop_old` phase, and the dashboard says why
@@ -2479,19 +2483,25 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   windows (the check records "waiting" and tries again at the next
   interval), allowed sources, runtime policies, quotas, approvals (a
   deployment request), the health gate and keeping the previous release on
-  failure all apply. It deploys the resource's current settings, like a
-  push deploy, **with the checked digests pinned** (Sol review R1 #3,
-  2026-12-10): the request carries every watched image's checked digest
-  (per compose service) into the snapshot (`image_update.pins`, kept with a
-  deployment request through its approval), and the deployment pulls
-  `repo:tag@sha256:<checked>`, never what the tag points at by then; the
-  audited `to` digest is the deployed digest. Before deploying (at start,
-  and again when the deploy job pulls: for a compose stack when its file
-  is read) the watched services and tags must still be what the current
-  release runs and what the resource's settings now pull; otherwise the
+  failure all apply. It ships **only the watched image change** (Sol
+  review R2 #4, 2026-12-10): its deployment is the **current release's
+  snapshot** (compose file, built images, environment, secrets and
+  settings as deployed; a new release with `source_deployment_id` = that
+  release) with only the watched services re-pinned; nothing is built
+  (`build:` services keep the release's images) and settings saved since
+  but not deployed (another service's pinned image, variables, a staged
+  tag) are not picked up: they ship with the next deploy. The checked
+  digests are pinned (Sol review R1 #3): the snapshot keeps
+  `image_update.{base,pins}` (also through a deployment request's
+  approval), and the deployment pulls `repo:tag@sha256:<checked>`, never
+  what the tag points at by then; the audited `to` digest is the deployed
+  digest. At start and again when the deploy job runs, the release it was
+  made from must still be the current one and still run the checked tags
+  (a single image's settings still name that tag); otherwise the
   deployment ends `cancelled` with `configuration_changed`, the release
-  keeps running, and the watch shows **skipped** ("skipped: the
-  configuration changed …"; deploying the change by hand rolls it out). An
+  keeps running, and the watch shows **skipped** ("skipped: the running
+  release changed …"; a deployment request approved against another
+  release goes `stale`, `base_changed`). An
   image update's deployment request keeps `only_if_running`: dispatched
   after approval onto a resource stopped meanwhile, it is not started; the
   request goes `stale` (`resource_stopped`, audited
@@ -2611,24 +2621,44 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Offline / air-gapped.** A server that cannot pull the scanner or
     download the database scans with the database it already has; without
     one the scan is `unavailable` (with the reason), never an error and
-    never a deploy failure. Agents of earlier releases, offline servers and
-    full disks are `unavailable` too. The last good results stay visible.
-  - **Platform.** Results are per image digest **and CPU architecture of
-    the servers that run it** (`servers.arch`): a multi-platform index
-    digest is a different image on amd64 and arm64 servers (Sol review R1
-    #9, 2026-12-10). The command names the platform (`linux/arm64`); before
-    scanning, the agent checks that the local image is that platform and
-    carries the requested digest, and reports the local image ID and
-    platform it scanned (stored with the result). A resource shows the
-    results for its server's architecture.
+    never a deploy failure. Offline servers and full disks are
+    `unavailable` too. Scans run only on agents announcing
+    `image_scan_platform` (reports that name the platform image scanned);
+    an agent with only `image_scan` (an earlier one) is never asked and its
+    images show `unavailable` with reason `agent_outdated` ("Scanner needs
+    a newer agent"), not `failed` (Sol review R2 #1). The last good results
+    stay visible.
+  - **Platform.** Results are keyed by the **platform image a server
+    runs**, not the reference's digest (Sol review R1 #9, R2 #6,
+    2026-12-10): a multi-platform index digest is a different image on
+    amd64 and arm64 servers, and on two servers of one architecture
+    (arm/v6 and arm/v7, amd64 v2/v3). The agent inspects the image with
+    the Engine API's `manifests=1`: on the **containerd image store** it
+    picks the platform manifest whose containers run on the server (else
+    the only one present of the server's platform; several candidates and
+    none in use: `failed`, not guessed), exports exactly that platform
+    (`GET /images/{id}/get?platform=…`, Engine API 1.48+; the archive must
+    hold one image) and keys the results by that **platform manifest
+    digest**; on the **classic store** the local image is one platform, is
+    exported by ID and keyed by its **image ID** (config digest). An Engine
+    that names an index but lists no platform images is `unavailable`
+    (needs Engine API 1.48). The command names the server's platform
+    (`linux/arm64`); an image of another platform is `failed`. Requests
+    are per image digest and server (`image_scan_targets`, which point at
+    the results, `image_vuln_scans` by `scan_key`); a resource shows what
+    its server's latest scan of each image found.
   - **Limits.** One scan at a time per server (the agent's lock and the
     control plane's per-server queue), at most four images per command,
     1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
-    workloads win under load. Each batch is claimed with a stable ID
-    (`image_vuln_scans.batch_id`, kept until its outcomes are stored): the
-    agent command's idempotency key, so a new leader resumes the same
-    command while a different batch never reuses another's result (Sol
-    review R1 #8).
+    workloads win under load. A claimed batch is stored with its members
+    as claimed (`image_scan_batches`: digest, reference, request
+    generation) until its outcomes are stored: its ID is the agent
+    command's idempotency key, so a new leader resumes the same command
+    with the same members, and a different batch never reuses another's
+    result (Sol review R1 #8). Every new request, or one under another
+    repository name for the same digest, is a new generation: a batch's
+    outcome clears only the generation it claimed, so the newer request
+    scans again (Sol review R2 #5).
   - **Docker mode only** (**deviation**): images of Kubernetes deployments
     are not in a Docker Engine the agent can save from (they live in the
     cluster's container runtime); their Security tab says so. The control
@@ -2645,22 +2675,24 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `POST /resources/{id}/vulnerabilities/scan`, `resource:operate`).
     Scanning is on by default and can be turned off for the instance
     (`PUT /vulnerability-scanning/policy`, `instance:servers`).
-  - **What is kept.** One row per image digest and architecture
-    (`image_vuln_scans`, see [n71](#n71)): the scanned local image ID and
-    platform, the
-    state, the last scan's time, scanner version and database date, counts
+  - **What is kept.** Per image digest and server, the latest scan's
+    outcome (`image_scan_targets`: state, reason, error, requests); per
+    platform image (`image_vuln_scans`, see [n71](#n71)): its platform and
+    local image ID, the last scan's time, scanner version and database
+    date, counts
     by severity (all and fixable) and the 50 most severe findings (package,
     installed, fixed version, ID, title, advisory link), most severe first
     and fixable first within a severity. A vulnerability counts once per
     image even when several packages carry it; it is fixable when any of
-    them has a fixed version. A rescan replaces the row. Rows of digests no
-    current release runs are deleted 30 days after their last scan (a
-    rollback target scanned again on deploy), so the table follows what
-    runs, not history.
+    them has a fixed version. A rescan replaces the row. Images no current
+    release runs are deleted 30 days after their last scan (a rollback
+    target scanned again on deploy), and results nothing points at with
+    them, so the tables follow what runs, not history.
   - **Events.** `vulnerability.found` (group `vulnerability`, resource
     readers; error severity when a critical one is fixable) on each
-    resource whose current release runs the image on that architecture,
-    naming the image as that resource references it (the same digest can
+    resource whose current release runs that platform image (its server's
+    latest scan of the image found it), naming the image as that resource
+    references it (the same digest can
     be pulled through another org's private repository name; Sol review R1
     #5), when a scan finds
     fixable critical or high vulnerabilities that were not announced for
