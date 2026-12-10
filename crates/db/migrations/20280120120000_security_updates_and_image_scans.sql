@@ -85,11 +85,3 @@ CREATE TABLE image_vuln_scans (
 );
 CREATE INDEX image_vuln_scans_requested ON image_vuln_scans (server_id, requested_at)
     WHERE requested_at IS NOT NULL;
-
--- The attention list and the environment's vulnerability list read the
--- current releases of one org.
-CREATE INDEX IF NOT EXISTS resources_org_live_idx ON resources (org_id)
-    WHERE deleted_at IS NULL;
--- ...and its approvers' pending deployment requests.
-CREATE INDEX IF NOT EXISTS deployment_requests_org_pending_idx
-    ON deployment_requests (org_id, created_at DESC) WHERE state = 'pending';
