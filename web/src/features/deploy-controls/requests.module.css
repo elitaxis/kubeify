@@ -35,7 +35,7 @@
 .facts {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 var(--space-3);
+  gap: 0 var(--space-2);
   margin: 0;
   padding: 0;
   color: var(--color-text-2);
@@ -45,6 +45,12 @@
 .facts li {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.facts li + li::before {
+  content: "·";
+  margin-right: var(--space-2);
+  color: var(--color-text-3);
 }
 
 .reason {
@@ -159,6 +165,7 @@
 
   .actions > * {
     min-height: 44px;
+    border-color: var(--color-border-strong);
   }
 
   .actions > :only-child {

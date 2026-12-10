@@ -32,6 +32,13 @@
   font-family: var(--font-mono);
   font-size: var(--text-mono);
   resize: vertical;
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.code:hover {
+  border-color: var(--color-text-2);
 }
 
 .code:focus-visible {
