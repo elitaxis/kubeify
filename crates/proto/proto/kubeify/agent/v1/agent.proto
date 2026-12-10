@@ -2325,6 +2325,10 @@ message ImageScan {
   // image of another platform is not scanned (`failed`). Empty = this
   // server's own platform.
   string platform = 7;
+  // Most bytes an image's export may write before the scan of it stops
+  // (0 = twice the image's size plus 1 GiB). Exports are also stopped when
+  // Docker sends nothing for 60 s.
+  uint64 export_max_bytes = 8;
 }
 
 message ImageScanResult {

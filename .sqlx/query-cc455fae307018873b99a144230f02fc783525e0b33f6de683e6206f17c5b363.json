@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_vuln_announcements SET fingerprint = '', announced_at = now()\n         WHERE scan_key = $1 AND fingerprint <> ''",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc455fae307018873b99a144230f02fc783525e0b33f6de683e6206f17c5b363"
+}

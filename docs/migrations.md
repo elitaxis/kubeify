@@ -151,6 +151,34 @@ tables (`audit_log`, `jobs`, `sessions`, `server_events`, `server_metrics`,
 `deployments`, `deployment_logs`) in migrations
 after `20261219153000`.
 
+**Interrupted concurrent index builds.** A `CREATE INDEX CONCURRENTLY`
+that is interrupted (the server stopped, the connection dropped, a
+deadlock or a unique violation) leaves the index behind marked invalid
+(`pg_index.indisvalid = false`): Postgres keeps updating it but never uses
+it, and `IF NOT EXISTS` skips it on a retry. If sqlx recorded the
+migration as failed, the next start runs it again; if it recorded success
+(the build broke after the statement returned, or the index was marked
+invalid later), it never would. So every migration run, still under the
+migration lock, checks the index of each applied `-- no-transaction`
+migration that builds one with `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT
+EXISTS <name>`: an invalid one is dropped (`DROP INDEX CONCURRENTLY`) and
+built again from its migration, with a warning in the log. If that build
+fails too, the server still starts (queries work without the index, only
+slower) and logs an error naming the index. Recover by hand during a quiet
+period:
+
+```sql
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE NOT i.indisvalid;                         -- which indexes are invalid
+DROP INDEX CONCURRENTLY IF EXISTS <name>;       -- outside a transaction
+-- then run the CREATE INDEX CONCURRENTLY statement of its migration file
+-- (crates/db/migrations/), or just restart Kubeify, which does the same
+```
+
+Do not delete the migration's row from `_sqlx_migrations` to force a
+re-run: the check above covers it, and a re-run of anything else in the
+file would not be idempotent.
+
 `20261219153000_activity_and_control_route.sql` predates that test and
 builds `audit_log_project_time_idx` without `CONCURRENTLY`. That holds a
 `SHARE` lock on `audit_log` (reads continue; audited writes wait) for the
@@ -173,7 +201,11 @@ release N-1 never reads a value it doesn't understand.
 **New job kinds**: a job kind is part of the schema contract. Old workers
 ignore kinds they have no handler for (they only claim registered kinds), so
 enqueue a new kind only once every running release can handle it, or accept
-that it waits until they are replaced.
+that it waits until they are replaced. Conversely, a new kind keeps work away from
+older workers that would do it wrongly: guarded host updates
+(`host_update.guarded`) and image update deployments (`deploy.image_update`,
+whose pinned digests a `deploy.run` worker of the previous release ignores)
+wait for a worker of the release that queued them.
 
 ### Forbidden in a single release
 

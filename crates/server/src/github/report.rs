@@ -58,7 +58,10 @@ fn wake_for(event: &kubeify_db::queue::JobEvent) -> Wake {
     let JobEvent::State { kind, .. } = event else {
         return Wake::No;
     };
-    if kind == crate::deploy::job::DeployJob::KIND || kind == trigger::DeployLaterJob::KIND {
+    if kind == crate::deploy::job::DeployJob::KIND
+        || kind == crate::deploy::job::ImageUpdateDeployJob::KIND
+        || kind == trigger::DeployLaterJob::KIND
+    {
         Wake::Deployment
     } else if kind == super::webhook::WebhookJob::KIND {
         Wake::GitHub
@@ -390,6 +393,7 @@ mod tests {
     #[test]
     fn only_deployment_and_webhook_state_changes_wake_the_reporter() {
         assert_eq!(wake_for(&state("deploy.run")), Wake::Deployment);
+        assert_eq!(wake_for(&state("deploy.image_update")), Wake::Deployment);
         assert_eq!(wake_for(&state("github.deploy_later")), Wake::Deployment);
         assert_eq!(wake_for(&state("github.webhook")), Wake::GitHub);
         for other in ["backup.run", "cron.run", "notify.deliver", "cert.issue"] {

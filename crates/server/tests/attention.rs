@@ -1090,3 +1090,115 @@ async fn agents_without_verified_scans_show_unavailable() {
         "{view}"
     );
 }
+
+/// Sol R3 F2: `vulnerability.found` is deduplicated per recipient resource
+/// and platform image. Server A scans the platform image first; server B
+/// starts running it later and its own scan finds the same results: B's
+/// resource is told once, A's is not told again, and another scan with
+/// the same findings tells nobody.
+#[tokio::test]
+async fn vulnerability_announcements_reach_a_server_that_runs_the_image_later() {
+    use kubeify_core::vulnscan::{Counts, Finding, Severity, Summary};
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let server_a = add_server(&db, "core-1", true).await;
+    let server_b = add_server(&db, "core-2", true).await;
+    let env = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Alpha", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    )["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE vuln_scan_policy SET enabled = false")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reference = format!("registry.example.com/alpha/app@{D1}");
+    let platform = format!("sha256:{}", "ab".repeat(32));
+    sqlx::query(
+        "INSERT INTO image_vuln_scans (scan_key, key_kind, platform)
+         VALUES ($1, 'manifest', 'linux/amd64')",
+    )
+    .bind(&platform)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let link = |server: ServerId| {
+        let (pool, reference, platform) = (db.pool.clone(), reference.clone(), platform.clone());
+        async move {
+            sqlx::query(
+                "INSERT INTO image_scan_targets (image_digest, server_id, image_ref, state, scan_key)
+                 VALUES ($1, $2, $3, 'ok', $4)",
+            )
+            .bind(D1)
+            .bind(server.as_uuid())
+            .bind(&reference)
+            .bind(&platform)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let summary = Summary {
+        counts: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        fixable: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        findings: vec![Finding {
+            id: "CVE-2026-0001".into(),
+            severity: Severity::Critical,
+            package: "openssl".into(),
+            installed: "3.0.0".into(),
+            fixed: Some("3.0.1".into()),
+            source: "os".into(),
+            title: None,
+            url: None,
+        }],
+        ..Summary::default()
+    };
+    let found = || async {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT target_id FROM audit_log WHERE action = 'vulnerability.found'
+             ORDER BY occurred_at, id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
+    };
+
+    // Server A runs it and scans first.
+    let a = app(&o, &env, "app-a", server_a).await;
+    release_of(&db, &a, &reference).await;
+    link(server_a).await;
+    kubeify_server::vulnscan::announce(s.state(), &platform, &summary).await;
+    assert_eq!(found().await, vec![a.clone()]);
+
+    // Server B runs it later; its scan finds the same platform image.
+    let b = app(&o, &env, "app-b", server_b).await;
+    release_of(&db, &b, &reference).await;
+    link(server_b).await;
+    kubeify_server::vulnscan::announce(s.state(), &platform, &summary).await;
+    assert_eq!(found().await, vec![a.clone(), b.clone()], "B is told once");
+
+    // The same findings again: nobody is told twice.
+    kubeify_server::vulnscan::announce(s.state(), &platform, &summary).await;
+    assert_eq!(found().await.len(), 2);
+
+    // Fixed, then found again: both hear of it again.
+    kubeify_server::vulnscan::announce(s.state(), &platform, &Summary::default()).await;
+    kubeify_server::vulnscan::announce(s.state(), &platform, &summary).await;
+    let all = found().await;
+    assert_eq!(all.len(), 4, "{all:?}");
+}

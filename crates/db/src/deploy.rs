@@ -1645,6 +1645,25 @@ pub async fn active_deployment<'e>(
     .await?)
 }
 
+/// How many replicas the resource runs now: those of its latest
+/// successful deployment that ran containers (a release, or a scale,
+/// restart or start of it; a stop runs none). `None` before the first.
+/// Saved but undeployed settings never count.
+pub async fn applied_replicas<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Option<i32>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT replicas FROM deployments
+           WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'
+           ORDER BY number DESC
+           LIMIT 1"#,
+        resource as ResourceId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// Links the job running a deployment.
 pub async fn set_deployment_job<'e>(
     e: impl PgExecutor<'e>,

@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use super::controls;
-use super::job::DeployJob;
+use super::job::{DeployJob, ImageUpdateDeployJob};
 use super::{initial_stages, snapshot};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
@@ -90,6 +90,10 @@ pub struct Request {
     /// is skipped (`configuration_changed`) when the release it was made
     /// from is no longer current or no longer runs the checked tags.
     pub image_pins: Vec<super::image_updates::ImagePin>,
+    /// An image update's watch key (the digest set its watch deploys
+    /// once): kept in the snapshot, released when the update is skipped
+    /// before it ran, so the same digests can start it again.
+    pub image_update_key: Option<String>,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -123,6 +127,7 @@ impl Request {
             only_if_running: false,
             refresh_base: false,
             image_pins: Vec::new(),
+            image_update_key: None,
         }
     }
 }
@@ -275,7 +280,13 @@ async fn image_update_source(
         .map_err(changed)?;
     // A new release from the current one's snapshot.
     let mut s = from_release(release, replicas, true)?;
-    repin_snapshot(&mut s.config, release.id, &req.image_pins).map_err(changed)?;
+    repin_snapshot(
+        &mut s.config,
+        release.id,
+        &req.image_pins,
+        req.image_update_key.as_deref(),
+    )
+    .map_err(changed)?;
     if let Some(o) = &req.origin {
         s.config["origin"] =
             serde_json::to_value(o).map_err(|e| ApiError::from(CoreError::internal(e)))?;
@@ -510,7 +521,13 @@ async fn start_fresh(
     let mut source = match req.trigger {
         Trigger::Deploy if image_update => {
             let release = need_release()?;
-            let s = image_update_source(state, resource, &release, desired_replicas, &req).await?;
+            // The replicas running now (the release's, or a completed
+            // scale's), never a saved count still waiting for a deploy
+            // (Sol R3 B3).
+            let applied = db::applied_replicas(&state.pool, resource.id)
+                .await?
+                .unwrap_or(release.replicas);
+            let s = image_update_source(state, resource, &release, applied, &req).await?;
             let run = snapshot::spec_of(&s.config).unwrap_or_else(|_| spec.clone());
             crate::api::resources::check_registry_images(state, resource.org_id, resource.id, &run)
                 .await?;
@@ -881,17 +898,30 @@ pub(crate) async fn insert_and_enqueue(
         }
         Trigger::Restart | Trigger::Scale => {}
     }
-    let job = state
-        .queue
-        .enqueue_in(
-            &mut *conn,
-            &DeployJob { deployment_id: id },
-            EnqueueOptions::new()
-                .idempotency_key(format!("deploy:{id}"))
-                .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid())),
-        )
-        .await?
-        .id();
+    let options = EnqueueOptions::new()
+        .idempotency_key(format!("deploy:{id}"))
+        .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid()));
+    // An image update (also one approved after a delay) runs under a kind
+    // older control planes do not claim: their `deploy.run` worker would
+    // pull the tag, not the checked digest (Sol R3 B1).
+    let image_update =
+        e.trigger == Trigger::Deploy && super::image_updates::pins_of(&e.source.config).is_some();
+    let job = if image_update {
+        state
+            .queue
+            .enqueue_in(
+                &mut *conn,
+                &ImageUpdateDeployJob { deployment_id: id },
+                options,
+            )
+            .await?
+    } else {
+        state
+            .queue
+            .enqueue_in(&mut *conn, &DeployJob { deployment_id: id }, options)
+            .await?
+    }
+    .id();
     db::set_deployment_job(&mut *conn, id, job).await?;
     if let Some(ev) = crate::notify::sources::deploy_started(&d, &e.resource.slug) {
         crate::notify::emit(&mut *conn, ev).await?;

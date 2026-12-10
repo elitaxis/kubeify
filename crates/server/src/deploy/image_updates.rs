@@ -198,6 +198,7 @@ pub fn repin_snapshot(
     config: &mut Value,
     base: DeploymentId,
     pins: &[ImagePin],
+    key: Option<&str>,
 ) -> Result<(), String> {
     let changed = |what: String| {
         format!("skipped: the configuration changed since the image update was checked ({what})")
@@ -231,7 +232,21 @@ pub fn repin_snapshot(
         o.remove("image_digest");
     }
     config[PINS_KEY] = json!({ "base": base, "pins": pins });
+    if let Some(k) = key {
+        config[PINS_KEY]["key"] = Value::String(k.to_owned());
+    }
     Ok(())
+}
+
+/// The watch key an image update's snapshot was started for (see
+/// [`skipped`]).
+#[must_use]
+pub fn key_of(config: &Value) -> Option<String> {
+    config
+        .get(PINS_KEY)?
+        .get("key")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn pin_set(pins: &[ImagePin]) -> std::collections::BTreeSet<(Option<String>, String)> {
@@ -309,8 +324,11 @@ pub async fn check_current(
     })
 }
 
-/// Records on the watch that its deployment did not run (`skipped`).
-pub async fn skipped(state: &AppState, id: ResourceId, message: &str) {
+/// Records on the watch that its deployment (or request) did not run
+/// (`skipped`) and releases its key `key` (Sol R3 F1): the digest set was
+/// never rolled out, so a later check that finds it again (once the
+/// release runs the watched tags again) starts another update.
+pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Option<&str>) {
     let r = watches::record(
         &state.pool,
         id,
@@ -326,6 +344,21 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str) {
     if let Err(e) = r {
         tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
     }
+    if let Some(k) = key
+        && let Err(e) = watches::release(&state.pool, id, k, &request_key(k)).await
+    {
+        tracing::warn!(resource = %id, error = %e, "cannot release a skipped image update");
+    }
+}
+
+/// The idempotency key of the deployment (or request) an image update of
+/// the digest set `key` starts.
+#[must_use]
+pub fn request_key(key: &str) -> String {
+    format!(
+        "image-update:{}",
+        hex::encode(&Sha256::digest(key.as_bytes())[..12])
+    )
 }
 
 fn digest_of(pinned: &str) -> Option<String> {
@@ -982,7 +1015,13 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                 && let Some(x) = db::get_deployment(&state.pool, dep).await?
                 && x.error_code.as_deref() == Some(CONFIGURATION_CHANGED)
             {
-                skipped(state, id, x.error_message.as_deref().unwrap_or_default()).await;
+                skipped(
+                    state,
+                    id,
+                    x.error_message.as_deref().unwrap_or_default(),
+                    Some(&fingerprint),
+                )
+                .await;
             }
         }
         Started::Waiting(why) => {
@@ -1087,13 +1126,13 @@ async fn start(
         return Ok(Started::Refused("the environment is gone".into()));
     };
     let caller = Caller::new(Actor::system(), ACTOR_LABEL, RequestMeta::default());
-    let key = hex::encode(&Sha256::digest(fingerprint.as_bytes())[..12]);
     let req = Request {
         origin: Some(origin),
-        idempotency_key: Some(format!("image-update:{key}")),
+        idempotency_key: Some(request_key(fingerprint)),
         reason: Some(format!("image update: {summary}")),
         only_if_running: true,
         image_pins: pins,
+        image_update_key: Some(fingerprint.to_owned()),
         ..Request::new(Trigger::Deploy)
     };
     match crate::deploy::ops::start(state, &caller, r, &project, &env, req).await {
@@ -1273,7 +1312,8 @@ mod tests {
         let pins = vec![pin(Some("web"), "nginx:stable")];
         let mut config = release.clone();
         assert_eq!(pins_of(&config), None);
-        repin_snapshot(&mut config, base, &pins).unwrap();
+        repin_snapshot(&mut config, base, &pins, Some("web=k")).unwrap();
+        assert_eq!(key_of(&config).as_deref(), Some("web=k"));
         assert_eq!(pins_of(&config).as_deref(), Some(&pins[..]));
         assert_eq!(base_of(&config), Some(base));
         assert!(config.get("image_digest").is_none(), "{config}");
@@ -1304,14 +1344,23 @@ mod tests {
             pin(None, "nginx:stable"),
         ] {
             let mut c = release.clone();
-            let e = repin_snapshot(&mut c, base, &[bad]).unwrap_err();
+            let e = repin_snapshot(&mut c, base, &[bad], None).unwrap_err();
             assert!(e.starts_with("skipped: the configuration changed"), "{e}");
         }
         // A single image.
         let mut single = json!({"spec": {}, "image_digest": "nginx@sha256:00"});
-        repin_snapshot(&mut single, base, &[pin(None, "nginx:stable")]).unwrap();
+        repin_snapshot(&mut single, base, &[pin(None, "nginx:stable")], None).unwrap();
+        assert_eq!(key_of(&single), None);
         assert!(single.get("image_digest").is_none());
-        assert!(repin_snapshot(&mut json!({}), base, &[pin(Some("web"), "nginx:stable")]).is_err());
+        assert!(
+            repin_snapshot(
+                &mut json!({}),
+                base,
+                &[pin(Some("web"), "nginx:stable")],
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

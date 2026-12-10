@@ -224,7 +224,7 @@ certificate renewals, mail and notifications behind them.
 | `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
-| `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
+| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
 | `maintenance` | `host_update.guarded`, `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
@@ -683,7 +683,10 @@ maintenance leader queues an `image_update.check` job for each watch that
 is due (interval ± 10 %); the check sends a `HEAD` manifest request for the
 tag the current release was deployed from (through the SSRF guard, with
 the resource's registry credentials) and starts a normal `Deploy` with an
-`image_update` origin when the digest changed.
+`image_update` origin when the digest changed. Its deployment (the running
+release re-pinned to the checked digests) runs as a `deploy.image_update`
+job: the same handler as `deploy.run`, under a kind control planes before
+image updates do not claim.
 
 ```mermaid
 sequenceDiagram

@@ -373,17 +373,83 @@ fn is_digest(v: &str) -> bool {
     })
 }
 
-/// The platform image of `inspect` (inspected with `manifests=1`) to scan:
-/// the one this server's containers use, of the `expected` platform. Else
-/// the state (`failed`, `unavailable`) and why.
+/// The Engine API version that lists an image's platform images
+/// (`manifests=1`).
+pub const MIN_PLATFORM_API: (u32, u32) = (1, 48);
+
+/// What the Engine says about itself and its image store, read once per
+/// scan: never guessed from fields missing in an image inspection (an
+/// Engine below API 1.48 omits both `Descriptor` and `Manifests`, also on
+/// the containerd store).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Store {
+    /// The Engine's API version (`/version` `ApiVersion`).
+    pub api: (u32, u32),
+    /// The containerd image store (`/info` `DriverStatus` names the
+    /// `io.containerd.snapshotter` driver type); else the classic store.
+    pub containerd: bool,
+}
+
+/// `"1.48"` → `(1, 48)`.
+#[must_use]
+pub fn parse_api_version(v: &str) -> Option<(u32, u32)> {
+    let (major, minor) = v.trim().split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Whether `/info`'s `DriverStatus` is the containerd image store's.
+#[must_use]
+pub fn is_containerd_store(driver_status: &[Vec<String>]) -> bool {
+    driver_status.iter().any(|kv| {
+        matches!(kv.as_slice(), [k, v] if k.eq_ignore_ascii_case("driver-type")
+            && v.starts_with("io.containerd.snapshotter"))
+    })
+}
+
+/// Reads [`Store`] from the Engine.
 ///
 /// # Errors
 ///
-/// No such image here, several candidates, another platform, or an Engine
-/// that does not report the platform images of its image store.
+/// Why not (Docker unreachable, no API version).
+async fn store(docker: &Docker) -> Result<Store, String> {
+    let version = docker.version().await.map_err(|e| {
+        format!(
+            "cannot read Docker's version: {}",
+            super::docker_message(&e)
+        )
+    })?;
+    let api = version
+        .api_version
+        .as_deref()
+        .and_then(parse_api_version)
+        .ok_or_else(|| "Docker did not report its API version".to_owned())?;
+    let info = docker.info().await.map_err(|e| {
+        format!(
+            "cannot read Docker's image store: {}",
+            super::docker_message(&e)
+        )
+    })?;
+    Ok(Store {
+        api,
+        containerd: is_containerd_store(info.driver_status.as_deref().unwrap_or_default()),
+    })
+}
+
+/// The platform image of `inspect` (inspected with `manifests=1`) to scan
+/// on an Engine with image store `store`: on the containerd store the
+/// platform image this server's containers use, of the `expected`
+/// platform; on the classic store the image itself. Else the state
+/// (`failed`, `unavailable`) and why.
+///
+/// # Errors
+///
+/// No such image here, several candidates, another platform, or a
+/// containerd store whose Engine API is older than 1.48 (it does not list
+/// platform images).
 pub fn resolve_target(
     inspect: &bollard::models::ImageInspect,
     expected: Option<&str>,
+    store: Store,
 ) -> Result<Target, (&'static str, String)> {
     use bollard::models::ImageManifestSummaryKindEnum as Kind;
     let id = inspect
@@ -400,16 +466,25 @@ pub fn resolve_target(
         .collect();
     let matches =
         |os: &str, arch: &str| expected.is_none_or(|p| vulnscan::platform_matches(p, os, arch));
-    if images.is_empty() {
-        // The containerd image store names an index or manifest here
-        // (`Descriptor`) and lists its platform images; without that list
-        // the export could hold every platform.
-        if inspect.descriptor.is_some() {
-            return Err((
-                "unavailable",
-                "this Docker Engine does not report the platform images of its image store (Engine API 1.48 or newer needed); not scanned".to_owned(),
-            ));
-        }
+    if store.containerd && store.api < MIN_PLATFORM_API {
+        // Without the list of platform images, the export could hold
+        // every platform (and which one containers use is unknown).
+        return Err((
+            "unavailable",
+            format!(
+                "this Docker Engine uses the containerd image store and speaks Engine API {}.{}; listing an image's platform images needs API {}.{} or newer (update Docker); not scanned",
+                store.api.0, store.api.1, MIN_PLATFORM_API.0, MIN_PLATFORM_API.1
+            ),
+        ));
+    }
+    if store.containerd && images.is_empty() {
+        return Err((
+            "failed",
+            "Docker lists no platform image of it on this server; not scanned".to_owned(),
+        ));
+    }
+    if !store.containerd {
+        // The classic store: one platform per image.
         let os = inspect.os.as_deref().unwrap_or_default();
         let arch = inspect.architecture.as_deref().unwrap_or_default();
         let platform = platform_text(os, arch, inspect.variant.as_deref());
@@ -644,6 +719,14 @@ pub async fn scan(
         return Ok(out);
     }
 
+    // The image store decides how an image's platform image is found.
+    let store = match store(&docker).await {
+        Ok(s) => s,
+        Err(why) => {
+            out.reports = all("unavailable", &why);
+            return Ok(out);
+        }
+    };
     let base = rt.state_dir().join("vulnscan");
     let mut java_tried = false;
     let n = u32::try_from(cmd.images.len()).unwrap_or(1).max(1);
@@ -661,6 +744,7 @@ pub async fn scan(
             &base,
             cmd,
             limits,
+            store,
             &mut java_tried,
             cancel,
         )
@@ -679,6 +763,7 @@ async fn scan_one(
     base: &Path,
     cmd: &pb::ImageScan,
     limits: Limits,
+    store: Store,
     java_tried: &mut bool,
     cancel: &CancellationToken,
 ) -> pb::ImageScanReport {
@@ -706,6 +791,7 @@ async fn scan_one(
         socket,
         &format!("/images/{id}/json?manifests=1"),
         "scan_failed",
+        cancel,
     )
     .await
     {
@@ -713,12 +799,12 @@ async fn scan_one(
         Err(e) => {
             return report(
                 image,
-                "failed",
+                status_of(e.code),
                 format!("inspecting the image: {}", e.message),
             );
         }
     };
-    let target = match resolve_target(&detail, expected_platform(cmd).as_deref()) {
+    let target = match resolve_target(&detail, expected_platform(cmd).as_deref(), store) {
         Ok(t) => t,
         Err((status, why)) => return report(image, status, why),
     };
@@ -746,7 +832,16 @@ async fn scan_one(
         dir_with_mode(&work, 0o777)?;
         dir_with_mode(&work.join("tmp"), 0o777)?;
         let archive = work.join("image.tar");
-        save(socket, &id, target.export_platform.as_deref(), &archive, cancel).await?;
+        let budget = export_budget(cmd.export_max_bytes, size);
+        save(
+            socket,
+            &id,
+            target.export_platform.as_deref(),
+            &archive,
+            budget,
+            cancel,
+        )
+        .await?;
         // Exactly the platform image chosen: the scanner reads one image.
         let held = tokio::task::spawn_blocking({
             let archive = archive.clone();
@@ -849,8 +944,28 @@ async fn scan_one(
             platform_digest: target.key,
             platform_digest_kind: target.kind.to_owned(),
         },
-        Err(e) if e.code == "scan_unavailable" => report(image, "unavailable", e.message),
-        Err(e) => report(image, "failed", e.message),
+        Err(e) => report(image, status_of(e.code), e.message),
+    }
+}
+
+/// The report status of an error: Docker not answering (or not answering
+/// in time) and a scan that cannot run here are `unavailable`, not a
+/// failure of the image.
+fn status_of(code: &str) -> &'static str {
+    match code {
+        "scan_unavailable" | "docker_unavailable" => "unavailable",
+        _ => "failed",
+    }
+}
+
+/// The most bytes an image export may write: `configured`, else the
+/// image's size twice over plus [`IMAGE_SPACE_MARGIN`] (an export holds
+/// the layers once, compressed or not, and some metadata).
+fn export_budget(configured: u64, size: u64) -> u64 {
+    if configured > 0 {
+        configured
+    } else {
+        size.saturating_mul(2).saturating_add(IMAGE_SPACE_MARGIN)
     }
 }
 
@@ -870,15 +985,18 @@ fn dir_with_mode(p: &Path, mode: u32) -> Result<(), RuntimeError> {
 }
 
 /// Saves an image (by ID; `platform`: that platform image only) as a
-/// `docker save` archive (inside the private run directory).
+/// `docker save` archive (inside the private run directory): at most
+/// `budget` bytes, each part within [`super::engine_http::IDLE_TIMEOUT`],
+/// until `cancel`. A partial archive is removed.
 async fn save(
     socket: &str,
     id: &str,
     platform: Option<&str>,
     to: &Path,
+    budget: u64,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
-    use http_body_util::BodyExt as _;
+    use super::engine_http::{IDLE_TIMEOUT, Read, copy, encode, get};
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -889,41 +1007,37 @@ async fn save(
             RuntimeError::new("scan_failed", format!("cannot write {}: {e}", to.display()))
         })?;
     let path = match platform {
-        Some(p) => format!(
-            "/images/{id}/get?platform={}",
-            super::engine_http::encode(p)
-        ),
+        Some(p) => format!("/images/{id}/get?platform={}", encode(p)),
         None => format!("/images/{id}/get"),
     };
-    let mut body = super::engine_http::get(socket, &path, "scan_failed")
-        .await
-        .map_err(|e| RuntimeError::new(e.code, format!("saving the image: {}", e.message)))?
-        .into_body();
-    loop {
-        let frame = tokio::select! {
-            f = body.frame() => f,
-            () = cancel.cancelled() => return Err(RuntimeError::new("cancelled", "cancelled")),
+    let saved = async {
+        let res = get(socket, &path, "scan_failed", cancel).await?;
+        let read = Read {
+            max_bytes: budget,
+            idle: IDLE_TIMEOUT,
         };
-        match frame {
-            Some(Ok(f)) => {
-                if let Ok(bytes) = f.into_data() {
-                    file.write_all(&bytes).await.map_err(|e| {
-                        RuntimeError::new("scan_failed", format!("saving the image: {e}"))
-                    })?;
-                }
-            }
-            Some(Err(e)) => {
-                return Err(RuntimeError::new(
-                    "scan_failed",
-                    format!("saving the image: {e}"),
-                ));
-            }
-            None => break,
-        }
+        copy(
+            res.into_body(),
+            &mut file,
+            read,
+            false,
+            "scan_failed",
+            cancel,
+        )
+        .await?;
+        file.flush()
+            .await
+            .map_err(|e| RuntimeError::new("scan_failed", e.to_string()))
     }
-    file.flush()
-        .await
-        .map_err(|e| RuntimeError::new("scan_failed", format!("saving the image: {e}")))?;
+    .await;
+    if let Err(e) = saved {
+        drop(file);
+        let _ = tokio::fs::remove_file(to).await;
+        return Err(RuntimeError::new(
+            e.code,
+            format!("saving the image: {}", e.message),
+        ));
+    }
     Ok(())
 }
 
@@ -1098,7 +1212,7 @@ mod tests {
             manifest(3, "amd64", None, false, &[]),
             attestation,
         ]);
-        let t = resolve_target(&i, Some("linux/arm")).unwrap();
+        let t = resolve_target(&i, Some("linux/arm"), CONTAINERD).unwrap();
         assert_eq!(t.key, format!("sha256:{}", "02".repeat(32)));
         assert_eq!(t.kind, "manifest");
         assert_eq!(t.platform, "linux/arm/v6");
@@ -1113,7 +1227,7 @@ mod tests {
             manifest(1, "arm", Some("v7"), true, &[]),
             manifest(2, "arm", Some("v6"), true, &[]),
         ]);
-        let (st, why) = resolve_target(&i, Some("linux/arm")).unwrap_err();
+        let (st, why) = resolve_target(&i, Some("linux/arm"), CONTAINERD).unwrap_err();
         assert_eq!(st, "failed");
         assert!(why.contains("several variants"), "{why}");
         // The only one of the server's platform (others not pulled).
@@ -1122,12 +1236,14 @@ mod tests {
             manifest(2, "arm64", Some("v8"), false, &[]),
         ]);
         assert_eq!(
-            resolve_target(&i, Some("linux/amd64")).unwrap().platform,
+            resolve_target(&i, Some("linux/amd64"), CONTAINERD)
+                .unwrap()
+                .platform,
             "linux/amd64"
         );
         // Containers run another platform than the server's.
         let i = index(vec![manifest(2, "arm64", Some("v8"), true, &["c"])]);
-        let (st, why) = resolve_target(&i, Some("linux/amd64")).unwrap_err();
+        let (st, why) = resolve_target(&i, Some("linux/amd64"), CONTAINERD).unwrap_err();
         assert_eq!(st, "failed");
         assert!(why.contains("not linux/amd64"), "{why}");
         // Containers of two platforms: the server's own.
@@ -1136,24 +1252,145 @@ mod tests {
             manifest(2, "arm64", Some("v8"), true, &["b"]),
         ]);
         assert_eq!(
-            resolve_target(&i, Some("linux/amd64")).unwrap().key,
+            resolve_target(&i, Some("linux/amd64"), CONTAINERD)
+                .unwrap()
+                .key,
             format!("sha256:{}", "01".repeat(32))
         );
-        // A containerd store that does not list its platform images.
+        // Sol R3 F5: an Engine below API 1.48 on the containerd store
+        // (it reports neither `Descriptor` nor `Manifests`) is not taken
+        // for the classic store.
         let mut i = index(vec![]);
         i.manifests = None;
-        let (st, why) = resolve_target(&i, Some("linux/amd64")).unwrap_err();
-        assert_eq!(st, "unavailable");
-        assert!(why.contains("API 1.48"), "{why}");
-        // The classic store: the image itself, by its ID.
         i.descriptor = None;
-        let t = resolve_target(&i, Some("linux/amd64")).unwrap();
+        let old = Store {
+            api: (1, 47),
+            containerd: true,
+        };
+        let (st, why) = resolve_target(&i, Some("linux/amd64"), old).unwrap_err();
+        assert_eq!(st, "unavailable");
+        assert!(why.contains("API 1.47") && why.contains("1.48"), "{why}");
+        // With a list, too: below 1.48 it is not trusted.
+        let listed = index(vec![manifest(1, "amd64", None, true, &["a"])]);
         assert_eq!(
-            (t.kind, t.key.as_str(), t.export_platform),
-            ("image_id", i.id.as_deref().unwrap(), None)
+            resolve_target(&listed, Some("linux/amd64"), old)
+                .unwrap_err()
+                .0,
+            "unavailable"
         );
-        let (st, _) = resolve_target(&i, Some("linux/arm64")).unwrap_err();
+        // API 1.48 on the containerd store listing nothing available here.
+        let (st, _) = resolve_target(&i, Some("linux/amd64"), CONTAINERD).unwrap_err();
         assert_eq!(st, "failed");
+        // The classic store (any API version): the image itself, by its ID,
+        // whatever the inspection holds.
+        for api in [(1, 41), (1, 48), (1, 51)] {
+            let classic = Store {
+                api,
+                containerd: false,
+            };
+            for inspected in [&i, &listed] {
+                let t = resolve_target(inspected, Some("linux/amd64"), classic).unwrap();
+                assert_eq!(
+                    (t.kind, t.key.as_str(), t.export_platform),
+                    ("image_id", inspected.id.as_deref().unwrap(), None)
+                );
+            }
+            let (st, _) = resolve_target(&i, Some("linux/arm64"), classic).unwrap_err();
+            assert_eq!(st, "failed");
+        }
+    }
+
+    const CONTAINERD: Store = Store {
+        api: (1, 48),
+        containerd: true,
+    };
+
+    #[test]
+    fn the_engine_store_is_read_not_guessed() {
+        assert_eq!(parse_api_version("1.48"), Some((1, 48)));
+        assert_eq!(parse_api_version(" 1.51 "), Some((1, 51)));
+        assert_eq!(parse_api_version("2.0"), Some((2, 0)));
+        assert_eq!(parse_api_version("1"), None);
+        assert_eq!(parse_api_version("one.two"), None);
+        let kv = |k: &str, v: &str| vec![k.to_owned(), v.to_owned()];
+        assert!(is_containerd_store(&[kv(
+            "driver-type",
+            "io.containerd.snapshotter.v1"
+        )]));
+        assert!(!is_containerd_store(&[
+            kv("Backing Filesystem", "extfs"),
+            kv("Supports d_type", "true"),
+        ]));
+        assert!(!is_containerd_store(&[]));
+    }
+
+    #[test]
+    fn exports_have_a_byte_budget() {
+        assert_eq!(export_budget(0, 0), 1 << 30);
+        assert_eq!(export_budget(0, 100 << 20), (200 << 20) + (1 << 30));
+        assert_eq!(export_budget(5 << 30, 100 << 20), 5 << 30);
+        assert_eq!(export_budget(0, u64::MAX), u64::MAX);
+        assert_eq!(status_of("docker_unavailable"), "unavailable");
+        assert_eq!(status_of("scan_unavailable"), "unavailable");
+        assert_eq!(status_of("scan_failed"), "failed");
+    }
+
+    /// Sol R3 F3: a stalled or oversized export stops and leaves no
+    /// partial archive.
+    #[tokio::test]
+    async fn a_bounded_export_removes_its_partial_archive() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0_u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .await;
+                    // 8 KiB, then nothing.
+                    for _ in 0..8 {
+                        let _ = s.write_all(b"400\r\n").await;
+                        let _ = s.write_all(&[0_u8; 1024]).await;
+                        let _ = s.write_all(b"\r\n").await;
+                    }
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                });
+            }
+        });
+        let socket = format!("unix://{}", sock.display());
+        let cancel = CancellationToken::new();
+        // Over the budget.
+        let to = dir.path().join("over.tar");
+        let e = save(&socket, "sha256:aa", None, &to, 4096, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "scan_failed", "{}", e.message);
+        assert!(e.message.contains("larger than"), "{}", e.message);
+        assert!(!to.exists(), "the partial archive is removed");
+        // Within the budget, then stalled: cancelled (the idle limit is a
+        // minute; cancellation is what a test can wait for).
+        let to = dir.path().join("stalled.tar");
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.cancel();
+        });
+        let e = save(&socket, "sha256:aa", None, &to, 1 << 20, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "cancelled", "{}", e.message);
+        assert!(!to.exists(), "the partial archive is removed");
     }
 
     #[test]

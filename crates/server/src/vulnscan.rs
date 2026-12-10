@@ -392,6 +392,8 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
             cpu_millis: 1000,
             memory_mib: 2048,
             platform: platform.to_owned(),
+            // Twice the image's size plus 1 GiB (the agent's default).
+            export_max_bytes: 0,
         }));
         // The batch's ID: a new leader resuming the same batch gets the
         // command (and result) of the first; another batch never does.
@@ -597,23 +599,21 @@ pub fn actionable_fingerprint(s: &Summary) -> String {
 
 /// `vulnerability.found` on each resource whose current release runs the
 /// platform image `scan_key` (its image's latest scan on its server found
-/// it), once per new set of fixable critical/high vulnerabilities. Each
-/// resource's entry names the image as that resource references it (the
-/// same digest can be pulled through another org's private repository
-/// name).
+/// it), once per resource and new set of fixable critical/high
+/// vulnerabilities: a resource on a server that runs the platform image
+/// later (its own scan finds the same results) hears of them too (Sol R3
+/// F2). Each resource's entry names the image as that resource references
+/// it (the same digest can be pulled through another org's private
+/// repository name).
 pub async fn announce(state: &AppState, scan_key: &str, s: &Summary) {
     let actionable = s.fixable.critical_high();
-    let fp = if actionable == 0 {
-        String::new()
-    } else {
-        actionable_fingerprint(s)
-    };
-    let changed = db::set_announced(&state.pool, scan_key, &fp)
-        .await
-        .unwrap_or(false);
-    if !changed || actionable == 0 {
+    if actionable == 0 {
+        if let Err(e) = db::clear_announcements(&state.pool, scan_key).await {
+            tracing::warn!(error = %e, scan_key, "cannot reset vulnerability announcements");
+        }
         return;
     }
+    let fp = actionable_fingerprint(s);
     let Ok(runs) = db::targets_of(&state.pool, scan_key).await else {
         return;
     };
@@ -656,6 +656,11 @@ pub async fn announce(state: &AppState, scan_key: &str, s: &Summary) {
         let event = crate::notify::sources::vulnerability_found(&target, &r.slug, &meta);
         let res = async {
             let mut tx = state.pool.begin().await?;
+            // Claimed with the notification: told once, or again after a
+            // failure here.
+            if !db::claim_announcement(&mut *tx, r.resource_id, scan_key, &fp).await? {
+                return Ok(());
+            }
             record_system(
                 &mut tx,
                 AuditEntry::new("vulnerability.found", target.clone()).metadata(meta.clone()),

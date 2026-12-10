@@ -100,6 +100,63 @@ async fn tolerates_migrations_from_a_newer_release() {
     assert!(report.applied.is_empty());
 }
 
+/// Sol R3 F4: an index an interrupted `CREATE INDEX CONCURRENTLY` left
+/// invalid (which `IF NOT EXISTS` skips, also after sqlx recorded the
+/// migration as applied) is built again by the next migration run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_concurrent_indexes_are_built_again() {
+    init_tracing();
+    let db = TestDatabase::migrated().await.unwrap();
+    let valid = |name: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                 WHERE c.relname = $1",
+            )
+            .bind(name)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // What an interrupted build leaves: the index, marked invalid (the
+    // test database's user is a superuser).
+    for name in [
+        "resources_org_live_idx",
+        "deployment_requests_org_pending_idx",
+    ] {
+        sqlx::query(
+            "UPDATE pg_index SET indisvalid = false
+             WHERE indexrelid = (SELECT oid FROM pg_class WHERE relname = $1)",
+        )
+        .bind(name)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(valid(name).await, Some(false));
+    }
+    let report = run_migrations(&db.pool, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(report.applied.is_empty());
+    for name in [
+        "resources_org_live_idx",
+        "deployment_requests_org_pending_idx",
+    ] {
+        assert_eq!(valid(name).await, Some(true), "{name}");
+    }
+    // A missing one is left alone (not this check's business).
+    sqlx::query("DROP INDEX resources_org_live_idx")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    run_migrations(&db.pool, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(valid("resources_org_live_idx").await, None);
+}
+
 /// The mesh store's port moved from 8447 (the managed registry's port too)
 /// to 8449 without a data migration (decision n41): a fresh or upgraded
 /// database still holding the old default reads 8449 while the registry is

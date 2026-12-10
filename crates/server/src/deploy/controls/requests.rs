@@ -603,6 +603,18 @@ pub async fn dispatch(
                         .await?;
                     }
                     tx.commit().await.map_err(kubeify_db::DbError::from)?;
+                    // An image update that never ran: its watch may start
+                    // the same digests again (Sol R3 F1).
+                    if crate::deploy::image_updates::pins_of(&r.config).is_some() {
+                        let key = crate::deploy::image_updates::key_of(&r.config);
+                        crate::deploy::image_updates::skipped(
+                            state,
+                            r.resource_id,
+                            &m,
+                            key.as_deref(),
+                        )
+                        .await;
+                    }
                     return Ok(None);
                 }
                 Blocked::Wait(c, m) => (c.to_owned(), m, false),
@@ -711,10 +723,27 @@ async fn try_dispatch(
             format!("waiting for deployment #{} to finish", active.number),
         ));
     }
+    // An image update: the check its deploy job makes (Sol R3 F1), exactly
+    // the release it was made from, still running the checked tags; a
+    // redeploy of the same snapshot is another release.
+    if let Some(pins) = crate::deploy::image_updates::pins_of(&r.config)
+        && r.trigger == Trigger::Deploy.as_str()
+    {
+        if let Err(m) =
+            crate::deploy::image_updates::still_current(state, &locked, &r.config, &pins)
+                .await
+                .map_err(db_fail)?
+        {
+            return Err(Blocked::Stale(
+                crate::deploy::image_updates::CONFIGURATION_CHANGED,
+                m,
+            ));
+        }
+    }
     // Approved against another release than the one running now (a deploy
     // or an emergency rollback happened since): approvers did not see this
     // diff.
-    if base_drifted(
+    else if base_drifted(
         &mut *conn,
         r.base_deployment_id,
         locked.current_deployment_id,

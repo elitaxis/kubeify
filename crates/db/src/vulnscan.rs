@@ -366,16 +366,22 @@ pub async fn put_outcome(
     Ok(())
 }
 
-/// Records the announced fingerprint of a platform image's results; true
-/// when it changed.
-pub async fn set_announced<'e>(
+/// Records that `resource` was told of the fixable findings `fingerprint`
+/// of the platform image `scan_key`; true when that is news to it (a first
+/// announcement, or other findings than it was last told of).
+pub async fn claim_announcement<'e>(
     e: impl PgExecutor<'e>,
+    resource: Uuid,
     scan_key: &str,
     fingerprint: &str,
 ) -> Result<bool, DbError> {
     let n = sqlx::query!(
-        "UPDATE image_vuln_scans SET announced = $2
-         WHERE scan_key = $1 AND announced IS DISTINCT FROM $2",
+        "INSERT INTO image_vuln_announcements AS a (resource_id, scan_key, fingerprint)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (resource_id, scan_key) DO UPDATE
+            SET fingerprint = EXCLUDED.fingerprint, announced_at = now()
+          WHERE a.fingerprint IS DISTINCT FROM EXCLUDED.fingerprint",
+        resource,
         scan_key,
         fingerprint
     )
@@ -383,6 +389,22 @@ pub async fn set_announced<'e>(
     .await?
     .rows_affected();
     Ok(n > 0)
+}
+
+/// A scan of `scan_key` found no fixable critical/high findings: every
+/// resource hears of the next ones again.
+pub async fn clear_announcements<'e>(
+    e: impl PgExecutor<'e>,
+    scan_key: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE image_vuln_announcements SET fingerprint = '', announced_at = now()
+         WHERE scan_key = $1 AND fingerprint <> ''",
+        scan_key
+    )
+    .execute(e)
+    .await?;
+    Ok(())
 }
 
 /// The images (digest and server) whose latest successful scan found the
