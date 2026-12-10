@@ -13,6 +13,8 @@ export interface SampleOptions {
   envScopedDelete?: boolean
   // The add-a-resource flow: GitHub, detection, compose checks, databases and what create and deploy answer.
   create?: CreateOptions
+  // What GET /orgs/{id}/attention answers (nothing needs attention by default).
+  attention?: Record<string, unknown>[]
 }
 
 export interface SampleMade {
@@ -591,6 +593,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     if (path === "/health") return json(route, { status: "ok" })
     if (path === "/orgs") return json(route, { items: [{ id: ORG, name: "Larchwood", slug: "larchwood", is_default: true, created_at: iso(-100 * 86400_000, now), updated_at: iso(-100 * 86400_000, now) }] })
     if (path === `/orgs/${ORG}/projects`) return json(route, { items: [data.project, ...data.others] })
+    if (path === `/orgs/${ORG}/attention`) return json(route, { items: options.attention ?? [] })
     if (path === "/me/permissions") {
       let scoped = options.envScopedDelete ? ALL_PERMISSIONS.filter((permission) => permission !== "resource:delete" || url.searchParams.get("environment_id") === ENV.staging) : ALL_PERMISSIONS
       if (create.deployerInProduction && url.searchParams.get("environment_id") === ENV.production) scoped = scoped.filter((permission) => !["resource:create", "deploy:approve", "provider:manage"].includes(permission))

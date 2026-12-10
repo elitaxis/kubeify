@@ -1,13 +1,13 @@
 import { expect, test } from "@playwright/test"
 import { hydrated, sections } from "./helpers"
 
-test("the root redirects to Projects", async ({ page }) => {
+test("the root redirects to Overview", async ({ page }) => {
   await page.goto("/")
-  await expect(page).toHaveURL(/\/projects$/)
-  await expect(page.getByRole("heading", { level: 1, name: "Projects" })).toBeVisible()
+  await expect(page).toHaveURL(/\/overview$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible()
 })
 
-test("the sidebar holds exactly the four sections, in order", async ({ page }) => {
+test("the sidebar holds exactly the five sections, in order", async ({ page }) => {
   await page.goto("/projects")
   const nav = page.getByRole("navigation", { name: "Main" })
   await expect(nav.getByRole("link")).toHaveText(sections.map((s) => s.label))
@@ -62,6 +62,6 @@ test("unknown routes show a not-found page with a way back", async ({ page }) =>
   const response = await page.goto("/nope")
   expect(response?.status()).toBe(404)
   await expect(page.getByRole("heading", { level: 1, name: "Page not found" })).toBeVisible()
-  await page.getByRole("link", { name: "Go to Projects" }).click()
-  await expect(page).toHaveURL(/\/projects$/)
+  await page.getByRole("link", { name: "Go to Overview" }).click()
+  await expect(page).toHaveURL(/\/overview$/)
 })

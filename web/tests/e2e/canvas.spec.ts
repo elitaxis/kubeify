@@ -213,7 +213,7 @@ test.describe("canvas", () => {
   test("the rail's links carry their G chords; only shortcuts that work are shown", async ({ page }) => {
     await openCanvas(page)
     const rail = page.getByRole("navigation", { name: "Main" })
-    await expect(rail.getByRole("link")).toHaveText(["Projects", "Servers", "Backups", "Settings"])
+    await expect(rail.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "Settings"])
     await rail.getByRole("link", { name: "Servers" }).hover()
     await expect(page.getByRole("tooltip")).toContainText("Shortcut: G then S")
     await page.keyboard.press("Control+k")
@@ -317,6 +317,8 @@ test.describe("canvas", () => {
   })
 
   test("arrow selection pans a clipped tile into view", async ({ page }) => {
+    // The tightest desktop canvas: 901 px with the sidebar collapsed to its rail and the panel open.
+    await page.addInitScript(() => localStorage.setItem("kubeify-sidebar", "collapsed"))
     await page.setViewportSize({ width: 901, height: 640 })
     await openCanvas(page, "&resource=web")
     for (let i = 0; i < 8; i++) await page.getByRole("button", { name: "Zoom in" }).click()

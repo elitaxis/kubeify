@@ -4,12 +4,12 @@ import { hydrated } from "./helpers"
 test.describe("phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
 
-  test("the rail becomes a tab bar with the same four destinations", async ({ page }) => {
+  test("the sidebar becomes a tab bar with the same five destinations", async ({ page }) => {
     await page.goto("/projects")
     await hydrated(page)
     await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeHidden()
     const tabs = page.getByRole("navigation", { name: "Main" })
-    await expect(tabs.getByRole("link")).toHaveText(["Projects", "Servers", "Backups", "Settings"])
+    await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "Settings"])
     await expect(tabs).toBeInViewport()
     await tabs.getByRole("link", { name: "Backups" }).click()
     await expect(page).toHaveURL(/\/backups$/)
@@ -32,12 +32,14 @@ test.describe("phone", () => {
 
   test("nothing scrolls sideways", async ({ page }) => {
     for (const path of [
+      "/overview",
       "/projects",
       "/servers",
       "/backups",
       "/settings",
       "/_gallery",
       "/_gallery/screens/setup",
+      "/_gallery/screens/overview",
       "/_gallery/screens/sign-in",
       "/_gallery/screens/projects",
       "/_gallery/screens/project",

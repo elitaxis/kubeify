@@ -34,6 +34,7 @@ test("arrow keys move the highlight", async ({ page }) => {
   await expect(options.first()).toHaveAttribute("data-highlighted", "")
   await page.keyboard.press("ArrowDown")
   await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("ArrowDown")
   await expect(options.filter({ hasText: "Backups" })).toHaveAttribute("data-highlighted", "")
   await page.keyboard.press("Enter")
   await expect(page).toHaveURL(/\/backups$/)
@@ -43,7 +44,8 @@ test("keywords find sections by other names", async ({ page }) => {
   await page.keyboard.press("Control+k")
   await page.keyboard.type("nodes")
   // Fuzzy matches may follow; the keyword hit comes first.
-  await expect(palette(page).getByRole("option").first()).toHaveText("Servers")
+  // Go to's commands show their G chord.
+  await expect(palette(page).getByRole("option").first()).toHaveText(/^Servers\s*GS$/)
 })
 
 test("no matches says so", async ({ page }) => {
