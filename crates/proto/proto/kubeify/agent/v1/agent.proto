@@ -1273,6 +1273,11 @@ message BuildImage {
   // separate untrusted BuildKit daemon (own state, cache mounts, socket
   // and network), never the daemon trusted builds use.
   bool untrusted = 14;
+  // Rebuild against updated base images: resolve every base image from
+  // its registry again and use no cached layers (the build's own cache is
+  // not imported; it is refreshed). Agents of earlier releases ignore it
+  // and build as usual.
+  bool refresh_base = 15;
 }
 
 message BuiltImage {

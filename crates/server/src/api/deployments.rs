@@ -232,6 +232,12 @@ pub struct TriggerRequest {
     /// audited with the reason).
     #[serde(default)]
     pub override_freeze: bool,
+    /// Deploy only: rebuild against updated base images — every base image
+    /// is resolved from its registry again and no cached layers are used
+    /// (a build's own cache is refreshed). Image sources ignore it: a
+    /// deploy always resolves their tag again.
+    #[serde(default)]
+    pub refresh_base: bool,
 }
 
 /// An optional JSON body (empty = defaults).
@@ -336,6 +342,7 @@ macro_rules! trigger_endpoint {
                     idempotency_key: req.idempotency_key,
                     reason: req.reason,
                     override_freeze: req.override_freeze,
+                    refresh_base: req.refresh_base && matches!($trig, Trigger::Deploy),
                     ..Request::new($trig)
                 },
             )

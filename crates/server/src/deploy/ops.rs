@@ -77,6 +77,10 @@ pub struct Request {
     /// certificate renewal's) must not start a resource someone stopped
     /// after it was decided.
     pub only_if_running: bool,
+    /// Deploys only: rebuild against updated base images (no cached
+    /// layers; recorded in the snapshot as `refresh_base`). Image sources
+    /// resolve their tag again on every deploy anyway.
+    pub refresh_base: bool,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -108,6 +112,7 @@ impl Request {
             emergency: false,
             exposure: None,
             only_if_running: false,
+            refresh_base: false,
         }
     }
 }
@@ -475,6 +480,9 @@ async fn start_fresh(
                 if !o.commit.is_empty() {
                     config["commit"] = Value::String(o.commit.clone());
                 }
+            }
+            if req.refresh_base {
+                config["refresh_base"] = Value::Bool(true);
             }
             let config_hash = snapshot::hash_config(&config);
             Source {

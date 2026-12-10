@@ -2738,6 +2738,21 @@ async fn build_in(
                 format!("platform={}", cmd.platforms.join(",")),
             ]);
         }
+        if cmd.refresh_base {
+            // Rebuild against updated base images: resolve each `FROM`
+            // from its registry and run every step again.
+            args.extend([
+                "--no-cache".into(),
+                "--opt".into(),
+                "image-resolve-mode=pull".into(),
+            ]);
+            if i == 0 {
+                report.log(
+                    pb::log_chunk::Stream::System,
+                    "[build] rebuilding against updated base images: no cached layers",
+                );
+            }
+        }
         if let Some(key) = cache {
             let comp = if img.component.is_empty() {
                 "_"
@@ -2754,7 +2769,7 @@ async fn build_in(
                 scrub,
             )
             .await?;
-            if exists.code == 0 {
+            if exists.code == 0 && !cmd.refresh_base {
                 args.extend(["--import-cache".into(), format!("type=local,src={dir}")]);
             }
             args.extend([
