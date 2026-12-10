@@ -298,7 +298,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Drain/migrate, update, verify, uncordon, roll back or alert; never reboot without confirmation | Deviation | Docker mode: an ordered, verified planned outage; kernel updates only stage the package | [n31](decisions.md#n31), [n39](decisions.md#n39); `remote-hostmaint.sh` (apt) |
 | One server at a time across a cluster | Done | per-group concurrency | [n31](decisions.md#n31) |
 | Server health: CPU, memory, disk, Docker disk, prune with a preview | Done | server Overview; prune plan | [n31](decisions.md#n31) |
-| Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; phase-8 `security.spec.ts` | [n80](decisions.md#n80) |
+| Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; `hostmaint_auto.rs`, phase-8 `security.spec.ts` | [n80](decisions.md#n80) |
 | Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n81](decisions.md#n81), [n82](decisions.md#n82) |
 
 ## 10. Guardrails
