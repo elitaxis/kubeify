@@ -375,8 +375,10 @@ pub fn candidate(
         }
         None => {}
     }
+    // Git events name the repository and branch that is built; an image
+    // update deploys the configured image (checked as above).
     if let Some(o) = origin
-        && o.kind != OriginKind::Manual
+        && matches!(o.kind, OriginKind::Push | OriginKind::PullRequest)
     {
         let host = if o.provider.is_empty() || o.provider == "github" {
             o.host()

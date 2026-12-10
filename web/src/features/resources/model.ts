@@ -13,6 +13,7 @@ import type {
   ResourceLogLine,
   ResourceSource,
   ResourceSpec,
+  RolloutProgress,
   StageView,
 } from "@/lib/api/types"
 
@@ -74,6 +75,22 @@ export const triggerPast: Record<string, string> = {
   stop: "Stopped",
   start: "Started",
   scale: "Scaled",
+}
+
+// The roll-out stage's rollout report (strategy, phase, replica counts), when the deploy has one.
+export function rolloutOf(deployment: Pick<Deployment, "stages">): RolloutProgress | null {
+  return deployment.stages.find((stage) => stage.stage === "roll_out")?.rollout ?? null
+}
+
+// "Image update" for a deploy an image update started (its trigger is still a deploy).
+export function deployLabel(deployment: Pick<Deployment, "trigger" | "origin">): string {
+  if (deployment.origin?.kind === "image_update") return "Image update"
+  return triggerLabel[deployment.trigger] ?? deployment.trigger
+}
+
+export function deployPast(deployment: Pick<Deployment, "trigger" | "origin">): string {
+  if (deployment.origin?.kind === "image_update") return "Updated"
+  return triggerPast[deployment.trigger] ?? deployment.trigger
 }
 
 export const triggerLabel: Record<string, string> = {

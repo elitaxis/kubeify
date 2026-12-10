@@ -25,6 +25,7 @@ pub mod deployments;
 pub mod detect;
 pub mod github;
 pub mod hostmaint;
+pub mod image_updates;
 pub mod instance;
 pub mod jobs;
 pub mod kubernetes;
@@ -411,6 +412,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(kubernetes::read_claim_file))
         .routes(routes!(kubernetes::cron_runs))
         .routes(routes!(kubernetes::storage_classes))
+        .routes(routes!(
+            image_updates::get_image_updates,
+            image_updates::set_image_updates
+        ))
+        .routes(routes!(image_updates::check_image_updates))
         .routes(routes!(deployments::deploy_resource))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
@@ -930,6 +936,8 @@ mod tests {
             "/api/v1/resources/{resource_id}/scale",
             "/api/v1/resources/{resource_id}/deploy/preview",
             "/api/v1/resources/{resource_id}/deployments",
+            "/api/v1/resources/{resource_id}/image-updates",
+            "/api/v1/resources/{resource_id}/image-updates/check",
             "/api/v1/deployments/{deployment_id}",
             "/api/v1/deployments/{deployment_id}/diff",
             "/api/v1/deployments/{deployment_id}/commit-statuses",

@@ -781,3 +781,11 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* A value with a quieter second line (an image and the digests it runs). */
+.stackedValue {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

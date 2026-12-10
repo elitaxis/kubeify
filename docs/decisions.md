@@ -28,7 +28,8 @@ semantics, event names) are not repeated here; they are in the notes.
 | Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
-| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
+| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode; `container_name` is a host name on the stack's network, not the containers' name. | [n17](#n17), [n23](#n23), [n70](#n70) |
+| Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n70](#n70) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
 | Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
@@ -2381,3 +2382,108 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   resource) that lead to an item carry a dot: red for a problem, amber for a
   warning; the link's name adds "— N items need attention". The dot that
   used to mark Projects while approvals waited is one of these items now.
+
+- <a id="n70"></a>**2026-12-10, spec §5 "Zero-downtime rolling deploys" (every
+  replacement is health-gated; audit of the paths).** Every path that
+  replaces or restarts running containers, as of this note:
+
+  | Path | Docker mode | Kubernetes mode |
+  |---|---|---|
+  | Image deploy; Dockerfile, Railpack and Git builds | `DockerRollout` with `recreate`: all new replicas start next to the old ones, pass the health gate, take the traffic (aliases, edge backends), then the old ones drain | Deployment `RollingUpdate` |
+  | Compose stacks | the same rollout per service, in dependency order; services publishing ports switch through the edge like apps | refused (n23) |
+  | Redeploy, rollback | rollout with `recreate` | rollout of the release's objects |
+  | Restart | rollout with `recreate`: a surge of all replicas, never stop-all (checked: the old replicas stop only after every new one is healthy) | restart annotation, Deployment `RollingUpdate` |
+  | Variable, file and setting changes | saved only; they ship with the next deploy (a rollout). A database's renewed TLS certificate is written into the running container (`DockerReloadFiles`, no restart) | same |
+  | Scale | healthy replicas of the release are kept; the difference starts behind the health gate or drains | replica count |
+  | Start / stop | nothing runs to protect / stops everything (intended) | same |
+  | Image updates (n71) | a normal deploy | same |
+  | System redeploys | database TLS delivery is a `Redeploy` (stop-first, a database); certificates of app domains are dynamic edge configuration (n14), nothing restarts; re-sealing secrets changes nothing that runs | — |
+  | Host maintenance (Docker/kernel updates, reboots) | a planned outage of that server's workloads (n31; D11 keeps an app on one server) | node drain respects disruption budgets |
+  | Agent self-update | containers keep running (the agent is a host binary) | — |
+  | Raw published-port set changes | the edge is recreated, about a second (n14) | LoadBalancer Service |
+
+  Changes made: (1) a replica **without a health check** must also accept
+  connections on its port (the first published TCP port, else the first
+  declared one) before the switch, at most 60 s; past that the rollout
+  switches anyway and says so in the log (the app may listen elsewhere;
+  failing those deploys would break apps that worked). Before, two seconds
+  of running counted as healthy. (2) **Stop-first** stays for one-click
+  databases (two servers must never share a data volume) and host-network
+  apps (their replicas hold the host's ports, so a second copy cannot
+  start); it now has its own `stop_old` phase, and the dashboard says why
+  and that a short interruption is expected. (3) Compose `container_name`
+  is accepted: it becomes another host name of the service on the stack's
+  network (checked against the service names and other `container_name`s),
+  and Kubeify keeps naming the containers, because old and new replicas of
+  a service run side by side during a rollout. (4) Kubernetes Deployments
+  were already `RollingUpdate` with `maxSurge` 25 % (rounded up: at least
+  one extra pod) and `maxUnavailable` 0 %, plus `minReadySeconds: 2`
+  without a readiness probe; a resource that sets `max_unavailable_percent`
+  explicitly keeps its choice. Surge rather than one-at-a-time in Docker
+  mode: the guarantee is the same (never fewer healthy replicas than
+  before), one switch instead of N, at the cost of briefly running twice
+  the replicas (quotas count the desired replicas). Tested by
+  `crates/server/tests/rolling.rs`: a one-replica app under a 20 ms probe
+  loop through its published port for redeploy, restart, a variable
+  change, scaling up and down, an image update and a rollback, and a
+  compose service with a published port and `container_name`; zero failed
+  requests on each.
+
+- <a id="n71"></a>**2026-12-10, spec §5 (automatic image updates, opt-in per
+  resource).** A resource that runs a pulled image by tag (an image
+  source, or compose services pulling images) can watch that tag and roll
+  out a new digest. (1) *Scope*: the tag the **current release** was
+  deployed from (an image changed in the settings but not deployed is not
+  watched: an update never ships an undeployed image); never images pinned
+  by digest, built images (they change with their source), one-click
+  databases (versions change through their settings) or a stopped
+  resource. Compose releases record each service's tag as written
+  (`requested_image`) from this release on; older stack releases need one
+  deploy first. (2) *Checks*: per resource, off by default, every 60
+  minutes by default (5 minutes to 7 days), each next check jittered by
+  ±10 %. The maintenance leader claims due watches (`FOR UPDATE SKIP
+  LOCKED`, the next check moved at once) and queues an
+  `image_update.check` job each, at most 25 per tick. A check is one `HEAD
+  /v2/<repo>/manifests/<tag>` (Docker Hub does not count `HEAD` requests
+  against its pull limit) asking for an index first (the digest `docker
+  pull` records), with the registry credentials a deploy would use; Docker
+  token authentication (`WWW-Authenticate: Bearer`) and Basic are
+  followed; the credentials go to a token realm only on the registry's own
+  site. A 429 defers the next check by its `Retry-After` (1 h without
+  one), a 5xx by 10 minutes. Requests go through the notification SSRF
+  guard (no loopback, link-local, metadata or Kubeify's own networks unless
+  allowed; no redirects); registries on `localhost` are spoken to over
+  plain HTTP, as the Docker Engine does. (3) *Rolling it out*: a new digest
+  starts a normal `Deploy` through `ops::start` as `system:image-updates`
+  with an `image_update` origin (repository, tag, digest), so freeze
+  windows (the check records "waiting" and tries again at the next
+  interval), allowed sources, runtime policies, quotas, approvals (a
+  deployment request), the health gate and keeping the previous release on
+  failure all apply. It deploys the resource's current settings, like a
+  push deploy. A digest set is started once: when its deploy fails, the
+  next new digest starts another (no retry loop against a broken image).
+  The deployments list shows it as "Image update"; `resource.image_update`
+  (images, old and new digests, the deployment) and `resource.image_updates`
+  (settings) are audited, and the deploy notifications name it "image
+  update". (4) *Access*: reading needs `resource:read`; turning it on or
+  changing the interval needs `resource:update` and `deploy:create` (an
+  enabled watch deploys on its own); "Check now" needs `deploy:create` and,
+  with the watch off, only reports whether a new digest exists. Settings
+  show the watched images with their running and latest digests and the
+  last check.
+
+- <a id="n72"></a>**2026-12-10, spec §12 (dashboard): live rollout progress.**
+  The agent reports every rollout phase as structured progress (strategy
+  and reason, old replicas and how many still serve, new replicas and how
+  many passed the health gate, the compose service); the control plane
+  keeps the latest report on the deployment's `roll_out` stage
+  (`StageView.rollout`, pushed over the deployment's event stream like any
+  stage change; agents of earlier releases report phases without counts).
+  The deployment view and the resource panel's deploy summary show the
+  phases as a ruled row (Pull → Start new → Health gate → Switch traffic →
+  Drain old; stop-first: Pull → Stop old → Start new → Health gate →
+  Switch traffic) with the old/new counts beside status dots; the strategy
+  is one sentence (rolling, or stop-first with its reason and "expect a
+  short interruption"; Kubernetes names blue-green and canary). Settings
+  gain an Updates row: the strategy sentence and, for pulled images, image
+  updates (n71).

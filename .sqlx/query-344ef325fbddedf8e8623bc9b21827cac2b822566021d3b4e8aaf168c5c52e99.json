@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_update_watches w\n              SET next_check_at = now()\n                  + make_interval(secs => w.interval_seconds * (0.9 + random() * 0.2))\n            WHERE w.resource_id IN (\n                SELECT resource_id FROM image_update_watches\n                 WHERE enabled AND next_check_at <= now()\n                 ORDER BY next_check_at\n                 LIMIT $1\n                 FOR UPDATE SKIP LOCKED)\n           RETURNING w.resource_id AS \"resource_id: ResourceId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "image_update_watches",
+            "name": "resource_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "344ef325fbddedf8e8623bc9b21827cac2b822566021d3b4e8aaf168c5c52e99"
+}

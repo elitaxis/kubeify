@@ -218,7 +218,8 @@ They are on the [owner checklist](owner-checklist.md).
 
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
-| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second | D11, [n14](decisions.md#n14) |
+| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second; databases and host-network apps are stop-first; every other replacement (deploy, redeploy, rollback, restart, scale, compose services, image updates) is health-gated, `rolling.rs` | D11, [n14](decisions.md#n14), [n70](decisions.md#n70) |
+| Automatic image updates (opt-in): new digests of a watched tag roll out through the deploy pipeline | Done | `deploy/image_updates.rs`, `api/image_updates.rs`; `rolling.rs`, phase-3 e2e | [n71](decisions.md#n71) |
 | One-click rollback, last N images kept | Done | `api/deployments.rs`; `deploy.rs`, phase-3 e2e | — |
 | History with commit, author, duration, config diff | Done | Deployments tab | — |
 | Manual deploy, redeploy, restart, stop, scale | Done | `deploy/ops` | — |

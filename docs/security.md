@@ -55,7 +55,7 @@ access to them ([Deployments](#deployments-phase-3-secrets-workloads-runtime-pol
 | Agent ↔ control plane | node certificates from the internal CA | the network, other agents | mTLS (TLS 1.3) both ways, identity from the URI SAN, revocation at the handshake, outbound-only agents |
 | Org ↔ org | the policy function and per-org keys | other orgs' members, workloads and builds | org-scoped queries and data keys, per-environment Docker networks and per-org build daemons/networks, one namespace per environment with default-deny NetworkPolicies, dedication for host-escape rules |
 | Workload → host, mesh, control plane | the host firewall and the agent | containers and pods users deploy | runtime policies, host firewall (mesh, metadata and stack networks dropped), `agent.toml` switches, PSA, egress NetworkPolicies |
-| User-supplied URLs → internal networks | the SSRF guard | webhook, Git, registry, backup and notification URLs | resolve-and-check against loopback, link-local/metadata, the mesh, the stack networks and the control-plane host's own addresses, no redirects, size limits |
+| User-supplied URLs → internal networks | the SSRF guard | webhook, Git, registry (including image update checks and their token realms), backup and notification URLs | resolve-and-check against loopback, link-local/metadata, the mesh, the stack networks and the control-plane host's own addresses, no redirects, size limits |
 
 Root on the control-plane host, the Docker daemon and the Postgres superuser
 are fully trusted: anyone with them controls Kubeify.

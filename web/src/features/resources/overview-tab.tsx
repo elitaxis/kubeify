@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Copyable, Ref } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
+import { RolloutProgress, strategyShort } from "@/components/ui/rollout-progress"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
@@ -35,7 +36,8 @@ import {
   inFlight,
   shortCommit,
   shortDigest,
-  triggerPast,
+  deployPast,
+  rolloutOf,
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
@@ -136,6 +138,7 @@ export function OverviewView({
 
 function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number }) {
   const { resource } = useResource()
+  const rollout = rolloutOf(deployment)
   const links = useResourceLinks()
   const status = deploymentStatus(deployment)
   return (
@@ -150,6 +153,11 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
       }
     >
       <DeployStages label={`Deploy #${deployment.number} stages`} stages={deployStages(deployment.stages, now)} />
+      {rollout?.phase ? (
+        <div className={styles.after}>
+          <RolloutProgress report={rollout} outcome="live" compact />
+        </div>
+      ) : null}
       {deployment.state === "queued" ? (
         <p className={`${styles.note} ${styles.after}`}>{deployment.stages[0]?.message || "Waiting for the server’s agent to pick it up."}</p>
       ) : null}
@@ -169,6 +177,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
     )
   }
   const commit = shortCommit(deployment.commit)
+  const strategy = strategyShort(rolloutOf(deployment) ?? {})
   const items: DetailItem[] = [
     {
       term: "Deploy",
@@ -178,7 +187,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
             #{deployment.number}
           </Link>
           <span className={styles.muted}>
-            {triggerPast[deployment.trigger] ?? deployment.trigger} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
+            {deployPast(deployment)} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
           </span>
         </span>
       ),
@@ -193,6 +202,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
       ),
     },
     { term: "Took", value: formatDuration(deploymentDuration(deployment, now)) },
+    ...(strategy ? [{ term: "Rollout", value: strategy }] : []),
   ]
   return (
     <Section

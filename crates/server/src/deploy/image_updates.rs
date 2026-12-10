@@ -1,0 +1,920 @@
+//! Image updates (decision n71): an opt-in, per resource watch of the image
+//! tags a resource runs, rolled out through the normal deploy pipeline when
+//! a tag points at a new digest.
+//!
+//! ```text
+//!  housekeeping (maintenance leader, every tick)
+//!    └─ claim due watches (next check = now + interval × 0.9–1.1)
+//!         └─ job `image_update.check` per resource (any instance)
+//!              ├─ eligible?   image source by tag, or compose services by tag;
+//!              │              never digests, built images or databases
+//!              ├─ HEAD /v2/<repo>/manifests/<tag>   (registry credentials;
+//!              │              bearer/basic challenge; 429 → Retry-After)
+//!              └─ new digest → ops::start(Deploy, origin image_update)
+//!                   freeze windows, allowed sources, policies, quotas,
+//!                   approvals, health gate and automatic rollback apply
+//! ```
+//!
+//! - Only the tag the current release was deployed from is watched: an
+//!   image changed in the settings but not deployed yet is never shipped by
+//!   an image update.
+//! - A digest set is deployed once: when its deployment fails, the next
+//!   new digest starts another (no retry loop against a broken image).
+//! - Registry requests go through the notification channels' SSRF guard
+//!   (no loopback, link-local, metadata or Kubeify's own networks unless
+//!   allowed) and never follow redirects. `HEAD` manifest requests do not
+//!   count against Docker Hub's pull limit.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use kubeify_core::authz::Actor;
+use kubeify_core::deploy::spec::ResourceSpec;
+use kubeify_core::deploy::{DeployOrigin, OriginKind, ResourceKind, Source, Trigger};
+use kubeify_core::validate::image::ImageRef;
+use kubeify_core::{DeploymentId, ResourceId};
+use kubeify_db::DbError;
+use kubeify_db::deploy::{self as db, Resource};
+use kubeify_db::image_updates::{self as watches, CheckResult, Watch};
+use kubeify_db::queue::{EnqueueOptions, Job, JobContext, JobError, JobHandler};
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
+use url::Url;
+
+use crate::actor::{Caller, RequestMeta};
+use crate::audit::{AuditEntry, record_system};
+use crate::error::ApiError;
+use crate::notify::net::{SendError, guarded_request};
+use crate::state::AppState;
+
+/// Who image update deployments are requested by.
+pub const ACTOR_LABEL: &str = "system:image-updates";
+/// Default time between checks.
+pub const DEFAULT_INTERVAL_SECONDS: i32 = 3600;
+/// Shortest interval (registries rate-limit; a tag rarely moves faster).
+pub const MIN_INTERVAL_SECONDS: i32 = 300;
+/// Longest interval.
+pub const MAX_INTERVAL_SECONDS: i32 = 7 * 86_400;
+/// Most watches one housekeeping tick queues.
+const CHECKS_PER_TICK: i64 = 25;
+/// The manifest types asked for: an index (multi-platform) digest is what
+/// `docker pull` records, so it is preferred.
+const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
+                      application/vnd.docker.distribution.manifest.list.v2+json, \
+                      application/vnd.oci.image.manifest.v1+json, \
+                      application/vnd.docker.distribution.manifest.v2+json";
+/// Largest manifest read when a registry sends no digest header.
+const MAX_MANIFEST: usize = 4 * 1024 * 1024;
+
+/// Checks one resource's watched images.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageCheckJob {
+    /// The resource.
+    pub resource_id: ResourceId,
+}
+
+impl Job for ImageCheckJob {
+    const KIND: &'static str = "image_update.check";
+    // The next check comes at the next interval anyway.
+    const MAX_ATTEMPTS: u32 = 1;
+}
+
+/// Handler for [`ImageCheckJob`].
+#[derive(Debug, Clone)]
+pub struct ImageCheckHandler {
+    /// Server state.
+    pub state: AppState,
+}
+
+impl JobHandler for ImageCheckHandler {
+    type Job = ImageCheckJob;
+
+    async fn handle(&self, job: ImageCheckJob, _ctx: JobContext) -> Result<(), JobError> {
+        check(&self.state, job.resource_id, false)
+            .await
+            .map_err(|e| JobError::permanent(problem_text(&e)))
+    }
+}
+
+/// Queues the checks that are due (maintenance leader).
+pub async fn schedule(state: &AppState) -> Result<usize, DbError> {
+    let due = watches::claim_due(&state.pool, CHECKS_PER_TICK).await?;
+    let stamp = OffsetDateTime::now_utc().unix_timestamp();
+    for id in &due {
+        state
+            .queue
+            .enqueue(
+                &ImageCheckJob { resource_id: *id },
+                EnqueueOptions::new().idempotency_key(format!("image-check:{id}:{stamp}")),
+            )
+            .await?;
+    }
+    Ok(due.len())
+}
+
+/// One image a resource's watch follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Watched {
+    /// Compose stacks: the service.
+    pub service: Option<String>,
+    /// The reference as configured (a tag).
+    pub image: String,
+    /// The digest the current release runs (`sha256:…`).
+    pub current_digest: Option<String>,
+}
+
+fn digest_of(pinned: &str) -> Option<String> {
+    pinned
+        .split_once('@')
+        .map(|(_, d)| d.to_owned())
+        .filter(|d| d.starts_with("sha256:"))
+}
+
+/// What a resource's watch follows, or why it follows nothing (checked
+/// without contacting a registry).
+pub async fn watched(
+    state: &AppState,
+    r: &Resource,
+) -> Result<Result<Vec<Watched>, String>, DbError> {
+    let Ok(kind) = r.kind() else {
+        return Ok(Err("this kind of resource does not run images".into()));
+    };
+    if kind == ResourceKind::Database {
+        return Ok(Err(
+            "databases change version through their settings, not image updates".into(),
+        ));
+    }
+    if !kind.runs_containers() {
+        return Ok(Err("this kind of resource does not run images".into()));
+    }
+    let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone()) else {
+        return Ok(Err("the resource's settings cannot be read".into()));
+    };
+    let current = match r.current_deployment_id {
+        Some(id) => db::get_deployment(&state.pool, id).await?,
+        None => None,
+    };
+    match &spec.source {
+        Some(Source::Image { image }) => {
+            let Ok(parsed) = ImageRef::parse(image) else {
+                return Ok(Err("the image reference is not valid".into()));
+            };
+            if parsed.is_pinned() {
+                return Ok(Err("the image is pinned by digest; it never changes".into()));
+            }
+            let Some(d) = current else {
+                return Ok(Err("deploy it once first".into()));
+            };
+            if d.image.as_deref() != Some(image.as_str()) {
+                return Ok(Err(
+                    "the image changed since the last deploy; deploy it to watch the new tag"
+                        .into(),
+                ));
+            }
+            Ok(Ok(vec![Watched {
+                service: None,
+                image: image.clone(),
+                current_digest: d.image_digest.as_deref().and_then(digest_of),
+            }]))
+        }
+        Some(Source::Compose(_)) => {
+            let Some(d) = current else {
+                return Ok(Err("deploy it once first".into()));
+            };
+            let mut out = Vec::new();
+            for svc in d.config["compose"]["services"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if svc["built"].as_bool() == Some(true) {
+                    continue;
+                }
+                // Releases from before image updates did not keep the tag.
+                let Some(requested) = svc["requested_image"].as_str() else {
+                    continue;
+                };
+                if ImageRef::parse(requested).is_ok_and(|i| i.is_pinned()) {
+                    continue;
+                }
+                out.push(Watched {
+                    service: svc["name"].as_str().map(str::to_owned),
+                    image: requested.to_owned(),
+                    current_digest: svc["image"].as_str().and_then(digest_of),
+                });
+            }
+            if out.is_empty() {
+                return Ok(Err(
+                    "no service of the current release pulls an image by tag (deploy once to start watching)".into(),
+                ));
+            }
+            Ok(Ok(out))
+        }
+        _ => Ok(Err(
+            "built images change with their source; image updates watch pulled images".into(),
+        )),
+    }
+}
+
+/// A registry check that failed.
+#[derive(Debug, Clone)]
+pub struct RegistryError {
+    /// What happened (no credentials).
+    pub message: String,
+    /// The registry asked to wait (429).
+    pub retry_after: Option<Duration>,
+}
+
+impl RegistryError {
+    fn new(m: impl Into<String>) -> Self {
+        Self {
+            message: m.into(),
+            retry_after: None,
+        }
+    }
+}
+
+impl From<SendError> for RegistryError {
+    fn from(e: SendError) -> Self {
+        match e {
+            SendError::Transient {
+                message,
+                retry_after,
+            } => Self {
+                message,
+                retry_after,
+            },
+            SendError::Permanent(m) => Self::new(m),
+        }
+    }
+}
+
+/// `registry-1.docker.io` for Docker Hub, else the reference's registry.
+fn api_host(r: &ImageRef) -> String {
+    if r.registry() == "docker.io" {
+        "registry-1.docker.io".to_owned()
+    } else {
+        r.registry().to_owned()
+    }
+}
+
+/// Registries on loopback speak plain HTTP (as the Docker Engine assumes).
+fn scheme_for(host: &str) -> &'static str {
+    let (bare, _) = kubeify_core::validate::net::split_registry_host(host);
+    if bare == "localhost"
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// Whether a token realm may receive the registry credentials: the same
+/// host, or the same registrable domain (`auth.docker.io` for
+/// `registry-1.docker.io`, `ghcr.io` for `ghcr.io`).
+fn realm_trusted(realm: &Url, registry_host: &str) -> bool {
+    let Some(realm_host) = realm.host_str() else {
+        return false;
+    };
+    let reg = registry_host.split(':').next().unwrap_or(registry_host);
+    let site = |h: &str| -> String {
+        let labels: Vec<&str> = h.split('.').collect();
+        labels[labels.len().saturating_sub(2)..].join(".")
+    };
+    realm_host == reg || (realm_host.contains('.') && site(realm_host) == site(reg))
+}
+
+/// Parses a `WWW-Authenticate` challenge: the scheme and its parameters.
+fn parse_challenge(h: &str) -> (String, Vec<(String, String)>) {
+    let (scheme, rest) = h.trim().split_once(' ').unwrap_or((h.trim(), ""));
+    let mut params = Vec::new();
+    let mut s = rest.trim();
+    while !s.is_empty() {
+        let Some((k, after)) = s.split_once('=') else {
+            break;
+        };
+        let k = k.trim().trim_start_matches(',').trim().to_ascii_lowercase();
+        let after = after.trim_start();
+        let (v, rest) = if let Some(q) = after.strip_prefix('"') {
+            match q.find('"') {
+                Some(i) => (&q[..i], &q[i + 1..]),
+                None => (q, ""),
+            }
+        } else {
+            match after.find(',') {
+                Some(i) => (&after[..i], &after[i..]),
+                None => (after, ""),
+            }
+        };
+        params.push((k, v.to_owned()));
+        s = rest.trim_start().trim_start_matches(',').trim_start();
+    }
+    (scheme.to_ascii_lowercase(), params)
+}
+
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(60, 86_400)))
+}
+
+fn valid_digest(d: &str) -> bool {
+    d.strip_prefix("sha256:")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The digest a tag points at now (a `HEAD` manifest request).
+pub async fn remote_digest(
+    state: &AppState,
+    image: &ImageRef,
+    auth: Option<&pb::RegistryAuth>,
+) -> Result<String, RegistryError> {
+    let tag = image
+        .effective_tag()
+        .ok_or_else(|| RegistryError::new("the image is pinned by digest"))?;
+    let host = api_host(image);
+    let scheme = scheme_for(&host);
+    let url = Url::parse(&format!(
+        "{scheme}://{host}/v2/{}/manifests/{tag}",
+        image.repository()
+    ))
+    .map_err(|_| RegistryError::new("the registry address is not valid"))?;
+    let ua = concat!("Kubeify-Image-Updates/", env!("CARGO_PKG_VERSION")).to_owned();
+    let basic = auth
+        .filter(|a| !a.username.is_empty() && !a.password.is_empty())
+        .map(|a| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("{}:{}", a.username, a.password))
+            )
+        });
+    let mut authorization = auth
+        .filter(|a| !a.registry_token.is_empty())
+        .map(|a| format!("Bearer {}", a.registry_token));
+    for attempt in 0..2 {
+        let mut headers = vec![("accept", ACCEPT.to_owned()), ("user-agent", ua.clone())];
+        if let Some(a) = &authorization {
+            headers.push(("authorization", a.clone()));
+        }
+        let resp = guarded_request(state, reqwest::Method::HEAD, &url, &headers).await?;
+        let status = resp.status().as_u16();
+        match status {
+            200 => {
+                if let Some(d) = resp
+                    .headers()
+                    .get("docker-content-digest")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|d| valid_digest(d))
+                {
+                    return Ok(d.to_owned());
+                }
+                // No digest header: hash the manifest itself.
+                let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
+                if !resp.status().is_success() {
+                    return Err(RegistryError::new(format!(
+                        "the registry answered {} to a manifest request",
+                        resp.status().as_u16()
+                    )));
+                }
+                let body = crate::outbound::read_prefix(resp, MAX_MANIFEST + 1).await;
+                if body.len() > MAX_MANIFEST {
+                    return Err(RegistryError::new("the manifest is too large"));
+                }
+                return Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))));
+            }
+            401 if attempt == 0 => {
+                let challenge = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let (kind, params) = parse_challenge(&challenge);
+                let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+                authorization = match kind.as_str() {
+                    "bearer" => Some(format!(
+                        "Bearer {}",
+                        token(state, &host, image, get("realm"), get("service"), get("scope"), basic.as_deref(), &ua)
+                            .await?
+                    )),
+                    "basic" => Some(basic.clone().ok_or_else(|| {
+                        RegistryError::new("the registry needs credentials; add them in the resource's registry settings")
+                    })?),
+                    _ => {
+                        return Err(RegistryError::new(
+                            "the registry asked for an authentication scheme Kubeify does not support",
+                        ));
+                    }
+                };
+            }
+            401 | 403 => {
+                return Err(RegistryError::new(
+                    "the registry refused the credentials (check the resource's registry settings)",
+                ));
+            }
+            404 => {
+                return Err(RegistryError::new(format!(
+                    "tag {tag} was not found in {}",
+                    image.repository()
+                )));
+            }
+            429 => {
+                return Err(RegistryError {
+                    message: "the registry is rate limiting requests; checking again later".into(),
+                    retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
+                });
+            }
+            s => {
+                return Err(RegistryError {
+                    message: format!("the registry answered {s}"),
+                    retry_after: (s >= 500).then_some(Duration::from_secs(600)),
+                });
+            }
+        }
+    }
+    Err(RegistryError::new(
+        "the registry kept asking for credentials",
+    ))
+}
+
+/// A bearer token from the registry's token service (Docker's token
+/// authentication).
+#[allow(clippy::too_many_arguments)]
+async fn token(
+    state: &AppState,
+    registry_host: &str,
+    image: &ImageRef,
+    realm: Option<String>,
+    service: Option<String>,
+    scope: Option<String>,
+    basic: Option<&str>,
+    ua: &str,
+) -> Result<String, RegistryError> {
+    let realm = realm
+        .and_then(|r| Url::parse(&r).ok())
+        .filter(|u| matches!(u.scheme(), "https" | "http"))
+        .ok_or_else(|| RegistryError::new("the registry sent no usable token realm"))?;
+    if realm.scheme() == "http" && scheme_for(registry_host) == "https" {
+        return Err(RegistryError::new(
+            "the registry's token service is not HTTPS",
+        ));
+    }
+    let mut url = realm.clone();
+    {
+        let mut q = url.query_pairs_mut();
+        if let Some(s) = &service {
+            q.append_pair("service", s);
+        }
+        q.append_pair(
+            "scope",
+            &scope.unwrap_or_else(|| format!("repository:{}:pull", image.repository())),
+        );
+    }
+    let mut headers = vec![("user-agent", ua.to_owned())];
+    if let Some(b) = basic.filter(|_| realm_trusted(&realm, registry_host)) {
+        headers.push(("authorization", b.to_owned()));
+    }
+    let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(RegistryError {
+            message: "the registry's token service is rate limiting requests".into(),
+            retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(RegistryError::new(if matches!(status, 401 | 403) {
+            "the registry refused the credentials (check the resource's registry settings)"
+                .to_owned()
+        } else {
+            format!("the registry's token service answered {status}")
+        }));
+    }
+    let body = crate::outbound::read_prefix(resp, 64 * 1024).await;
+    let v: Value = serde_json::from_slice(&body)
+        .map_err(|_| RegistryError::new("the registry's token service sent no token"))?;
+    v["token"]
+        .as_str()
+        .or_else(|| v["access_token"].as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| RegistryError::new("the registry's token service sent no token"))
+}
+
+/// Checks a resource's watched images and starts a deployment when a tag
+/// moved. `manual`: asked for through the API (runs even when the watch is
+/// off; never deploys then).
+///
+/// # Errors
+///
+/// Database errors only; registry and deploy refusals are recorded on the
+/// watch.
+pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(), ApiError> {
+    let Some(watch) = watches::get(&state.pool, id).await? else {
+        return Ok(());
+    };
+    let Some(r) = db::get_resource(&state.pool, id).await? else {
+        return Ok(());
+    };
+    if r.deleted_at.is_some() || !(watch.enabled || manual) {
+        return Ok(());
+    }
+    if r.desired_state == "stopped" {
+        watches::record(
+            &state.pool,
+            id,
+            &CheckResult {
+                result: "not_eligible",
+                message: Some("the resource is stopped; start it to resume image updates"),
+                latest: None,
+                triggered: None,
+                deployment: None,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let list = match watched(state, &r).await? {
+        Ok(l) => l,
+        Err(why) => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "not_eligible",
+                    message: Some(&why),
+                    latest: Some(&json!([])),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let mut latest = Vec::new();
+    let mut changed: Vec<(&Watched, String)> = Vec::new();
+    for w in &list {
+        let what = w
+            .service
+            .as_ref()
+            .map_or_else(String::new, |s| format!("service {s}: "));
+        let digest = match lookup(state, &r, &w.image).await {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(wait) = e.retry_after {
+                    watches::defer(
+                        &state.pool,
+                        id,
+                        OffsetDateTime::now_utc()
+                            + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR),
+                    )
+                    .await?;
+                }
+                let msg = format!("{what}{}", e.message);
+                watches::record(
+                    &state.pool,
+                    id,
+                    &CheckResult {
+                        result: "error",
+                        message: Some(&msg),
+                        latest: None,
+                        triggered: None,
+                        deployment: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        latest.push(json!({"service": w.service, "image": w.image, "digest": digest}));
+        if w.current_digest.as_deref() != Some(digest.as_str()) {
+            changed.push((w, digest));
+        }
+    }
+    let latest = Value::Array(latest);
+    if changed.is_empty() {
+        watches::record(
+            &state.pool,
+            id,
+            &CheckResult {
+                result: "up_to_date",
+                message: None,
+                latest: Some(&latest),
+                triggered: None,
+                deployment: None,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let fingerprint = changed
+        .iter()
+        .map(|(w, d)| format!("{}={d}", w.service.as_deref().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(";");
+    if !watch.enabled {
+        watches::record(
+            &state.pool,
+            id,
+            &CheckResult {
+                result: "update_found",
+                message: Some(
+                    "a new digest is available; turn image updates on (or deploy) to roll it out",
+                ),
+                latest: Some(&latest),
+                triggered: None,
+                deployment: None,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    if watch.last_triggered.as_deref() == Some(fingerprint.as_str()) {
+        watches::record(&state.pool, id, &CheckResult {
+            result: "update_found",
+            message: Some(
+                "this digest was already rolled out once; the next new digest starts another deploy",
+            ),
+            latest: Some(&latest),
+            triggered: None,
+            deployment: None,
+        })
+        .await?;
+        return Ok(());
+    }
+    let (first, first_digest) = &changed[0];
+    let parsed = ImageRef::parse(&first.image).ok();
+    let origin = DeployOrigin {
+        kind: OriginKind::ImageUpdate,
+        provider: "registry".into(),
+        repository: parsed.as_ref().map_or_else(
+            || first.image.clone(),
+            |p| format!("{}/{}", p.registry(), p.repository()),
+        ),
+        branch: parsed
+            .as_ref()
+            .and_then(|p| p.effective_tag().map(str::to_owned))
+            .unwrap_or_default(),
+        digest: Some(first_digest.clone()),
+        ..DeployOrigin::default()
+    };
+    let summary = changed
+        .iter()
+        .map(|(w, d)| {
+            format!(
+                "{}{} → {}",
+                w.service
+                    .as_ref()
+                    .map_or_else(String::new, |s| format!("{s}: ")),
+                w.image,
+                short(d)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let started = start(state, &r, origin, &fingerprint, &summary).await?;
+    let awaiting = matches!(started, Started::Request(_));
+    match started {
+        Started::Deploy(d) | Started::Request(d) => {
+            let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+            record_system(
+                &mut tx,
+                AuditEntry::new(
+                    "resource.image_update",
+                    crate::deploy::ops::resource_audit(&r),
+                )
+                .metadata(json!({
+                    "images": changed.iter().map(|(w, d)| json!({
+                        "service": w.service, "image": w.image,
+                        "from": w.current_digest, "to": d,
+                    })).collect::<Vec<_>>(),
+                    "deployment_id": d.0,
+                    "deployment_request_id": d.1,
+                })),
+            )
+            .await?;
+            tx.commit().await.map_err(DbError::from)?;
+            let msg = if awaiting {
+                format!("{summary}: waiting for approval")
+            } else {
+                summary.clone()
+            };
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "update_found",
+                    message: Some(&msg),
+                    latest: Some(&latest),
+                    triggered: Some(&fingerprint),
+                    deployment: d.0,
+                },
+            )
+            .await?;
+        }
+        Started::Waiting(why) => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "waiting",
+                    message: Some(&format!("{summary}: {why}")),
+                    latest: Some(&latest),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+        }
+        Started::Refused(why) => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "error",
+                    message: Some(&format!("{summary}: {why}")),
+                    latest: Some(&latest),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+fn problem_text(e: &ApiError) -> String {
+    let p = e.to_problem();
+    p.detail.unwrap_or(p.title)
+}
+
+fn short(digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    format!("sha256:{}", &hex[..hex.len().min(12)])
+}
+
+/// The registry credentials for `image` (the resource's own, the org's
+/// external registry or the managed registry), then its digest.
+async fn lookup(state: &AppState, r: &Resource, image: &str) -> Result<String, RegistryError> {
+    let parsed = ImageRef::parse(image)
+        .map_err(|_| RegistryError::new("the image reference is not valid"))?;
+    crate::api::resources::check_image_host(state, "image", image)
+        .await
+        .map_err(|e| RegistryError::new(crate::deploy::registry_refusal(&e)))?;
+    let own = super::build::own_auth_for(state, r, image)
+        .await
+        .map_err(|e| RegistryError::new(format!("registry credentials: {e}")))?;
+    let auth = super::build::pull_auth(state, r, image, own)
+        .await
+        .map_err(|e| RegistryError::new(crate::deploy::registry_refusal(&e)))?;
+    remote_digest(state, &parsed, auth.as_ref()).await
+}
+
+/// What starting an image update did: (deployment, deployment request).
+enum Started {
+    Deploy((Option<DeploymentId>, Option<uuid::Uuid>)),
+    Request((Option<DeploymentId>, Option<uuid::Uuid>)),
+    /// Not now (a freeze window, another deployment in flight).
+    Waiting(String),
+    /// Refused by the deploy controls (policy, allowed sources, quotas).
+    Refused(String),
+}
+
+async fn start(
+    state: &AppState,
+    r: &Resource,
+    origin: DeployOrigin,
+    fingerprint: &str,
+    summary: &str,
+) -> Result<Started, ApiError> {
+    use crate::deploy::ops::{Outcome, Request};
+    let Some(project) = kubeify_db::tenancy::get_project(&state.pool, r.project_id).await? else {
+        return Ok(Started::Refused("the project is gone".into()));
+    };
+    let Some(env) = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id).await?
+    else {
+        return Ok(Started::Refused("the environment is gone".into()));
+    };
+    let caller = Caller::new(Actor::system(), ACTOR_LABEL, RequestMeta::default());
+    let key = hex::encode(&Sha256::digest(fingerprint.as_bytes())[..12]);
+    let req = Request {
+        origin: Some(origin),
+        idempotency_key: Some(format!("image-update:{key}")),
+        reason: Some(format!("image update: {summary}")),
+        only_if_running: true,
+        ..Request::new(Trigger::Deploy)
+    };
+    match crate::deploy::ops::start(state, &caller, r, &project, &env, req).await {
+        Ok(Outcome::Queued { deployment, .. }) => Ok(Started::Deploy((Some(deployment.id), None))),
+        Ok(Outcome::AwaitingApproval { request, .. }) => {
+            Ok(Started::Request((None, Some(request.id))))
+        }
+        Err(e) => {
+            let reason = e.reason();
+            let message = problem_text(&e);
+            if reason == Some("frozen") || e.status() == http::StatusCode::CONFLICT {
+                Ok(Started::Waiting(message))
+            } else if e.status().is_server_error() {
+                Err(e)
+            } else {
+                Ok(Started::Refused(message))
+            }
+        }
+    }
+}
+
+/// The current state of a watch, for the API.
+pub async fn current(
+    state: &AppState,
+    r: &Resource,
+) -> Result<(Option<Watch>, Result<Vec<Watched>, String>), DbError> {
+    Ok((
+        watches::get(&state.pool, r.id).await?,
+        watched(state, r).await?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenges_parse() {
+        let (k, p) = parse_challenge(
+            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull""#,
+        );
+        assert_eq!(k, "bearer");
+        assert_eq!(
+            p,
+            vec![
+                (
+                    "realm".to_owned(),
+                    "https://auth.docker.io/token".to_owned()
+                ),
+                ("service".to_owned(), "registry.docker.io".to_owned()),
+                (
+                    "scope".to_owned(),
+                    "repository:library/nginx:pull".to_owned()
+                ),
+            ]
+        );
+        let (k, p) = parse_challenge(r#"Basic realm="Registry Realm""#);
+        assert_eq!(k, "basic");
+        assert_eq!(p[0].1, "Registry Realm");
+        let (_, p) = parse_challenge("Bearer realm=https://r.example/t, service=reg");
+        assert_eq!(p[0].1, "https://r.example/t");
+        assert_eq!(p[1].1, "reg");
+    }
+
+    #[test]
+    fn credentials_only_go_to_the_registry_site() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(realm_trusted(
+            &u("https://auth.docker.io/token"),
+            "registry-1.docker.io"
+        ));
+        assert!(realm_trusted(&u("https://ghcr.io/token"), "ghcr.io"));
+        assert!(realm_trusted(
+            &u("https://reg.example.com:5000/t"),
+            "reg.example.com:5000"
+        ));
+        assert!(!realm_trusted(&u("https://evil.io/token"), "ghcr.io"));
+        assert!(!realm_trusted(&u("https://ghcr.io.evil.io/t"), "ghcr.io"));
+    }
+
+    #[test]
+    fn loopback_registries_use_http() {
+        assert_eq!(scheme_for("127.0.0.1:5000"), "http");
+        assert_eq!(scheme_for("localhost:5000"), "http");
+        assert_eq!(scheme_for("[::1]:5000"), "http");
+        assert_eq!(scheme_for("registry-1.docker.io"), "https");
+        assert_eq!(scheme_for("reg.example.com:5000"), "https");
+        assert_eq!(
+            api_host(&ImageRef::parse("nginx:1").unwrap()),
+            "registry-1.docker.io"
+        );
+    }
+
+    #[test]
+    fn digests() {
+        assert_eq!(digest_of("nginx@sha256:aa").as_deref(), Some("sha256:aa"));
+        assert_eq!(digest_of("nginx:1"), None);
+        assert!(valid_digest(&format!("sha256:{}", "a".repeat(64))));
+        assert!(!valid_digest("sha256:zz"));
+        assert_eq!(
+            short(&format!("sha256:{}", "ab".repeat(32))),
+            "sha256:abababababab"
+        );
+    }
+}
