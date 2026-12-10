@@ -523,6 +523,24 @@ pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Even
                 .link(format!("/servers/{server}/updates"))
                 .meta(json!({"run_id": meta.get("run_id"), "kind": meta.get("kind"), "rolled_back": rolled_back, "error_code": meta.get("error_code")}))
         }
+        "update.automatic" => {
+            let security = meta.get("security_updates").and_then(Value::as_u64).unwrap_or(0);
+            Event::new(
+                "update.automatic",
+                format!("Security updates started on server {name}"),
+            )
+            .detail(format!(
+                "{security} security update{} install automatically in the maintenance window{}. Nothing reboots automatically.",
+                if security == 1 { "" } else { "s" },
+                if meta.get("restarts_docker").and_then(Value::as_bool) == Some(true) {
+                    "; Docker restarts, so the server's workloads stop and start again"
+                } else {
+                    ""
+                }
+            ))
+            .link(format!("/servers/{server}/updates"))
+            .meta(json!({"run_id": meta.get("run_id"), "security_updates": security}))
+        }
         _ => return None,
     };
     Some(
