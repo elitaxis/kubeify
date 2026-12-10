@@ -35,7 +35,8 @@ semantics, event names) are not repeated here; they are in the notes.
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
 | Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
-| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
+| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only; automatic security updates run only inside maintenance windows and never reboot. | [n31](#n31), [n39](#n39), [n80](#n80) |
+| Image scanning (§9) | Deployed images are scanned with a pinned Trivy on their server (Docker mode only; the control plane's own images are not scanned); results are kept per image digest while a release runs it, 30 days after. | [n81](#n81), [n82](#n82) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
 | Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49), [n50](#n50) |
@@ -2340,3 +2341,123 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     environment network is missing also 503; a forward to an unreachable
     server answers 502/504 (n60). Those names exist, so they do not get
     "This site doesn't exist".
+
+- <a id="n80"></a>**2026-12-10, spec §9 (host maintenance): automatic security
+  updates.** An opt-in policy installs *security* updates of host packages
+  by itself, with the same run machinery as a person's update (baseline,
+  per-item verification, rollback, `update.succeeded` / `update.failed`).
+  - **Policy and inheritance.** Instance-wide (`PUT /host-maintenance/policy`
+    `auto_security_updates`, `auto_security_include_docker`; off by
+    default), overridden per cluster and then per server
+    (`PUT /clusters|servers/{id}/maintenance-policy`, `null` inherits),
+    field by field, the same server → cluster fallback as maintenance
+    windows. The dashboard has the instance policy (Settings → Security
+    updates) and the server's own choice (its Updates tab); the cluster
+    override is API-only, like cluster windows (n31 (9)). Changing any of
+    them needs `instance:servers` (n31 (3)).
+  - **When.** Only inside an open maintenance window: the host-maintenance
+    leader looks every minute for servers whose policy is on, whose window
+    is open, that have no active run and whose last detection lists
+    security updates. It detects again (fresh package lists) and queues a
+    window run for exactly the security packages, which starts as soon as
+    the group's concurrency allows. A server without a window (its own or
+    its cluster's) is never updated automatically; its Updates tab says so.
+  - **What.** Packages the distribution marks as security updates (apt:
+    from a `-security` suite; dnf: named by a security advisory) of the OS,
+    kernel, WireGuard tools and Tailscale items. The kernel is only staged:
+    n31 (2) stands, nothing reboots automatically, and the pending reboot
+    is shown on the server. Docker and containerd are left out unless the
+    policy also sets `auto_security_include_docker`: their update is the
+    planned outage of n31 (1), and this opt-in replaces the typed server
+    name a person gives. Because Docker's own repository does not mark
+    security releases, an included Docker/containerd item is updated in
+    full. k3s, Traefik and the agent are never part of it.
+  - **Once per set.** The run's package set (names and target versions) is
+    recorded per server; a set that was tried (failed, rolled back,
+    cancelled) is not tried again automatically, so a broken update does
+    not loop window after window. The Updates tab names the failed run; a
+    person updates by hand, and a new candidate version makes a new set.
+  - **Record.** The run carries `plan.automatic = true`, a system audit
+    entry `host_update.auto_request` (packages, affected resources) and the
+    notification `update.automatic` (group `update`, server pool readers).
+  - **Prominence.** The server's Updates tab leads with "N security updates
+    pending" and what happens to them (installed in the next window, or
+    waiting for a person). For an attention indicator,
+    `hostmaint::auto::pending_security_updates` lists servers with pending
+    security updates or a pending reboot (callers check pool read access).
+
+- <a id="n81"></a>**2026-12-10, spec §9 / §10 (dependency updates): image
+  vulnerability scanner.** Deployed images are scanned with **Trivy**,
+  pinned by digest (`kubeify_core::vulnscan::TRIVY_IMAGE`, `ghcr.io`, no
+  Docker Hub rate limit), run by the agent on the server that has the image
+  (`ImageScan`, capability `image_scan`). Trivy over Grype: one tool covers
+  OS packages and language dependencies (Python, Node, Go binaries, Java
+  archives, …) from an OCI-distributed database, works fully offline once
+  the database is local, and its JSON report is stable (schema 2).
+  - **Isolation.** The agent saves the image from the local Engine by ID
+    into its root-only state directory and runs the scanner with no
+    network, no capabilities, `no-new-privileges`, a read-only root and the
+    database read-only; the Docker socket is never mounted. Only the
+    database refresh (`kubeify-vulndb` volume) has network, and it parses
+    no image. The report (tens of MB for large images) is reduced to a
+    summary on the server; only the summary is sent.
+  - **Database.** Refreshed when older than a day, before a scan. About
+    2 GB per server; Trivy's separate Java database (about 1.5 GB) is
+    downloaded only the first time an image has Java archives. A download
+    needs 4 GB free on Docker's data root and a scan the image's size plus
+    1 GB free in the agent's state directory.
+  - **Offline / air-gapped.** A server that cannot pull the scanner or
+    download the database scans with the database it already has; without
+    one the scan is `unavailable` (with the reason), never an error and
+    never a deploy failure. Agents of earlier releases, offline servers and
+    full disks are `unavailable` too. The last good results stay visible.
+  - **Limits.** One scan at a time per server (the agent's lock and the
+    control plane's per-server queue), at most four images per command,
+    1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
+    workloads win under load.
+  - **Docker mode only** (**deviation**): images of Kubernetes deployments
+    are not in a Docker Engine the agent can save from (they live in the
+    cluster's container runtime); their Security tab says so. The control
+    plane's own images are not scanned yet (left for later: they are
+    pinned by the release and updated with Kubeify itself).
+
+- <a id="n82"></a>**2026-12-10, spec §9 / §11 (dependency updates): scan
+  results, retention and actions.**
+  - **When.** After every successful deploy, redeploy or rollback (in the
+    background: the deploy is never delayed or failed by it; an image
+    scanned within the last hour is not scanned again), every running image
+    again after the policy's interval (default 24 hours, 6–720; new CVEs
+    are published against unchanged images), and on request (Security tab,
+    `POST /resources/{id}/vulnerabilities/scan`, `resource:operate`).
+    Scanning is on by default and can be turned off for the instance
+    (`PUT /vulnerability-scanning/policy`, `instance:servers`).
+  - **What is kept.** One row per image digest (`image_vuln_scans`): the
+    state, the last scan's time, scanner version and database date, counts
+    by severity (all and fixable) and the 50 most severe findings (package,
+    installed, fixed version, ID, title, advisory link), most severe first
+    and fixable first within a severity. A vulnerability counts once per
+    image even when several packages carry it; it is fixable when any of
+    them has a fixed version. A rescan replaces the row. Rows of digests no
+    current release runs are deleted 30 days after their last scan (a
+    rollback target scanned again on deploy), so the table follows what
+    runs, not history.
+  - **Events.** `vulnerability.found` (group `vulnerability`, resource
+    readers; error severity when a critical one is fixable) on each
+    resource whose current release runs the image, when a scan finds
+    fixable critical or high vulnerabilities that were not announced for
+    that image (a fingerprint of the fixable critical/high IDs), with a
+    system audit entry. Medium and lower are shown, not announced.
+  - **Indicators.** The canvas tile (and the phone list) shows "N fixable
+    vulnerabilities" with the worst severity when the release's images have
+    fixable critical or high ones; `vulnscan::fixable_critical_high` lists
+    them per resource for the caller (`resource:read`), to be summed per
+    org, environment or server by an attention indicator.
+  - **Fixing.** The Security tab's action is a normal rolling deploy of the
+    current configuration: **Rebuild with updated base** for built images
+    (git, Dockerfile, Railpack, compose services with `build`) sends
+    `refresh_base`: every `FROM` is resolved from its registry again and no
+    layer cache is used (the build cache is refreshed, not imported);
+    **Redeploy latest image** for image sources is a plain deploy, which
+    resolves the tag to a digest again. Deploy controls (approvals, freeze
+    windows, policies) apply as to any deploy; the new release is scanned
+    when it is up.
