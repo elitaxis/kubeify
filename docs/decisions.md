@@ -2175,6 +2175,15 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     cluster ingresses do not forward to Docker servers: a Kubernetes
     environment's domains point at the cluster as before (and get the
     per-target DNS check).
+  - **Known behaviour: a path route under another server's wildcard.** A
+    name is passed through by SNI to one primary, chosen among the routes
+    of that exact name. With `*.example.com/` on server A and
+    `a.example.com/api` on server X, every edge passes `a.example.com` to X
+    (an exact name wins over the wildcard), and X has no route for
+    `a.example.com/`: HTTPS requests for it answer 404, whichever server
+    received them. Routing the rest of the name to the wildcard's owner
+    would need X to relay paths it does not own to A; not done. Give the
+    name an explicit `/` route (on A, or on X) instead.
   - **DNS hints.** With the feature on, a name is `ok` when it resolves to
     any forwarding server's public address or to what the ingress host
     name resolves to (an unproxied CNAME resolves the same); Cloudflare's
