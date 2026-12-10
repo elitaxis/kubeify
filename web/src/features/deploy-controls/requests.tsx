@@ -32,6 +32,7 @@ export function originLabel(origin: DeployOrigin | null | undefined): string | n
   if (!origin) return null
   if (origin.kind === "pull_request") return `PR #${origin.pull_request ?? "?"} from ${origin.branch}${origin.fork ? " (fork)" : ""}`
   if (origin.kind === "push") return `push to ${origin.branch}`
+  if (origin.kind === "image_update") return `new digest of ${origin.repository}${origin.branch ? `:${origin.branch}` : ""}`
   return null
 }
 
@@ -40,6 +41,7 @@ function requestTitle(request: DeploymentRequest): string {
 }
 
 function requester(request: DeploymentRequest): string {
+  if (!request.requested_by && request.requested_label === "system:image-updates") return "Image updates"
   if (!request.requested_by) return request.requested_label.startsWith("github:") ? `${request.requested_label.slice(7)} on GitHub` : "Kubeify"
   return request.requested_label
 }

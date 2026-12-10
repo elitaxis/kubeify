@@ -152,6 +152,45 @@ test("rollback is offered only for releases whose images are still kept", async 
   }
 })
 
+test("Settings → Updates: how deploys replace replicas, and opt-in image updates of a deployed tag", async ({ page }) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const detail = await owner.get<{ environments: { id: string; slug: string }[] }>(`/projects/${projectId}`)
+  const production = detail.environments.find((env) => env.slug === "production")!.id
+  const image = "mirror.gcr.io/library/nginx:1.27"
+  const watcher = await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+    kind: "app",
+    name: "watcher",
+    placement: { server_id: serverId },
+    spec: { source: { type: "image", image } },
+  })
+  // Not deployed yet: nothing to watch.
+  const before = await owner.get<{ eligible: boolean; ineligible_reason: string | null }>(`/resources/${watcher.id}/image-updates`)
+  expect(before.eligible).toBe(false)
+  // A release of the tag (no agent here: its row is marked as served).
+  const d = await owner.send<{ id: string }>("POST", `/resources/${watcher.id}/deploy`, {}, 202)
+  sql(`UPDATE deployments SET state = 'succeeded', image_digest = 'mirror.gcr.io/library/nginx@sha256:${"d".repeat(64)}', finished_at = now() WHERE id = '${d.id}'`)
+  sql(`UPDATE resources SET current_deployment_id = '${d.id}' WHERE id = '${watcher.id}'`)
+  await owner.dispose()
+
+  await signedIn(page, `/resources/${watcher.id}/settings`)
+  const updates = page.getByRole("region", { name: "Updates" })
+  await expect(updates.getByText("Rolling update: new replicas pass the health gate before the old ones stop.")).toBeVisible()
+  await expect(updates.getByText(image, { exact: true })).toBeVisible()
+  await expect(updates.getByText(`running sha256:${"d".repeat(12)}`)).toBeVisible()
+  const toggle = updates.getByRole("switch", { name: "Roll out new image digests" })
+  await expect(toggle).not.toBeChecked()
+  await toggle.click()
+  await expect(page.getByText("Image updates on")).toBeVisible()
+  await expect(toggle).toBeChecked()
+  await expect(updates.getByText("Next check")).toBeVisible()
+  await review(page, "resource-settings-updates", phaseThreeShots)
+
+  // A built app rolls the same way but has no tag to watch.
+  await signedIn(page, `/resources/${gitAppId}/settings`)
+  await expect(page.getByRole("region", { name: "Updates" })).toContainText("Rolling update")
+  await expect(page.getByRole("region", { name: "Updates" }).getByRole("switch")).toHaveCount(0)
+})
+
 test("variables: add, mask a secret and reveal it, edit with a preview, import .env, delete", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/environment`)
   const variables = page.getByRole("table", { name: "Variables of web", exact: true })
