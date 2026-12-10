@@ -228,8 +228,29 @@ async fn a_request_to_any_edge_reaches_the_owner() {
     let base = subnet.trim_end_matches(".0/24");
     let a_mesh: IpAddr = format!("{base}.10").parse().unwrap();
     let b_mesh: IpAddr = format!("{base}.11").parse().unwrap();
-    let trusted = vec![subnet.clone()];
+    // The peers' exact addresses, never the mesh's whole range (on
+    // Tailscale that is every device of the tailnet).
+    let trusted = vec![format!("{a_mesh}/32"), format!("{b_mesh}/32")];
 
+    // Another device on the mesh that is not a Kubeify server (a tailnet
+    // laptop): it reaches the mesh entrypoints but is not trusted.
+    let device = format!("kxr-device-{tag}");
+    cleanup.containers.push(device.clone());
+    let (ok, out) = docker(&[
+        "run",
+        "-d",
+        "--name",
+        &device,
+        "--network",
+        &mesh,
+        "--ip",
+        &format!("{base}.12"),
+        "--entrypoint",
+        "sleep",
+        kubeify_server::config::DEFAULT_EDGE_IMAGE,
+        "600",
+    ]);
+    assert!(ok, "{out}");
     let (ok, out) = docker(&[
         "run",
         "-d",
@@ -439,6 +460,25 @@ async fn a_request_to_any_edge_reaches_the_owner() {
         let (ok, body) = fetch(&client, url, &["X-Forwarded-For: 198.51.100.7"]);
         assert!(!ok && body.contains("403"), "{url}: {body}");
     }
+
+    // 3b. Only peers are trusted on the mesh entrypoints: a peer's
+    //     X-Forwarded-For is believed, another mesh device's is not, so it
+    //     cannot claim an allowlisted address.
+    let (ok, body) = fetch(
+        &edge_b,
+        &format!("http://{a_mesh}:8450/"),
+        &["Host: deny.example.com", "X-Forwarded-For: 198.51.100.7"],
+    );
+    assert!(ok, "a peer's forwarded client address is trusted: {body}");
+    let (ok, body) = fetch(
+        &device,
+        &format!("http://{a_mesh}:8450/"),
+        &["Host: deny.example.com", "X-Forwarded-For: 198.51.100.7"],
+    );
+    assert!(
+        !ok && body.contains("403"),
+        "a mesh device that is not a peer is not trusted: {body}"
+    );
 
     // 4. No loops: B's mesh entrypoints carry only B's own routes (none):
     //    A's name sent there from the mesh is not forwarded back.

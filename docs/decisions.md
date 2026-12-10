@@ -2122,15 +2122,21 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     sends it to the control plane, which holds the tokens in Postgres. A
     challenge for a name owned by server A that lands on server B (or on a
     Cloudflare-proxied name reaching any edge on port 80) is answered.
-  - **Client address.** `meshsecure` trusts PROXY protocol v2 from the
-    mesh's ranges only (the WireGuard overlay CIDR, or the configured
-    Tailscale prefixes) and `meshweb` trusts `X-Forwarded-*` from the same
-    ranges only; the public entrypoints trust neither (a client's own
-    `X-Forwarded-For` is dropped). On `meshweb` the address-based
-    middlewares (allowlists, rate limits) read the client from
-    `X-Forwarded-For` (`ipStrategy.excludedIPs` = the mesh ranges). An
-    allowlisted name is not forwarded for the receiving server's own
-    containers (as on its owner).
+  - **Client address.** `meshsecure` trusts PROXY protocol v2 and
+    `meshweb` trusts `X-Forwarded-*` only from the forwarding servers'
+    exact mesh addresses (`/32`, `/128`, from the peer list), not the
+    mesh's whole range: with Tailscale that range is every device of the
+    tailnet, any of which could otherwise claim an allowlisted client
+    address or dodge a rate limit. The public entrypoints trust neither (a
+    client's own `X-Forwarded-For` is dropped). On `meshweb` the
+    address-based middlewares (allowlists, rate limits) read the client
+    from `X-Forwarded-For` (`ipStrategy.excludedIPs` = the same addresses).
+    The list is part of the edge's static configuration, so a server
+    joining or leaving the forwarding servers (its agent starts or stops
+    announcing the capability, its mesh address changes) re-syncs every
+    server and recreates each edge once (≈1 s, n14). An allowlisted name
+    is not forwarded for the receiving server's own containers (as on its
+    owner).
   - **Panel domain.** Edges that are not on a control-plane host pass the
     panel domain (and the pending one, and the public base URL's host)
     through to the control-plane hosts' `meshsecure`, where a TCP router

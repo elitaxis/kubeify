@@ -449,7 +449,12 @@ async fn every_server_forwards_the_others_names() {
     da.validate().unwrap();
     let mesh = da.mesh.as_ref().unwrap();
     assert_eq!(mesh.address.to_string(), "10.213.128.2");
-    assert_eq!(mesh.trusted, ["10.213.128.0/17"]);
+    // Trusted: the forwarding servers' exact addresses (not the old agent's
+    // or the build server's), never the overlay's whole range.
+    assert_eq!(
+        mesh.trusted,
+        ["10.213.128.1/32", "10.213.128.2/32", "10.213.128.3/32"]
+    );
     assert_eq!(da.routes.len(), 1);
     assert!(da.forwarding.tls.is_empty());
     // …but the panel goes to the control plane.

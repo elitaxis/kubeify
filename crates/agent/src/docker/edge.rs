@@ -2513,7 +2513,7 @@ mod tests {
                 trusted_proxy: None,
                 mesh: mesh.then(|| MeshLayout {
                     address: "10.213.128.1".parse().unwrap(),
-                    trusted: vec!["10.213.128.0/17".into()],
+                    trusted: vec!["10.213.128.1/32".into(), "10.213.128.2/32".into()],
                 }),
             },
             local_acme: None,

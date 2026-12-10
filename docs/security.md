@@ -2357,8 +2357,11 @@ What changes in exposure:
 - **Route from any server (n60).** Every app server's edge also listens on
   `meshweb` (8450) and `meshsecure` (8451), published on its mesh address
   only (the host firewall never lists them as public). `meshsecure` trusts
-  PROXY v2 and `meshweb` trusts `X-Forwarded-*` only from the mesh's ranges
-  (the WireGuard overlay CIDR or the configured Tailscale prefixes); the
+  PROXY v2 and `meshweb` trusts `X-Forwarded-*` (and the allowlists' and
+  rate limits' `ipStrategy.excludedIPs` skip) only the other forwarding
+  servers' exact mesh addresses (`/32`, `/128`), never the mesh's whole
+  range: on Tailscale that is every device of the tailnet, which could
+  otherwise claim any client address past allowlists and rate limits. The
   public entrypoints trust neither, so a client's own `X-Forwarded-For` is
   dropped and an allowlist on the owning edge sees the real client either
   way (`route_from_any_server.rs` checks both paths and the spoof against
@@ -2370,9 +2373,10 @@ What changes in exposure:
   servers' host names and paths only (no middlewares, headers or secrets);
   a server dedicated to an org forwards only that org's names. The mesh
   entrypoints carry only the server's own routes, so a forwarding loop
-  cannot form. Since a tailnet may hold other devices, with Tailscale the
-  trust extends to the configured tailnet prefixes; keep Kubeify's tailnet
-  ACLs tight. Agents that do not announce the capability get none of it.
+  cannot form. Another tailnet device can still connect to the mesh
+  entrypoints (keep Kubeify's tailnet ACLs tight), but only as itself: its
+  address is the client address. Agents that do not announce the
+  capability get none of it.
 - **Named middlewares (n61) and HTTPS backends (n62).** Typed fields only,
   validated in the API and again by the agent; no raw Traefik options and no
   template characters reach a file. A forward-auth address must be an

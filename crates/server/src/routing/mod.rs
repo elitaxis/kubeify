@@ -216,7 +216,11 @@ pub struct Ingress {
     /// Servers whose edges have mesh entrypoints (eligible, capable, with
     /// a mesh address), by ID.
     pub peers: std::collections::BTreeMap<ServerId, IpAddr>,
-    /// The mesh's ranges (PROXY protocol / forwarded headers trust).
+    /// The peers' exact mesh addresses (`/32`, `/128`): the only sources
+    /// whose PROXY protocol header (`meshsecure`) or `X-Forwarded-*`
+    /// headers (`meshweb`) an edge trusts. Not the mesh's whole range: on
+    /// Tailscale that is every device of the tailnet, which could
+    /// otherwise claim any client address past allowlists and rate limits.
     pub trusted: Vec<String>,
 }
 
@@ -233,7 +237,7 @@ pub async fn ingress_servers(state: &AppState) -> Result<Vec<ServerId>, CoreErro
         .await
         .map_err(kubeify_db::DbError::from)?;
     let settings = db::settings(&mut *conn).await?;
-    Ok(ingress(state, &mut conn, &settings)
+    Ok(ingress(&mut conn, &settings)
         .await?
         .peers
         .into_keys()
@@ -242,7 +246,6 @@ pub async fn ingress_servers(state: &AppState) -> Result<Vec<ServerId>, CoreErro
 
 /// Builds the [`Ingress`] view (one pass over servers and mesh settings).
 pub async fn ingress(
-    state: &AppState,
     conn: &mut PgConnection,
     settings: &db::RoutingSettings,
 ) -> Result<Ingress, CoreError> {
@@ -252,23 +255,7 @@ pub async fn ingress(
     let Some(mesh) = kubeify_db::mesh::settings(&mut *conn).await? else {
         return Ok(Ingress::default());
     };
-    let trusted: Vec<String> = match mesh.provider.as_str() {
-        "wireguard" => mesh
-            .overlay_cidr
-            .iter()
-            .filter_map(|c| parse_cidr(c))
-            .collect(),
-        "tailscale" => state
-            .config
-            .agent
-            .mesh
-            .tailscale_prefixes
-            .iter()
-            .filter_map(|n| parse_cidr(&n.to_string()))
-            .collect(),
-        _ => return Ok(Ingress::default()),
-    };
-    if trusted.is_empty() {
+    if !matches!(mesh.provider.as_str(), "wireguard" | "tailscale") {
         return Ok(Ingress::default());
     }
     let capable: std::collections::BTreeSet<ServerId> =
@@ -292,6 +279,12 @@ pub async fn ingress(
             peers.insert(s.id, ip);
         }
     }
+    let trusted = peers
+        .values()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|ip| parse_cidr(&ip.to_string()))
+        .collect();
     Ok(Ingress {
         enabled: true,
         peers,
@@ -569,7 +562,7 @@ async fn forwarding(
     settings: &db::RoutingSettings,
     capable: &std::collections::BTreeSet<ServerId>,
 ) -> Result<(Option<MeshIngress>, Forwarding), CoreError> {
-    let ing = ingress(state, conn, settings).await?;
+    let ing = ingress(conn, settings).await?;
     let Some(address) = ing.peers.get(&srv.id).copied().filter(|_| ing.enabled) else {
         return Ok((None, Forwarding::default()));
     };
