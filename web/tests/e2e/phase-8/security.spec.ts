@@ -20,6 +20,8 @@ const serverName = unique("e2e-sec-host")
 const deploymentId = randomUUID()
 const digest = `sha256:${"ab12".repeat(16)}`
 const image = `mirror.gcr.io/library/python@${digest}`
+// The platform image the server runs (what results are keyed by).
+const platformDigest = `sha256:${"cd34".repeat(16)}`
 let resourceId = ""
 let projectId = ""
 
@@ -102,13 +104,18 @@ test.beforeAll(async () => {
   )
   sql(`UPDATE resources SET current_deployment_id = '${deploymentId}' WHERE id = '${resourceId}'`)
   sql(
-    `INSERT INTO image_vuln_scans (image_digest, image_ref, server_id, state, scanned_at, scanner_version, db_updated_at, critical, high, fixable_critical, fixable_high, summary)
-     VALUES ('${digest}', '${image}', '${serverId}', 'ok', now() - interval '2 hours', '0.76.2', now() - interval '6 hours', 2, 3, 1, 2, $j$${JSON.stringify(summary)}$j$::jsonb)`,
+    `INSERT INTO image_vuln_scans (scan_key, key_kind, platform, image_id, scanned_at, scanner_version, db_updated_at, critical, high, fixable_critical, fixable_high, summary)
+     VALUES ('${platformDigest}', 'manifest', 'linux/amd64', '${digest}', now() - interval '2 hours', '0.76.2', now() - interval '6 hours', 2, 3, 1, 2, $j$${JSON.stringify(summary)}$j$::jsonb)`,
+  )
+  sql(
+    `INSERT INTO image_scan_targets (image_digest, server_id, image_ref, arch, state, attempted_at, scan_key)
+     VALUES ('${digest}', '${serverId}', '${image}', 'x86_64', 'ok', now() - interval '2 hours', '${platformDigest}')`,
   )
 })
 
 test.afterAll(() => {
-  sql(`DELETE FROM image_vuln_scans WHERE image_digest = '${digest}'`)
+  sql(`DELETE FROM image_scan_targets WHERE image_digest = '${digest}'`)
+  sql(`DELETE FROM image_vuln_scans WHERE scan_key = '${platformDigest}'`)
   sql(`UPDATE host_maintenance_policy SET auto_security_updates = false, auto_security_include_docker = false WHERE id = 1`)
   sql(`UPDATE vuln_scan_policy SET enabled = true, interval_hours = 24 WHERE id = 1`)
 })
@@ -186,12 +193,13 @@ test("a resource's Security tab lists counts, fixable findings and the fix actio
   await expect(dialog).toContainText("resolved again")
   await dialog.getByRole("button", { name: "Cancel" }).click()
 
-  // A rescan is queued for the resource's server. There is no agent here (the server shows offline), so the
-  // scan ends as unavailable at once: a soft state that keeps the last results.
+  // A rescan is queued for the resource's server. There is no agent here (no scanner capability; the server may
+  // also have gone offline), so the scan ends as unavailable at once: a soft state that keeps the last results.
   await page.getByRole("button", { name: "Scan again" }).click()
-  await expect(page.getByText("Scanning isn’t available on this server right now").or(page.getByRole("button", { name: "Scanning…" }))).toBeVisible()
-  await expect(page.getByText("Scanning isn’t available on this server right now")).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByText(/The server is offline|too old to scan images/)).toBeVisible()
+  const unavailable = page.getByText("Scanner needs a newer agent").or(page.getByText("Scanning isn’t available on this server right now"))
+  await expect(unavailable.or(page.getByRole("button", { name: "Scanning…" })).first()).toBeVisible()
+  await expect(unavailable.first()).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/The server is offline|needs a newer agent on this server/)).toBeVisible()
   await expect(page.locator('[data-severity="critical"]')).toContainText("1 fixable")
 })
 

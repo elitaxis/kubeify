@@ -2862,6 +2862,8 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "k8s-openapi",
  "kube",

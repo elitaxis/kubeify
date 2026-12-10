@@ -34344,6 +34344,20 @@
             ],
             "description": "The image's operating system."
           },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The platform of the image scanned on the resource's server\n(`linux/arm64/v8`)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not `ok`, when known: `agent_outdated` (the scanner needs a\nnewer agent on the server), `server_offline`."
+          },
           "scanned_at": {
             "type": [
               "string",

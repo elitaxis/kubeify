@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, members FROM image_scan_batches WHERE server_id = $1\n         ORDER BY created_at, id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "image_scan_batches",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "members",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "image_scan_batches",
+            "name": "members"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "4b41388dfb32bfb50d77a6991c5c55c9384e39dafce5f97de4512c28d62dc5ae"
+}

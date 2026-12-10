@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_scan_targets AS t (image_digest, server_id, image_ref, arch,\n                                             requested_at, generation)\n         SELECT $1, s.id, $2, s.arch, now(), 1 FROM servers s WHERE s.id = $3\n         ON CONFLICT (image_digest, server_id) DO UPDATE\n             SET image_ref = EXCLUDED.image_ref, arch = EXCLUDED.arch,\n                 generation = CASE\n                     WHEN t.requested_at IS NULL OR t.image_ref <> EXCLUDED.image_ref\n                         THEN t.generation + 1\n                     ELSE t.generation END,\n                 requested_at = COALESCE(t.requested_at, now())\n             WHERE $4::timestamptz IS NULL\n                OR t.attempted_at IS NULL\n                OR t.attempted_at < $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "461e69a544c4d2f78a0a8f26a0bb3c405dd50918e0da09598d27b8cd1af527e3"
+}

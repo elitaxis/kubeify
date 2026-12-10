@@ -393,28 +393,38 @@ async fn release_of(db: &TestDatabase, resource: &str, reference: &str) {
     set_status(db, resource, "running").await;
 }
 
-/// The latest scan of `digest`: `None` counts for one not scanned yet.
+/// The latest scan of `digest` on every server whose current release runs
+/// it (results keyed by the digest itself): `None` counts for one not
+/// scanned yet.
 async fn scan(db: &TestDatabase, digest: &str, fixable: Option<(i32, i32)>) {
-    let (state, scanned, (critical, high)) = match fixable {
-        Some(f) => ("ok", true, f),
-        None => ("pending", false, (0, 0)),
-    };
+    if let Some((critical, high)) = fixable {
+        sqlx::query(
+            "INSERT INTO image_vuln_scans (scan_key, key_kind, platform, critical, high,
+                                           fixable_critical, fixable_high)
+             VALUES ($1, 'manifest', 'linux/amd64', $2, $3, $2, $3)
+             ON CONFLICT (scan_key) DO UPDATE
+                 SET critical = EXCLUDED.critical, high = EXCLUDED.high,
+                     fixable_critical = EXCLUDED.fixable_critical,
+                     fixable_high = EXCLUDED.fixable_high, scanned_at = now()",
+        )
+        .bind(digest)
+        .bind(critical)
+        .bind(high)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     sqlx::query(
-        "INSERT INTO image_vuln_scans (image_digest, image_ref, state, scanned_at,
-                                       critical, high, fixable_critical, fixable_high)
-         VALUES ($1, 'registry.example.com/app@' || $1, $2,
-                 CASE WHEN $3 THEN now() END, $4, $5, $4, $5)
-         ON CONFLICT (image_digest, arch) DO UPDATE
-             SET state = EXCLUDED.state, scanned_at = EXCLUDED.scanned_at,
-                 critical = EXCLUDED.critical, high = EXCLUDED.high,
-                 fixable_critical = EXCLUDED.fixable_critical,
-                 fixable_high = EXCLUDED.fixable_high",
+        "INSERT INTO image_scan_targets (image_digest, server_id, image_ref, state, scan_key)
+         SELECT DISTINCT $1, d.server_id, d.image_digest, $2, $3
+         FROM resources r JOIN deployments d ON d.id = r.current_deployment_id
+         WHERE d.image_digest LIKE '%@' || $1
+         ON CONFLICT (image_digest, server_id) DO UPDATE
+             SET state = EXCLUDED.state, scan_key = EXCLUDED.scan_key",
     )
     .bind(digest)
-    .bind(state)
-    .bind(scanned)
-    .bind(critical)
-    .bind(high)
+    .bind(if fixable.is_some() { "ok" } else { "pending" })
+    .bind(fixable.map(|_| digest))
     .execute(&db.pool)
     .await
     .unwrap();
@@ -612,11 +622,13 @@ async fn attention_lists_security_findings() {
     // A newer manual run that succeeded clears it; a fixed image clears its
     // finding.
     host_run(&db, core, "succeeded", false).await;
-    sqlx::query("UPDATE image_vuln_scans SET fixable_critical = 0, fixable_high = 0 WHERE image_digest = $1")
-        .bind(D1)
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE image_vuln_scans SET fixable_critical = 0, fixable_high = 0 WHERE scan_key = $1",
+    )
+    .bind(D1)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
     assert!(
         !has(&list, "auto_security_update_failed", "core-1"),
@@ -785,15 +797,24 @@ async fn vulnerability_announcements_use_each_resources_own_reference() {
     release_of(&db, &a, &a_ref).await;
     let b = app(&o, &b_env, "bravo-app", core).await;
     release_of(&db, &b, &b_ref).await;
-    // Scanned through org A's reference.
+    // Scanned through org A's reference: the platform image both run.
+    let platform = format!("sha256:{}", "ab".repeat(32));
     sqlx::query(
-        "INSERT INTO image_vuln_scans (image_digest, image_ref, state, scanned_at)
-         VALUES ($1, $2, 'ok', now())
-         ON CONFLICT (image_digest, arch) DO UPDATE
-             SET image_ref = EXCLUDED.image_ref, state = 'ok', scanned_at = now()",
+        "INSERT INTO image_vuln_scans (scan_key, key_kind, platform)
+         VALUES ($1, 'manifest', 'linux/amd64')",
+    )
+    .bind(&platform)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO image_scan_targets (image_digest, server_id, image_ref, state, scan_key)
+         VALUES ($1, $2, $3, 'ok', $4)",
     )
     .bind(D1)
+    .bind(core.as_uuid())
     .bind(&a_ref)
+    .bind(&platform)
     .execute(&db.pool)
     .await
     .unwrap();
@@ -818,7 +839,7 @@ async fn vulnerability_announcements_use_each_resources_own_reference() {
         }],
         ..Summary::default()
     };
-    kubeify_server::vulnscan::announce(s.state(), D1, "", &summary).await;
+    kubeify_server::vulnscan::announce(s.state(), &platform, &summary).await;
     let found: Vec<(String, Value)> = sqlx::query_as(
         "SELECT target_id, metadata FROM audit_log WHERE action = 'vulnerability.found'
          ORDER BY target_id",
@@ -831,6 +852,7 @@ async fn vulnerability_announcements_use_each_resources_own_reference() {
         let want = if *target == a { &a_ref } else { &b_ref };
         assert_eq!(meta["image"], want.as_str(), "{target}: {meta}");
         assert_eq!(meta["image_digest"], D1, "{meta}");
+        assert_eq!(meta["platform_digest"], platform.as_str(), "{meta}");
     }
     let leaked = found
         .iter()
@@ -840,12 +862,15 @@ async fn vulnerability_announcements_use_each_resources_own_reference() {
     assert!(!leaked.contains("alpha/app"), "{leaked}");
 }
 
-/// Scan results are per digest and server architecture: the same
-/// multi-platform digest on an amd64 and an arm64 server shows each
-/// resource its own platform's findings. A claimed scan batch keeps its ID
-/// (the agent command key) until its outcomes are stored.
+/// Scan results are per platform image (Sol R2 #5, #6): the same
+/// multi-platform digest on an amd64 server and on two arm servers running
+/// different variants (v6, v7) shows each resource the results of the
+/// platform image its server runs. A claimed batch keeps its ID and its
+/// members (reference, request generation) until its outcomes are stored;
+/// a request under another reference meanwhile is a new generation the
+/// old batch's outcome does not clear.
 #[tokio::test]
-async fn scans_are_per_platform_and_batches_keep_their_id() {
+async fn scans_are_per_platform_image_and_batches_keep_their_members() {
     use kubeify_db::vulnscan as vdb;
     let db = TestDatabase::migrated().await.unwrap();
     let s = start(&db, &[]).await;
@@ -857,8 +882,9 @@ async fn scans_are_per_platform_and_batches_keep_their_id() {
         .await
         .unwrap();
     let amd = add_server(&db, "amd-1", true).await;
-    let arm = add_server(&db, "arm-1", true).await;
-    for (server, arch) in [(amd, "x86_64"), (arm, "aarch64")] {
+    let arm6 = add_server(&db, "arm-6", true).await;
+    let arm7 = add_server(&db, "arm-7", true).await;
+    for (server, arch) in [(amd, "x86_64"), (arm6, "arm"), (arm7, "arm")] {
         sqlx::query("UPDATE servers SET arch = $2 WHERE id = $1")
             .bind(server.as_uuid())
             .bind(arch)
@@ -877,104 +903,118 @@ async fn scans_are_per_platform_and_batches_keep_their_id() {
     let prod = shop["environments"][0]["id"].as_str().unwrap().to_owned();
     let on_amd = app(&o, &prod, "on-amd", amd).await;
     release(&db, &on_amd, D1).await;
-    let on_arm = app(&o, &prod, "on-arm", arm).await;
-    release(&db, &on_arm, D1).await;
+    let on_arm6 = app(&o, &prod, "on-arm6", arm6).await;
+    release(&db, &on_arm6, D1).await;
+    let on_arm7 = app(&o, &prod, "on-arm7", arm7).await;
+    release(&db, &on_arm7, D1).await;
 
-    // Requested by each server: one row per architecture.
+    // Requested by each server: one image per server.
     let reference = format!("registry.example.com/app@{D1}");
-    assert!(
-        vdb::request(&db.pool, D1, &reference, amd.as_uuid(), None)
-            .await
-            .unwrap()
-    );
-    assert!(
-        vdb::request(&db.pool, D1, &reference, arm.as_uuid(), None)
-            .await
-            .unwrap()
-    );
+    for server in [amd, arm6, arm7] {
+        assert!(
+            vdb::request(&db.pool, D1, &reference, server.as_uuid(), None)
+                .await
+                .unwrap()
+        );
+    }
     let mut conn = db.pool.acquire().await.unwrap();
     let first = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.items.len(), 1);
-    assert_eq!(first.items[0].arch, "x86_64");
-    // Claimed again (a new leader): the same batch, the same command key.
+    assert_eq!(first.items[0].image_ref, reference);
+    assert_eq!(first.items[0].generation, 1);
+    // Asked again under the same reference while claimed: the same
+    // request.
+    vdb::request(&db.pool, D1, &reference, amd.as_uuid(), None)
+        .await
+        .unwrap();
+    // Asked under another repository name (an alias) while claimed: a new
+    // generation, and the claimed batch keeps its members.
+    let alias = format!("registry.example.com/other-name@{D1}");
+    vdb::request(&db.pool, D1, &alias, amd.as_uuid(), None)
+        .await
+        .unwrap();
+    // Claimed again (a new leader): the same batch and members, the same
+    // command key.
     let again = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(again.id, first.id);
+    assert_eq!(again, first);
     assert_eq!(
         kubeify_server::vulnscan::batch_key(again.id),
         format!("vulnscan:{}", first.id)
     );
-    let arm_batch = vdb::claim_batch(&mut conn, arm.as_uuid(), 4)
+    let arm6_batch = vdb::claim_batch(&mut conn, arm6.as_uuid(), 4)
         .await
         .unwrap()
         .unwrap();
-    assert_ne!(arm_batch.id, first.id);
-    assert_eq!(arm_batch.items[0].arch, "aarch64");
+    assert_ne!(arm6_batch.id, first.id);
+    let arm7_batch = vdb::claim_batch(&mut conn, arm7.as_uuid(), 4)
+        .await
+        .unwrap()
+        .unwrap();
 
     let summary = |critical: i32| {
         let c = json!({"critical": critical, "high": 0, "medium": 0, "low": 0, "unknown": 0});
         json!({"counts": c, "fixable": c, "findings": [], "more_findings": 0})
     };
-    let (s2, s5) = (summary(2), summary(5));
+    let key = |n: &str| format!("sha256:{}", n.repeat(64));
+    let (s2, s5, s7) = (summary(2), summary(5), summary(7));
+    let (k_amd, k_v6, k_v7) = (key("a"), key("b"), key("c"));
     fn outcome<'a>(
         critical: i32,
-        image_id: &'a str,
+        key: &'a str,
         platform: &'a str,
         summary: &'a Value,
     ) -> vdb::Outcome<'a> {
         vdb::Outcome {
             state: "ok",
+            reason: None,
             error: None,
             scanner_version: Some("0.76.2"),
             db_updated_at: None,
-            image_id: Some(image_id),
-            platform: Some(platform),
-            critical,
-            high: 0,
-            fixable_critical: critical,
-            fixable_high: 0,
-            summary: Some(summary),
+            found: Some(vdb::Found {
+                scan_key: key,
+                key_kind: "manifest",
+                platform,
+                image_id: key,
+                critical,
+                high: 0,
+                fixable_critical: critical,
+                fixable_high: 0,
+                summary,
+            }),
         }
     }
-    let started = time::OffsetDateTime::now_utc();
-    vdb::put_outcome(
-        &db.pool,
-        D1,
-        "x86_64",
-        started,
-        &outcome(2, "sha256:aaa", "linux/amd64", &s2),
-    )
-    .await
-    .unwrap();
-    vdb::put_outcome(
-        &db.pool,
-        D1,
-        "aarch64",
-        started,
-        &outcome(5, "sha256:bbb", "linux/arm64", &s5),
-    )
-    .await
-    .unwrap();
-    // Stored: nothing left to claim; a new request is a new batch.
-    assert!(
-        vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
+    for (server, batch, o) in [
+        (amd, &first, outcome(2, &k_amd, "linux/amd64", &s2)),
+        (arm6, &arm6_batch, outcome(5, &k_v6, "linux/arm/v6", &s5)),
+        (arm7, &arm7_batch, outcome(7, &k_v7, "linux/arm/v7", &s7)),
+    ] {
+        vdb::put_outcome(&mut conn, server.as_uuid(), batch.id, &batch.items[0], &o)
             .await
-            .unwrap()
-            .is_none()
-    );
-    vdb::request(&db.pool, D1, &reference, amd.as_uuid(), None)
-        .await
-        .unwrap();
+            .unwrap();
+        vdb::end_batch(&mut *conn, batch.id).await.unwrap();
+    }
+    // The alias's request (a newer generation) was not cleared by the old
+    // batch's outcome: it is the next batch, under the alias.
     let next = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
         .await
         .unwrap()
         .unwrap();
     assert_ne!(next.id, first.id);
+    assert_eq!(next.items[0].image_ref, alias);
+    assert_eq!(next.items[0].generation, 2);
+    // The arm servers' requests were their batches' generation: cleared.
+    assert!(
+        vdb::claim_batch(&mut conn, arm6.as_uuid(), 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
     drop(conn);
 
     sqlx::query("UPDATE vuln_scan_policy SET enabled = true")
@@ -983,11 +1023,70 @@ async fn scans_are_per_platform_and_batches_keep_their_id() {
         .unwrap();
     let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
     assert_eq!(item(&list, "image_vulnerabilities", "on-amd")["count"], 2);
-    assert_eq!(item(&list, "image_vulnerabilities", "on-arm")["count"], 5);
+    assert_eq!(item(&list, "image_vulnerabilities", "on-arm6")["count"], 5);
+    assert_eq!(item(&list, "image_vulnerabilities", "on-arm7")["count"], 7);
     let view = expect(
-        &o.get(&format!("/api/v1/resources/{on_arm}/vulnerabilities"))
+        &o.get(&format!("/api/v1/resources/{on_arm7}/vulnerabilities"))
             .await,
         200,
     );
-    assert_eq!(view["fixable"]["critical"], 5, "{view}");
+    assert_eq!(view["fixable"]["critical"], 7, "{view}");
+    assert_eq!(view["images"][0]["platform"], "linux/arm/v7", "{view}");
+}
+
+/// An agent announcing `image_scan` but not `image_scan_platform` (from
+/// before scans named the platform image they scanned) is never asked to
+/// scan: its images show unavailable, "needs a newer agent", not failed.
+#[tokio::test]
+async fn agents_without_verified_scans_show_unavailable() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let old = add_server(&db, "old-agent", true).await;
+    sqlx::query("UPDATE servers SET arch = 'x86_64', agent_capabilities = ARRAY['image_scan'] WHERE id = $1")
+        .bind(old.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let shop = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let prod = shop["environments"][0]["id"].as_str().unwrap().to_owned();
+    let web = app(&o, &prod, "web", old).await;
+    release(&db, &web, D1).await;
+    expect(
+        &o.post(
+            &format!("/api/v1/resources/{web}/vulnerabilities/scan"),
+            json!({}),
+        )
+        .await,
+        202,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let view = loop {
+        let v = expect(
+            &o.get(&format!("/api/v1/resources/{web}/vulnerabilities"))
+                .await,
+            200,
+        );
+        if v["images"][0]["state"] != "pending" || std::time::Instant::now() > deadline {
+            break v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    assert_eq!(view["images"][0]["state"], "unavailable", "{view}");
+    assert_eq!(view["images"][0]["reason"], "agent_outdated", "{view}");
+    assert!(
+        view["images"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("needs a newer agent"),
+        "{view}"
+    );
 }

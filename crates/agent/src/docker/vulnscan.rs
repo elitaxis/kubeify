@@ -6,8 +6,16 @@
 //!            refreshed when older than the command allows, in a container
 //!            with network but no capabilities; air-gapped servers keep
 //!            scanning with whatever database they have (none: unavailable)
-//!  image     saved from the Engine by ID to <state>/vulnscan/<run>/image.tar
-//!            (vulnscan/ is root-only), scanned in a container with no network, no
+//!  platform  the platform image the server's containers use: on the
+//!            containerd image store, the platform manifest of the image's
+//!            index whose containers run here (else the only one of the
+//!            server's platform); on the classic store, the image itself
+//!            (one platform per image). Its manifest digest (or image ID)
+//!            is what the results are keyed by (`platform_digest`)
+//!  image     exported from the Engine by ID, that platform only, to
+//!            <state>/vulnscan/<run>/image.tar (vulnscan/ is root-only;
+//!            an archive holding more than one image is not scanned),
+//!            scanned in a container with no network, no
 //!            capabilities, a read-only root and the database read-only;
 //!            the report is reduced to a summary here (reports of large
 //!            images are tens of megabytes) and the files are removed
@@ -336,22 +344,185 @@ fn expected_platform(cmd: &pb::ImageScan) -> Option<String> {
     }
 }
 
-/// Why the local image is not the one the server keys the results by (its
-/// platform, or a reference that does not name it), if it is not.
-fn local_mismatch(
-    image: &str,
-    expected: Option<&str>,
+/// The platform image a scan exports and keys its results by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The platform manifest digest (containerd image store) or the image
+    /// ID (classic store).
+    pub key: String,
+    /// `manifest` or `image_id`.
+    pub kind: &'static str,
+    /// `linux/arm64/v8`.
+    pub platform: String,
+    /// The OCI platform (JSON) to export (`None`: the image has one).
+    pub export_platform: Option<String>,
+}
+
+fn platform_text(os: &str, arch: &str, variant: Option<&str>) -> String {
+    match variant.filter(|v| !v.is_empty()) {
+        Some(v) => format!("{os}/{arch}/{v}"),
+        None => format!("{os}/{arch}"),
+    }
+}
+
+fn is_digest(v: &str) -> bool {
+    v.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+/// The platform image of `inspect` (inspected with `manifests=1`) to scan:
+/// the one this server's containers use, of the `expected` platform. Else
+/// the state (`failed`, `unavailable`) and why.
+///
+/// # Errors
+///
+/// No such image here, several candidates, another platform, or an Engine
+/// that does not report the platform images of its image store.
+pub fn resolve_target(
     inspect: &bollard::models::ImageInspect,
-) -> Option<String> {
-    let os = inspect.os.as_deref().unwrap_or_default();
-    let arch = inspect.architecture.as_deref().unwrap_or_default();
-    if let Some(p) = expected
-        && !vulnscan::platform_matches(p, os, arch)
-    {
-        return Some(format!(
-            "the image on this server is for {os}/{arch}, not {p}; it is not scanned"
+    expected: Option<&str>,
+) -> Result<Target, (&'static str, String)> {
+    use bollard::models::ImageManifestSummaryKindEnum as Kind;
+    let id = inspect
+        .id
+        .clone()
+        .filter(|i| is_digest(i))
+        .ok_or_else(|| ("failed", "the Engine reported no image ID".to_owned()))?;
+    let images: Vec<_> = inspect
+        .manifests
+        .iter()
+        .flatten()
+        .filter(|m| m.kind == Some(Kind::IMAGE) && m.available)
+        .filter_map(|m| m.image_data.as_ref().map(|d| (m, d)))
+        .collect();
+    let matches =
+        |os: &str, arch: &str| expected.is_none_or(|p| vulnscan::platform_matches(p, os, arch));
+    if images.is_empty() {
+        // The containerd image store names an index or manifest here
+        // (`Descriptor`) and lists its platform images; without that list
+        // the export could hold every platform.
+        if inspect.descriptor.is_some() {
+            return Err((
+                "unavailable",
+                "this Docker Engine does not report the platform images of its image store (Engine API 1.48 or newer needed); not scanned".to_owned(),
+            ));
+        }
+        let os = inspect.os.as_deref().unwrap_or_default();
+        let arch = inspect.architecture.as_deref().unwrap_or_default();
+        let platform = platform_text(os, arch, inspect.variant.as_deref());
+        if !matches(os, arch) {
+            return Err((
+                "failed",
+                format!(
+                    "the image on this server is for {platform}, not {}; it is not scanned",
+                    expected.unwrap_or_default()
+                ),
+            ));
+        }
+        return Ok(Target {
+            key: id,
+            kind: "image_id",
+            platform,
+            export_platform: None,
+        });
+    }
+    let text = |d: &bollard::models::ImageManifestSummaryImageData| {
+        platform_text(
+            d.platform.os.as_deref().unwrap_or_default(),
+            d.platform.architecture.as_deref().unwrap_or_default(),
+            d.platform.variant.as_deref(),
+        )
+    };
+    let fits = |d: &&(_, &bollard::models::ImageManifestSummaryImageData)| {
+        matches(
+            d.1.platform.os.as_deref().unwrap_or_default(),
+            d.1.platform.architecture.as_deref().unwrap_or_default(),
+        )
+    };
+    let list = |v: &[&(_, &bollard::models::ImageManifestSummaryImageData)]| {
+        v.iter()
+            .map(|(_, d)| text(d))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let in_use: Vec<_> = images
+        .iter()
+        .filter(|(_, d)| !d.containers.is_empty())
+        .collect();
+    let fitting: Vec<_> = images.iter().filter(fits).collect();
+    let chosen = match in_use.as_slice() {
+        [one] => *one,
+        [] => match fitting.as_slice() {
+            [one] => *one,
+            [] => {
+                return Err((
+                    "failed",
+                    format!(
+                        "the image on this server is for {}, not {}; it is not scanned",
+                        list(&images.iter().collect::<Vec<_>>()),
+                        expected.unwrap_or_default()
+                    ),
+                ));
+            }
+            several => {
+                return Err((
+                    "failed",
+                    format!(
+                        "several variants of it are on this server ({}) and no container uses one; it is not scanned",
+                        list(several)
+                    ),
+                ));
+            }
+        },
+        several => {
+            let used: Vec<_> = several.iter().copied().filter(fits).collect();
+            match used.as_slice() {
+                [one] => *one,
+                _ => {
+                    return Err((
+                        "failed",
+                        format!(
+                            "containers on this server run several platform images of it ({}); it is not scanned",
+                            list(several)
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    let (m, d) = chosen;
+    let platform = text(d);
+    if !fits(&chosen) {
+        return Err((
+            "failed",
+            format!(
+                "the image on this server runs for {platform}, not {}; it is not scanned",
+                expected.unwrap_or_default()
+            ),
         ));
     }
+    if !is_digest(&m.id) {
+        return Err((
+            "failed",
+            "the Engine reported no platform manifest digest".to_owned(),
+        ));
+    }
+    let export = serde_json::to_string(&d.platform)
+        .map_err(|e| ("failed", format!("the image's platform: {e}")))?;
+    Ok(Target {
+        key: m.id.clone(),
+        kind: "manifest",
+        platform,
+        export_platform: Some(export),
+    })
+}
+
+/// Why the local image is not the one the server asked for (a reference
+/// that does not name it), if it is not.
+fn local_mismatch(image: &str, inspect: &bollard::models::ImageInspect) -> Option<String> {
     // A pinned reference must be among the image's repository digests.
     if let Ok(r) = kubeify_core::validate::ImageRef::parse(image)
         && let Some(d) = r.digest()
@@ -483,6 +654,7 @@ pub async fn scan(
         let pct = 20 + u32::try_from(i).unwrap_or(0) * 75 / n;
         super::stage(progress, pct, "scan", &format!("scanning {image}"));
         let r = scan_one(
+            rt.socket(),
             &docker,
             scanner,
             image,
@@ -500,6 +672,7 @@ pub async fn scan(
 
 #[allow(clippy::too_many_arguments)]
 async fn scan_one(
+    socket: &str,
     docker: &Docker,
     scanner: &str,
     image: &str,
@@ -522,22 +695,32 @@ async fn scan_one(
             );
         }
     };
-    if let Some(why) = local_mismatch(image, expected_platform(cmd).as_deref(), &inspect) {
+    if let Some(why) = local_mismatch(image, &inspect) {
         return report(image, "failed", why);
     }
-    let platform = format!(
-        "{}/{}{}",
-        inspect.os.as_deref().unwrap_or_default(),
-        inspect.architecture.as_deref().unwrap_or_default(),
-        inspect
-            .variant
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .map(|v| format!("/{v}"))
-            .unwrap_or_default()
-    );
-    let Some(id) = inspect.id.clone().filter(|i| i.starts_with("sha256:")) else {
+    let Some(id) = inspect.id.clone().filter(|i| is_digest(i)) else {
         return report(image, "failed", "the Engine reported no image ID");
+    };
+    // Its platform images, and which of them this server's containers use.
+    let detail: bollard::models::ImageInspect = match super::engine_http::get_json(
+        socket,
+        &format!("/images/{id}/json?manifests=1"),
+        "scan_failed",
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            return report(
+                image,
+                "failed",
+                format!("inspecting the image: {}", e.message),
+            );
+        }
+    };
+    let target = match resolve_target(&detail, expected_platform(cmd).as_deref()) {
+        Ok(t) => t,
+        Err((status, why)) => return report(image, status, why),
     };
     let size = u64::try_from(inspect.size.unwrap_or(0)).unwrap_or(0);
     // The parent stays private (0700): the scanner, root without
@@ -562,7 +745,22 @@ async fn scan_one(
     let result = async {
         dir_with_mode(&work, 0o777)?;
         dir_with_mode(&work.join("tmp"), 0o777)?;
-        save(docker, &id, &work.join("image.tar"), cancel).await?;
+        let archive = work.join("image.tar");
+        save(socket, &id, target.export_platform.as_deref(), &archive, cancel).await?;
+        // Exactly the platform image chosen: the scanner reads one image.
+        let held = tokio::task::spawn_blocking({
+            let archive = archive.clone();
+            move || archive_images(&archive)
+        })
+        .await
+        .map_err(|e| RuntimeError::new("scan_failed", e.to_string()))?
+        .map_err(|e| RuntimeError::new("scan_failed", format!("reading the saved image: {e}")))?;
+        if held != 1 {
+            return Err(RuntimeError::new(
+                "scan_failed",
+                format!("the saved image holds {held} images, not just {}", target.platform),
+            ));
+        }
         loop {
             let args = [
                 "image",
@@ -647,7 +845,9 @@ async fn scan_one(
             error: String::new(),
             summary_json,
             image_id: id,
-            platform,
+            platform: target.platform,
+            platform_digest: target.key,
+            platform_digest_kind: target.kind.to_owned(),
         },
         Err(e) if e.code == "scan_unavailable" => report(image, "unavailable", e.message),
         Err(e) => report(image, "failed", e.message),
@@ -669,14 +869,16 @@ fn dir_with_mode(p: &Path, mode: u32) -> Result<(), RuntimeError> {
         })
 }
 
-/// Saves an image (by ID) as a `docker save` archive (inside the private
-/// run directory).
+/// Saves an image (by ID; `platform`: that platform image only) as a
+/// `docker save` archive (inside the private run directory).
 async fn save(
-    docker: &Docker,
+    socket: &str,
     id: &str,
+    platform: Option<&str>,
     to: &Path,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
+    use http_body_util::BodyExt as _;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -686,19 +888,35 @@ async fn save(
         .map_err(|e| {
             RuntimeError::new("scan_failed", format!("cannot write {}: {e}", to.display()))
         })?;
-    let mut stream = docker.export_image(id);
+    let path = match platform {
+        Some(p) => format!(
+            "/images/{id}/get?platform={}",
+            super::engine_http::encode(p)
+        ),
+        None => format!("/images/{id}/get"),
+    };
+    let mut body = super::engine_http::get(socket, &path, "scan_failed")
+        .await
+        .map_err(|e| RuntimeError::new(e.code, format!("saving the image: {}", e.message)))?
+        .into_body();
     loop {
-        let chunk = tokio::select! {
-            c = stream.next() => c,
+        let frame = tokio::select! {
+            f = body.frame() => f,
             () = cancel.cancelled() => return Err(RuntimeError::new("cancelled", "cancelled")),
         };
-        match chunk {
-            Some(Ok(bytes)) => file
-                .write_all(&bytes)
-                .await
-                .map_err(|e| RuntimeError::new("scan_failed", format!("saving the image: {e}")))?,
+        match frame {
+            Some(Ok(f)) => {
+                if let Ok(bytes) = f.into_data() {
+                    file.write_all(&bytes).await.map_err(|e| {
+                        RuntimeError::new("scan_failed", format!("saving the image: {e}"))
+                    })?;
+                }
+            }
             Some(Err(e)) => {
-                return Err(RuntimeError::docker("scan_failed", "saving the image", &e));
+                return Err(RuntimeError::new(
+                    "scan_failed",
+                    format!("saving the image: {e}"),
+                ));
             }
             None => break,
         }
@@ -707,6 +925,57 @@ async fn save(
         .await
         .map_err(|e| RuntimeError::new("scan_failed", format!("saving the image: {e}")))?;
     Ok(())
+}
+
+/// How many images a `docker save` archive holds (its `manifest.json`).
+///
+/// # Errors
+///
+/// An unreadable archive or one without `manifest.json`.
+pub fn archive_images(path: &Path) -> Result<usize, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let text = |b: &[u8]| {
+        let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+        String::from_utf8_lossy(&b[..end]).into_owned()
+    };
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut header = [0_u8; 512];
+    loop {
+        if f.read_exact(&mut header).is_err() || header.iter().all(|b| *b == 0) {
+            return Err("no manifest.json in the archive".into());
+        }
+        let size_field = &header[124..136];
+        let size: u64 = if size_field[0] & 0x80 != 0 {
+            // GNU base-256.
+            size_field[1..].iter().fold(0_u64, |n, b| {
+                n.saturating_mul(256).saturating_add(u64::from(*b))
+            })
+        } else {
+            u64::from_str_radix(text(size_field).trim(), 8).map_err(|e| e.to_string())?
+        };
+        let name = text(&header[0..100]);
+        let prefix = text(&header[345..500]);
+        let name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if name.trim_start_matches("./") == "manifest.json" && header[156] != b'5' {
+            if size > 16 << 20 {
+                return Err("manifest.json is too large".into());
+            }
+            let mut buf = vec![0_u8; usize::try_from(size).map_err(|e| e.to_string())?];
+            f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            let v: Vec<serde_json::Value> =
+                serde_json::from_slice(&buf).map_err(|e| format!("manifest.json: {e}"))?;
+            return Ok(v.len());
+        }
+        let padded = size.div_ceil(512) * 512;
+        f.seek(SeekFrom::Current(
+            i64::try_from(padded).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| e.to_string())?;
+    }
 }
 
 #[cfg(test)]
@@ -767,5 +1036,156 @@ mod tests {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         assert!(!older_than(&now, Duration::from_secs(3600)));
+    }
+
+    fn manifest(
+        n: u8,
+        arch: &str,
+        variant: Option<&str>,
+        available: bool,
+        containers: &[&str],
+    ) -> bollard::models::ImageManifestSummary {
+        use bollard::models::{
+            ImageManifestSummary, ImageManifestSummaryImageData, ImageManifestSummaryKindEnum,
+            OciPlatform,
+        };
+        ImageManifestSummary {
+            id: format!("sha256:{}", format!("{n:02x}").repeat(32)),
+            available,
+            kind: Some(ImageManifestSummaryKindEnum::IMAGE),
+            image_data: Some(ImageManifestSummaryImageData {
+                platform: OciPlatform {
+                    os: Some("linux".into()),
+                    architecture: Some(arch.into()),
+                    variant: variant.map(str::to_owned),
+                    ..Default::default()
+                },
+                containers: containers.iter().map(|c| (*c).to_owned()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn index(
+        manifests: Vec<bollard::models::ImageManifestSummary>,
+    ) -> bollard::models::ImageInspect {
+        bollard::models::ImageInspect {
+            id: Some(format!("sha256:{}", "aa".repeat(32))),
+            descriptor: Some(bollard::models::OciDescriptor::default()),
+            os: Some("linux".into()),
+            architecture: Some("amd64".into()),
+            manifests: Some(manifests),
+            ..Default::default()
+        }
+    }
+
+    /// Sol R2 #6: the platform image the server's containers use is
+    /// exported alone and keys the results (arm/v6 and arm/v7 of one index
+    /// are different images).
+    #[test]
+    fn the_scanned_platform_image_is_the_one_containers_use() {
+        let attestation = bollard::models::ImageManifestSummary {
+            id: format!("sha256:{}", "ff".repeat(32)),
+            available: true,
+            kind: Some(bollard::models::ImageManifestSummaryKindEnum::ATTESTATION),
+            ..Default::default()
+        };
+        // Two arm variants local; a container runs v6.
+        let i = index(vec![
+            manifest(1, "arm", Some("v7"), true, &[]),
+            manifest(2, "arm", Some("v6"), true, &["c1"]),
+            manifest(3, "amd64", None, false, &[]),
+            attestation,
+        ]);
+        let t = resolve_target(&i, Some("linux/arm")).unwrap();
+        assert_eq!(t.key, format!("sha256:{}", "02".repeat(32)));
+        assert_eq!(t.kind, "manifest");
+        assert_eq!(t.platform, "linux/arm/v6");
+        let p: serde_json::Value =
+            serde_json::from_str(t.export_platform.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            p,
+            serde_json::json!({"os": "linux", "architecture": "arm", "variant": "v6"})
+        );
+        // No container uses either: ambiguous, not scanned.
+        let i = index(vec![
+            manifest(1, "arm", Some("v7"), true, &[]),
+            manifest(2, "arm", Some("v6"), true, &[]),
+        ]);
+        let (st, why) = resolve_target(&i, Some("linux/arm")).unwrap_err();
+        assert_eq!(st, "failed");
+        assert!(why.contains("several variants"), "{why}");
+        // The only one of the server's platform (others not pulled).
+        let i = index(vec![
+            manifest(1, "amd64", None, true, &[]),
+            manifest(2, "arm64", Some("v8"), false, &[]),
+        ]);
+        assert_eq!(
+            resolve_target(&i, Some("linux/amd64")).unwrap().platform,
+            "linux/amd64"
+        );
+        // Containers run another platform than the server's.
+        let i = index(vec![manifest(2, "arm64", Some("v8"), true, &["c"])]);
+        let (st, why) = resolve_target(&i, Some("linux/amd64")).unwrap_err();
+        assert_eq!(st, "failed");
+        assert!(why.contains("not linux/amd64"), "{why}");
+        // Containers of two platforms: the server's own.
+        let i = index(vec![
+            manifest(1, "amd64", None, true, &["a"]),
+            manifest(2, "arm64", Some("v8"), true, &["b"]),
+        ]);
+        assert_eq!(
+            resolve_target(&i, Some("linux/amd64")).unwrap().key,
+            format!("sha256:{}", "01".repeat(32))
+        );
+        // A containerd store that does not list its platform images.
+        let mut i = index(vec![]);
+        i.manifests = None;
+        let (st, why) = resolve_target(&i, Some("linux/amd64")).unwrap_err();
+        assert_eq!(st, "unavailable");
+        assert!(why.contains("API 1.48"), "{why}");
+        // The classic store: the image itself, by its ID.
+        i.descriptor = None;
+        let t = resolve_target(&i, Some("linux/amd64")).unwrap();
+        assert_eq!(
+            (t.kind, t.key.as_str(), t.export_platform),
+            ("image_id", i.id.as_deref().unwrap(), None)
+        );
+        let (st, _) = resolve_target(&i, Some("linux/arm64")).unwrap_err();
+        assert_eq!(st, "failed");
+    }
+
+    #[test]
+    fn archives_are_counted_by_their_manifest() {
+        fn entry(out: &mut Vec<u8>, name: &str, body: &[u8]) {
+            let mut h = [0_u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            let size = format!("{:011o}\0", body.len());
+            h[124..136].copy_from_slice(size.as_bytes());
+            h[156] = b'0';
+            out.extend_from_slice(&h);
+            out.extend_from_slice(body);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.tar");
+        let mut tar = Vec::new();
+        entry(&mut tar, "blobs/sha256/abc", &[7_u8; 1000]);
+        entry(
+            &mut tar,
+            "manifest.json",
+            br#"[{"Config":"a"},{"Config":"b"}]"#,
+        );
+        tar.extend_from_slice(&[0_u8; 1024]);
+        std::fs::write(&path, &tar).unwrap();
+        assert_eq!(archive_images(&path).unwrap(), 2);
+        let mut one = Vec::new();
+        entry(&mut one, "manifest.json", br#"[{"Config":"a"}]"#);
+        one.extend_from_slice(&[0_u8; 1024]);
+        std::fs::write(&path, &one).unwrap();
+        assert_eq!(archive_images(&path).unwrap(), 1);
+        std::fs::write(&path, [0_u8; 1024]).unwrap();
+        assert!(archive_images(&path).is_err());
     }
 }

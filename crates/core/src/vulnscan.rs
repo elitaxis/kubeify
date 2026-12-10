@@ -24,6 +24,12 @@ pub const TRIVY_IMAGE: &str = "ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947
 /// Capability an agent announces when it runs `ImageScan`.
 pub const CAPABILITY: &str = "image_scan";
 
+/// Capability an agent announces when its `ImageScan` reports verify and
+/// name the platform image scanned (`platform_digest`): the image the
+/// server's containers use, exported alone. Scans run only on agents
+/// announcing it; others show `unavailable` (`agent_outdated`).
+pub const VERIFIED_CAPABILITY: &str = "image_scan_platform";
+
 /// Findings kept per image (most severe first).
 pub const TOP_FINDINGS: usize = 50;
 
