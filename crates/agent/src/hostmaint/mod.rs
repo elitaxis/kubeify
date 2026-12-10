@@ -4,9 +4,12 @@
 //! `HostReboot`) and the Docker prune.
 //!
 //! ```text
-//!  apply:  save installed versions (package files) → drain (stop apps,
-//!          then databases) → install named packages → Docker answers?
-//!          → start (databases, then apps) and wait healthy
+//!  apply:  resolve the transaction (refuse / drain for a runtime change)
+//!          → save installed versions (package files) → drain (stop
+//!          apps, then databases) → install exactly the resolved
+//!          transaction → no runtime package changed unless
+//!          allowed? → Docker answers? → start (databases, then apps) and
+//!          wait healthy
 //!          failure → install the saved versions → Docker → start again
 //! ```
 //!
@@ -32,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use self::host::{Host, SystemHost};
-use self::pkg::{Manager, Target};
+use self::pkg::{Change, Manager, Target};
 use crate::docker::{Report, RuntimeError, stage};
 
 /// Packages whose installed version is always reported.
@@ -286,65 +289,11 @@ impl HostMaint {
             );
         }
         let mut names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
-        let named = names.len();
-
-        // 0. What the transaction really changes (Sol R1 #2): a quiet item
-        // can pull the Docker Engine or container runtime in as a
-        // dependency, which restarts workloads. Refused for an automatic
-        // run without the Docker opt-in; otherwise those workloads drain.
-        let mut drain_ids: Vec<String> = cmd.drain_resource_ids.clone();
-        let mut verify_docker = cmd.verify_docker;
-        if cmd.refuse_runtime_changes
-            || (drain_ids.is_empty() && !cmd.runtime_drain_resource_ids.is_empty())
-        {
-            let touched = match m
-                .resolve(self.host.as_ref(), &targets, cmd.allow_downgrade)
-                .await
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    return fail(
-                        "transaction_unresolved",
-                        format!(
-                            "cannot tell which packages this update changes ({e}); nothing was changed"
-                        ),
-                        result,
-                    );
-                }
-            };
-            let runtime = kubeify_core::hostmaint::packages::runtime_packages(&touched);
-            if !runtime.is_empty() {
-                if cmd.refuse_runtime_changes {
-                    return fail(
-                        "runtime_change_refused",
-                        format!(
-                            "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
-                            runtime.join(", ")
-                        ),
-                        result,
-                    );
-                }
-                if drain_ids.is_empty() {
-                    log(format!(
-                        "the update also changes {}: workloads on this server stop and start again around it",
-                        runtime.join(", ")
-                    ));
-                    drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
-                    verify_docker = true;
-                }
-                // Their previous versions are saved and restored too.
-                for n in runtime {
-                    if !names.contains(&n) {
-                        names.push(n);
-                    }
-                }
-            }
-        }
-
-        let before = m.installed(self.host.as_ref(), &names).await;
-        let missing: Vec<&str> = names[..named]
+        let forward = !cmd.allow_downgrade;
+        let present = m.installed(self.host.as_ref(), &names).await;
+        let missing: Vec<&str> = names
             .iter()
-            .filter(|n| !before.contains_key(*n))
+            .filter(|n| !present.contains_key(*n))
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
@@ -357,6 +306,95 @@ impl HostMaint {
                 result,
             );
         }
+
+        // 0. What the transaction really changes (Sol R1 #2, R2 #3): a
+        // quiet item can pull the Docker Engine or container runtime in as
+        // a dependency, which restarts workloads. Refused for an automatic
+        // run without the Docker opt-in; otherwise those workloads drain. A
+        // forward update installs exactly this transaction afterwards.
+        let mut drain_ids: Vec<String> = cmd.drain_resource_ids.clone();
+        let mut verify_docker = cmd.verify_docker;
+        let mut resolved: Option<Vec<Change>> = None;
+        let mut allowed_runtime: Vec<String> = Vec::new();
+        if forward {
+            let touched = match m.resolve(self.host.as_ref(), &targets, false).await {
+                Ok(t) => t,
+                Err(e) => {
+                    return fail(
+                        "transaction_unresolved",
+                        format!(
+                            "cannot tell which packages this update changes ({e}); nothing was changed"
+                        ),
+                        result,
+                    );
+                }
+            };
+            let down: Vec<&str> = touched
+                .iter()
+                .filter(|c| c.action == pkg::Action::Downgrade)
+                .map(|c| c.name.as_str())
+                .collect();
+            if !down.is_empty() {
+                return fail(
+                    "transaction_unexpected",
+                    format!(
+                        "this update would downgrade {}; nothing was changed",
+                        down.join(", ")
+                    ),
+                    result,
+                );
+            }
+            let mut runtime = kubeify_core::hostmaint::packages::runtime_packages(
+                touched.iter().map(|c| &c.name),
+            );
+            runtime.sort();
+            runtime.dedup();
+            if !runtime.is_empty() {
+                if cmd.refuse_runtime_changes {
+                    return fail(
+                        "runtime_change_refused",
+                        format!(
+                            "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
+                            runtime.join(", ")
+                        ),
+                        result,
+                    );
+                }
+                // Pulled in as a dependency (a Docker item names them and
+                // brings its own drain).
+                let pulled: Vec<&String> = runtime.iter().filter(|n| !names.contains(n)).collect();
+                if drain_ids.is_empty() && !pulled.is_empty() {
+                    log(format!(
+                        "the update also changes {}: workloads on this server stop and start again around it",
+                        runtime.join(", ")
+                    ));
+                    drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
+                    verify_docker = true;
+                }
+                // Their previous versions are saved and restored too.
+                for n in &runtime {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                allowed_runtime = runtime;
+            }
+            resolved = Some(touched);
+        } else if drain_ids.is_empty() && !cmd.runtime_drain_resource_ids.is_empty() {
+            // Restoring a runtime package (pulled in by the update) needs
+            // the same drain as updating it.
+            let runtime = kubeify_core::hostmaint::packages::runtime_packages(&names);
+            if !runtime.is_empty() {
+                log(format!(
+                    "restoring {}: workloads on this server stop and start again around it",
+                    runtime.join(", ")
+                ));
+                drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
+                verify_docker = true;
+            }
+        }
+
+        let before = m.installed(self.host.as_ref(), &names).await;
         if cancel.is_cancelled() {
             return fail("cancelled", "cancelled before any change".into(), result);
         }
@@ -411,6 +449,31 @@ impl HostMaint {
                     )
                 })
                 .collect()
+        };
+
+        // Nothing to install (a step done already): no write, no drain;
+        // the changes against the run's originals are still reported.
+        if resolved.as_ref().is_some_and(Vec::is_empty) {
+            log("nothing to install: the packages are at the requested versions".into());
+            result.changes = changes(&from_versions, &before, &saved, self.host.as_ref());
+            let running = crate::facts::kernel_release();
+            result.reboot_required = m.reboot_state(self.host.as_ref(), &running).await.0;
+            result.health = Some(self.health(docker, &[], Duration::ZERO).await);
+            stage(report, 100, "done", "");
+            return ApplyOutcome {
+                error: None,
+                result,
+            };
+        }
+        // What the runtime packages are now (checked after the install).
+        let runtime_names: Vec<String> = kubeify_core::hostmaint::packages::KNOWN_RUNTIME_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let runtime_before = if forward {
+            m.installed(self.host.as_ref(), &runtime_names).await
+        } else {
+            BTreeMap::new()
         };
 
         // From here the host changes (drain, packages): the operation runs
@@ -478,19 +541,59 @@ impl HostMaint {
         } else {
             Vec::new()
         };
-        let installed =
-            if !files_for_downgrade.is_empty() && files_for_downgrade.len() == targets.len() {
-                m.install_files(self.host.as_ref(), &files_for_downgrade, &log)
-                    .await
-            } else {
-                m.install(self.host.as_ref(), &targets, cmd.allow_downgrade, &log)
-                    .await
-            };
-        let after = m.installed(self.host.as_ref(), &names).await;
-        result.changes = changes(&from_versions, &after, &saved, self.host.as_ref());
+        let installed = if let Some(tx) = &resolved {
+            m.install_resolved(self.host.as_ref(), tx, &log).await
+        } else if !files_for_downgrade.is_empty() && files_for_downgrade.len() == targets.len() {
+            m.install_files(self.host.as_ref(), &files_for_downgrade, &log)
+                .await
+        } else {
+            m.install(self.host.as_ref(), &targets, cmd.allow_downgrade, &log)
+                .await
+        };
         let mut failure: Option<RuntimeError> = installed
             .err()
             .map(|e| RuntimeError::new("package_install_failed", e));
+        let mut from_versions = from_versions;
+        if forward {
+            // What the package manager committed may differ from what it
+            // resolved (the repository changed in between): a runtime
+            // package that changed without being allowed fails the update,
+            // and is restored with the rest (Sol R2 #3).
+            let runtime_after = m.installed(self.host.as_ref(), &runtime_names).await;
+            let unexpected = unexpected_runtime_changes(
+                &runtime_before,
+                &runtime_after,
+                if cmd.refuse_runtime_changes {
+                    &[]
+                } else {
+                    &allowed_runtime
+                },
+            );
+            if !unexpected.is_empty() {
+                let msg = format!(
+                    "the package manager also changed {} (the Docker Engine or container runtime), which {}",
+                    unexpected.join(", "),
+                    if cmd.refuse_runtime_changes {
+                        "this update may not change"
+                    } else {
+                        "the checked transaction did not include"
+                    }
+                );
+                log(msg.clone());
+                for n in &unexpected {
+                    if let Some(v) = runtime_before.get(n) {
+                        from_versions.entry(n.clone()).or_insert_with(|| v.clone());
+                    }
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                verify_docker = true;
+                failure = Some(RuntimeError::new("runtime_changed", msg));
+            }
+        }
+        let after = m.installed(self.host.as_ref(), &names).await;
+        result.changes = changes(&from_versions, &after, &saved, self.host.as_ref());
 
         // 4. Docker answers again, workloads come back healthy.
         if let Some(p) = self
@@ -910,6 +1013,24 @@ fn now() -> prost_types::Timestamp {
     }
 }
 
+/// Runtime packages whose installed version changed (or that appeared or
+/// went away) and are not in `allowed`.
+fn unexpected_runtime_changes(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    allowed: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|n| before.get(*n) != after.get(*n) && !allowed.contains(n))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn changes(
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
@@ -919,11 +1040,12 @@ fn changes(
     before
         .iter()
         .filter_map(|(name, from)| {
-            let to = after.get(name)?;
+            // Missing afterwards: removed (an empty `to_version`).
+            let to = after.get(name).map_or("", String::as_str);
             (to != from).then(|| pb::PackageChange {
                 name: name.clone(),
                 from_version: from.clone(),
-                to_version: to.clone(),
+                to_version: to.to_owned(),
                 rollback_available: saved
                     .packages
                     .get(name)

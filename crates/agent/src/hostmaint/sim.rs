@@ -44,6 +44,10 @@ pub struct SimState {
     /// by a simulated transaction and upgraded to their candidates with it.
     #[serde(default)]
     pub depends: BTreeMap<String, Vec<String>>,
+    /// Packages the real install of a package also upgrades although the
+    /// simulation did not show them (the repository changed in between).
+    #[serde(default)]
+    pub hidden_depends: BTreeMap<String, Vec<String>>,
 }
 
 /// A simulated host.
@@ -231,7 +235,13 @@ impl SimHost {
     fn run_sync(f: &mut SimState, cmd: &Cmd) -> Output {
         let line = cmd.argv.join(" ");
         f.calls.push(line.clone());
-        let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
+        // dnf options that change nothing here.
+        let argv: Vec<&str> = cmd
+            .argv
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with("--setopt="))
+            .collect();
         if argv.contains(&"dist-upgrade") || argv.contains(&"full-upgrade") {
             return out(99, String::new(), "refused: full upgrades are never run");
         }
@@ -285,6 +295,9 @@ impl SimHost {
                 out(0, s, "")
             }
             [.., "update"] | ["dnf", "-q", "-y", "makecache"] => out(0, String::new(), ""),
+            ["apt-mark", "auto", ..] | ["dnf", "-q", "mark", "remove" | "dependency", ..] => {
+                out(0, String::new(), "")
+            }
             ["dnf", "-q", "needs-restarting", "-r"] => out(0, String::new(), ""),
             ["apt-get", "-q", "download", spec] => {
                 let Some((n, v)) = spec.split_once('=') else {
@@ -339,55 +352,112 @@ impl SimHost {
         }
     }
 
-    /// A simulated transaction: the named packages and their dependencies.
+    /// The package and version a spec names (`NAME=VER`, dnf
+    /// `NAME-EVR[.ARCH]`, or a bare name: its candidate).
+    fn spec(f: &SimState, spec: &str, dnf: bool) -> (String, String) {
+        if let Some((n, v)) = spec.split_once('=') {
+            let n = n.split_once(':').map_or(n, |(n, _)| n);
+            return (n.to_owned(), v.to_owned());
+        }
+        if f.installed.contains_key(spec) || f.candidates.contains_key(spec) {
+            let c = f
+                .candidates
+                .get(spec)
+                .map(|c| c.0.clone())
+                .unwrap_or_default();
+            return (spec.to_owned(), c);
+        }
+        if dnf
+            && let Some(n) = f
+                .repo
+                .keys()
+                .filter(|n| spec.starts_with(&format!("{n}-")))
+                .max_by_key(|n| n.len())
+        {
+            let v = &spec[n.len() + 1..];
+            let v = v
+                .strip_suffix(".x86_64")
+                .or_else(|| v.strip_suffix(".noarch"))
+                .unwrap_or(v);
+            return (n.clone(), v.to_owned());
+        }
+        (spec.to_owned(), String::new())
+    }
+
+    /// A simulated transaction: the named packages and their dependencies
+    /// that are not at that version already (apt with its summary line,
+    /// dnf as a transaction table answered "no").
     fn simulate(f: &SimState, argv: &[&str], dnf: bool) -> Output {
         let specs = argv
             .iter()
             .skip_while(|a| !matches!(**a, "install" | "upgrade" | "downgrade"))
             .skip(1)
             .filter(|a| !a.starts_with('-'));
-        let mut names: Vec<String> = Vec::new();
+        let mut rows: Vec<(String, String)> = Vec::new();
         for spec in specs {
-            let name = match spec.split_once('=') {
-                Some((n, _)) => n.to_owned(),
-                None => f
-                    .installed
-                    .keys()
-                    .filter(|n| spec == n || spec.starts_with(&format!("{n}-")))
-                    .max_by_key(|n| n.len())
-                    .cloned()
-                    .unwrap_or_else(|| (*spec).to_owned()),
-            };
-            let deps = f.depends.get(&name).cloned().unwrap_or_default();
-            names.push(name);
-            names.extend(deps);
-        }
-        let row = |n: &str| {
-            let cur = f.installed.get(n).cloned().unwrap_or_default();
-            let cand = f.candidates.get(n).map(|c| c.0.clone()).unwrap_or_default();
-            if dnf {
-                format!(" {n}   x86_64   {cand}   sim   1 M\n")
-            } else {
-                format!("Inst {n} [{cur}] ({cand} Sim:13/stable [amd64])\n")
+            let (name, version) = Self::spec(f, spec, dnf);
+            if f.installed.get(&name) != Some(&version) {
+                rows.push((name.clone(), version));
             }
-        };
+            for d in f.depends.get(&name).cloned().unwrap_or_default() {
+                let cand = f
+                    .candidates
+                    .get(&d)
+                    .map(|c| c.0.clone())
+                    .unwrap_or_default();
+                if f.installed.get(&d) != Some(&cand) && !rows.iter().any(|r| r.0 == d) {
+                    rows.push((d, cand));
+                }
+            }
+        }
         let mut text = String::new();
         if dnf {
-            text.push_str("Dependencies resolved.\nUpgrading:\n");
+            if rows.is_empty() {
+                return out(0, "Dependencies resolved.\nNothing to do.\n".into(), "");
+            }
+            text.push_str("Dependencies resolved.\n Package  Arch  Version  Repository  Size\n");
+            let (fresh, upgrades): (Vec<_>, Vec<_>) =
+                rows.iter().partition(|(n, _)| !f.installed.contains_key(n));
+            for (title, list) in [
+                ("Upgrading:", upgrades),
+                ("Installing dependencies:", fresh),
+            ] {
+                if list.is_empty() {
+                    continue;
+                }
+                text.push_str(title);
+                text.push('\n');
+                for (n, v) in list {
+                    text.push_str(&format!(" {n}   x86_64   {v}   sim   1 M\n"));
+                }
+            }
+            text.push_str("\nTransaction Summary\n");
+            return out(1, text, "Operation aborted.\n");
         }
-        for n in &names {
-            text.push_str(&row(n));
+        let new = rows
+            .iter()
+            .filter(|(n, _)| !f.installed.contains_key(n))
+            .count();
+        text.push_str(&format!(
+            "{} upgraded, {new} newly installed, 0 to remove and 0 not upgraded.\n",
+            rows.len() - new
+        ));
+        for (n, v) in &rows {
+            match f.installed.get(n) {
+                Some(cur) => {
+                    text.push_str(&format!("Inst {n} [{cur}] ({v} Sim:13/stable [amd64])\n"));
+                }
+                None => text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n")),
+            }
         }
-        if dnf {
-            out(1, text, "Operation aborted.\n")
-        } else {
-            out(0, text, "")
-        }
+        out(0, text, "")
     }
 
     /// Upgrades the dependencies of `name` to their candidates.
     fn pull_dependencies(f: &mut SimState, name: &str) {
-        for d in f.depends.get(name).cloned().unwrap_or_default() {
+        let mut deps = f.depends.get(name).cloned().unwrap_or_default();
+        deps.extend(f.hidden_depends.get(name).cloned().unwrap_or_default());
+        for d in deps {
             if let Some((c, _)) = f.candidates.get(&d).cloned() {
                 f.installed.insert(d, c);
             }
@@ -417,7 +487,10 @@ impl SimHost {
                 continue;
             }
             let (n, v) = match spec.split_once('=') {
-                Some((n, v)) => (n.to_owned(), v.to_owned()),
+                Some((n, v)) => (
+                    n.split_once(':').map_or(n, |(n, _)| n).to_owned(),
+                    v.to_owned(),
+                ),
                 None => match f.candidates.get(spec) {
                     Some(c) => (spec.to_owned(), c.0.clone()),
                     None => return out(100, String::new(), "E: no candidate"),
@@ -488,7 +561,12 @@ impl SimHost {
                 else {
                     return out(1, String::new(), "No match for argument");
                 };
-                let v = spec[n.len() + 1..].to_owned();
+                let v = &spec[n.len() + 1..];
+                let v = v
+                    .strip_suffix(".x86_64")
+                    .or_else(|| v.strip_suffix(".noarch"))
+                    .unwrap_or(v)
+                    .to_owned();
                 (n, v)
             };
             if f.fail_install.as_deref() == Some(n.as_str()) && verb != "downgrade" {
