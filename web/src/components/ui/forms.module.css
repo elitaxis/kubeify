@@ -613,3 +613,150 @@
     margin-top: calc(var(--space-2) * -1);
   }
 }
+
+/* ---- Ruled controls (n90). Scoped to [data-controls="ruled"], which only the sign-in pages set for now.
+   The field is the frame: label, value, hint and error sit inside one squared cell, cells stacked in a group
+   share their rules, and the field being typed in gets a 2px ink frame. ---- */
+:global([data-controls="ruled"]) .field:has(> .control, > .code) {
+  position: relative;
+  gap: 0;
+  border: 1px solid var(--color-control-edge);
+  background: var(--color-surface);
+  transition: border-color var(--duration-fast) ease;
+}
+
+/* Stacked cells share one rule. */
+:global([data-controls="ruled"]) .field:has(> .control, > .code) + .field:has(> .control, > .code) {
+  margin-top: -1px;
+}
+
+:global([data-controls="ruled"]) .field:has(> .control, > .code):hover {
+  z-index: 1;
+  border-color: var(--color-text-2);
+}
+
+:global([data-controls="ruled"]) .field:has(> .control:focus, > .code:focus-within) {
+  z-index: 2;
+  border-color: var(--color-focus);
+  outline: 1px solid var(--color-focus);
+  outline-offset: 0;
+}
+
+:global([data-controls="ruled"]) .field[data-invalid]:has(> .control, > .code) {
+  z-index: 1;
+  border-color: var(--color-bad);
+}
+
+:global([data-controls="ruled"]) .field[data-invalid]:has(> .control:focus, > .code:focus-within) {
+  outline-color: var(--color-bad);
+}
+
+:global([data-controls="ruled"]) .field[data-disabled]:has(> .control, > .code) {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-sunken);
+}
+
+/* A 24px label line: room for a link at its end ("Forgot password?") to be a 24px target (WCAG 2.5.8). */
+:global([data-controls="ruled"]) .field > .label,
+:global([data-controls="ruled"]) .field > .labelRow {
+  display: flex;
+  align-items: center;
+  min-height: 1.5rem;
+  margin-top: var(--space-1);
+  padding: 0 var(--space-3);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+:global([data-controls="ruled"]) .field > .label {
+  justify-self: stretch;
+}
+
+:global([data-controls="ruled"]) .labelAside > :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.5rem;
+}
+
+:global([data-controls="ruled"]) .field > .labelRow > .label {
+  color: inherit;
+}
+
+:global([data-controls="ruled"]) .field:has(> .control:focus, > .code:focus-within) > :is(.label, .labelRow) {
+  color: var(--color-text);
+}
+
+:global([data-controls="ruled"]) .field .control {
+  height: 2.25rem;
+  padding: 0 var(--space-3) var(--space-1);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--text-md);
+}
+
+:global([data-controls="ruled"]) .field .control[data-mono] {
+  font-size: var(--text-sm);
+}
+
+:global([data-controls="ruled"]) .field .control:focus-visible {
+  box-shadow: none;
+}
+
+/* Autofill keeps the cell's ground instead of the browser's tint. */
+:global([data-controls="ruled"]) .field .control:autofill {
+  box-shadow: inset 0 0 0 2.5rem var(--color-surface);
+  -webkit-text-fill-color: var(--color-text);
+  caret-color: var(--color-text);
+}
+
+:global([data-controls="ruled"]) .field > :is(.description, .error) {
+  padding: 0 var(--space-3) var(--space-2);
+}
+
+/* A one-time code: the digits are columns of the cell, split by hairlines. */
+:global([data-controls="ruled"]) .field > .code {
+  justify-self: stretch;
+  margin-top: var(--space-1);
+  border-top: 1px solid var(--color-border);
+}
+
+:global([data-controls="ruled"]) .codeGroup {
+  gap: 0;
+}
+
+:global([data-controls="ruled"]) .codeSlot {
+  flex: 1 1 0;
+  width: auto;
+  height: 3rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--text-lg);
+}
+
+:global([data-controls="ruled"]) .codeSlot + .codeSlot {
+  border-left: 1px solid var(--color-border);
+}
+
+:global([data-controls="ruled"]) .codeSlot[data-active] {
+  border-color: var(--color-border);
+  background: var(--color-fill-hover);
+  box-shadow: inset 0 -2px 0 var(--color-ink);
+}
+
+:global([data-controls="ruled"]) .field[data-invalid] .codeSlot {
+  border-color: var(--color-border);
+}
+
+:global([data-controls="ruled"]) :is(.checkbox, .radio) {
+  border-radius: 0;
+}
+
+@media (max-width: 56.25rem), (pointer: coarse) {
+  :global([data-controls="ruled"]) .field .control {
+    height: var(--control-height);
+  }
+}

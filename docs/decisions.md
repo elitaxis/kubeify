@@ -2638,3 +2638,31 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Not listed: images that were scanned and have only medium or lower
   findings, failed scans (the Security tab says why), and per-org
   vulnerability totals (the Overview lists per resource).
+
+- <a id="n90"></a>**2026-12-10, spec §12 (dashboard): ruled controls and the
+  sign-in canvas, second pass on [n64](#n64).** The owner found the sign-in
+  controls generic and the canvas side too empty. (1) *Ruled controls*, on
+  the signed-out pages only for now (`data-controls="ruled"` on the auth
+  frame; the rules live in the kit's own stylesheets under that scope):
+  a field is one squared cell holding its label (12px, secondary), value,
+  hint and error; stacked fields share their rules, so a form reads as one
+  ruled block; the field being typed in gets a 2px ink frame, an invalid
+  one a red edge. A one-time code is six columns split by hairlines inside
+  its cell. Buttons are squared; a full-width button is a 48px bar with the
+  label on the left edge and a trailing hint: the Enter key on a form's
+  submit (an arrow on touch screens) and an arrow on anything that moves
+  on. Passkeys and providers are ruled rows under "or" instead of a second
+  stack of boxed buttons. Password fields say "Caps Lock is on" at their
+  end. Labels stay sans and sentence case (mono remains for values). (2)
+  *The canvas side* has two treatments behind `?frame=` while the owner
+  chooses (kept in session storage): `address` (the default) sets the
+  instance's address as display type fitted to the canvas width (Geist
+  Mono's 0.6em advance, 1.75–6rem) with version, connection (HTTPS, or
+  HTTP flagged as not encrypted, read from the browser's own URL) and
+  "Self-hosted" under a hairline; `schematic` draws four tiles in the
+  canvas's own style and layout (web, api, worker, postgres; names and
+  kinds only, no images, states or addresses) above the address. Neither
+  shows anything about the instance beyond its address and version.
+  Recommended: `address`; design.md rules out decorative illustrations,
+  and the address is the one thing the canvas is there to say. The loser is
+  removed once chosen.
