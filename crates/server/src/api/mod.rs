@@ -8,6 +8,7 @@
 
 pub mod account;
 pub mod activity;
+pub mod attention;
 pub mod audit;
 pub mod auth;
 pub mod auth_admin;
@@ -204,6 +205,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(orgs::get_org, orgs::update_org, orgs::delete_org))
         .routes(routes!(orgs::list_instance_orgs))
         .routes(routes!(orgs::set_default_org))
+        .routes(routes!(attention::list_attention))
         .routes(routes!(projects::list_projects, projects::create_project))
         .routes(routes!(
             projects::get_project,
@@ -846,6 +848,7 @@ mod tests {
             "/api/v1/orgs",
             "/api/v1/orgs/{org_id}",
             "/api/v1/orgs/{org_id}/projects",
+            "/api/v1/orgs/{org_id}/attention",
             "/api/v1/projects/{project_id}",
             "/api/v1/projects/{project_id}/restore",
             "/api/v1/projects/{project_id}/environments",

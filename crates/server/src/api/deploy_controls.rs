@@ -1523,7 +1523,29 @@ pub async fn list_requests(
         states,
         limit: limit.saturating_mul(4).min(800),
     };
-    let rows = dc::list_requests(&state.pool, org.id, &filter).await?;
+    let items = request_views(
+        &state,
+        &caller,
+        org.id,
+        &filter,
+        q.actionable,
+        usize::try_from(limit).unwrap_or(50),
+    )
+    .await?;
+    Ok(Json(DeploymentRequestList { items }))
+}
+
+/// Requests of `org` matching `filter` that the caller may read (and, with
+/// `actionable`, may decide now), at most `limit`, newest first.
+pub(crate) async fn request_views(
+    state: &AppState,
+    caller: &Caller,
+    org: OrgId,
+    filter: &dc::RequestFilter,
+    actionable: bool,
+    limit: usize,
+) -> Result<Vec<DeploymentRequestView>, ApiError> {
+    let rows = dc::list_requests(&state.pool, org, filter).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut decisions: BTreeMap<Uuid, Vec<dc::Approval>> = BTreeMap::new();
     for a in dc::approvals_of(&state.pool, &ids).await? {
@@ -1553,21 +1575,21 @@ pub async fn list_requests(
         }
         let env = envs.get(&r.environment_id).and_then(Option::as_ref);
         let v = build_view(
-            &caller,
+            caller,
             r,
             decisions.get(&r.id).map_or(&[][..], Vec::as_slice),
             res,
             env,
         );
-        if q.actionable && !v.actions.can_decide {
+        if actionable && !v.actions.can_decide {
             continue;
         }
         items.push(v);
-        if items.len() >= usize::try_from(limit).unwrap_or(50) {
+        if items.len() >= limit {
             break;
         }
     }
-    Ok(Json(DeploymentRequestList { items }))
+    Ok(items)
 }
 
 /// A deployment request with its diff and decisions (`resource:read`).

@@ -267,3 +267,8 @@ export type DetectSourceResponse = S["DetectSourceResponse"]
 export type DetectProblem = S["DetectProblem"]
 export type RailpackDetection = S["RailpackDetectionView"]
 export type CreateDatabaseRequest = S["CreateDatabaseRequest"]
+
+// What needs attention (GET /orgs/{id}/attention).
+export type AttentionList = S["AttentionList"]
+export type AttentionItem = S["AttentionItem"]
+export type AttentionKind = S["AttentionKind"]

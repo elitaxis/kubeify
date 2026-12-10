@@ -13177,6 +13177,50 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/attention": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "What needs attention in an org (and the instance, for its admins).",
+        "description": "Every item is filtered by the permission of the page that shows it:\nresources and backups by `resource:read` / `backup:read` on each\nresource, approvals by who may decide them, servers and clusters by\n`instance:servers` or an org-wide `server:read`, org certificates by\n`org:read`, and the instance's items by `instance:mail` (mail),\n`instance:settings` (instance certificates, Kubeify's own backup) and\n`instance:update` (releases). Cheap enough to poll: database reads\nonly.",
+        "operationId": "listAttention",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What needs attention, problems first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttentionList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/audit": {
       "get": {
         "tags": [
@@ -24751,6 +24795,174 @@
             "description": "Its name."
           }
         }
+      },
+      "AttentionItem": {
+        "type": "object",
+        "description": "One thing to look at.",
+        "required": [
+          "kind",
+          "severity",
+          "section",
+          "instance"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it happened or was last seen (RFC 3339): a server's last\nheartbeat, a certificate's expiry, a backup's or run's end."
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many (security updates, waiting requests)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short qualifier (a cluster's status, a run's kind, a version)."
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AttentionRef",
+                "description": "The resource's environment."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instance": {
+            "type": "boolean",
+            "description": "It belongs to the instance (instance settings, the server pool,\nKubeify's own backup), not to the org."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AttentionKind",
+            "description": "What it is."
+          },
+          "project": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AttentionRef",
+                "description": "The resource's project."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "section": {
+            "$ref": "#/components/schemas/AttentionSection",
+            "description": "Where the dashboard shows it."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/AttentionSeverity",
+            "description": "How bad."
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AttentionRef",
+                "description": "The object: resource, server, cluster or certificate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Out of how many (all pending packages)."
+          }
+        }
+      },
+      "AttentionKind": {
+        "type": "string",
+        "description": "What needs attention.",
+        "enum": [
+          "resource_failed",
+          "resource_degraded",
+          "deploy_failed",
+          "approvals_waiting",
+          "server_offline",
+          "cluster_unhealthy",
+          "security_updates",
+          "reboot_required",
+          "host_update_failed",
+          "backup_failed",
+          "backup_partial",
+          "self_backup_failed",
+          "mail_not_configured",
+          "certificate_expired",
+          "certificate_failed",
+          "certificate_expiring",
+          "certificate_renewal_failing",
+          "kubeify_update"
+        ]
+      },
+      "AttentionList": {
+        "type": "object",
+        "description": "Everything that needs attention, problems first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttentionItem"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "AttentionRef": {
+        "type": "object",
+        "description": "An object an item is about.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          }
+        }
+      },
+      "AttentionSection": {
+        "type": "string",
+        "description": "The dashboard section it belongs to.",
+        "enum": [
+          "projects",
+          "servers",
+          "backups",
+          "settings"
+        ]
+      },
+      "AttentionSeverity": {
+        "type": "string",
+        "description": "How bad it is: a `warning` should be looked at, a `problem` is broken.",
+        "enum": [
+          "problem",
+          "warning"
+        ]
       },
       "AuditActorView": {
         "type": "object",

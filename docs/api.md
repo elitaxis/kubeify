@@ -485,6 +485,25 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   its successor (instance admins).
 - Custom roles: `PUT /roles/{id}` never changes the key (omit it or repeat
   it; a different one is `422 key_immutable`).
+- `GET /orgs/{id}/attention` lists what needs a look in the org and, for
+  callers with instance permissions, the instance (the sidebar's dots and
+  the Overview, [n64](decisions.md#n64)): `{items: [{kind, severity
+  (problem|warning), section (projects|servers|backups|settings),
+  instance, subject?: {id, name}, project?, environment?, count?, total?,
+  detail?, at?}]}`, problems first. Each item is filtered by the
+  permission of the page that shows it (`resource:read` / `backup:read` per
+  resource, who may decide a request, `instance:servers` or an org-wide
+  `server:read` for the pool, `org:read` for org certificates,
+  `instance:mail`, `instance:settings` for instance certificates and
+  Kubeify's own backup, `instance:update` for releases). Database reads
+  only, so the dashboard polls it once a minute. Kinds: `resource_failed`,
+  `resource_degraded`, `deploy_failed`, `approvals_waiting`,
+  `server_offline`, `cluster_unhealthy`, `security_updates`,
+  `reboot_required`, `host_update_failed`, `backup_failed`,
+  `backup_partial`, `self_backup_failed`, `mail_not_configured`,
+  `certificate_expired`, `certificate_failed`, `certificate_expiring`,
+  `certificate_renewal_failing`, `kubeify_update`; clients should skip
+  kinds they don't know.
 
 ### Instance settings (instance admins)
 
