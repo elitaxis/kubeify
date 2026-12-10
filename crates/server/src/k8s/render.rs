@@ -732,6 +732,8 @@ pub struct ResourceInput<'a> {
     pub weights: Vec<(String, u32)>,
     /// Domains.
     pub routes: &'a [HttpRoute],
+    /// Named middlewares the domains use (decision n61), by key.
+    pub middlewares: &'a BTreeMap<String, kubeify_core::routing::MiddlewareConfig>,
     /// Certificates for them.
     pub tls: &'a [Tls],
     /// Shared volumes mounted.
@@ -1803,12 +1805,17 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
     let ns = i.ns();
     let mut out = Vec::new();
     let mut tls_used = BTreeMap::new();
-    let services = |port: u16| -> Vec<Value> {
+    let services = |port: u16, https: bool| -> Vec<Value> {
         let sticky = i
             .primary()
             .is_some_and(|t| t.release.spec.kubernetes.session_affinity);
         let mk = |name: &str, weight: Option<u32>| {
             let mut s = json!({"name": name, "port": port});
+            // An HTTPS backend (n62); certificates are verified
+            // (skip-verify is refused in Kubernetes mode).
+            if https {
+                s["scheme"] = json!("https");
+            }
             if let Some(w) = weight {
                 s["weight"] = json!(w);
             }
@@ -1843,6 +1850,15 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
         let Ok(domain_id) = r.id.parse::<Uuid>() else {
             continue;
         };
+        // Skip-verify needs a ServersTransport, which Kubernetes mode does
+        // not render (decision n62); a middleware not given is not
+        // silently dropped: either way the domain is left out.
+        if r.upstream.insecure_skip_verify
+            || r.middlewares.iter().any(|m| !i.middlewares.contains_key(m))
+        {
+            continue;
+        }
+        let https = r.upstream.scheme == kubeify_core::routing::UpstreamScheme::Https;
         let base = l::domain(i.slug, domain_id);
         let mut chain = Vec::new();
         let mut add = |suffix: &str, spec: Value, out: &mut Vec<Object>| {
@@ -1893,6 +1909,40 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
                 &mut out,
             );
         }
+        for (n, key) in r.middlewares.iter().enumerate() {
+            let Some(cfg) = i.middlewares.get(key) else {
+                continue;
+            };
+            let spec = match cfg {
+                kubeify_core::routing::MiddlewareConfig::BasicAuth { users } => {
+                    let secret_name = format!("{base}-m{n}-auth");
+                    let mut o = Object::typed(
+                        Kind::Secret,
+                        &secret_name,
+                        ns,
+                        &Secret {
+                            metadata: meta(&secret_name, ns, labels),
+                            type_: Some("Opaque".into()),
+                            data: Some(
+                                [(
+                                    "users".to_owned(),
+                                    ByteString(users.join("\n").into_bytes()),
+                                )]
+                                .into_iter()
+                                .collect(),
+                            ),
+                            ..Secret::default()
+                        },
+                    );
+                    o.sensitive = true;
+                    out.push(o);
+                    json!({"basicAuth": {"secret": secret_name, "removeHeader": true,
+                                         "realm": "kubeify"}})
+                }
+                other => kubeify_core::routing::traefik::render_named(other, None),
+            };
+            add(&format!("m{n}"), spec, &mut out);
+        }
         if r.strip_prefix && r.path_prefix != "/" {
             add(
                 "strip",
@@ -1926,7 +1976,7 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
             json!({"secretName": name})
         });
         let route = json!({"match": rule, "kind": "Rule", "priority": prio,
-                           "middlewares": chain, "services": services(r.target_port)});
+                           "middlewares": chain, "services": services(r.target_port, https)});
         out.push(Object::raw(
             Kind::IngressRoute,
             &route_meta(&base, ns, labels, i.cluster),
@@ -1944,7 +1994,7 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
                 json!({"redirectScheme": {"scheme": "https", "permanent": true}}),
             ));
             json!({"match": rule, "kind": "Rule", "priority": prio,
-                   "middlewares": [{"name": mw}], "services": services(r.target_port)})
+                   "middlewares": [{"name": mw}], "services": services(r.target_port, https)})
         } else {
             route
         };

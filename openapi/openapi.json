@@ -4526,6 +4526,262 @@
         }
       }
     },
+    "/api/v1/domains/{domain_id}/middlewares": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "listDomainMiddlewares",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The domain's middlewares, in order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachedMiddleware"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "setDomainMiddlewares",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainMiddlewares"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new list; the edge is updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachedMiddleware"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown or duplicate middlewares, too many, or a database's domain.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "attachDomainMiddleware",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new list (attaching one already attached moves it).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachedMiddleware"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown middleware, too many, or a database's domain.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/middlewares/{middleware_id}": {
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "detachDomainMiddleware",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "middleware_id",
+            "in": "path",
+            "description": "Middleware ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The new list (detaching one that is not attached changes nothing).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachedMiddleware"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/environments/{environment_id}": {
       "get": {
         "tags": [
@@ -12134,6 +12390,181 @@
         }
       }
     },
+    "/api/v1/middlewares/{middleware_id}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getMiddleware",
+        "parameters": [
+          {
+            "name": "middleware_id",
+            "in": "path",
+            "description": "Middleware ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The middleware and the domains using it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MiddlewareDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such middleware (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateMiddleware",
+        "parameters": [
+          {
+            "name": "middleware_id",
+            "in": "path",
+            "description": "Middleware ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MiddlewareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated; the edges using it are updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MiddlewareView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage at the org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such middleware (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (the type cannot change).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "deleteMiddleware",
+        "parameters": [
+          {
+            "name": "middleware_id",
+            "in": "path",
+            "description": "Middleware ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "403": {
+            "description": "Missing domain:manage at the org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such middleware (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Still attached to a domain (`middleware_in_use`): detach it first.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/notification-channels/{id}": {
       "get": {
         "tags": [
@@ -14229,6 +14660,128 @@
           },
           "404": {
             "description": "No such user (by `user_id`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/middlewares": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "listMiddlewares",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The org's named middlewares.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MiddlewareList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "createMiddleware",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MiddlewareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MiddlewareView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage at the org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken (`name_taken`), or the org has 200 middlewares (`too_many`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -24137,6 +24690,28 @@
         },
         "additionalProperties": false
       },
+      "AttachRequest": {
+        "type": "object",
+        "description": "Attach one middleware.",
+        "required": [
+          "middleware_id"
+        ],
+        "properties": {
+          "middleware_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org's middleware."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Where it runs in the domain's list (0 first; default last).",
+            "minimum": 0
+          }
+        }
+      },
       "AttachedGroups": {
         "type": "object",
         "description": "Attached groups.",
@@ -24150,6 +24725,30 @@
               "$ref": "#/components/schemas/VariableGroup"
             },
             "description": "In order."
+          }
+        }
+      },
+      "AttachedMiddleware": {
+        "type": "object",
+        "description": "A named middleware attached to a domain.",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Middleware ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Its kind (`forward_auth`, `basic_auth`, `ip_allow_list`, `headers`,\n`rate_limit`, `redirect_regex`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
           }
         }
       },
@@ -29916,6 +30515,14 @@
             "description": "Container port receiving the traffic (default: the resource's\nfirst port).",
             "minimum": 0
           },
+          "upstream_insecure_skip_verify": {
+            "type": "boolean",
+            "description": "With `https`: accept the backend's certificate without verifying it\n(self-signed). The connection is still encrypted."
+          },
+          "upstream_scheme": {
+            "$ref": "#/components/schemas/UpstreamScheme",
+            "description": "Protocol to the backend (`http` default, `https` for backends that\nonly speak TLS)."
+          },
           "www_redirect": {
             "$ref": "#/components/schemas/WwwRedirect",
             "description": "www ↔ apex redirect."
@@ -29930,7 +30537,8 @@
           "ports",
           "compose",
           "generated_available",
-          "auto_domains"
+          "auto_domains",
+          "route_from_any_server"
         ],
         "properties": {
           "auto_domains": {
@@ -29959,6 +30567,13 @@
             ],
             "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_public_address`, `no_port`, `not_placed`, `compose`,\n`kind_not_routed`). `null` when `generated_available`."
           },
+          "ingress_hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instance's ingress host name: point domains at it with a CNAME\n(null: not set)."
+          },
           "ports": {
             "type": "array",
             "items": {
@@ -29967,6 +30582,10 @@
               "minimum": 0
             },
             "description": "Container ports a domain can target (empty for compose stacks:\nany port of the chosen service)."
+          },
+          "route_from_any_server": {
+            "type": "boolean",
+            "description": "Every server's edge answers every domain (decision n60): DNS may\npoint at any Kubeify server."
           },
           "routing": {
             "oneOf": [
@@ -29978,6 +30597,23 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "DomainMiddlewares": {
+        "type": "object",
+        "description": "The ordered middleware list of a domain.",
+        "required": [
+          "middlewares"
+        ],
+        "properties": {
+          "middlewares": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Middleware IDs of the domain's org, in the order they run (at most\n10)."
           }
         }
       },
@@ -29996,6 +30632,17 @@
                   "$ref": "#/components/schemas/BasicAuthUser"
                 },
                 "description": "Basic-auth users (replaces the list; empty = no basic auth)."
+              },
+              "middlewares": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "description": "The org's named middlewares to apply, in order (replaces the list;\nomit to keep it). See `PUT /domains/{id}/middlewares`."
               }
             }
           }
@@ -30019,6 +30666,9 @@
           "ip_allowlist",
           "basic_auth_users",
           "kind",
+          "upstream_scheme",
+          "upstream_insecure_skip_verify",
+          "middlewares",
           "url",
           "created_at",
           "updated_at"
@@ -30066,6 +30716,13 @@
           "kind": {
             "type": "string",
             "description": "`custom`, `generated` or `preview`."
+          },
+          "middlewares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachedMiddleware"
+            },
+            "description": "Named middlewares applied after the domain's own allowlist, rate\nlimit and basic auth, in this order."
           },
           "path_prefix": {
             "type": "string",
@@ -30120,6 +30777,14 @@
             "type": "string",
             "format": "date-time",
             "description": "Updated."
+          },
+          "upstream_insecure_skip_verify": {
+            "type": "boolean",
+            "description": "With `https`: the backend's certificate is not verified."
+          },
+          "upstream_scheme": {
+            "$ref": "#/components/schemas/UpstreamScheme",
+            "description": "Backend protocol: `http` or `https`."
           },
           "url": {
             "type": "string",
@@ -35086,6 +35751,356 @@
           }
         },
         "additionalProperties": false
+      },
+      "MiddlewareConfig": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Every request is first sent to `address`; a 2xx answer lets it\nthrough (with `auth_response_headers` copied from the answer), any\nother answer is returned to the client.",
+            "required": [
+              "address",
+              "type"
+            ],
+            "properties": {
+              "address": {
+                "type": "string",
+                "description": "The authentication endpoint: an `https://` URL with a public\nhost name (see [`valid_forward_auth_address`])."
+              },
+              "auth_request_headers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Request headers sent to the authentication service (empty:\nall of them)."
+              },
+              "auth_response_headers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Headers copied from the authentication answer into the request\nthat reaches the app (e.g. `Remote-User`)."
+              },
+              "trust_forward_header": {
+                "type": "boolean",
+                "description": "Pass the client's `X-Forwarded-*` headers on to the\nauthentication service."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "forward_auth"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "HTTP basic authentication.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "basic_auth"
+                ]
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "User names (API, database) or `user:hash` lines (documents)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Only these client addresses get through (403 for the others).",
+            "required": [
+              "source_range",
+              "type"
+            ],
+            "properties": {
+              "source_range": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "IPs or CIDRs."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ip_allow_list"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Headers added to (or, with an empty value, removed from) requests\nand responses.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "request": {
+                "type": "object",
+                "description": "Request headers.",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "response": {
+                "type": "object",
+                "description": "Response headers.",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "headers"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Requests per second per client address.",
+            "required": [
+              "average",
+              "burst",
+              "type"
+            ],
+            "properties": {
+              "average": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Average requests per second.",
+                "minimum": 0
+              },
+              "burst": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Burst size.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "rate_limit"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Redirects requests whose URL matches `regex` to `replacement`\n(`${1}` etc. refer to capture groups).",
+            "required": [
+              "regex",
+              "replacement",
+              "type"
+            ],
+            "properties": {
+              "permanent": {
+                "type": "boolean",
+                "description": "301/308 instead of 302/307."
+              },
+              "regex": {
+                "type": "string",
+                "description": "Regular expression matched against the full request URL."
+              },
+              "replacement": {
+                "type": "string",
+                "description": "Target URL."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "redirect_regex"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The typed configuration of a named middleware.\n\nIn the API and the database, `basic_auth.users` holds user names only;\nin a routing document it holds `user:bcrypt-hash` lines."
+      },
+      "MiddlewareDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MiddlewareView",
+            "description": "The middleware."
+          },
+          {
+            "type": "object",
+            "required": [
+              "used_by"
+            ],
+            "properties": {
+              "used_by": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MiddlewareUsage"
+                },
+                "description": "The domains using it."
+              }
+            }
+          }
+        ],
+        "description": "One middleware and where it is used."
+      },
+      "MiddlewareKind": {
+        "type": "string",
+        "description": "Kind of a named middleware (its stable stored name).",
+        "enum": [
+          "forward_auth",
+          "basic_auth",
+          "ip_allow_list",
+          "headers",
+          "rate_limit",
+          "redirect_regex"
+        ]
+      },
+      "MiddlewareList": {
+        "type": "object",
+        "description": "An org's middlewares.",
+        "required": [
+          "middlewares"
+        ],
+        "properties": {
+          "middlewares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MiddlewareView"
+            },
+            "description": "By name."
+          }
+        }
+      },
+      "MiddlewareRequest": {
+        "type": "object",
+        "description": "Create or replace a middleware.",
+        "required": [
+          "name",
+          "config"
+        ],
+        "properties": {
+          "basic_auth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BasicAuthUser"
+            },
+            "description": "`basic_auth` only: the users (replaces the list; a user without a\npassword keeps the current one)."
+          },
+          "config": {
+            "$ref": "#/components/schemas/MiddlewareConfig",
+            "description": "Typed configuration. Its `type` cannot change on update. For\n`basic_auth` the `users` field is ignored: send `basic_auth`."
+          },
+          "description": {
+            "type": "string",
+            "description": "Free text (at most 500 characters)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (lowercase letters, digits, `-`; starts with a letter; unique\nin the org)."
+          }
+        }
+      },
+      "MiddlewareUsage": {
+        "type": "object",
+        "description": "A domain using a middleware.",
+        "required": [
+          "domain_id",
+          "hostname",
+          "path_prefix",
+          "resource_id"
+        ],
+        "properties": {
+          "domain_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Domain."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Path prefix."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          }
+        }
+      },
+      "MiddlewareView": {
+        "type": "object",
+        "description": "A middleware as the API shows it (basic auth: user names only).",
+        "required": [
+          "id",
+          "org_id",
+          "name",
+          "kind",
+          "config",
+          "description",
+          "domains",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/MiddlewareConfig",
+            "description": "Typed configuration."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "description": {
+            "type": "string",
+            "description": "Free text."
+          },
+          "domains": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many domains use it."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MiddlewareKind",
+            "description": "Kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (unique in the org): lowercase letters, digits and `-`."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          }
+        }
       },
       "MyInvite": {
         "type": "object",
@@ -40587,6 +41602,13 @@
             ],
             "description": "Typed panel domain, required to disable the bootstrap port."
           },
+          "ingress_hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ingress host name (\"\" to remove)."
+          },
           "panel_domain": {
             "type": [
               "string",
@@ -40600,6 +41622,13 @@
               "null"
             ],
             "description": "Wildcard base (\"\" to remove)."
+          },
+          "route_from_any_server": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Route from any server (n60)."
           },
           "sslip_enabled": {
             "type": [
@@ -40616,12 +41645,20 @@
         "required": [
           "bootstrap_disabled",
           "sslip_enabled",
-          "sslip_suffix"
+          "sslip_suffix",
+          "route_from_any_server"
         ],
         "properties": {
           "bootstrap_disabled": {
             "type": "boolean",
             "description": "The bootstrap port no longer serves the dashboard (it still carries\nthe agents' join endpoint)."
+          },
+          "ingress_hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host name app domains point at with a CNAME (e.g.\n`ingress.example.com`, whose A/AAAA records list one or more\nKubeify servers). Shown in domain setup instructions and accepted by\nDNS checks; Kubeify does not manage its records. Null: not set."
           },
           "panel_domain": {
             "type": [
@@ -40643,6 +41680,10 @@
               "null"
             ],
             "description": "Wildcard base for generated names (`apps.example.com` → names like\n`web-production-shop.apps.example.com`; needs a `*.apps.example.com`\nDNS record)."
+          },
+          "route_from_any_server": {
+            "type": "boolean",
+            "description": "Every server's edge answers every domain and forwards it over the\nmesh to the server running the app (decision n60). On by default."
           },
           "sslip_enabled": {
             "type": "boolean",
@@ -44832,6 +45873,14 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpstreamScheme": {
+        "type": "string",
+        "description": "Protocol the edge speaks to a domain's backend.",
+        "enum": [
+          "http",
+          "https"
+        ]
       },
       "Usage": {
         "type": "object",

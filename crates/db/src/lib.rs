@@ -58,6 +58,7 @@ pub mod lock;
 pub mod mail;
 pub mod master_key;
 pub mod mesh;
+pub mod middlewares;
 pub mod migrate;
 pub mod notify;
 pub mod ops;

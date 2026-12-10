@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT server_id AS \"id!: ServerId\" FROM cluster_nodes\n           WHERE state <> 'removed' AND server_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "server_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "34f8f5ecc8f7df5de05fe28d4d574c4d0b32022b01be6fd7207d6280d5c9d4cb"
+}

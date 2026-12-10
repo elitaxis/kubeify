@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dm.domain_id, dm.position, m.id AS middleware_id, m.name, m.kind\n           FROM domain_middlewares dm JOIN routing_middlewares m ON m.id = dm.middleware_id\n           WHERE dm.domain_id = ANY($1)\n           ORDER BY dm.domain_id, dm.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "domain_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domain_middlewares",
+            "name": "domain_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domain_middlewares",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "middleware_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "routing_middlewares",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_middlewares",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_middlewares",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fbc943f03588298ab7f59ee4b3a9247a876d3ff99f07d3e7f813203ef5f8d01a"
+}

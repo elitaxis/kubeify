@@ -56,6 +56,10 @@ pub struct Domain {
     pub basic_auth_sealed: Option<Vec<u8>>,
     /// `custom`, `generated`, `preview`.
     pub kind: String,
+    /// Backend protocol (`http`, `https`).
+    pub upstream_scheme: String,
+    /// Skip the HTTPS backend's certificate check.
+    pub upstream_insecure: bool,
     /// Creator.
     pub created_by: Option<UserId>,
     /// Created.
@@ -96,6 +100,10 @@ pub struct DomainWrite {
     pub basic_auth_users: Vec<String>,
     /// Sealed lines.
     pub basic_auth_sealed: Option<Vec<u8>>,
+    /// Backend protocol (`http`, `https`).
+    pub upstream_scheme: String,
+    /// Skip the HTTPS backend's certificate check.
+    pub upstream_insecure: bool,
 }
 
 /// Domains of a resource (hostname, path order).
@@ -110,7 +118,7 @@ pub async fn list_for_resource<'e>(
            resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
-           basic_auth_users, basic_auth_sealed, kind,
+           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE resource_id = $1 ORDER BY hostname, path_prefix, id"#,
         resource as ResourceId,
@@ -132,7 +140,7 @@ pub async fn list_for_resources<'e>(
            resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
-           basic_auth_users, basic_auth_sealed, kind,
+           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE resource_id = ANY($1)
            ORDER BY resource_id, hostname, path_prefix, id"#,
@@ -151,7 +159,7 @@ pub async fn get<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Domain>,
            resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
-           basic_auth_users, basic_auth_sealed, kind,
+           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE id = $1"#,
         id,
@@ -172,7 +180,7 @@ pub async fn by_hostname<'e>(
            resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
-           basic_auth_users, basic_auth_sealed, kind,
+           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE hostname = $1 ORDER BY path_prefix"#,
         hostname,
@@ -194,7 +202,7 @@ pub async fn alias_owners<'e>(
            resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
-           basic_auth_users, basic_auth_sealed, kind,
+           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains
            WHERE (www_redirect = 'www_to_apex' AND 'www.' || hostname = $1)
@@ -278,9 +286,10 @@ pub async fn insert(
         r#"INSERT INTO domains (id, org_id, project_id, environment_id, resource_id, component,
                hostname, path_prefix, strip_prefix, target_port, https_redirect, www_redirect,
                request_headers, response_headers, ip_allowlist, rate_limit_average,
-               rate_limit_burst, basic_auth_users, basic_auth_sealed, kind, created_by)
+               rate_limit_burst, basic_auth_users, basic_auth_sealed, kind, created_by,
+               upstream_scheme, upstream_insecure)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                   $18, $19, $20, $21)"#,
+                   $18, $19, $20, $21, $22, $23)"#,
         id,
         org as OrgId,
         project as ProjectId,
@@ -302,6 +311,8 @@ pub async fn insert(
         w.basic_auth_sealed,
         kind,
         created_by as Option<UserId>,
+        w.upstream_scheme,
+        w.upstream_insecure,
     )
     .execute(conn)
     .await?;
@@ -315,7 +326,8 @@ pub async fn update(conn: &mut PgConnection, id: Uuid, w: &DomainWrite) -> Resul
                strip_prefix = $5, target_port = $6, https_redirect = $7, www_redirect = $8,
                request_headers = $9, response_headers = $10, ip_allowlist = $11,
                rate_limit_average = $12, rate_limit_burst = $13, basic_auth_users = $14,
-               basic_auth_sealed = $15, updated_at = now()
+               basic_auth_sealed = $15, upstream_scheme = $16, upstream_insecure = $17,
+               updated_at = now()
            WHERE id = $1"#,
         id,
         w.component,
@@ -332,6 +344,8 @@ pub async fn update(conn: &mut PgConnection, id: Uuid, w: &DomainWrite) -> Resul
         w.rate_limit_burst,
         &w.basic_auth_users,
         w.basic_auth_sealed,
+        w.upstream_scheme,
+        w.upstream_insecure,
     )
     .execute(conn)
     .await?;
@@ -360,7 +374,7 @@ pub async fn routed_on_server<'e>(
            d.resource_id AS "resource_id: ResourceId", d.component, d.hostname, d.path_prefix,
            d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,
            d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,
-           d.basic_auth_users, d.basic_auth_sealed, d.kind,
+           d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,
            d.created_by AS "created_by: UserId", d.created_at, d.updated_at
            FROM domains d
            JOIN resources r ON r.id = d.resource_id
@@ -412,8 +426,72 @@ pub async fn servers_to_sync<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>
              AND (s.is_control_plane
                   OR EXISTS (SELECT 1 FROM server_routing sr WHERE sr.server_id = s.id)
                   OR EXISTS (SELECT 1 FROM resources r JOIN domains d ON d.resource_id = r.id
-                             WHERE r.server_id = s.id))
+                             WHERE r.server_id = s.id)
+                  -- Route from any server (n60): every app server's edge
+                  -- forwards the others' domains.
+                  OR ((SELECT route_from_any_server FROM routing_settings WHERE singleton)
+                      AND s.purpose <> 'builds'
+                      AND NOT EXISTS (SELECT 1 FROM cluster_nodes n
+                                      WHERE n.server_id = s.id AND n.state <> 'removed')
+                      AND EXISTS (SELECT 1 FROM domains)))
            ORDER BY s.id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// A routed domain and the server that owns it, for other servers'
+/// forwarding (decision n60): live HTTP domains of resources placed on a
+/// server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedEverywhere {
+    /// Owning server.
+    pub server_id: ServerId,
+    /// Org.
+    pub org_id: OrgId,
+    /// Host name.
+    pub hostname: String,
+    /// Path prefix.
+    pub path_prefix: String,
+    /// HTTP → HTTPS.
+    pub https_redirect: bool,
+    /// www redirect.
+    pub www_redirect: String,
+    /// It has an IP allowlist (its own or an attached middleware).
+    pub restricted: bool,
+}
+
+/// Every live HTTP domain with its owning server.
+pub async fn routed_everywhere<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<RoutedEverywhere>, DbError> {
+    Ok(sqlx::query_as!(
+        RoutedEverywhere,
+        r#"SELECT r.server_id AS "server_id!: ServerId", d.org_id AS "org_id: OrgId",
+                  d.hostname, d.path_prefix, d.https_redirect, d.www_redirect,
+                  (cardinality(d.ip_allowlist) > 0
+                   OR EXISTS (SELECT 1 FROM domain_middlewares dm
+                              JOIN routing_middlewares m ON m.id = dm.middleware_id
+                              WHERE dm.domain_id = d.id AND m.kind = 'ip_allow_list'))
+                      AS "restricted!"
+           FROM domains d
+           JOIN resources r ON r.id = d.resource_id
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE r.server_id IS NOT NULL AND r.deleted_at IS NULL AND en.deleted_at IS NULL
+             AND p.deleted_at IS NULL AND r.kind <> 'database'
+           ORDER BY d.hostname, d.path_prefix, d.id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Servers that are nodes of a Kubernetes cluster (their own ingress owns
+/// 80/443; their edge never forwards).
+pub async fn cluster_node_servers<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT server_id AS "id!: ServerId" FROM cluster_nodes
+           WHERE state <> 'removed' AND server_id IS NOT NULL"#,
     )
     .fetch_all(e)
     .await?)
@@ -436,6 +514,11 @@ pub struct RoutingSettings {
     pub sslip_enabled: bool,
     /// Its DNS suffix.
     pub sslip_suffix: String,
+    /// Every edge forwards every routed domain to its owner over the mesh
+    /// (decision n60).
+    pub route_from_any_server: bool,
+    /// The host name app domains CNAME to (DNS hints and instructions).
+    pub ingress_hostname: Option<String>,
 }
 
 /// The instance settings (the row always exists).
@@ -443,7 +526,7 @@ pub async fn settings<'e>(e: impl PgExecutor<'e>) -> Result<RoutingSettings, DbE
     Ok(sqlx::query_as!(
         RoutingSettings,
         r#"SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,
-                  sslip_enabled, sslip_suffix
+                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname
            FROM routing_settings WHERE singleton"#,
     )
     .fetch_one(e)
@@ -459,7 +542,8 @@ pub async fn put_settings(
     sqlx::query!(
         r#"UPDATE routing_settings SET panel_domain = $1, bootstrap_disabled = $2,
                preview_base_domain = $3, sslip_enabled = $4, sslip_suffix = $5,
-               updated_at = now(), updated_by = $6, panel_domain_pending = $7
+               updated_at = now(), updated_by = $6, panel_domain_pending = $7,
+               route_from_any_server = $8, ingress_hostname = $9
            WHERE singleton"#,
         s.panel_domain,
         s.bootstrap_disabled,
@@ -468,6 +552,8 @@ pub async fn put_settings(
         s.sslip_suffix,
         by as Option<UserId>,
         s.panel_domain_pending,
+        s.route_from_any_server,
+        s.ingress_hostname,
     )
     .execute(conn)
     .await?;

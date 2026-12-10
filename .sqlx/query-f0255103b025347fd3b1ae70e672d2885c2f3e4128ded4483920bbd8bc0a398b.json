@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,\n                  sslip_enabled, sslip_suffix\n           FROM routing_settings WHERE singleton",
+  "query": "SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,\n                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname\n           FROM routing_settings WHERE singleton",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,28 @@
             "name": "sslip_suffix"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "route_from_any_server",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "route_from_any_server"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ingress_hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "ingress_hostname"
+          }
+        }
       }
     ],
     "parameters": {
@@ -79,8 +101,10 @@
       false,
       true,
       false,
-      false
+      false,
+      false,
+      true
     ]
   },
-  "hash": "56029683c1435c9a4d1979f3196555e5745cb801e865a5776189363d10767e5c"
+  "hash": "f0255103b025347fd3b1ae70e672d2885c2f3e4128ded4483920bbd8bc0a398b"
 }

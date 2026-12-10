@@ -37,9 +37,15 @@ use std::time::Duration;
 
 use kubeify_core::deploy::naming;
 use kubeify_core::deploy::spec::ResourceSpec;
-use kubeify_core::routing::model::{AcmeTarget, WwwRedirect, www_alias};
+use kubeify_core::routing::middleware::MiddlewareConfig;
+use kubeify_core::routing::model::{
+    AcmeTarget, Forwarding, MESH_INGRESS_CAPABILITY, MeshIngress, PanelForward, Peer,
+    UpstreamScheme, WwwRedirect, parse_cidr, www_alias,
+};
 use kubeify_core::routing::names::{self, Base};
-use kubeify_core::routing::{ControlPlaneRouting, HttpRoute, RateLimit, ServerRouting};
+use kubeify_core::routing::{
+    ControlPlaneRouting, HttpRoute, RateLimit, ServerRouting, Upstream, forward,
+};
 use kubeify_core::{Error as CoreError, ServerId};
 use kubeify_db::routing as db;
 use kubeify_db::{LeaderConfig, LeaderElection, Leadership};
@@ -90,6 +96,43 @@ pub const BACKSTOP_INTERVAL: Duration = Duration::from_secs(180);
 const EVENT_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Secret purpose of sealed basic-auth lines.
 pub const BASIC_AUTH_PURPOSE: &str = "routing.basic_auth";
+/// Secret purpose of a basic-auth middleware's sealed lines.
+pub const MIDDLEWARE_BASIC_AUTH_PURPOSE: &str = "routing.middleware.basic_auth";
+
+/// The sealing context of a basic-auth middleware's `user:hash` lines.
+#[must_use]
+pub fn middleware_auth_context(org: kubeify_core::OrgId, middleware: Uuid) -> SecretContext {
+    SecretContext::org(org, MIDDLEWARE_BASIC_AUTH_PURPOSE).for_object(middleware)
+}
+
+/// A stored middleware as a routing document carries it: its typed
+/// configuration, basic auth with the decrypted `user:hash` lines. `None`
+/// when the stored row does not parse or validate (the routes using it are
+/// left out: never served without their middleware).
+pub async fn document_middleware(
+    state: &AppState,
+    m: &kubeify_db::middlewares::Middleware,
+) -> Result<Option<MiddlewareConfig>, CoreError> {
+    let Ok(mut cfg) = serde_json::from_value::<MiddlewareConfig>(m.config.clone()) else {
+        return Ok(None);
+    };
+    if let MiddlewareConfig::BasicAuth { users } = &mut cfg {
+        let Some(sealed) = &m.secret_sealed else {
+            return Ok(None);
+        };
+        let plain = state
+            .keyring
+            .decrypt(&middleware_auth_context(m.org_id, m.id), sealed)
+            .await
+            .map_err(internal)?;
+        *users = String::from_utf8_lossy(plain.expose())
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    Ok(cfg.validate().is_ok().then_some(cfg))
+}
 
 fn internal(e: impl std::error::Error + Send + Sync + 'static) -> CoreError {
     CoreError::internal(e)
@@ -146,6 +189,113 @@ pub async fn http_route(state: &AppState, d: &db::Domain) -> Result<HttpRoute, C
             }),
             _ => None,
         },
+        middlewares: Vec::new(),
+        upstream: Upstream {
+            scheme: UpstreamScheme::parse(&d.upstream_scheme),
+            insecure_skip_verify: d.upstream_insecure,
+        },
+    })
+}
+
+/// A server's mesh address as the mesh allocator stored it
+/// (`servers.mesh`: WireGuard's `overlay_ip`, Tailscale's `address`).
+#[must_use]
+pub fn mesh_ip(mesh: &serde_json::Value) -> Option<IpAddr> {
+    ["overlay_ip", "address"]
+        .iter()
+        .find_map(|k| mesh[*k].as_str())
+        .and_then(|a| a.split('/').next())
+        .and_then(|a| a.trim().parse().ok())
+}
+
+/// Route from any server (decision n60): who forwards, to whom.
+#[derive(Debug, Default)]
+pub struct Ingress {
+    /// The instance setting is on and there is a mesh.
+    pub enabled: bool,
+    /// Servers whose edges have mesh entrypoints (eligible, capable, with
+    /// a mesh address), by ID.
+    pub peers: std::collections::BTreeMap<ServerId, IpAddr>,
+    /// The mesh's ranges (PROXY protocol / forwarded headers trust).
+    pub trusted: Vec<String>,
+}
+
+/// The servers whose edges forward every domain (route from any server on,
+/// a mesh, an app server with a capable agent and a mesh address).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn ingress_servers(state: &AppState) -> Result<Vec<ServerId>, CoreError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let settings = db::settings(&mut *conn).await?;
+    Ok(ingress(state, &mut conn, &settings)
+        .await?
+        .peers
+        .into_keys()
+        .collect())
+}
+
+/// Builds the [`Ingress`] view (one pass over servers and mesh settings).
+pub async fn ingress(
+    state: &AppState,
+    conn: &mut PgConnection,
+    settings: &db::RoutingSettings,
+) -> Result<Ingress, CoreError> {
+    if !settings.route_from_any_server {
+        return Ok(Ingress::default());
+    }
+    let Some(mesh) = kubeify_db::mesh::settings(&mut *conn).await? else {
+        return Ok(Ingress::default());
+    };
+    let trusted: Vec<String> = match mesh.provider.as_str() {
+        "wireguard" => mesh
+            .overlay_cidr
+            .iter()
+            .filter_map(|c| parse_cidr(c))
+            .collect(),
+        "tailscale" => state
+            .config
+            .agent
+            .mesh
+            .tailscale_prefixes
+            .iter()
+            .filter_map(|n| parse_cidr(&n.to_string()))
+            .collect(),
+        _ => return Ok(Ingress::default()),
+    };
+    if trusted.is_empty() {
+        return Ok(Ingress::default());
+    }
+    let capable: std::collections::BTreeSet<ServerId> =
+        kubeify_db::servers::with_capability(&mut *conn, MESH_INGRESS_CAPABILITY)
+            .await?
+            .into_iter()
+            .collect();
+    let nodes: std::collections::BTreeSet<ServerId> = db::cluster_node_servers(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    let mut peers = std::collections::BTreeMap::new();
+    for s in kubeify_db::servers::list_servers(&mut *conn, false).await? {
+        if s.purpose == kubeify_core::deploy::build::ServerPurpose::Builds
+            || nodes.contains(&s.id)
+            || !capable.contains(&s.id)
+        {
+            continue;
+        }
+        if let Some(ip) = mesh_ip(&s.mesh) {
+            peers.insert(s.id, ip);
+        }
+    }
+    Ok(Ingress {
+        enabled: true,
+        peers,
+        trusted,
     })
 }
 
@@ -236,10 +386,45 @@ pub async fn document(
             id: server.to_string(),
         })?;
     let settings = db::settings(&mut *conn).await?;
+    // Agents of earlier releases ignore named middlewares, backend options
+    // and forwarding: a route needing them is left out (never served
+    // without its forward-auth), and nothing is forwarded.
+    let capable = kubeify_db::servers::with_capability(&mut *conn, MESH_INGRESS_CAPABILITY)
+        .await?
+        .contains(&server);
+    let mut attached: std::collections::BTreeMap<Uuid, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut middlewares = std::collections::BTreeMap::new();
+    let mut broken = std::collections::BTreeSet::new();
+    for (domain, _, m) in kubeify_db::middlewares::for_server(&mut *conn, server).await? {
+        let key = m.id.to_string();
+        if !middlewares.contains_key(&key) && !broken.contains(&key) {
+            match document_middleware(state, &m).await? {
+                Some(cfg) => {
+                    middlewares.insert(key.clone(), cfg);
+                }
+                None => {
+                    tracing::warn!(middleware = %m.id, "skipping a middleware that fails validation");
+                    broken.insert(key.clone());
+                }
+            }
+        }
+        attached.entry(domain).or_default().push(key);
+    }
     let mut routes = Vec::new();
     let mut edge_hosts = Vec::new();
     for d in db::routed_on_server(&mut *conn, server).await? {
-        let r = http_route(state, &d).await?;
+        let mut r = http_route(state, &d).await?;
+        r.middlewares = attached.remove(&d.id).unwrap_or_default();
+        if r.middlewares.iter().any(|m| broken.contains(m)) {
+            tracing::warn!(domain = %d.id, "not routing a domain whose middleware is invalid");
+            continue;
+        }
+        if !capable && (!r.middlewares.is_empty() || r.upstream != Upstream::default()) {
+            tracing::warn!(domain = %d.id, server = %server,
+                "not routing a domain with middlewares or an HTTPS backend: the server's agent is too old");
+            continue;
+        }
         // Rows written before a validation rule existed (or changed behind
         // the API's back) never reach the agent, which would refuse the
         // whole document and so every other domain on the server.
@@ -258,6 +443,8 @@ pub async fn document(
         }
         routes.push(r);
     }
+    // Only the middlewares some route uses travel.
+    middlewares.retain(|k, _| routes.iter().any(|r| r.middlewares.contains(k)));
     // Public databases' domains: no HTTP route (the edge forwards their
     // public port as TCP), but a TLS name, so the certificates leader
     // orders and renews their certificate (HTTP-01 reaches the challenge
@@ -307,16 +494,106 @@ pub async fn document(
             Vec::new(),
         )
     };
+    let (mesh, forwarding) = if capable {
+        forwarding(state, conn, &srv, &settings).await?
+    } else {
+        (None, Forwarding::default())
+    };
     Ok(Document {
         spec: ServerRouting {
             revision: 0,
             routes,
             acme,
             control_plane,
+            middlewares,
+            mesh,
+            forwarding,
         },
         edge_hosts,
         control_plane_hosts,
     })
+}
+
+/// The mesh entrypoints and forwarding of `srv` (decision n60): nothing
+/// when route from any server is off, there is no mesh, or the server is
+/// not an app server with a mesh address (build servers and Kubernetes
+/// nodes never forward). A server dedicated to an org forwards only that
+/// org's names (and the control plane's).
+async fn forwarding(
+    state: &AppState,
+    conn: &mut PgConnection,
+    srv: &kubeify_db::servers::Server,
+    settings: &db::RoutingSettings,
+) -> Result<(Option<MeshIngress>, Forwarding), CoreError> {
+    let ing = ingress(state, conn, settings).await?;
+    let Some(address) = ing.peers.get(&srv.id).copied().filter(|_| ing.enabled) else {
+        return Ok((None, Forwarding::default()));
+    };
+    let key = |s: ServerId| s.to_string();
+    let owned: Vec<forward::OwnedRoute> = db::routed_everywhere(&mut *conn)
+        .await?
+        .into_iter()
+        .filter(|d| srv.dedicated_org_id.is_none_or(|o| o == d.org_id) || d.server_id == srv.id)
+        .map(|d| forward::OwnedRoute {
+            owner: key(d.server_id),
+            hostname: d.hostname,
+            path_prefix: d.path_prefix,
+            https_redirect: d.https_redirect,
+            www_redirect: WwwRedirect::parse(&d.www_redirect),
+            restricted: d.restricted,
+        })
+        .collect();
+    let reachable: std::collections::BTreeSet<String> = ing.peers.keys().map(|s| key(*s)).collect();
+    let plan = forward::plan(&key(srv.id), &owned, &reachable);
+    let mut used: std::collections::BTreeSet<String> =
+        plan.peers().into_iter().map(str::to_owned).collect();
+    // The control plane's names, from servers that are not control-plane
+    // hosts (`*.example.com` may point anywhere, the panel included).
+    let panel = if srv.is_control_plane {
+        None
+    } else {
+        let mut names: Vec<String> = settings
+            .panel_domain
+            .iter()
+            .chain(settings.panel_domain_pending.iter())
+            .cloned()
+            .chain(public_base_host(state))
+            .collect();
+        names.sort();
+        names.dedup();
+        let cps: Vec<String> = db::control_plane_servers(&mut *conn)
+            .await?
+            .into_iter()
+            .filter(|c| ing.peers.contains_key(c))
+            .map(key)
+            .collect();
+        (!names.is_empty() && !cps.is_empty()).then(|| {
+            used.extend(cps.iter().cloned());
+            PanelForward { names, peers: cps }
+        })
+    };
+    let peers = ing
+        .peers
+        .iter()
+        .filter(|(s, _)| used.contains(&key(**s)))
+        .map(|(s, ip)| Peer {
+            key: key(*s),
+            address: *ip,
+        })
+        .collect();
+    Ok((
+        Some(MeshIngress {
+            address,
+            trusted: ing.trusted,
+        }),
+        Forwarding {
+            peers,
+            tls: plan.tls,
+            http: plan.http,
+            relay: plan.relay,
+            panel,
+        },
+    ))
 }
 
 /// SHA-256 of a document (revision excluded).
@@ -567,6 +844,41 @@ pub fn records_status(pushed: i64, applied: u64) -> bool {
 /// also calls [`generated_changed`], once (not once per server kicked).
 pub fn kick(state: &AppState, server: ServerId) {
     sync_in_background(state, server);
+    peers_changed();
+}
+
+fn peers_wake() -> &'static tokio::sync::Notify {
+    static W: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    W.get_or_init(tokio::sync::Notify::new)
+}
+
+/// A change that may move a name between servers (a domain written or
+/// removed, a resource moved, deleted or restored): every server's
+/// forwarding may differ (decision n60). Bursts within a second cause one
+/// re-sync of every server on this instance; a server whose document did
+/// not change gets no push (its hash is the same).
+pub fn peers_changed() {
+    peers_wake().notify_one();
+}
+
+/// Every instance: re-syncs every server after [`peers_changed`].
+async fn on_peers_changed(state: AppState, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = peers_wake().notified() => {}
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(EVENT_DEBOUNCE) => {}
+        }
+        let on = db::settings(&state.pool)
+            .await
+            .is_ok_and(|s| s.route_from_any_server);
+        if on {
+            sync_all(&state).await;
+        }
+    }
 }
 
 /// Syncs `server` in the background (no generated-domain wake-up).
@@ -816,6 +1128,8 @@ pub async fn insert_generated(
             rate_limit_burst: None,
             basic_auth_users: Vec::new(),
             basic_auth_sealed: None,
+            upstream_scheme: "http".into(),
+            upstream_insecure: false,
         },
         None,
     )
@@ -1021,6 +1335,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
             move |leadership| run(s.clone(), leadership),
         )),
         tokio::spawn(on_events(state.clone(), stop.clone())),
+        tokio::spawn(on_peers_changed(state.clone(), stop.clone())),
     ]
 }
 
