@@ -231,6 +231,8 @@ async fn finish(
     if end.state == DeploymentState::Succeeded && d.trigger()?.creates_release() {
         db::set_current_deployment(&state.pool, d.resource_id, d.id).await?;
         retire_images(state, d).await;
+        // Scan the release's images for vulnerabilities (in the background).
+        crate::vulnscan::after_deploy(state, d.id);
     }
     Ok(())
 }

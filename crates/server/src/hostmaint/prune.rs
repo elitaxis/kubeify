@@ -190,6 +190,7 @@ async fn keep(state: &AppState, server: Uuid) -> Result<Keep, CoreError> {
         d.registry_image.clone(),
         crate::backup::HELPER_IMAGE.to_owned(),
         crate::k8s::files::HELPER_IMAGE.to_owned(),
+        kubeify_core::vulnscan::TRIVY_IMAGE.to_owned(),
     ]);
     k.managed_registry = kubeify_db::builds::managed_registry(&state.pool)
         .await

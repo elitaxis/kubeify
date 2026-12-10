@@ -269,6 +269,7 @@ impl Server {
         tasks.extend(crate::k8s::reconcile::start(&state, &background));
         tasks.extend(crate::clusters::start(&state, &background));
         tasks.extend(crate::hostmaint::start(&state, &background));
+        tasks.extend(crate::vulnscan::start(&state, &background));
         tasks.extend(crate::selfbackup::start(&state, &background));
         tasks.extend(crate::selfupdate::start(&state, &background));
         tasks.extend(crate::notify::start(&state, &background));
