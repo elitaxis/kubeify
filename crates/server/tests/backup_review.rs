@@ -520,7 +520,13 @@ async fn pruning_skips_backups_in_use() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crashed_prune_does_not_wedge_the_backup() {
     use kubeify_server::backup::schedule::{Pruned, prune_backup, tick};
-    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    // The test drives `tick` itself: the server's own scheduler pass would
+    // race it for the copyless backup below.
+    let c = setup_holding(
+        kubeify_server::backup::ROLE,
+        &[("KUBEIFY_JOBS_ENABLED", "false")],
+    )
+    .await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let org = c.org.to_string();
     let (_, env) = project(&owner, &org, "Crash").await;
