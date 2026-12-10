@@ -163,9 +163,11 @@ async fn apply_upgrades_only_named_packages_and_saves_rollback_files() {
     assert!(back.error.is_none(), "{:?}", back.error);
     assert_eq!(host.version("curl"), "8.14.1-2");
     assert!(
+        host.calls().iter().any(|c| c.contains(" install ")
+            && c.contains("--allow-downgrades")
+            && c.ends_with("curl_8.14.1-2_amd64.deb")),
+        "{:?}",
         host.calls()
-            .iter()
-            .any(|c| c.contains("--allow-downgrades /"))
     );
 }
 
@@ -203,8 +205,11 @@ async fn a_resumed_apply_keeps_the_rollback_originals() {
     );
     assert!(c.rollback_available);
     let saved = hm.load_saved("run-resume");
-    assert_eq!(saved.packages["docker-ce"].0, "5:29.0.0-1");
-    assert_eq!(saved.originals["docker-ce"], "5:29.0.0-1");
+    assert_eq!(saved.packages["docker-ce:amd64"].0, "5:29.0.0-1");
+    assert_eq!(
+        saved.scopes["docker-ce"].before["docker-ce:amd64"],
+        "5:29.0.0-1"
+    );
     // The control plane's rollback restores the original.
     let back = hm
         .apply(
@@ -705,7 +710,9 @@ async fn installs_exactly_the_resolved_transaction() {
                 "{install}"
             );
             assert!(
-                calls.iter().any(|c| c == "apt-mark auto libnew"),
+                calls
+                    .iter()
+                    .any(|c| c == "apt-mark -o Debug::NoLocking=true auto libnew"),
                 "{calls:?}"
             );
         } else {
@@ -822,6 +829,13 @@ Upgrade  1 Package
         async fn reboot(&self) -> Result<(), String> {
             self.0.reboot().await
         }
+        async fn lock_packages(
+            &self,
+            apt: bool,
+            wait: std::time::Duration,
+        ) -> Result<Option<host::PkgLock>, String> {
+            self.0.lock_packages(apt, wait).await
+        }
     }
     let inner = FakeHost::dnf()
         .with(
@@ -850,4 +864,566 @@ Upgrade  1 Package
     assert_eq!(err.code, "runtime_change_refused", "{}", err.message);
     assert!(err.message.contains("runc"), "{}", err.message);
     assert_eq!(inner.version("libssl3t64"), "3.5.1-1.el9");
+}
+
+/// A host where upgrading `libfoo` (a security update) pulls in the new
+/// `libnew` and removes `oldtool`.
+fn removal_host(manager: &str) -> FakeHost {
+    let host = if manager == "dnf" {
+        FakeHost::dnf()
+    } else {
+        FakeHost::apt()
+    };
+    let host = host
+        .with("libfoo", "1.0-1", Some(("1.0-2", "trixie-security")))
+        .with("oldtool", "2.0-1", None);
+    host.edit(|s| {
+        s.depends.insert("libfoo".into(), vec!["libnew".into()]);
+        s.removes.insert("libfoo".into(), vec!["oldtool".into()]);
+        s.candidates
+            .insert("libnew".into(), ("1.0-1".into(), "trixie".into()));
+        s.repo
+            .entry("libnew".into())
+            .or_default()
+            .insert("1.0-1".into());
+    });
+    host
+}
+
+fn forward(run: &str) -> pb::HostUpdateApply {
+    pb::HostUpdateApply {
+        packages: vec![target("libfoo", "1.0-2")],
+        rollback_on_failure: true,
+        run_id: run.into(),
+        ..Default::default()
+    }
+}
+
+fn writes(host: &FakeHost) -> Vec<String> {
+    host.calls()
+        .into_iter()
+        .filter(|c| {
+            (c.contains(" install ") || c.contains(" remove ") || c.contains(" downgrade "))
+                && !c.contains(" -s ")
+                && !c.contains("--assumeno")
+        })
+        .collect()
+}
+
+/// Sol R3 B2/P2: an automatic run refuses any transaction that removes a
+/// package, before any change.
+#[tokio::test]
+async fn automatic_runs_refuse_removals() {
+    for manager in ["apt", "dnf"] {
+        let host = removal_host(manager);
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let latch = Latch {
+            host: host.clone(),
+            calls_at_latch: Mutex::new(None),
+        };
+        let out = hm
+            .apply(
+                None,
+                &pb::HostUpdateApply {
+                    refuse_removals: true,
+                    ..forward("run-auto-rm")
+                },
+                &latch,
+                &CancellationToken::new(),
+            )
+            .await;
+        let err = out.error.expect("refused");
+        assert_eq!(err.code, "removal_refused", "{manager}: {}", err.message);
+        assert!(err.message.contains("oldtool"), "{}", err.message);
+        assert!(latch.calls_at_latch.lock().unwrap().is_none(), "{manager}");
+        assert_eq!(host.version("libfoo"), "1.0-1");
+        assert_eq!(host.version("oldtool"), "2.0-1");
+        assert!(writes(&host).is_empty(), "{manager}: {:?}", host.calls());
+    }
+}
+
+/// Sol R3 B2/P2: a person's run removes a package only when its installed
+/// version was saved as a package file (so a rollback can put it back).
+#[tokio::test]
+async fn manual_removals_need_a_saved_package_file() {
+    for manager in ["apt", "dnf"] {
+        // The repository no longer serves oldtool 2.0-1: it cannot be saved.
+        let host = removal_host(manager);
+        host.edit(|s| {
+            s.repo.remove("oldtool");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let out = hm
+            .apply(
+                None,
+                &forward("run-rm-1"),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let err = out.error.expect("refused");
+        assert_eq!(
+            err.code, "removal_unrestorable",
+            "{manager}: {}",
+            err.message
+        );
+        assert!(err.message.contains("oldtool"), "{}", err.message);
+        assert_eq!(host.version("oldtool"), "2.0-1");
+        assert!(writes(&host).is_empty(), "{manager}: {:?}", host.calls());
+
+        // Saved: the update goes ahead and reports the removal and the new
+        // package.
+        let host = removal_host(manager);
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let sink = Sink::default();
+        let out = hm
+            .apply(None, &forward("run-rm-2"), &sink, &CancellationToken::new())
+            .await;
+        assert!(out.error.is_none(), "{manager}: {:?}", out.error);
+        assert_eq!(host.version("libfoo"), "1.0-2");
+        assert_eq!(host.version("libnew"), "1.0-1");
+        assert_eq!(host.version("oldtool"), "", "{manager}: removed");
+        let c = |n: &str| {
+            out.result
+                .changes
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            (
+                c("oldtool").from_version.as_str(),
+                c("oldtool").to_version.as_str()
+            ),
+            ("2.0-1", "")
+        );
+        assert!(c("oldtool").rollback_available);
+        assert!(!c("oldtool").arch.is_empty());
+        assert_eq!(
+            (
+                c("libnew").from_version.as_str(),
+                c("libnew").to_version.as_str()
+            ),
+            ("", "1.0-1")
+        );
+        assert!(
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("removes oldtool")),
+            "the log lists the removal"
+        );
+    }
+}
+
+/// Sol R3 B2: a failed update puts every changed package back: the
+/// upgraded one downgraded, the removed one reinstalled from its saved
+/// file, the new one removed; verified before `rolled_back` is reported.
+#[tokio::test]
+async fn a_rollback_restores_removed_and_new_packages() {
+    for manager in ["apt", "dnf"] {
+        let host = removal_host(manager);
+        // The new dependency's maintainer script fails, after libfoo was
+        // upgraded and oldtool removed.
+        host.edit(|s| s.fail_install = Some("libnew".into()));
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let out = hm
+            .apply(
+                None,
+                &forward("run-rb"),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let err = out.error.expect("failed");
+        assert_eq!(
+            err.code, "package_install_failed",
+            "{manager}: {}",
+            err.message
+        );
+        assert!(
+            out.result.rolled_back,
+            "{manager}: {} {:?}",
+            out.result.rollback_error,
+            host.calls()
+        );
+        assert!(out.result.rollback_incomplete.is_empty());
+        assert_eq!(host.version("libfoo"), "1.0-1", "{manager}");
+        assert_eq!(host.version("oldtool"), "2.0-1", "{manager}: reinstalled");
+        assert_eq!(host.version("libnew"), "", "{manager}: removed again");
+        // The restore is never an upgrade-only install.
+        assert!(
+            host.calls()
+                .iter()
+                .all(|c| !c.contains("--only-upgrade") || c.contains(" -s "))
+        );
+    }
+}
+
+/// Sol R3 B2: the control plane's rollback restores by package and
+/// architecture, also packages that are missing now, and reports what it
+/// could not put back.
+#[tokio::test]
+async fn control_plane_rollbacks_restore_missing_packages_and_verify() {
+    for manager in ["apt", "dnf"] {
+        let host = removal_host(manager);
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let out = hm
+            .apply(
+                None,
+                &forward("run-cp"),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(out.error.is_none(), "{manager}: {:?}", out.error);
+        assert_eq!(host.version("oldtool"), "");
+        let restore: Vec<pb::PackageState> = out
+            .result
+            .changes
+            .iter()
+            .map(|c| pb::PackageState {
+                name: c.name.clone(),
+                arch: c.arch.clone(),
+                version: c.from_version.clone(),
+            })
+            .collect();
+        let back = |restore: Vec<pb::PackageState>| pb::HostUpdateApply {
+            // What an older agent would get: the versions by name.
+            packages: vec![target("libfoo", "1.0-1")],
+            allow_downgrade: true,
+            run_id: "run-cp".into(),
+            restore,
+            ..Default::default()
+        };
+        let r = hm
+            .apply(
+                None,
+                &back(restore.clone()),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(r.error.is_none(), "{manager}: {:?}", r.error);
+        assert!(r.result.rolled_back);
+        assert_eq!(host.version("libfoo"), "1.0-1", "{manager}");
+        assert_eq!(
+            host.version("oldtool"),
+            "2.0-1",
+            "{manager}: missing, reinstalled"
+        );
+        assert_eq!(host.version("libnew"), "", "{manager}: new, removed");
+
+        // Again forward, then the saved file of oldtool is lost and the
+        // repository no longer has it: the rollback says what is missing.
+        let host = removal_host(manager);
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let out = hm
+            .apply(
+                None,
+                &forward("run-cp2"),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(out.error.is_none(), "{manager}: {:?}", out.error);
+        host.edit(|s| {
+            s.repo.remove("oldtool");
+            s.files
+                .retain(|p, _| !p.to_string_lossy().contains("oldtool"));
+        });
+        let restore: Vec<pb::PackageState> = out
+            .result
+            .changes
+            .iter()
+            .map(|c| pb::PackageState {
+                name: c.name.clone(),
+                arch: c.arch.clone(),
+                version: c.from_version.clone(),
+            })
+            .collect();
+        let r = hm
+            .apply(
+                None,
+                &back(restore),
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let err = r.error.expect("incomplete");
+        assert_eq!(
+            err.code, "rollback_incomplete",
+            "{manager}: {}",
+            err.message
+        );
+        assert!(!r.result.rolled_back);
+        assert!(
+            r.result
+                .rollback_incomplete
+                .iter()
+                .any(|m| m.contains("oldtool") && m.contains("expected 2.0-1, found not installed")),
+            "{manager}: {:?}",
+            r.result.rollback_incomplete
+        );
+    }
+}
+
+/// A host whose restore commands exit 0 without doing anything.
+#[derive(Debug)]
+struct SilentRestore(FakeHost);
+
+#[async_trait::async_trait]
+impl Host for SilentRestore {
+    async fn run(&self, cmd: &host::Cmd) -> Result<host::Output, String> {
+        let restore = cmd.argv.iter().any(|a| a == "--allow-downgrades")
+            && !cmd.argv.iter().any(|a| a == "-s");
+        if restore {
+            return Ok(host::Output {
+                code: Some(0),
+                stdout: "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n".into(),
+                stderr: String::new(),
+            });
+        }
+        self.0.run(cmd).await
+    }
+    fn read(&self, p: &std::path::Path) -> Option<String> {
+        self.0.read(p)
+    }
+    fn exists(&self, p: &std::path::Path) -> bool {
+        self.0.exists(p)
+    }
+    fn list(&self, d: &std::path::Path) -> Vec<String> {
+        self.0.list(d)
+    }
+    async fn reboot(&self) -> Result<(), String> {
+        self.0.reboot().await
+    }
+    async fn lock_packages(
+        &self,
+        apt: bool,
+        wait: std::time::Duration,
+    ) -> Result<Option<host::PkgLock>, String> {
+        self.0.lock_packages(apt, wait).await
+    }
+}
+
+/// Sol R3 B2: a rollback whose package manager exits 0 but leaves a
+/// package missing is not reported as rolled back.
+#[tokio::test]
+async fn a_successful_exit_is_not_a_rollback() {
+    let inner = removal_host("apt");
+    inner.edit(|s| s.fail_install = Some("libnew".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(SilentRestore(inner.clone())), dir.path());
+    let out = hm
+        .apply(
+            None,
+            &forward("run-silent"),
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.error.map(|e| e.code), Some("package_install_failed"));
+    assert!(!out.result.rolled_back);
+    let missing = out.result.rollback_incomplete.join("; ");
+    for n in [
+        "libfoo:amd64 expected 1.0-1",
+        "oldtool:amd64 expected 2.0-1, found not installed",
+    ] {
+        assert!(missing.contains(n), "{missing}");
+    }
+    assert!(
+        out.result.rollback_error.contains("incomplete"),
+        "{}",
+        out.result.rollback_error
+    );
+}
+
+/// Wraps a host: the package lock is taken only after `hold`, during
+/// which `during` runs (a cancellation, the window's end).
+#[derive(Debug)]
+struct SlowLock {
+    inner: FakeHost,
+    hold: std::time::Duration,
+    cancel: Option<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl Host for SlowLock {
+    async fn run(&self, cmd: &host::Cmd) -> Result<host::Output, String> {
+        self.inner.run(cmd).await
+    }
+    fn read(&self, p: &std::path::Path) -> Option<String> {
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &std::path::Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn list(&self, d: &std::path::Path) -> Vec<String> {
+        self.inner.list(d)
+    }
+    async fn reboot(&self) -> Result<(), String> {
+        self.inner.reboot().await
+    }
+    async fn lock_packages(
+        &self,
+        apt: bool,
+        wait: std::time::Duration,
+    ) -> Result<Option<host::PkgLock>, String> {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+        }
+        tokio::time::sleep(self.hold).await;
+        self.inner.lock_packages(apt, wait).await
+    }
+}
+
+/// Sol R3 P1: the deadline bounds the start of the actual change: the
+/// lock is taken first, the deadline checked after it; a lock held by
+/// another program until the deadline, a deadline passed while waiting
+/// for the lock, or a cancellation before the write leave the host
+/// untouched and never report a write.
+#[tokio::test]
+async fn the_deadline_and_cancellation_are_checked_after_the_lock() {
+    let fresh = || FakeHost::apt().with("curl", "1", Some(("2", "trixie-security")));
+    let soon = |s: i64| prost_types::Timestamp {
+        seconds: time::OffsetDateTime::now_utc().unix_timestamp() + s,
+        nanos: 0,
+    };
+    let cmd = |deadline: Option<prost_types::Timestamp>| pb::HostUpdateApply {
+        packages: vec![target("curl", "2")],
+        rollback_on_failure: true,
+        run_id: "run-lock".into(),
+        write_deadline: deadline,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Busy until the window closed / for the whole wait.
+    for (deadline, code) in [
+        (Some(soon(3600)), "window_closed"),
+        (None, "package_manager_busy"),
+    ] {
+        let host = fresh();
+        host.edit(|s| s.lock_busy = true);
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let latch = Latch {
+            host: host.clone(),
+            calls_at_latch: Mutex::new(None),
+        };
+        let out = hm
+            .apply(None, &cmd(deadline), &latch, &CancellationToken::new())
+            .await;
+        assert_eq!(out.error.map(|e| e.code), Some(code));
+        assert!(latch.calls_at_latch.lock().unwrap().is_none());
+        assert_eq!(host.version("curl"), "1");
+        assert!(writes(&host).is_empty());
+    }
+
+    // The window closes while the agent waits for the lock.
+    let host = fresh();
+    let hm = HostMaint::with_host(
+        Arc::new(SlowLock {
+            inner: host.clone(),
+            hold: std::time::Duration::from_millis(2100),
+            cancel: None,
+        }),
+        dir.path(),
+    );
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let out = hm
+        .apply(None, &cmd(Some(soon(1))), &latch, &CancellationToken::new())
+        .await;
+    assert_eq!(out.error.map(|e| e.code), Some("window_closed"));
+    assert!(
+        latch.calls_at_latch.lock().unwrap().is_none(),
+        "no write reported"
+    );
+    assert_eq!(host.version("curl"), "1");
+    assert!(writes(&host).is_empty());
+    let calls = host.calls();
+    assert!(
+        calls.iter().any(|c| c == "unlock packages"),
+        "released: {calls:?}"
+    );
+
+    // Cancelled while it waits for the lock.
+    let host = fresh();
+    let cancel = CancellationToken::new();
+    let hm = HostMaint::with_host(
+        Arc::new(SlowLock {
+            inner: host.clone(),
+            hold: std::time::Duration::ZERO,
+            cancel: Some(cancel.clone()),
+        }),
+        dir.path(),
+    );
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let out = hm.apply(None, &cmd(None), &latch, &cancel).await;
+    assert_eq!(out.error.map(|e| e.code), Some("cancelled"));
+    assert!(
+        latch.calls_at_latch.lock().unwrap().is_none(),
+        "no write reported"
+    );
+    assert_eq!(host.version("curl"), "1");
+
+    // Otherwise: lock, then the write report, then the install, then the
+    // release.
+    let host = fresh();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let out = hm
+        .apply(
+            None,
+            &cmd(Some(soon(3600))),
+            &latch,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let calls = host.calls();
+    let pos = |f: &dyn Fn(&String) -> bool| calls.iter().position(f).unwrap();
+    let lock = pos(&|c| c == "lock packages");
+    let install = pos(&|c| c.contains(" install ") && !c.contains(" -s "));
+    let unlock = pos(&|c| c == "unlock packages");
+    let at = latch.calls_at_latch.lock().unwrap().unwrap();
+    assert!(lock < at && at <= install && install < unlock, "{calls:?}");
+    assert!(
+        calls[install].contains("Debug::NoLocking=true"),
+        "{}",
+        calls[install]
+    );
+}
+
+/// Sol R3 B2: dnf lists an upgraded package's old version as `replacing`;
+/// only a package the transaction does not also install is removed.
+#[test]
+fn replacing_an_upgraded_package_is_not_a_removal() {
+    let rows = pkg::parse_dnf_transaction(
+        "Upgrading:
+ moby-engine                x86_64 27.5.1-1.fc41               updates     90.0 MiB
+   replacing moby-engine    x86_64 27.3.1-1.fc41               updates     89.0 MiB
+Installing:
+ containerd                 x86_64 1.7.29-1.fc41               updates     70.0 MiB
+   replacing runc           x86_64 2:1.1.15-1.fc41             updates     11.0 MiB
+",
+    )
+    .unwrap();
+    assert_eq!(removed_packages(&rows), vec![PkgKey::new("runc", "x86_64")]);
 }

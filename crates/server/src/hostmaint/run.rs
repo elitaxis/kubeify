@@ -168,10 +168,14 @@ struct Finish {
     message: Option<String>,
 }
 
-/// A package change recorded in a step's data (the original version).
+/// A package change recorded in a step's data (the original version;
+/// empty `from`: newly installed, empty `to`: removed).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecordedChange {
     name: String,
+    /// Architecture (empty: an older agent's report).
+    #[serde(default)]
+    arch: String,
     from: String,
     to: String,
     #[serde(default)]
@@ -184,12 +188,14 @@ fn merge_recorded(
     recorded: &[RecordedChange],
     changes: Vec<pb::PackageChange>,
 ) -> Vec<pb::PackageChange> {
+    let same = |c: &RecordedChange, n: &pb::PackageChange| c.name == n.name && c.arch == n.arch;
     let mut out: Vec<pb::PackageChange> = recorded
         .iter()
         .map(|c| {
-            let now = changes.iter().find(|n| n.name == c.name);
+            let now = changes.iter().find(|n| same(c, n));
             pb::PackageChange {
                 name: c.name.clone(),
+                arch: c.arch.clone(),
                 from_version: c.from.clone(),
                 to_version: now.map_or_else(|| c.to.clone(), |n| n.to_version.clone()),
                 rollback_available: now.is_some_and(|n| n.rollback_available)
@@ -200,7 +206,7 @@ fn merge_recorded(
     out.extend(
         changes
             .into_iter()
-            .filter(|n| !recorded.iter().any(|c| c.name == n.name)),
+            .filter(|n| !recorded.iter().any(|c| same(c, n))),
     );
     out
 }
@@ -988,6 +994,7 @@ impl Exec<'_> {
                 .iter()
                 .map(|c| RecordedChange {
                     name: c.name.clone(),
+                    arch: c.arch.clone(),
                     from: c.from_version.clone(),
                     to: c.to_version.clone(),
                     rollback_available: c.rollback_available,
@@ -1065,6 +1072,10 @@ impl Exec<'_> {
                 seconds: t.unix_timestamp(),
                 nanos: 0,
             }),
+            // Automatic runs never remove a package (Sol R3 B2); a person's
+            // run removes one only with a saved package file of it.
+            refuse_removals: super::auto::is_automatic(&self.run),
+            restore: Vec::new(),
         }));
         if let Some(t) = decision.write_deadline {
             self.log(&format!(
@@ -1132,6 +1143,8 @@ impl Exec<'_> {
                 .map(|c| {
                     if c.to_version.is_empty() {
                         format!("{} {} removed", c.name, c.from_version)
+                    } else if c.from_version.is_empty() {
+                        format!("{} {} installed", c.name, c.to_version)
                     } else {
                         format!("{} {} → {}", c.name, c.from_version, c.to_version)
                     }
@@ -1148,6 +1161,14 @@ impl Exec<'_> {
                 Some(a) if a.rolled_back => {
                     Outcome::RolledBack(format!("{msg}; the previous versions were restored"))
                 }
+                // Not every package is back (verified by the agent).
+                Some(a) if !a.rollback_incomplete.is_empty() => Outcome::Failed(
+                    format!(
+                        "{msg}; the rollback is incomplete: {}",
+                        a.rollback_incomplete.join("; ")
+                    ),
+                    "rollback_incomplete",
+                ),
                 Some(a) if !a.rollback_error.is_empty() => Outcome::Failed(
                     format!(
                         "{msg}; restoring the previous versions failed too: {}",
@@ -1172,13 +1193,28 @@ impl Exec<'_> {
                 ))
                 .await;
                 let back = AgentCommand::HostUpdateApply(Box::new(pb::HostUpdateApply {
+                    // For an agent before exact restores: the versions by
+                    // name (it cannot remove a new package).
                     packages: changes
                         .iter()
+                        .filter(|c| !c.from_version.is_empty())
                         .map(|c| pb::host_update_apply::Target {
                             name: c.name.clone(),
                             version: c.from_version.clone(),
                         })
                         .collect(),
+                    // Every changed package back in its earlier state, by
+                    // package and architecture: missing ones reinstalled,
+                    // new ones removed (Sol R3 B2).
+                    restore: changes
+                        .iter()
+                        .map(|c| pb::PackageState {
+                            name: c.name.clone(),
+                            arch: c.arch.clone(),
+                            version: c.from_version.clone(),
+                        })
+                        .collect(),
+                    refuse_removals: false,
                     allow_downgrade: true,
                     drain_resource_ids: drain,
                     rollback_on_failure: false,
@@ -1200,6 +1236,12 @@ impl Exec<'_> {
                     Ok(o) if o.state == CommandState::Succeeded => Outcome::RolledBack(format!(
                         "{problem}; the previous versions were restored"
                     )),
+                    Ok(o) if o.error_code.as_deref() == Some("rollback_incomplete") => {
+                        Outcome::Failed(
+                            format!("{problem}; {}", o.error_message.unwrap_or_default()),
+                            "rollback_incomplete",
+                        )
+                    }
                     Ok(o) => Outcome::Failed(
                         format!(
                             "{problem}; restoring the previous versions failed: {}",
@@ -1576,6 +1618,7 @@ mod tests {
     fn change(name: &str, from: &str, to: &str) -> pb::PackageChange {
         pb::PackageChange {
             name: name.into(),
+            arch: String::new(),
             from_version: from.into(),
             to_version: to.into(),
             rollback_available: false,
@@ -1630,6 +1673,7 @@ mod tests {
     fn resumed_steps_keep_the_recorded_originals() {
         let recorded = vec![RecordedChange {
             name: "docker-ce".into(),
+            arch: String::new(),
             from: "29.0".into(),
             to: "29.1".into(),
             rollback_available: true,

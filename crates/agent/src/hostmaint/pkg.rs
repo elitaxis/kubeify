@@ -5,9 +5,16 @@
 //!   fails closed), then installs exactly that transaction: every package
 //!   pinned (apt `NAME=VER`, dnf `NAME-EVR.ARCH`), recommends and weak
 //!   dependencies off, apt with `--no-remove` unless the resolution removed
-//!   something. A rollback installs `NAME=VER` (`--allow-downgrades`) or
-//!   `dnf downgrade NAME-VER`. No `dist-upgrade`, no `autoremove`; held apt
-//!   packages are never changed (`-y` without `--allow-change-held-packages`).
+//!   something. No `dist-upgrade`, no `autoremove`; held apt packages are
+//!   never changed (`-y` without `--allow-change-held-packages`).
+//! - A rollback ([`Manager::restore`]) puts each changed package, per name
+//!   and architecture, back in its earlier state: a saved file or the exact
+//!   repository version (installed even when the package is gone), a newly
+//!   installed package removed. Each transaction is simulated first and
+//!   must change nothing else; the caller verifies the result.
+//! - Package writes run under the package manager's lock
+//!   ([`super::host::PkgLock`]): apt's frontend lock is held by the agent,
+//!   so its apt commands run with apt's own locking off.
 //! - Configuration files the admin changed are kept (`--force-confold`);
 //!   Ubuntu's `needrestart` is told not to restart services by itself.
 //! - Before a change the installed versions are saved as package files
@@ -23,7 +30,7 @@ use std::time::Duration;
 use kubeify_core::hostmaint::packages::{self, Upgradable};
 use kubeify_core::hostmaint::version::{self, Format};
 
-use super::host::{Cmd, Host};
+use super::host::{Cmd, Host, PkgLock};
 
 /// Longest package operation.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -106,6 +113,136 @@ fn split_rpm_arch(s: &str) -> (&str, &str) {
     }
 }
 
+/// An installed package of one architecture.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PkgKey {
+    /// Name.
+    pub name: String,
+    /// Architecture (`amd64`, `all`, `x86_64`, `noarch`; empty: any, a
+    /// rollback request of an older control plane).
+    pub arch: String,
+}
+
+impl PkgKey {
+    /// A key.
+    #[must_use]
+    pub fn new(name: &str, arch: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            arch: arch.to_owned(),
+        }
+    }
+
+    /// `name:arch` (also how it is stored).
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.name, self.arch)
+    }
+
+    /// The key of a [`Self::label`].
+    #[must_use]
+    pub fn parse(label: &str) -> Option<Self> {
+        let (n, a) = label.split_once(':')?;
+        Some(Self::new(n, a))
+    }
+
+    /// For messages: `name` or `name:arch`.
+    #[must_use]
+    pub fn display(&self) -> String {
+        if self.arch.is_empty() {
+            self.name.clone()
+        } else {
+            self.label()
+        }
+    }
+
+    /// Whether this key names the package `name` of architecture `arch`
+    /// (an empty architecture on either side matches any).
+    #[must_use]
+    pub fn matches(&self, name: &str, arch: &str) -> bool {
+        self.name == name && (self.arch.is_empty() || arch.is_empty() || self.arch == arch)
+    }
+}
+
+/// Every installed package (by name and architecture) with its version.
+pub type Snapshot = BTreeMap<PkgKey, String>;
+
+/// The installed version of `key` in `snap` (an empty architecture: any
+/// architecture of that name).
+#[must_use]
+pub fn state_of<'a>(snap: &'a Snapshot, key: &PkgKey) -> Option<&'a String> {
+    if key.arch.is_empty() {
+        snap.iter()
+            .find(|(k, _)| k.name == key.name)
+            .map(|(_, v)| v)
+    } else {
+        snap.get(key)
+    }
+}
+
+/// Packages whose state differs between two snapshots: key → (before,
+/// after), `None` meaning not installed.
+#[must_use]
+pub fn diff(
+    before: &Snapshot,
+    after: &Snapshot,
+) -> BTreeMap<PkgKey, (Option<String>, Option<String>)> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .map(|k| (k.clone(), (before.get(k).cloned(), after.get(k).cloned())))
+        .collect()
+}
+
+/// Packages of `want` (key → version, `None`: not installed) whose state
+/// in `snap` differs, as `name:arch expected …, found …`.
+#[must_use]
+pub fn mismatches(want: &BTreeMap<PkgKey, Option<String>>, snap: &Snapshot) -> Vec<String> {
+    let show = |v: Option<&String>| v.map_or_else(|| "not installed".to_owned(), Clone::clone);
+    want.iter()
+        .filter_map(|(k, v)| {
+            let now = state_of(snap, k);
+            (now != v.as_ref()).then(|| {
+                format!(
+                    "{} expected {}, found {}",
+                    k.display(),
+                    show(v.as_ref()),
+                    show(now)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Parses an arch-aware package listing (`NAME\tARCH\tVERSION[\tSTATUS]`;
+/// dpkg rows count only when installed, rpm's `0:` epoch is dropped, rpm's
+/// `gpg-pubkey` pseudo packages are skipped).
+#[must_use]
+pub fn parse_snapshot(text: &str) -> Snapshot {
+    let mut out = Snapshot::new();
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let (Some(name), Some(arch), Some(version)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let status = f.next().unwrap_or("ii").trim();
+        let (name, arch, version) = (name.trim(), arch.trim(), version.trim());
+        let version = version.strip_prefix("0:").unwrap_or(version);
+        if name.is_empty()
+            || version.is_empty()
+            || !status.starts_with('i')
+            || arch.is_empty()
+            || arch == "(none)"
+            || !valid_name(name)
+        {
+            continue;
+        }
+        out.insert(PkgKey::new(name, arch), version.to_owned());
+    }
+    out
+}
+
 /// A package to change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -174,6 +311,13 @@ impl Manager {
     }
 
     fn apt_get(args: &[&str]) -> Vec<String> {
+        Self::apt_get_locked(None, args)
+    }
+
+    /// `apt-get` for a write under `lock`: the agent holds dpkg's frontend
+    /// lock itself, so apt's own locking is off (it would wait for the
+    /// agent); apt still tells dpkg the frontend lock is held.
+    fn apt_get_locked(lock: Option<&PkgLock>, args: &[&str]) -> Vec<String> {
         let mut v: Vec<String> = [
             "apt-get",
             "-q",
@@ -187,8 +331,78 @@ impl Manager {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        if lock.is_some_and(|l| l.held) {
+            v.extend(["-o".to_owned(), "Debug::NoLocking=true".to_owned()]);
+        }
         v.extend(args.iter().map(|s| (*s).to_owned()));
         v
+    }
+
+    /// Every installed package by name and architecture.
+    ///
+    /// # Errors
+    ///
+    /// The query failed (fails closed: never an empty snapshot).
+    pub async fn snapshot(self, host: &dyn Host) -> Result<Snapshot, String> {
+        let argv: &[&str] = match self {
+            Self::Apt => &[
+                "dpkg-query",
+                "-W",
+                "-f=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n",
+            ],
+            Self::Dnf => &[
+                "rpm",
+                "-qa",
+                "--qf",
+                "%{NAME}\t%{ARCH}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n",
+            ],
+        };
+        let cmd = Cmd::new(argv).timeout(QUERY_TIMEOUT);
+        let out = host.run(&cmd).await?;
+        if !out.success() {
+            return Err(format!("{} failed: {}", argv[0], out.tail()));
+        }
+        let snap = parse_snapshot(&out.stdout);
+        if snap.is_empty() {
+            return Err(format!("{} listed no installed packages", argv[0]));
+        }
+        Ok(snap)
+    }
+
+    /// dpkg's native architecture (apt; empty for dnf or when unknown).
+    pub async fn native_arch(self, host: &dyn Host) -> String {
+        if self != Self::Apt {
+            return String::new();
+        }
+        match host
+            .run(&Cmd::new(&["dpkg", "--print-architecture"]).timeout(QUERY_TIMEOUT))
+            .await
+        {
+            Ok(o) if o.success() => o.stdout.trim().to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    /// How a package and version are named on the command line: apt
+    /// `NAME[:ARCH]=VER` (the qualifier only for a foreign architecture),
+    /// dnf `NAME-EVR[.ARCH]`.
+    fn spec(self, key: &PkgKey, version: &str, native: &str) -> String {
+        match self {
+            Self::Apt => {
+                if key.arch.is_empty() || key.arch == "all" || key.arch == native {
+                    format!("{}={version}", key.name)
+                } else {
+                    format!("{}:{}={version}", key.name, key.arch)
+                }
+            }
+            Self::Dnf => {
+                if key.arch.is_empty() {
+                    format!("{}-{version}", key.name)
+                } else {
+                    format!("{}-{version}.{}", key.name, key.arch)
+                }
+            }
+        }
     }
 
     /// Refreshes the package lists.
@@ -312,46 +526,48 @@ impl Manager {
     }
 
     /// Saves package files of the installed versions under `dir` for a
-    /// rollback; returns the names saved.
+    /// rollback; returns the packages saved.
     pub async fn save(
         self,
         host: &dyn Host,
         dir: &Path,
-        current: &BTreeMap<String, String>,
+        current: &BTreeMap<PkgKey, String>,
+        native: &str,
         log: &(dyn Fn(String) + Send + Sync),
-    ) -> BTreeMap<String, PathBuf> {
+    ) -> BTreeMap<PkgKey, PathBuf> {
         let mut saved = BTreeMap::new();
         if std::fs::create_dir_all(dir).is_err() {
             log(format!("cannot create {}", dir.display()));
             return saved;
         }
-        for (name, ver) in current {
+        for (key, ver) in current {
+            let name = &key.name;
             if !valid_name(name) || !valid_version(ver) {
                 continue;
             }
             let before: std::collections::BTreeSet<String> = host.list(dir).into_iter().collect();
+            let spec = self.spec(key, ver, native);
             let cmd = match self {
-                Self::Apt => self
-                    .cmd(&["apt-get", "-q", "download", &format!("{name}={ver}")])
-                    .cwd(dir),
+                Self::Apt => self.cmd(&["apt-get", "-q", "download", &spec]).cwd(dir),
                 Self::Dnf => self.cmd(&[
                     "dnf",
                     "-q",
                     "download",
                     "--destdir",
                     &dir.to_string_lossy(),
-                    &format!("{name}-{ver}"),
+                    &spec,
                 ]),
             }
             .timeout(QUERY_TIMEOUT);
             match host.run(&cmd).await {
                 Ok(o) if o.success() => {
-                    let new = host
-                        .list(dir)
-                        .into_iter()
-                        .find(|f| !before.contains(f) && file_is_package(f, name));
+                    let new = host.list(dir).into_iter().find(|f| {
+                        !before.contains(f)
+                            && file_is_package(f, name)
+                            && file_has_arch(f, &key.arch)
+                    });
                     if let Some(f) = new {
-                        saved.insert(name.clone(), dir.join(f));
+                        saved.insert(key.clone(), dir.join(f));
                     }
                 }
                 Ok(o) => log(format!(
@@ -362,37 +578,6 @@ impl Manager {
             }
         }
         saved
-    }
-
-    /// Installs `targets` (newest candidates, or exact versions).
-    ///
-    /// # Errors
-    ///
-    /// The tool's last output lines.
-    pub async fn install(
-        self,
-        host: &dyn Host,
-        targets: &[Target],
-        allow_downgrade: bool,
-        log: &(dyn Fn(String) + Send + Sync),
-    ) -> Result<(), String> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        for cmd in self.commands(host, targets, allow_downgrade).await? {
-            let cmd = cmd.timeout(INSTALL_TIMEOUT);
-            log(format!("$ {}", cmd.display()));
-            let out = host.run(&cmd).await?;
-            for line in out.stdout.lines().chain(out.stderr.lines()) {
-                if !line.trim().is_empty() {
-                    log(line.to_owned());
-                }
-            }
-            if !out.success() {
-                return Err(format!("{} failed: {}", cmd.display(), out.tail()));
-            }
-        }
-        Ok(())
     }
 
     /// The commands that install `targets`.
@@ -492,41 +677,72 @@ impl Manager {
     ) -> Result<Vec<Change>, String> {
         let mut out: Vec<Change> = Vec::new();
         for cmd in self.commands(host, targets, allow_downgrade).await? {
-            let mut cmd = cmd.timeout(QUERY_TIMEOUT);
-            match self {
-                // `-s` right after `apt-get`: nothing is downloaded or changed.
-                Self::Apt => cmd.argv.insert(1, "-s".into()),
-                // `--assumeno` instead of `-y`: the transaction is resolved
-                // and shown, then answered "no".
-                Self::Dnf => {
-                    cmd.argv.retain(|a| a != "-y");
-                    cmd.argv.insert(1, "--assumeno".into());
-                }
-            }
-            let res = host.run(&cmd).await?;
-            let text = format!("{}\n{}", res.stdout, res.stderr);
-            let rows = match self {
-                Self::Apt if res.success() => parse_apt_simulation(&res.stdout),
-                // A non-empty transaction is answered "no" (exit 1).
-                Self::Dnf if !res.success() && text.contains("Operation aborted") => {
-                    match parse_dnf_transaction(&res.stdout) {
-                        Ok(rows) if rows.is_empty() => Err(
-                            "dnf showed a transaction but no package of it could be read".into(),
-                        ),
-                        other => other,
-                    }
-                }
-                Self::Dnf if res.success() => parse_dnf_transaction(&res.stdout),
-                _ => return Err(format!("{} failed: {}", cmd.display(), res.tail())),
-            }
-            .map_err(|e| format!("{}: {e}", cmd.display()))?;
-            for r in rows {
+            for r in self.simulate(host, &cmd).await? {
                 if !out.contains(&r) {
                     out.push(r);
                 }
             }
         }
         Ok(out)
+    }
+
+    /// The transaction `cmd` (an apt-get or dnf write) would run, without
+    /// running it.
+    ///
+    /// # Errors
+    ///
+    /// The tool failed or its output could not be read completely.
+    async fn simulate(self, host: &dyn Host, cmd: &Cmd) -> Result<Vec<Change>, String> {
+        let mut cmd = cmd.clone().timeout(QUERY_TIMEOUT);
+        match self {
+            // `-s` right after `apt-get`: nothing is downloaded or changed
+            // (and no lock is taken).
+            Self::Apt => cmd.argv.insert(1, "-s".into()),
+            // `--assumeno` instead of `-y`: the transaction is resolved and
+            // shown, then answered "no".
+            Self::Dnf => {
+                cmd.argv.retain(|a| a != "-y");
+                cmd.argv.insert(1, "--assumeno".into());
+            }
+        }
+        let res = host.run(&cmd).await?;
+        let text = format!("{}\n{}", res.stdout, res.stderr);
+        match self {
+            Self::Apt if res.success() => parse_apt_simulation(&res.stdout),
+            // A non-empty transaction is answered "no" (exit 1).
+            Self::Dnf if !res.success() && text.contains("Operation aborted") => {
+                match parse_dnf_transaction(&res.stdout) {
+                    Ok(rows) if rows.is_empty() => {
+                        Err("dnf showed a transaction but no package of it could be read".into())
+                    }
+                    other => other,
+                }
+            }
+            Self::Dnf if res.success() => parse_dnf_transaction(&res.stdout),
+            _ => return Err(format!("{} failed: {}", cmd.display(), res.tail())),
+        }
+        .map_err(|e| format!("{}: {e}", cmd.display()))
+    }
+
+    /// Runs a package write, logging its output.
+    async fn write(
+        host: &dyn Host,
+        cmd: Cmd,
+        log: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(), String> {
+        let cmd = cmd.timeout(INSTALL_TIMEOUT);
+        log(format!("$ {}", cmd.display()));
+        let out = host.run(&cmd).await?;
+        for line in out.stdout.lines().chain(out.stderr.lines()) {
+            if !line.trim().is_empty() {
+                log(line.to_owned());
+            }
+        }
+        if out.success() {
+            Ok(())
+        } else {
+            Err(format!("{} failed: {}", cmd.display(), out.tail()))
+        }
     }
 
     /// Installs exactly a resolved forward transaction: every package it
@@ -542,6 +758,7 @@ impl Manager {
     pub async fn install_resolved(
         self,
         host: &dyn Host,
+        lock: &PkgLock,
         resolved: &[Change],
         log: &(dyn Fn(String) + Send + Sync),
     ) -> Result<(), String> {
@@ -574,7 +791,7 @@ impl Manager {
                 }));
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 Cmd {
-                    argv: Self::apt_get(&refs),
+                    argv: Self::apt_get_locked(Some(lock), &refs),
                     ..self.cmd(&[])
                 }
             }
@@ -615,6 +832,12 @@ impl Manager {
             .collect();
         if !deps.is_empty() {
             let mut argv: Vec<String> = match self {
+                Self::Apt if lock.held => vec![
+                    "apt-mark".into(),
+                    "-o".into(),
+                    "Debug::NoLocking=true".into(),
+                    "auto".into(),
+                ],
                 Self::Apt => vec!["apt-mark".into(), "auto".into()],
                 // dnf 5 `mark dependency`, dnf 4 `mark remove` (unmark as
                 // installed by the user).
@@ -647,51 +870,162 @@ impl Manager {
         Ok(())
     }
 
-    /// Installs saved package files (rollback).
+    /// Puts packages back in an earlier state (a rollback): `want` maps
+    /// each package to its version (`None`: not installed). A package not
+    /// at its version is installed from its saved file in `files` or as the
+    /// exact repository version, also when it is not installed at all
+    /// (apt `--allow-downgrades`, dnf `install` / `downgrade`); a package
+    /// that should be absent is removed. Every transaction is simulated
+    /// first and is not run when it would change any other package. The
+    /// caller verifies the result ([`mismatches`]); an error says what was
+    /// not run or failed.
     ///
     /// # Errors
     ///
-    /// The tool's last output lines.
-    pub async fn install_files(
+    /// What could not be restored (the rest was still attempted).
+    pub async fn restore(
         self,
         host: &dyn Host,
-        files: &[PathBuf],
+        lock: &PkgLock,
+        want: &BTreeMap<PkgKey, Option<String>>,
+        files: &BTreeMap<PkgKey, PathBuf>,
         log: &(dyn Fn(String) + Send + Sync),
     ) -> Result<(), String> {
-        if files.is_empty() {
+        let current = self.snapshot(host).await?;
+        let native = self.native_arch(host).await;
+        let mut put: Vec<(PkgKey, String, Option<std::cmp::Ordering>)> = Vec::new();
+        let mut remove: Vec<(PkgKey, String)> = Vec::new();
+        for (key, v) in want {
+            if !valid_name(&key.name) || v.as_deref().is_some_and(|v| !valid_version(v)) {
+                return Err(format!("invalid package {}", key.display()));
+            }
+            let now = state_of(&current, key);
+            match (v, now) {
+                (Some(v), Some(n)) if v == n => {}
+                (Some(v), n) => {
+                    let ord = n.map(|n| version::compare(self.format(), v, n));
+                    put.push((key.clone(), v.clone(), ord));
+                }
+                (None, Some(n)) => {
+                    // An empty architecture: every installed one.
+                    if key.arch.is_empty() {
+                        for (k, nv) in current.iter().filter(|(k, _)| k.name == key.name) {
+                            remove.push((k.clone(), nv.clone()));
+                        }
+                    } else {
+                        remove.push((key.clone(), n.clone()));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        if put.is_empty() && remove.is_empty() {
+            log("the packages are in their previous state already".into());
             return Ok(());
         }
-        let paths: Vec<String> = files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let cmd = match self {
+        let arg = |key: &PkgKey, v: &str| -> String {
+            match files.get(key) {
+                Some(f) if host.exists(f) => f.to_string_lossy().into_owned(),
+                _ => self.spec(key, v, &native),
+            }
+        };
+        let planned = |name: &str, arch: &str| -> bool {
+            put.iter().any(|(k, _, _)| k.matches(name, arch))
+                || remove.iter().any(|(k, _)| k.matches(name, arch))
+        };
+        let mut errors: Vec<String> = Vec::new();
+        let cmds: Vec<Cmd> = match self {
             Self::Apt => {
-                let mut args = vec!["install", "-y", "--allow-downgrades"];
-                args.extend(paths.iter().map(String::as_str));
-                Cmd {
-                    argv: Self::apt_get(&args),
-                    ..self.cmd(&[])
+                // One transaction: `NAME=VER` (or a file) puts a version
+                // back, `NAME-` removes.
+                let mut args: Vec<String> = vec![
+                    "install".into(),
+                    "-y".into(),
+                    "--allow-downgrades".into(),
+                    "--no-install-recommends".into(),
+                ];
+                if remove.is_empty() {
+                    args.push("--no-remove".into());
                 }
+                args.extend(put.iter().map(|(k, v, _)| arg(k, v)));
+                args.extend(remove.iter().map(|(k, _)| {
+                    if k.arch.is_empty() || k.arch == "all" || k.arch == native {
+                        format!("{}-", k.name)
+                    } else {
+                        format!("{}:{}-", k.name, k.arch)
+                    }
+                }));
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                vec![Cmd {
+                    argv: Self::apt_get_locked(Some(lock), &refs),
+                    ..self.cmd(&[])
+                }]
             }
             Self::Dnf => {
-                let mut argv = vec!["dnf", "-y", "downgrade"];
-                argv.extend(paths.iter().map(String::as_str));
-                self.cmd(&argv)
+                // Missing or older: install; newer: downgrade; then removals
+                // (exact NEVRAs).
+                let mut install: Vec<String> = Vec::new();
+                let mut down: Vec<String> = Vec::new();
+                for (k, v, ord) in &put {
+                    if *ord == Some(std::cmp::Ordering::Less) {
+                        down.push(arg(k, v));
+                    } else {
+                        install.push(arg(k, v));
+                    }
+                }
+                let removes: Vec<String> = remove
+                    .iter()
+                    .map(|(k, v)| self.spec(k, v, &native))
+                    .collect();
+                [
+                    ("install", install),
+                    ("downgrade", down),
+                    ("remove", removes),
+                ]
+                .into_iter()
+                .filter(|(_, l)| !l.is_empty())
+                .map(|(verb, list)| {
+                    let mut argv: Vec<String> =
+                        vec!["dnf".into(), "-y".into(), WEAK_DEPS_OFF.into(), verb.into()];
+                    argv.extend(list);
+                    Cmd {
+                        argv,
+                        ..self.cmd(&[])
+                    }
+                })
+                .collect()
+            }
+        };
+        for cmd in cmds {
+            match self.simulate(host, &cmd).await {
+                Ok(rows) => {
+                    let extra: Vec<String> = rows
+                        .iter()
+                        .filter(|r| !planned(&r.name, &r.arch))
+                        .map(|r| r.name.clone())
+                        .collect();
+                    if !extra.is_empty() {
+                        errors.push(format!(
+                            "{} would also change {}; not run",
+                            cmd.display(),
+                            extra.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            }
+            if let Err(e) = Self::write(host, cmd, log).await {
+                errors.push(e);
             }
         }
-        .timeout(INSTALL_TIMEOUT);
-        log(format!("$ {}", cmd.display()));
-        let out = host.run(&cmd).await?;
-        for line in out.stdout.lines().chain(out.stderr.lines()) {
-            if !line.trim().is_empty() {
-                log(line.to_owned());
-            }
-        }
-        if out.success() {
+        if errors.is_empty() {
             Ok(())
         } else {
-            Err(format!("{} failed: {}", cmd.display(), out.tail()))
+            Err(errors.join("; "))
         }
     }
 
@@ -990,6 +1324,15 @@ fn file_is_package(file: &str, name: &str) -> bool {
         || (file.ends_with(".rpm") && file.starts_with(&format!("{name}-")))
 }
 
+/// Whether a downloaded package file is of architecture `arch`
+/// (`name_1.2_amd64.deb`, `name-1.2-1.el9.x86_64.rpm`; an empty `arch`:
+/// any).
+fn file_has_arch(file: &str, arch: &str) -> bool {
+    arch.is_empty()
+        || file.ends_with(&format!("_{arch}.deb"))
+        || file.ends_with(&format!(".{arch}.rpm"))
+}
+
 /// The newest kernel in `/boot` (`vmlinuz-<release>`; rescue images
 /// skipped).
 pub fn newest_kernel(host: &dyn Host, format: Format) -> Option<String> {
@@ -1267,6 +1610,72 @@ Operation aborted by the user.
             split_rpm_arch("containerd.io.x86_64"),
             ("containerd.io", "x86_64")
         );
+    }
+
+    /// Sol R3 B2: packages are tracked per name and architecture
+    /// (`libssl3t64` amd64 and i386 are two packages).
+    #[test]
+    fn snapshots_diffs_and_mismatches_by_architecture() {
+        let before = parse_snapshot(
+            "libssl3t64\tamd64\t3.5.1-1\tii \nlibssl3t64\ti386\t3.5.1-1\tii \nold\tall\t1\tii \ngone\tamd64\t2\trc \n",
+        );
+        assert_eq!(before.len(), 3, "{before:?}");
+        let after = parse_snapshot(
+            "libssl3t64\tamd64\t3.5.1-2\tii \nlibssl3t64\ti386\t3.5.1-1\tii \nnew\tamd64\t1\tii \n",
+        );
+        let d = diff(&before, &after);
+        assert_eq!(
+            d.iter()
+                .map(|(k, (b, a))| (k.label(), b.clone(), a.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "libssl3t64:amd64".into(),
+                    Some("3.5.1-1".into()),
+                    Some("3.5.1-2".into())
+                ),
+                ("new:amd64".into(), None, Some("1".into())),
+                ("old:all".into(), Some("1".into()), None),
+            ]
+        );
+        let want: BTreeMap<PkgKey, Option<String>> =
+            d.iter().map(|(k, (b, _))| (k.clone(), b.clone())).collect();
+        assert_eq!(mismatches(&want, &before), Vec::<String>::new());
+        assert_eq!(
+            mismatches(&want, &after),
+            vec![
+                "libssl3t64:amd64 expected 3.5.1-1, found 3.5.1-2",
+                "new:amd64 expected not installed, found 1",
+                "old:all expected 1, found not installed",
+            ]
+        );
+        // rpm: the zero epoch dropped, gpg-pubkey skipped.
+        let rpm = parse_snapshot(
+            "gpg-pubkey\t(none)\t0:abc-1\nglibc\tx86_64\t0:2.34-1.el9\nglibc\ti686\t0:2.34-1.el9\n",
+        );
+        assert_eq!(rpm.len(), 2);
+        assert_eq!(rpm[&PkgKey::new("glibc", "i686")], "2.34-1.el9");
+        // An empty architecture (an older control plane's request) matches
+        // any.
+        assert_eq!(
+            state_of(&after, &PkgKey::new("new", "")).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(PkgKey::parse("a:b"), Some(PkgKey::new("a", "b")));
+        assert_eq!(
+            Manager::Apt.spec(&PkgKey::new("libssl3t64", "i386"), "1", "amd64"),
+            "libssl3t64:i386=1"
+        );
+        assert_eq!(
+            Manager::Apt.spec(&PkgKey::new("libssl3t64", "amd64"), "1", "amd64"),
+            "libssl3t64=1"
+        );
+        assert_eq!(
+            Manager::Dnf.spec(&PkgKey::new("glibc", "i686"), "2.34-1.el9", ""),
+            "glibc-2.34-1.el9.i686"
+        );
+        assert!(file_has_arch("libssl3t64_3.5.1-1_i386.deb", "i386"));
+        assert!(!file_has_arch("libssl3t64_3.5.1-1_amd64.deb", "i386"));
     }
 
     #[test]

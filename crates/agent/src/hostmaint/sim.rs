@@ -48,7 +48,21 @@ pub struct SimState {
     /// simulation did not show them (the repository changed in between).
     #[serde(default)]
     pub hidden_depends: BTreeMap<String, Vec<String>>,
+    /// Packages upgrading a package removes (shown by a simulated
+    /// transaction; apt needs removals allowed).
+    #[serde(default)]
+    pub removes: BTreeMap<String, Vec<String>>,
+    /// Packages the real install of a package also removes although the
+    /// simulation did not show them (dnf; apt refuses with `--no-remove`).
+    #[serde(default)]
+    pub hidden_removes: BTreeMap<String, Vec<String>>,
+    /// Another program holds the package manager's lock.
+    #[serde(default)]
+    pub lock_busy: bool,
 }
+
+/// The simulated architecture of every package.
+const SIM_ARCH: [&str; 2] = ["amd64", "x86_64"];
 
 /// A simulated host.
 #[derive(Debug, Clone)]
@@ -245,7 +259,23 @@ impl SimHost {
         if argv.contains(&"dist-upgrade") || argv.contains(&"full-upgrade") {
             return out(99, String::new(), "refused: full upgrades are never run");
         }
+        let arch = SIM_ARCH[usize::from(f.manager == "dnf")];
         match argv.as_slice() {
+            ["dpkg-query", "-W", fmt] if fmt.contains("${Architecture}") => {
+                let mut s = String::new();
+                for (n, v) in &f.installed {
+                    s.push_str(&format!("{n}\t{arch}\t{v}\tii \n"));
+                }
+                out(0, s, "")
+            }
+            ["rpm", "-qa", "--qf", _] => {
+                let mut s = String::from("gpg-pubkey\t(none)\t0:1-1\n");
+                for (n, v) in &f.installed {
+                    s.push_str(&format!("{n}\t{arch}\t0:{v}\n"));
+                }
+                out(0, s, "")
+            }
+            ["dpkg", "--print-architecture"] => out(0, format!("{arch}\n"), ""),
             ["dpkg-query", _, _, "--", names @ ..] => {
                 let mut s = String::new();
                 for n in names {
@@ -295,14 +325,15 @@ impl SimHost {
                 out(0, s, "")
             }
             [.., "update"] | ["dnf", "-q", "-y", "makecache"] => out(0, String::new(), ""),
-            ["apt-mark", "auto", ..] | ["dnf", "-q", "mark", "remove" | "dependency", ..] => {
-                out(0, String::new(), "")
-            }
+            ["apt-mark", "auto", ..]
+            | ["apt-mark", "-o", "Debug::NoLocking=true", "auto", ..]
+            | ["dnf", "-q", "mark", "remove" | "dependency", ..] => out(0, String::new(), ""),
             ["dnf", "-q", "needs-restarting", "-r"] => out(0, String::new(), ""),
             ["apt-get", "-q", "download", spec] => {
                 let Some((n, v)) = spec.split_once('=') else {
                     return out(100, String::new(), "E: bad spec");
                 };
+                let n = n.split_once(':').map_or(n, |(n, _)| n);
                 if !f.repo.get(n).is_some_and(|r| r.contains(v)) {
                     return out(
                         100,
@@ -318,10 +349,13 @@ impl SimHost {
                 out(0, String::new(), "")
             }
             ["dnf", "-q", "download", "--destdir", dir, spec] => {
+                let spec = spec.strip_suffix(".x86_64").unwrap_or(spec);
                 let found = f
                     .installed
                     .iter()
-                    .find(|(n, v)| *spec == format!("{n}-{v}"))
+                    .find(|(n, v)| {
+                        spec == format!("{n}-{v}") && f.repo.get(*n).is_some_and(|r| r.contains(*v))
+                    })
                     .map(|(n, v)| (n.clone(), v.clone()));
                 let Some((n, v)) = found else {
                     return out(1, String::new(), "No package available");
@@ -339,6 +373,22 @@ impl SimHost {
             ["dnf", "--assumeno", "upgrade" | "install" | "downgrade", ..] => {
                 Self::simulate(f, &argv, true)
             }
+            ["dnf", "--assumeno", "remove", specs @ ..] => {
+                let mut text = String::from("Dependencies resolved.\nRemoving:\n");
+                for spec in specs {
+                    let (n, v) = Self::spec(f, spec, true);
+                    text.push_str(&format!(" {n}   x86_64   {v}   @System   1 M\n"));
+                }
+                text.push_str("\nTransaction Summary\n");
+                out(1, text, "Operation aborted.\n")
+            }
+            ["dnf", "-y", "remove", specs @ ..] => {
+                for spec in specs {
+                    let (n, _) = Self::spec(f, spec, true);
+                    f.installed.remove(&n);
+                }
+                out(0, String::new(), "")
+            }
             _ if argv.first() == Some(&"apt-get") && argv.contains(&"install") => {
                 Self::apt_install(f, &argv)
             }
@@ -346,8 +396,8 @@ impl SimHost {
                 "dnf",
                 "-y",
                 verb @ ("upgrade" | "install" | "downgrade"),
-                specs @ ..,
-            ] => Self::dnf_install(f, verb, specs),
+                ..,
+            ] => Self::dnf_install(f, verb, &argv),
             _ => out(127, String::new(), &format!("unexpected command: {line}")),
         }
     }
@@ -384,117 +434,175 @@ impl SimHost {
         (spec.to_owned(), String::new())
     }
 
-    /// A simulated transaction: the named packages and their dependencies
-    /// that are not at that version already (apt with its summary line,
-    /// dnf as a transaction table answered "no").
-    fn simulate(f: &SimState, argv: &[&str], dnf: bool) -> Output {
-        let specs = argv
-            .iter()
-            .skip_while(|a| !matches!(**a, "install" | "upgrade" | "downgrade"))
+    /// The package and version of a saved package file (`name_ver_arch.deb`,
+    /// `name-ver.arch.rpm`; the version is the file's contents).
+    fn file_spec(f: &SimState, spec: &str) -> Option<(String, String)> {
+        let v = f.files.get(Path::new(spec))?.clone();
+        let file = Path::new(spec)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = if file.ends_with(".deb") {
+            file.split('_').next().unwrap_or_default().to_owned()
+        } else {
+            f.installed
+                .keys()
+                .chain(f.repo.keys())
+                .filter(|n| file.starts_with(&format!("{n}-")))
+                .max_by_key(|n| n.len())?
+                .clone()
+        };
+        Some((name, v))
+    }
+
+    /// The specs after the verb of a package command.
+    fn specs<'a>(argv: &[&'a str]) -> Vec<&'a str> {
+        argv.iter()
+            .skip_while(|a| !matches!(**a, "install" | "upgrade" | "downgrade" | "remove"))
             .skip(1)
-            .filter(|a| !a.starts_with('-'));
-        let mut rows: Vec<(String, String)> = Vec::new();
-        for spec in specs {
-            let (name, version) = Self::spec(f, spec, dnf);
-            if f.installed.get(&name) != Some(&version) {
-                rows.push((name.clone(), version));
+            .filter(|a| !a.starts_with('-'))
+            .copied()
+            .collect()
+    }
+
+    /// What a command changes: (name, version; `None`: removed).
+    fn plan(f: &SimState, argv: &[&str], dnf: bool, real: bool) -> Vec<(String, Option<String>)> {
+        let mut rows: Vec<(String, Option<String>)> = Vec::new();
+        let push = |rows: &mut Vec<(String, Option<String>)>, n: String, v: Option<String>| {
+            if f.installed.get(&n) != v.as_ref() && !rows.iter().any(|r| r.0 == n) {
+                rows.push((n, v));
             }
-            for d in f.depends.get(&name).cloned().unwrap_or_default() {
-                let cand = f
-                    .candidates
-                    .get(&d)
-                    .map(|c| c.0.clone())
-                    .unwrap_or_default();
-                if f.installed.get(&d) != Some(&cand) && !rows.iter().any(|r| r.0 == d) {
-                    rows.push((d, cand));
+        };
+        for spec in Self::specs(argv) {
+            if spec.starts_with('/') {
+                if let Some((n, v)) = Self::file_spec(f, spec) {
+                    push(&mut rows, n, Some(v));
+                }
+                continue;
+            }
+            if !dnf && let Some(n) = spec.strip_suffix('-').filter(|s| !s.contains('=')) {
+                let n = n.split_once(':').map_or(n, |(n, _)| n);
+                push(&mut rows, n.to_owned(), None);
+                continue;
+            }
+            let (name, version) = Self::spec(f, spec, dnf);
+            push(&mut rows, name.clone(), Some(version));
+            if argv.contains(&"--allow-downgrades") || argv.contains(&"downgrade") {
+                continue;
+            }
+            // Removals first: a failing dependency leaves them done.
+            let mut gone = f.removes.get(&name).cloned().unwrap_or_default();
+            if real {
+                gone.extend(f.hidden_removes.get(&name).cloned().unwrap_or_default());
+            }
+            for d in gone {
+                if f.installed.contains_key(&d) {
+                    push(&mut rows, d, None);
+                }
+            }
+            let mut deps = f.depends.get(&name).cloned().unwrap_or_default();
+            if real {
+                deps.extend(f.hidden_depends.get(&name).cloned().unwrap_or_default());
+            }
+            for d in deps {
+                let cand = f.candidates.get(&d).map(|c| c.0.clone());
+                if let Some(c) = cand {
+                    push(&mut rows, d, Some(c));
                 }
             }
         }
+        rows
+    }
+
+    /// A simulated transaction: the named packages and their dependencies
+    /// and removals that are not in that state already (apt with its
+    /// summary line, dnf as a transaction table answered "no").
+    fn simulate(f: &SimState, argv: &[&str], dnf: bool) -> Output {
+        let rows = Self::plan(f, argv, dnf, false);
         let mut text = String::new();
         if dnf {
             if rows.is_empty() {
                 return out(0, "Dependencies resolved.\nNothing to do.\n".into(), "");
             }
             text.push_str("Dependencies resolved.\n Package  Arch  Version  Repository  Size\n");
-            let (fresh, upgrades): (Vec<_>, Vec<_>) =
-                rows.iter().partition(|(n, _)| !f.installed.contains_key(n));
-            for (title, list) in [
-                ("Upgrading:", upgrades),
-                ("Installing dependencies:", fresh),
+            let down = argv.contains(&"downgrade");
+            let title = |n: &String, v: &Option<String>| match v {
+                None => "Removing:",
+                Some(_) if !f.installed.contains_key(n) => "Installing dependencies:",
+                Some(_) if down => "Downgrading:",
+                Some(_) => "Upgrading:",
+            };
+            for section in [
+                "Upgrading:",
+                "Downgrading:",
+                "Installing dependencies:",
+                "Removing:",
             ] {
+                let list: Vec<&(String, Option<String>)> = rows
+                    .iter()
+                    .filter(|(n, v)| title(n, v) == section)
+                    .collect();
                 if list.is_empty() {
                     continue;
                 }
-                text.push_str(title);
+                text.push_str(section);
                 text.push('\n');
                 for (n, v) in list {
+                    let v = v
+                        .clone()
+                        .unwrap_or_else(|| f.installed.get(n).cloned().unwrap_or_default());
                     text.push_str(&format!(" {n}   x86_64   {v}   sim   1 M\n"));
                 }
             }
             text.push_str("\nTransaction Summary\n");
             return out(1, text, "Operation aborted.\n");
         }
+        let removed = rows.iter().filter(|r| r.1.is_none()).count();
         let new = rows
             .iter()
-            .filter(|(n, _)| !f.installed.contains_key(n))
+            .filter(|(n, v)| v.is_some() && !f.installed.contains_key(n))
+            .count();
+        let down = rows
+            .iter()
+            .filter(|(n, v)| {
+                v.as_ref().zip(f.installed.get(n)).is_some_and(|(v, cur)| {
+                    kubeify_core::hostmaint::version::compare_deb(v, cur).is_lt()
+                })
+            })
             .count();
         text.push_str(&format!(
-            "{} upgraded, {new} newly installed, 0 to remove and 0 not upgraded.\n",
-            rows.len() - new
+            "{} upgraded, {new} newly installed, {down} downgraded, {removed} to remove and 0 not upgraded.\n",
+            rows.len() - new - removed - down
         ));
         for (n, v) in &rows {
-            match f.installed.get(n) {
-                Some(cur) => {
+            match (f.installed.get(n), v) {
+                (Some(cur), None) => text.push_str(&format!("Remv {n} [{cur}]\n")),
+                (Some(cur), Some(v)) => {
                     text.push_str(&format!("Inst {n} [{cur}] ({v} Sim:13/stable [amd64])\n"));
                 }
-                None => text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n")),
+                (None, Some(v)) => {
+                    text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n"))
+                }
+                (None, None) => {}
             }
         }
         out(0, text, "")
     }
 
-    /// Upgrades the dependencies of `name` to their candidates.
-    fn pull_dependencies(f: &mut SimState, name: &str) {
-        let mut deps = f.depends.get(name).cloned().unwrap_or_default();
-        deps.extend(f.hidden_depends.get(name).cloned().unwrap_or_default());
-        for d in deps {
-            if let Some((c, _)) = f.candidates.get(&d).cloned() {
-                f.installed.insert(d, c);
-            }
-        }
-    }
-
     fn apt_install(f: &mut SimState, argv: &[&str]) -> Output {
         let allow_down = argv.contains(&"--allow-downgrades");
-        let specs: Vec<&str> = argv
-            .iter()
-            .skip_while(|a| **a != "install")
-            .skip(1)
-            .filter(|a| !a.starts_with('-'))
-            .copied()
-            .collect();
-        for spec in specs {
-            if spec.starts_with('/') {
-                let Some(v) = f.files.get(Path::new(spec)).cloned() else {
-                    return out(100, String::new(), "E: no such file");
-                };
-                let name = Path::new(spec)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let name = name.split('_').next().unwrap_or_default().to_owned();
-                f.installed.insert(name, v);
+        let rows = Self::plan(f, argv, false, true);
+        if argv.contains(&"--no-remove") && rows.iter().any(|r| r.1.is_none()) {
+            return out(
+                100,
+                String::new(),
+                "E: Packages need to be removed but remove is disabled.",
+            );
+        }
+        for (n, v) in rows {
+            let Some(v) = v else {
+                f.installed.remove(&n);
                 continue;
-            }
-            let (n, v) = match spec.split_once('=') {
-                Some((n, v)) => (
-                    n.split_once(':').map_or(n, |(n, _)| n).to_owned(),
-                    v.to_owned(),
-                ),
-                None => match f.candidates.get(spec) {
-                    Some(c) => (spec.to_owned(), c.0.clone()),
-                    None => return out(100, String::new(), "E: no candidate"),
-                },
             };
             if f.fail_install.as_deref() == Some(n.as_str()) && !allow_down {
                 // Half-done: the version changed, then a maintainer script failed.
@@ -513,72 +621,46 @@ impl SimHost {
                     "E: Packages were downgraded and -y was used without --allow-downgrades.",
                 );
             }
-            if !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
+            let from_file = Self::specs(argv).iter().any(|s| {
+                s.starts_with('/') && Self::file_spec(f, s).is_some_and(|(fnm, _)| fnm == n)
+            });
+            if !from_file && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
                 return out(100, String::new(), "E: Version not found");
-            }
-            if !allow_down {
-                Self::pull_dependencies(f, &n);
             }
             f.installed.insert(n, v);
         }
         out(0, "Setting up ...\n".into(), "")
     }
 
-    fn dnf_install(f: &mut SimState, verb: &str, specs: &[&str]) -> Output {
-        for spec in specs {
-            if spec.starts_with('/') {
-                let Some(v) = f.files.get(Path::new(spec)).cloned() else {
-                    return out(1, String::new(), "no such file");
-                };
-                let file = Path::new(spec)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let Some(name) = f
-                    .installed
-                    .keys()
-                    .filter(|n| file.starts_with(&format!("{n}-")))
-                    .max_by_key(|n| n.len())
-                    .cloned()
-                else {
-                    return out(1, String::new(), "unknown package file");
-                };
-                f.installed.insert(name, v);
+    fn dnf_install(f: &mut SimState, verb: &str, argv: &[&str]) -> Output {
+        let rows = Self::plan(f, argv, true, verb != "downgrade");
+        for (n, v) in rows {
+            let Some(v) = v else {
+                f.installed.remove(&n);
                 continue;
-            }
-            let (n, v) = if verb == "upgrade" {
-                match f.candidates.get(*spec) {
-                    Some(c) => ((*spec).to_owned(), c.0.clone()),
-                    None => return out(1, String::new(), "no candidate"),
-                }
-            } else {
-                let Some(n) = f
-                    .repo
-                    .keys()
-                    .filter(|n| spec.starts_with(&format!("{n}-")))
-                    .max_by_key(|n| n.len())
-                    .cloned()
-                else {
-                    return out(1, String::new(), "No match for argument");
-                };
-                let v = &spec[n.len() + 1..];
-                let v = v
-                    .strip_suffix(".x86_64")
-                    .or_else(|| v.strip_suffix(".noarch"))
-                    .unwrap_or(v)
-                    .to_owned();
-                (n, v)
             };
+            let from_file = Self::specs(argv).iter().any(|s| {
+                s.starts_with('/') && Self::file_spec(f, s).is_some_and(|(fnm, _)| fnm == n)
+            });
+            if !from_file && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
+                return out(1, String::new(), "Error: No match for argument");
+            }
             if f.fail_install.as_deref() == Some(n.as_str()) && verb != "downgrade" {
                 f.installed.insert(n, v);
                 return out(1, String::new(), "Error: Transaction failed");
             }
-            if verb != "downgrade" {
-                Self::pull_dependencies(f, &n);
-            }
             f.installed.insert(n, v);
         }
         out(0, String::new(), "")
+    }
+}
+
+/// Records the release of the simulated package lock.
+struct Unlock(SimHost);
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        self.0.edit(|s| s.calls.push("unlock packages".into()));
     }
 }
 
@@ -616,6 +698,25 @@ impl Host for SimHost {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    async fn lock_packages(
+        &self,
+        apt: bool,
+        _wait: std::time::Duration,
+    ) -> Result<Option<super::host::PkgLock>, String> {
+        let busy = self.sync(true, |s| {
+            s.calls.push(if s.lock_busy {
+                "lock packages (busy)".into()
+            } else {
+                "lock packages".into()
+            });
+            s.lock_busy
+        })?;
+        if busy {
+            return Ok(None);
+        }
+        Ok(Some(super::host::PkgLock::new(apt, Unlock(self.clone()))))
     }
 
     async fn reboot(&self) -> Result<(), String> {

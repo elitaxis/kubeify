@@ -2048,17 +2048,41 @@ message HostUpdateApply {
   repeated string runtime_drain_resource_ids = 8;
   // The agent does not begin its first write (drain or package change)
   // after this time: it answers `window_closed` and leaves the host as it
-  // was. Unset: no deadline (a run outside a maintenance window, or one
-  // that already changed the host).
+  // was. The time is checked after the package manager's lock is taken,
+  // right before the first write; the agent's clock must be in sync with
+  // the control plane's (NTP). Unset: no deadline (a run outside a
+  // maintenance window, or one that already changed the host).
   google.protobuf.Timestamp write_deadline = 9;
+  // Refuse, before any change, a resolved transaction that removes a
+  // package (automatic runs). Without it a removal needs a saved package
+  // file of the removed version, so a rollback can put it back.
+  bool refuse_removals = 10;
+  // Rollback (`allow_downgrade`): the exact state to restore, per package
+  // and architecture (an empty `version`: not installed, so it is
+  // removed). The agent restores each one explicitly and verifies the
+  // result. Empty: restore `packages` (by name).
+  repeated PackageState restore = 11;
+}
+
+// A package's installed state.
+message PackageState {
+  string name = 1;
+  // Architecture (`amd64`, `x86_64`, `all`, `noarch`; empty: any).
+  string arch = 2;
+  // Installed version (empty: not installed).
+  string version = 3;
 }
 
 message PackageChange {
   string name = 1;
+  // Empty: the package was not installed before (a new dependency).
   string from_version = 2;
+  // Empty: the package was removed.
   string to_version = 3;
   // A package file of `from_version` was saved for a rollback.
   bool rollback_available = 4;
+  // Architecture of the package (empty: not reported, an older agent).
+  string arch = 5;
 }
 
 message WorkloadState {
@@ -2074,10 +2098,15 @@ message HostUpdateApplied {
   bool reboot_required = 2;
   // Drained workloads, with their state after the restart.
   repeated WorkloadState workloads = 3;
-  // The previous versions were restored after a failure.
+  // The previous versions were restored after a failure: every changed
+  // package is back at its previous version (or absent again), verified
+  // after the restore.
   bool rolled_back = 4;
   string rollback_error = 5;
   HostHealth health = 6;
+  // After a rollback: packages that are still not in their previous state
+  // (`name:arch expected …, found …`); `rolled_back` is false then.
+  repeated string rollback_incomplete = 7;
 }
 
 // Reports the state a health verification needs. Answered with
