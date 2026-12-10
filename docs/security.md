@@ -3185,10 +3185,17 @@ package manager, the Docker Engine and — only on an explicit request —
   any org) show versions and history, which hold no secrets. Every change
   is audited with the exact items, versions, affected resources and, for
   prunes, every object removed.
-- **What the package manager runs**: only named packages
-  (`apt-get install --only-upgrade NAME=VERSION`, `dnf upgrade|install|
-  downgrade NAME-VERSION`), at the versions the admin confirmed; never a
-  full or distribution upgrade, never `autoremove`. Package names and
+- **What the package manager runs**: only the named packages at the
+  versions the admin confirmed, plus what their resolved transaction
+  needs: the agent resolves it first (`apt-get -s`, `dnf --assumeno`) and
+  installs exactly that, every package pinned (`NAME=VERSION`,
+  `NAME-EVR.ARCH`); never a full or distribution upgrade, never
+  `autoremove`. Automatic runs never remove a package; a person's run
+  removes one only when its installed version was saved as a package file.
+  A rollback restores each changed package (name and architecture)
+  explicitly and is verified against a snapshot taken before the change
+  (n70). Writes run under the package manager's lock (apt: the agent
+  holds dpkg's frontend lock and runs apt with its own locking off). Package names and
   versions are checked on the agent (letters, digits, `+-._~:^`; never a
   leading `-`, so nothing reaches the tool as an option) and passed as
   separate arguments, never through a shell. Changed configuration files

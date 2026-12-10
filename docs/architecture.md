@@ -2925,11 +2925,16 @@ mechanics to that process.
                       pinned edge image, newest Kubeify release)
                       changed → update.available
  HostUpdateApply  ◀── job host_update.guarded (one item at a time)
-   save installed versions (apt-get download / dnf download)
+   resolve the transaction (apt-get -s / dnf --assumeno; refuse a runtime
+   change or a removal for automatic runs)
+   snapshot installed packages (name + arch), save the versions it
+   replaces or removes (apt-get download / dnf download)
+   package manager's lock → cancelled? deadline? → write_started
    drain: stop replicas, apps first, databases last
-   install named packages only (--only-upgrade, --force-confold)
-   Docker answers? → start, databases first → healthy?
-   failure → install the saved versions → Docker → start again
+   install exactly the resolved transaction (pinned, --force-confold)
+   nothing else changed? Docker answers? → start, databases first → healthy?
+   failure → every changed package back (version / reinstall / remove),
+   verified against the snapshot → Docker → start again
  HostHealthCheck  ◀── verification against the run's baseline
  HostWorkloads / HostReboot ◀── reboot runs (explicit confirmation only)
  DockerInventory / DockerPruneExecute ◀── prune plan / execution
@@ -2974,7 +2979,9 @@ the exact versions confirmed, the drain plan that was shown, per-step state
 and a capped log. At most one unfinished run per server (unique index).
 
 - **Scheduling** (leader role `host_maintenance`, every 60 s and when a run is
-  requested or ends): `scheduled`
+  requested or ends): automatic runs wait as `queued_guarded`, which the
+  previous release's leader does not start (shown as `queued`; n70);
+  `scheduled`
   runs (timing `window`) become `queued` while one of the server's windows
   is open (its own windows, else its cluster's) and go back to `scheduled`
   for the next occurrence when it closes before they start; `queued` runs
@@ -3001,19 +3008,25 @@ and a capped log. At most one unfinished run per server (unique index).
   problems that existed before do not fail an update.
 - **Per item**:
   - *Package items* (OS packages, kernel, Docker, containerd, WireGuard,
-    Tailscale): `HostUpdateApply` with the exact versions. The agent saves
-    the installed versions as package files first, reports
-    `write_started` before its first change (drain, packages) — from then
-    on neither cancellation nor the 2 h timeout stops it, and the run
-    waits for its answer within `agent.write_hold` (n46) — installs only
-    the named packages, checks the Engine (Docker/containerd) and restarts drained
-    workloads; on failure it reinstalls the saved versions itself (the
-    control plane may be down while Docker restarts). The control plane
-    then verifies (agent reconnected within 10 minutes, Docker, workloads,
-    edge) and on a regression sends the rollback (`allow_downgrade` to the
-    previous versions; the saved files are used when present, else the
-    repository). The kernel item only stages the package; `reboot_required`
-    is reported.
+    Tailscale): `HostUpdateApply` with the exact versions. The agent
+    resolves the transaction, snapshots the installed packages (name and
+    architecture), saves the versions it replaces or removes as package
+    files, takes the package manager's lock and reports `write_started`
+    right before its first change (drain, packages) — from then on
+    neither cancellation, the write deadline nor the 2 h timeout stops it,
+    and the run waits for its answer within `agent.write_hold` (n46) —
+    installs exactly the resolved transaction, checks that nothing else
+    changed, checks the Engine (Docker/containerd) and restarts drained
+    workloads; on failure it puts every changed package back itself (the
+    control plane may be down while Docker restarts) and verifies the
+    result (`rolled_back`, or `rollback_incomplete` with the packages that
+    are not back). The control plane then verifies (agent reconnected
+    within 10 minutes, Docker, workloads, edge) and on a regression sends
+    the rollback (`allow_downgrade` with the earlier state per package and
+    architecture; saved files when present, else the exact repository
+    version; missing packages reinstalled, new ones removed; verified the
+    same way). The kernel item only stages the package;
+    `reboot_required` is reported.
   - *Docker / containerd in Docker mode*: drained (below).
   - *k3s*: the cluster's node-by-node upgrade (`clusters::upgrade::start`:
     control plane first, drain, new binary, Ready, uncordon; a failing node
@@ -3023,8 +3036,9 @@ and a capped log. At most one unfinished run per server (unique index).
     the edge converges to the pinned image; verification checks it serves.
     Nothing to roll back to (the image is pinned by the release).
   - *Agent*: not run here (self-update).
-- **Failure**: the run ends `rolled_back` (previous versions restored) or
-  `failed`; later items are skipped; `update.failed` is recorded.
+- **Failure**: the run ends `rolled_back` (previous versions restored and
+  verified) or `failed` (`rollback_incomplete` names what is not back);
+  later items are skipped; `update.failed` is recorded.
 
 ### Docker mode: drain means a planned outage
 

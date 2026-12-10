@@ -2405,7 +2405,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   | Start / stop | nothing runs to protect / stops everything (intended) | same |
   | Image updates (n68) | a normal deploy | same |
   | System redeploys | database TLS delivery is a `Redeploy` (stop-first, a database); certificates of app domains are dynamic edge configuration (n14), nothing restarts; re-sealing secrets changes nothing that runs | — |
-  | Host maintenance (Docker/kernel updates, reboots) | a planned outage of that server's workloads (n31; D11 keeps an app on one server) | node drain respects disruption budgets |
+  | Host maintenance (Docker/kernel updates, reboots) | a planned outage of that server's workloads (n31; D11 keeps an app on one server); a failed package update puts every changed package back, verified, before the workloads start again (n70) | node drain respects disruption budgets |
   | Agent self-update | containers keep running (the agent is a host binary) | — |
   | Raw published-port set changes | the edge is recreated, about a second (n14) | LoadBalancer Service |
 
@@ -2578,19 +2578,32 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     last check decided goes into the agent command, never an earlier
     capture: refuse a runtime change (automatic without Docker) and a
     **write deadline**, the open window's end (none for a person's run
-    started outside a window). The agent begins no write (drain or package
-    change) past the deadline: it answers `window_closed` and the run is
-    cancelled the same way, the host untouched (resolving the transaction
-    and saving rollback packages can take minutes after delivery). The run
-    log names both. A step marked running is not a change that began: each
+    started outside a window). The deadline bounds the **start of the
+    actual change** (Sol R3 P1): the agent resolves the transaction, saves
+    rollback packages, then takes the package manager's lock (apt: it holds
+    dpkg's `lock-frontend` itself, and its apt commands run with apt's own
+    locking off, so apt never waits for a lock after the check; dnf: rpm's
+    lock cannot be held across dnf, so the agent waits until it is free),
+    checks that the drain can run and nothing was cancelled, checks the
+    deadline, and only then reports `write_started` and begins (drain,
+    packages). A lock still held by another program at the deadline, a
+    deadline passed while waiting, or a cancellation before that point
+    answers `window_closed` / `cancelled` with the host untouched and
+    `write_started` never recorded; the run is cancelled the same way.
+    Without a deadline the lock is waited for up to 5 minutes
+    (`package_manager_busy`). The run log names both. A step marked running is not a change that began: each
     package step records whether its command started writing (`wrote`,
     from the command's `write_started_at`); a step resumed after an
     interruption re-attaches to a command that wrote, and stops one still
     pending or running without a write (cancel, wait for its answer) so it
     is checked again and sent as a new command. A run that started
     changing the host is never interrupted (n31 (6)); later items carry no
-    deadline. Agent and control-plane clocks are assumed to be in sync
-    (NTP); the deadline is a wall-clock time.
+    deadline. **Clock sync is required**: the deadline is a wall-clock
+    time (Unix seconds) set by the control plane and compared with the
+    agent's clock, so both must run NTP (systemd-timesyncd, chrony); an
+    agent clock that is behind by *n* minutes can begin a write up to *n*
+    minutes after the window closed, one ahead refuses early. The agent's
+    documentation lists it with the host prerequisites.
   - **The Engine in any packaging** (Sol R1 #2, R2 #3). Docker's own
     packages, the distributions' (`docker.io`, `docker-cli`,
     `docker-buildx`, `moby-*`) and the runtime under them (`containerd`,
@@ -2615,6 +2628,38 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     runtime packages' installed versions before and after: one that
     changed without being allowed (any, for a refused run) fails the update
     (`runtime_changed`) and is restored with the rest.
+  - **Removals and exact rollbacks** (Sol R3 B2, P2). The resolved
+    transaction can remove packages (an obsoleting or conflicting
+    package). An **automatic run refuses any removal** before any change
+    (`removal_refused`; a `replacing` row of a package the transaction
+    also installs is its old version, not a removal). A person's run lists
+    the removals in its log and goes ahead only when the agent saved a
+    package file of every removed package's installed version
+    (`removal_unrestorable` otherwise: nothing changed, the admin updates by
+    hand if the removal is intended; there is no "accept the risk" switch
+    in the dashboard). Before the first write the agent snapshots every
+    installed package **by name and architecture** (`dpkg-query`, `rpm
+    -qa`; `libssl3t64` amd64 and i386 are two packages) and afterwards
+    compares: what changed is the update's real transaction (also reported
+    as changes: a new package has no "from", a removed one no "to"), and
+    anything outside the resolved transaction fails it
+    (`runtime_changed`, `removal_unexpected`, `transaction_changed`). A
+    rollback — the agent's own after a failure, or the control plane's
+    after its verification failed — restores **each changed package
+    explicitly**: an upgraded one to its exact earlier version
+    (`--allow-downgrades` / `dnf downgrade`, never `--only-upgrade`, which
+    skips missing packages and exits 0), a removed one reinstalled from its
+    saved file or the exact repository version, a newly installed one
+    removed; each restore transaction is simulated first and not run when
+    it would change any other package. Then the agent **verifies** the
+    package set against the snapshot and reports `rolled_back` only when
+    every package matches; otherwise `rollback_incomplete` lists each one
+    (`name:arch expected …, found …`) and the run fails with that code.
+    The control plane's rollback carries the earlier state per package and
+    architecture (`restore`), and is attempted even when a package is
+    missing now (it is not rejected as "not installed"). A resumed apply
+    reports and restores against its first attempt's snapshot (kept with
+    the run's saved packages for 7 days).
   - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
     agent support, advertised as the capability `host_update_guarded`; an
     older agent ignores the new command fields. Automatic runs start only
@@ -2626,11 +2671,24 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (workers claim only kinds they have handlers for), so during a rolling
     upgrade an older worker never sends a guarded run's apply without the
     refusal and deadline; `host_update.run` jobs an older leader queued are
-    still run by the new worker. Residual: while an older instance holds
-    the host-maintenance leadership it starts waiting runs as
-    `host_update.run` jobs, which an older worker may claim (an older
-    instance leads only while no upgraded instance holds the lease, and
-    automatic runs are only created by upgraded leaders).
+    still run by the new worker. **Automatic runs wait as
+    `queued_guarded`** (Sol R3 B4), a run state the previous release's
+    leader never reads: it lists and starts only `scheduled` / `queued`
+    runs (`state IN ('scheduled', 'queued')`, checked against its query at
+    213fe913), so after a failover to an older leader an automatic run just
+    waits until an upgraded instance leads again (and is cancelled
+    `window_closed` if its window ends first). The migration widens the
+    state `CHECK` and adds a unique index covering the new state, so an
+    older instance still cannot queue a second run on that server (its
+    `ON CONFLICT DO NOTHING` insert is its "a run is active" answer). This
+    deliberately writes the new value in the release that adds it
+    (docs/migrations.md asks for N+1): the point is that the previous
+    release does not match it; it shows such a run with its raw state and
+    cannot cancel it (an upgraded instance can). The API shows it as
+    `queued`. A person's runs still wait as `scheduled` / `queued`: an
+    older leader may start one as a `host_update.run` job, which an older
+    worker runs with the older release's safeguards — the ones that
+    release offered when the person confirmed the plan.
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does
