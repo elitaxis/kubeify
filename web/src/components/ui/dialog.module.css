@@ -18,12 +18,12 @@
   z-index: 51;
   display: grid;
   gap: var(--space-4);
-  width: min(30rem, calc(100vw - 2rem));
+  width: min(31rem, calc(100vw - 2rem));
   /* The UA caps modal dialogs at 100% - 2em; the phone sheet is full width. */
   max-width: none;
-  max-height: 76dvh;
+  max-height: 78dvh;
   margin: 0;
-  padding: var(--space-5);
+  padding: var(--space-5) var(--space-6);
   overflow-y: auto;
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-lg);
@@ -72,12 +72,15 @@
 }
 
 .footer {
+  position: sticky;
+  bottom: calc(var(--space-5) * -1);
+  z-index: 2;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin: var(--space-1) calc(var(--space-5) * -1) calc(var(--space-5) * -1);
-  padding: var(--space-3) var(--space-5);
+  margin: var(--space-2) calc(var(--space-6) * -1) calc(var(--space-5) * -1);
+  padding: var(--space-3) var(--space-6);
   border-top: 1px solid var(--color-border);
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: var(--color-bg-sunken);
@@ -121,8 +124,7 @@
     width: 100vw;
     height: 100dvh;
     max-height: 100dvh;
-    padding-top: max(var(--space-5), env(safe-area-inset-top));
-    padding-bottom: 0;
+    padding: max(var(--space-5), env(safe-area-inset-top)) var(--space-5) 0;
     border: 0;
     border-radius: 0;
     box-shadow: none;
@@ -142,9 +144,8 @@
   .footer {
     position: sticky;
     bottom: 0;
-    margin-top: auto;
-    margin-bottom: 0;
-    padding-bottom: max(var(--space-3), env(safe-area-inset-bottom));
+    margin: auto calc(var(--space-5) * -1) 0;
+    padding: var(--space-3) var(--space-5) max(var(--space-3), env(safe-area-inset-bottom));
     border-radius: 0;
   }
 
@@ -161,7 +162,7 @@
 
 @media (min-width: 48rem) {
   .content[data-size="lg"] {
-    width: min(40rem, calc(100vw - 2rem));
+    width: min(42rem, calc(100vw - 2rem));
   }
 }
 

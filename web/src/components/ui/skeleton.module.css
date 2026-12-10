@@ -1,6 +1,6 @@
 .skeleton {
   display: block;
-  height: 0.75rem;
+  height: 0.875rem;
   border-radius: var(--radius-xs);
   background: var(--color-fill-hover);
   animation: breathe 1.6s ease-in-out infinite;
@@ -9,7 +9,7 @@
 .lines {
   display: grid;
   gap: var(--space-3);
-  padding: var(--space-2) 0;
+  padding: var(--space-3) 0;
 }
 
 @keyframes breathe {

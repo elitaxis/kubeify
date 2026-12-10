@@ -69,14 +69,15 @@
   display: grid;
   place-items: center;
   width: 2.5rem;
-  height: 1.75rem;
-  margin-bottom: 0.875rem;
+  height: 2rem;
+  margin-bottom: 0.75rem;
   padding: 0;
   border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--color-text);
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
 }
 
 .org:hover,
@@ -86,8 +87,8 @@
 
 .orgChevron {
   position: absolute;
-  right: -2px;
-  bottom: -3px;
+  right: 1px;
+  bottom: 1px;
   width: 0.625rem !important;
   height: 0.625rem !important;
   color: var(--color-text-3);
@@ -111,8 +112,8 @@
   display: grid;
   grid-template-rows: 1.75rem auto;
   justify-items: center;
-  gap: 2px;
-  width: 3rem;
+  gap: 3px;
+  width: 3.25rem;
   padding-bottom: 2px;
   border-radius: var(--radius-md);
   color: var(--color-text-2);
@@ -128,7 +129,12 @@
   color: var(--color-text-3);
   transition:
     background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
+    color var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
+}
+
+.railItem:active .railIcon {
+  scale: 0.96;
 }
 
 .railIcon svg {
@@ -215,7 +221,7 @@
   margin-top: auto;
 }
 
-.api {
+.railFooter .api {
   display: none;
 }
 
@@ -231,6 +237,7 @@
   color: var(--color-text);
   font: inherit;
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
 }
 
 button.accountButton:hover,
@@ -280,12 +287,15 @@ button.accountButton:hover,
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   transform-origin: var(--transform-origin);
-  transition: opacity var(--duration-fast) ease;
+  transition:
+    opacity var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
 }
 
 .menu[data-starting-style],
 .menu[data-ending-style] {
   opacity: 0;
+  scale: 0.98;
 }
 
 .menuLabel {
@@ -641,5 +651,11 @@ button.accountButton:hover,
 @media (max-width: 56.25rem), (pointer: coarse) {
   .menuItem {
     height: var(--control-height);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .railItem:active .railIcon {
+    scale: 1;
   }
 }
