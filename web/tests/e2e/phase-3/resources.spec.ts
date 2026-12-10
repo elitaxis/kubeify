@@ -83,7 +83,7 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()
   await expect(page.getByText("Not deployed yet").first()).toBeVisible()
   const tabs = page.getByRole("tablist", { name: "web" })
-  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
+  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
   await expect(page.getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
   await review(page, "resource-overview-new", phaseThreeShots)
 

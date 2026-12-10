@@ -53,7 +53,7 @@ import { EnvironmentSwitcher, ProjectSwitcher, type EnvironmentChoice } from "./
 import { kindIcon } from "./tile"
 import styles from "./canvas.module.css"
 
-const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "settings"] as const
+const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "security", "settings"] as const
 
 // Where the canvas is, all in the URL so every state can be shared and Back undoes it:
 // /projects/{id}?environment=production&view=table&resource=api&tab=logs&deployment=…&panel=activity, or the add

@@ -6,6 +6,7 @@ import { EnvironmentTab } from "./environment-tab"
 import { LogsTab } from "./logs-tab"
 import { OverviewTab } from "./overview-tab"
 import { ResourceScreen, useResourceData, ResourceProvider, type ResourceTab } from "./resource-screen"
+import { SecurityTab } from "./security-tab"
 import { SettingsTab } from "./settings-tab"
 import { TerminalTab } from "./terminal-tab"
 import { PageHeader } from "@/components/ui/page-header"
@@ -21,6 +22,7 @@ const panels: Record<ResourceTab, () => ReactElement> = {
   terminal: TerminalTab,
   environment: EnvironmentTab,
   domains: DomainsTab,
+  security: SecurityTab,
   settings: SettingsTab,
 }
 
