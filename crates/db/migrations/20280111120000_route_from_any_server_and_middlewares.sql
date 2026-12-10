@@ -14,6 +14,7 @@ ALTER TABLE routing_settings
 
 -- How the edge connects to a domain's backend: HTTP (default) or HTTPS,
 -- optionally without verifying the backend's certificate (self-signed).
+-- kubeify:expand-safe: both checks involve only the two columns added here; the previous release never writes them and their defaults ('http', false) satisfy both
 ALTER TABLE domains
     ADD COLUMN upstream_scheme   TEXT    NOT NULL DEFAULT 'http'
         CHECK (upstream_scheme IN ('http', 'https')),
