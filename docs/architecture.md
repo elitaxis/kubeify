@@ -1549,6 +1549,18 @@ routed more than 5 minutes ago (`ROUTE_SETTLE`) is ordered regardless. The edge'
 network is Docker's `bridge`, not a workload network, so the host firewall's
 workload→mesh drop does not apply to it.
 
+**Unknown host names** (n65, `kubeify_agent::not_found`). Every edge
+serving `web`/`websecure` has `kubeify-not-found.yml`: a priority-1 router
+per entrypoint group (`PathPrefix(/)` minus IP-literal hosts) to
+`http://127.0.0.1:9181`, a socket the agent binds inside the edge's own
+network namespace, which answers 404 with a small "This site doesn't
+exist" page. On a control-plane host the installer Traefik's `websecure`
+gets the same router (its own namespace). The agent re-binds after a
+container restart (5 s check, immediate after it recreated the edge) and
+writes the file only once a bind succeeded on the host; the file needs no
+static change, so upgrading the agent installs it without recreating the
+edge.
+
 **Route from any server** (n60, `kubeify_core::routing::forward`). With
 the instance setting on (default) and a mesh, every app server's edge
 (build servers and Kubernetes nodes excluded) gets two more entrypoints,

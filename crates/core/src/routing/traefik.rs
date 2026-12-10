@@ -12,6 +12,7 @@
 //! | panel domain on port 80 (redirect to HTTPS) | [`PRIORITY_PANEL`] |
 //! | exact host (+ path prefix length) | [`PRIORITY_EXACT`] + len |
 //! | wildcard host `*.base` (+ path prefix length) | [`PRIORITY_WILDCARD`] + len |
+//! | unknown host names: the "no site here" page (decision n65) | [`PRIORITY_NOT_FOUND`] |
 //!
 //! So the ACME challenge path always wins (no redirect, no auth in front of
 //! it), an exact name always beats a wildcard, and among routes of the same
@@ -1009,6 +1010,84 @@ pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
     out
 }
 
+/// Where the agent's "no site here" responder listens, inside the network
+/// namespace of the Traefik that routes to it (the edge, the installer's
+/// Traefik): container loopback, reachable by nothing else (decision n65).
+pub const NOT_FOUND_ADDR: &str = "127.0.0.1:9181";
+/// Dynamic file of the catch-all (in the edge and the installer's Traefik).
+pub const NOT_FOUND_FILE: &str = "kubeify-not-found.yml";
+/// Router, service and middleware names of the catch-all.
+pub const NOT_FOUND: &str = "kubeify-not-found";
+/// The catch-all's priority: the lowest explicit one (Traefik treats 0 as
+/// "unset" and falls back to the rule's length), so every other router
+/// outranks it.
+pub const PRIORITY_NOT_FOUND: u64 = 1;
+/// Rule of the catch-all: every request whose host is a name. Literal
+/// addresses (an IPv4 address, or anything with a colon, which only IPv6
+/// addresses have once Traefik removed the port) keep Traefik's own 404,
+/// so a server visited by its address answers as before.
+pub const NOT_FOUND_RULE: &str = "PathPrefix(`/`) && !HostRegexp(`^[0-9.]+$|:`)";
+
+/// The catch-all of an edge (decision n65): unknown host names on `web`
+/// and `websecure` (and, with `mesh`, `meshweb`/`meshsecure`, where a peer
+/// may still forward a name this server stopped serving) go to the agent's
+/// responder at `upstream` (`127.0.0.1:9181` in production), which answers
+/// 404 with a small page. Lowest priority, so it never shadows a route,
+/// the ACME challenge route, a redirect or a forward; TCP routers (TLS
+/// passthrough of other servers' names, the control plane's names) are
+/// matched before any HTTP router anyway. HTTPS for a name without a
+/// certificate here is served with Traefik's default certificate.
+#[must_use]
+pub fn not_found_routing(upstream: &str, mesh: bool) -> Value {
+    let (web, tls): (Vec<&str>, Vec<&str>) = if mesh {
+        (vec!["web", MESH_WEB], vec!["websecure", MESH_WEBSECURE])
+    } else {
+        (vec!["web"], vec!["websecure"])
+    };
+    json!({"http": {
+        "routers": {
+            format!("{NOT_FOUND}-web"): {"entryPoints": web, "rule": NOT_FOUND_RULE,
+                "priority": PRIORITY_NOT_FOUND, "middlewares": [format!("{NOT_FOUND}-rl")],
+                "service": NOT_FOUND},
+            format!("{NOT_FOUND}-tls"): {"entryPoints": tls, "rule": NOT_FOUND_RULE,
+                "priority": PRIORITY_NOT_FOUND, "middlewares": [format!("{NOT_FOUND}-rl")],
+                "service": NOT_FOUND, "tls": {}},
+        },
+        "middlewares": not_found_middlewares(),
+        "services": not_found_service(upstream),
+    }})
+}
+
+/// The catch-all of the installer's Traefik on a control-plane host: its
+/// `websecure` (port 443) keeps every name it is not told about when the
+/// edge does not take them (no domain on the host yet). Same rule and
+/// priority as on the edge: the panel domain, the agents' SNI routes (TCP)
+/// and the webhook route outrank it, and requests by address (no SNI, an
+/// IP literal as host) keep their current answers.
+#[must_use]
+pub fn control_plane_not_found(upstream: &str) -> Value {
+    json!({"http": {
+        "routers": {
+            NOT_FOUND: {"entryPoints": ["websecure"], "rule": NOT_FOUND_RULE,
+                "priority": PRIORITY_NOT_FOUND, "middlewares": [format!("{NOT_FOUND}-rl")],
+                "service": NOT_FOUND, "tls": {}},
+        },
+        "middlewares": not_found_middlewares(),
+        "services": not_found_service(upstream),
+    }})
+}
+
+fn not_found_middlewares() -> Value {
+    // Per client address, like the challenge route: one scanner cannot keep
+    // the responder busy for everyone.
+    json!({format!("{NOT_FOUND}-rl"): {"rateLimit": {"average": 50, "burst": 100, "period": "1s"}}})
+}
+
+fn not_found_service(upstream: &str) -> Value {
+    json!({NOT_FOUND: {"loadBalancer": {"passHostHeader": true,
+        "servers": [{"url": format!("http://{upstream}")}]}}})
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1812,5 +1891,69 @@ mod tests {
             None,
         );
         assert!(c["http"].get("serversTransports").is_none());
+    }
+    #[test]
+    fn the_not_found_catch_all_is_the_lowest_router() {
+        let c = not_found_routing(NOT_FOUND_ADDR, false);
+        let r = &c["http"]["routers"];
+        assert_eq!(r["kubeify-not-found-web"]["entryPoints"], json!(["web"]));
+        assert_eq!(
+            r["kubeify-not-found-tls"]["entryPoints"],
+            json!(["websecure"])
+        );
+        assert_eq!(r["kubeify-not-found-tls"]["tls"], json!({}));
+        assert!(r["kubeify-not-found-web"].get("tls").is_none());
+        for name in ["kubeify-not-found-web", "kubeify-not-found-tls"] {
+            assert_eq!(r[name]["priority"], 1);
+            assert_eq!(r[name]["rule"], NOT_FOUND_RULE);
+            assert_eq!(r[name]["service"], NOT_FOUND);
+            assert_eq!(r[name]["middlewares"], json!(["kubeify-not-found-rl"]));
+        }
+        assert_eq!(
+            c["http"]["services"][NOT_FOUND]["loadBalancer"]["servers"],
+            json!([{"url": "http://127.0.0.1:9181"}])
+        );
+        assert_eq!(
+            c["http"]["services"][NOT_FOUND]["loadBalancer"]["passHostHeader"],
+            true
+        );
+        // Every router Kubeify writes outranks it (the lowest real one is
+        // a wildcard host's at 100 000; the passthrough on the installer's
+        // Traefik is a TCP router, matched before any HTTP router).
+        const { assert!(PRIORITY_NOT_FOUND < PRIORITY_WILDCARD) };
+        const { assert!(PRIORITY_NOT_FOUND > 0, "0 means the rule's length") };
+        // Peers forwarding a name this server no longer serves get the page.
+        let m = not_found_routing("10.0.0.1:9181", true);
+        assert_eq!(
+            m["http"]["routers"]["kubeify-not-found-web"]["entryPoints"],
+            json!(["web", MESH_WEB])
+        );
+        assert_eq!(
+            m["http"]["routers"]["kubeify-not-found-tls"]["entryPoints"],
+            json!(["websecure", MESH_WEBSECURE])
+        );
+        // No template actions.
+        assert!(!has_template_action(to_file(&m).as_bytes()));
+    }
+
+    #[test]
+    fn the_control_plane_catch_all_takes_websecure_only() {
+        let c = control_plane_not_found(NOT_FOUND_ADDR);
+        let r = &c["http"]["routers"][NOT_FOUND];
+        assert_eq!(r["entryPoints"], json!(["websecure"]));
+        assert_eq!(r["priority"], 1);
+        assert_eq!(r["rule"], NOT_FOUND_RULE);
+        assert_eq!(r["tls"], json!({}));
+        // The panel routers it must never shadow.
+        let cp = control_plane(
+            &ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                ..ControlPlaneRouting::default()
+            },
+            None,
+        );
+        for (_, router) in cp["http"]["routers"].as_object().unwrap() {
+            assert!(router["priority"].as_u64().unwrap() > PRIORITY_NOT_FOUND);
+        }
     }
 }

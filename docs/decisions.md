@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n63`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n65`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -2260,3 +2260,83 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   the step closes only after "I've saved these codes somewhere safe" is
   checked; regenerated codes use the same acknowledgement. Deploy durations
   under one second read "<1s" instead of "0s".
+
+- <a id="n65"></a>**2026-12-10, spec §6 (routing): a page for host names
+  nothing is linked to.** A name whose DNS points at a Kubeify server but
+  that no domain, forward or panel route claims used to get Traefik's plain
+  `404 page not found`. It now gets a small page: `404`, "This site doesn't
+  exist" and "No site is set up at `<host>`." (the `Host` header, printed
+  only when it is a plain host name, HTML-escaped). Self-contained HTML
+  (inline CSS, Swiss monochrome, light and dark via
+  `prefers-color-scheme`, system fonts after Geist), no links, no redirect,
+  `Cache-Control: no-store`, a CSP allowing nothing but the inline style,
+  `X-Robots-Tag: noindex`, and nothing about Kubeify (no version, instance,
+  panel name or `Server` header), so it does not tell a visitor which panel
+  this is.
+  - **Where.** Every edge serving `web`/`websecure` (on those and, with
+    the mesh entrypoints, on `meshweb`/`meshsecure`, where a peer may still
+    forward a name this server just stopped serving), and on a
+    control-plane host the installer Traefik's `websecure` too (it keeps
+    every SNI name while the edge does not take 443's app traffic, e.g. no
+    domain on that host yet; with the edge as front door, unknown names
+    are passed through to the edge as before).
+  - **Never in the way.** One router per entrypoint group with priority 1
+    (the lowest explicit priority; Traefik reads 0 as "the rule's
+    length"), rule `PathPrefix(/) && !HostRegexp(^[0-9.]+$|:)`. Every
+    other router Kubeify writes has 100 000 or more (installer: 100–200),
+    and TCP routers (TLS passthrough of other servers' names and the
+    panel, the agents' SNI routes) are matched before any HTTP router, so
+    routes, wildcards, path routes, the ACME challenge route, redirects,
+    forwards (n60) and the panel all win. Requests by address (an IP
+    literal as host, or no SNI on the installer's 443) keep Traefik's own
+    404, so the bootstrap port, join and webhook routes and visits by IP
+    answer exactly as before. n60's known case (a path route under
+    another server's wildcard) still answers 404, now with the page.
+  - **Who answers: the agent, inside the Traefik container's own network
+    namespace.** Traefik v3.5 cannot answer with a body by itself (no
+    static-response middleware; `errors` needs a backend), a local plugin
+    would change every edge's static configuration (an edge recreate on
+    every server, n14) and run interpreted Go, and a container per server
+    is the weight we wanted to avoid. A responder in the agent listening on
+    a host address would need a firewall rule (ufw's default deny drops
+    container→host traffic; single-server installs have no mesh address)
+    and would be reachable by every container on the host. Instead the
+    agent opens the listening socket in the Traefik container's network
+    namespace (`setns(2)` from a short-lived thread, `127.0.0.1:9181`,
+    `kubeify_agent::not_found`): only that container can connect, nothing
+    is published, no firewall or network changes, no new container. The
+    process Docker reports must carry the container's ID in its cgroup
+    (the agent shares Docker's PID namespace), otherwise nothing is bound.
+    Bounded: 64 connections at once, 8 KiB heads within 5 s, one request
+    per connection; Traefik rate-limits the catch-all per client (50/s,
+    burst 100).
+  - **Lifecycle.** A container restart gets a new namespace: the agent
+    checks every 5 s (at once after it recreated the edge itself) and binds
+    again; until then, and while the agent restarts (self-update), unknown
+    names answer 502 for a few seconds. The catch-all file
+    (`kubeify-not-found.yml`) is written only after a socket was bound on
+    the host, so an agent that cannot join namespaces (not root, Docker in
+    a VM) leaves Traefik's 404 rather than producing 502s.
+  - **Upgrade.** No static configuration changes: an existing edge is not
+    recreated. After the agent's self-update it binds the socket and
+    uploads the file into the running edge (and writes the installer
+    Traefik's file, which watches its directory); no routing re-push is
+    needed. Full routing applies include the file from then on (it is
+    confirmed like every other object and not pruned).
+  - **Not covered.** A server whose edge serves no domain and forwards
+    nothing (route from any server off, or no mesh) does not listen on
+    80/443 at all and keeps refusing connections: publishing 80/443 there
+    for the page would recreate edges and could collide with a workload
+    publishing those ports. **Kubernetes mode** keeps the cluster Traefik's
+    404: the responder would have to be reachable from the cluster's
+    Traefik pods, and the one agent port pods reach (the HTTP-01 relay on
+    `:8448`) has per-source connection limits that scanner traffic to
+    unknown names would use up, starving certificate challenges. A
+    separate relay port (a firewall exception for pods) plus a catch-all
+    IngressRoute would do it; not now.
+  - **Linked but not serving** (unchanged): a domain whose resource is
+    stopped or has no replicas keeps its router with an empty backend
+    list, so it answers Traefik's `503 Service Unavailable`; one whose
+    environment network is missing also 503; a forward to an unreachable
+    server answers 502/504 (n60). Those names exist, so they do not get
+    "This site doesn't exist".
