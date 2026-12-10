@@ -60,7 +60,7 @@ no Node.js process runs in production:
   names first, the way Next.js routes; the same mapping serves
   client-navigation payloads (`.txt`). Pages read the real ids from the
   address (`web/src/lib/route-params.ts`), not from the build's `params`.
-- `/` redirects to `/projects`; unknown paths get the export's `404.html`
+- `/` redirects to `/overview` ([n66](decisions.md#n66)); unknown paths get the export's `404.html`
   with status 404 (HTML, not problem+json); `/api/*` never falls back.
 - **Content-Security-Policy**: every page response gets a fresh nonce, added
   to each `<script>` and script preload as the page is served;

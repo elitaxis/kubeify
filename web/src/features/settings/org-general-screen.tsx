@@ -1,8 +1,8 @@
 "use client"
 
-import type { Route } from "next"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
+import { HOME_ROUTE } from "@/components/shell/nav-items"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -97,7 +97,7 @@ function OrgSettings({ org }: { org: Org }) {
                       await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
                       notify.success(`Deleted ${org.name}`)
                       await invalidate("/orgs")
-                      router.replace("/projects" as Route)
+                      router.replace(HOME_ROUTE)
                     }}
                   />
                 </div>

@@ -14,7 +14,7 @@
 //!   static segment before a dynamic one. The same mapping serves the
 //!   route's client-navigation payloads (`.txt`). The page reads the real
 //!   ids from the address.
-//! - **`/`** redirects to `/projects`; anything else unknown gets the
+//! - **`/`** redirects to `/overview`; anything else unknown gets the
 //!   export's `404.html` with status 404.
 //! - **Content-Security-Policy** (the policy `web/src/proxy.ts` applied
 //!   before this module replaced the Node.js server): every HTML response
@@ -43,7 +43,7 @@ pub const DEFAULT_WEB_ROOT: &str = "/usr/share/kubeify/web";
 /// The id a route with ids is built for (`web/src/lib/static-params.ts`).
 pub const PLACEHOLDER: &str = "_";
 /// Where `/` goes.
-pub const HOME: &str = "/projects";
+pub const HOME: &str = "/overview";
 /// Content-hashed build output.
 const STATIC_PREFIX: &str = "_next/static/";
 /// `Cache-Control` of content-hashed files.
@@ -680,11 +680,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_redirects_to_projects() {
+    async fn root_redirects_to_overview() {
         let dir = export();
         let (status, headers, _) = get(dir.path(), "/", &[]).await;
         assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
-        assert_eq!(headers[header::LOCATION], "/projects");
+        assert_eq!(headers[header::LOCATION], "/overview");
     }
 
     #[tokio::test]

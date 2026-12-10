@@ -11,13 +11,15 @@ import { StatusDot } from "@/components/ui/status"
 import { isPhone } from "@/lib/media"
 import { chordLabel, navItems } from "./nav-items"
 import { useShellActions } from "./shell-actions"
+import { SIDEBAR_KEY, toggleSidebar } from "./sidebar-state"
 import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
 const CHORD_MS = 1500
 
-// Only shortcuts that work are registered: G then P/S/B/comma always; A while the indicator shows;
-// V while the page has a Canvas/Table switch (not on phones, where there's only the list).
+// Only shortcuts that work are registered: G then O/P/S/B/comma always; [ to collapse or expand the sidebar (not
+// on phones, which have none); A while the indicator shows; V while the page has a Canvas/Table switch (not on
+// phones, where there's only the list).
 export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
   const router = useRouter()
   const { approvals, view } = useShellActions()
@@ -67,6 +69,10 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
     if (approvals) approvals.toggle()
     else if (inbox) router.push(inbox)
   }, { description: "Approvals and activity" })
+
+  useShortcut(keys ? SIDEBAR_KEY : null, () => {
+    if (!isPhone()) toggleSidebar()
+  }, { description: "Collapse or expand the sidebar" })
 
   useShortcut(keys && view ? "v" : null, () => {
     if (view && !isPhone()) view.toggle()

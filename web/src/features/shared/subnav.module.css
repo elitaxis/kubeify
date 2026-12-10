@@ -41,7 +41,10 @@
 }
 
 .link {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
   padding: 6px var(--space-2);
   border-radius: var(--radius-sm);
   color: var(--color-text-2);
@@ -59,6 +62,13 @@
   background: var(--color-fill-hover);
   color: var(--color-text);
   font-weight: var(--weight-medium);
+}
+
+/* The step's label and its attention dot, together at the start. */
+.stepLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 /* "Instance ›" into a nested list and "‹ Settings" back out: a link with a chevron at its far end. */

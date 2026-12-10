@@ -48,8 +48,8 @@ test("first run: setup, TOTP enrollment, sign out, sign in with TOTP", async ({ 
   await expect(done).toBeDisabled()
   await page.getByRole("checkbox", { name: "I’ve saved these codes somewhere safe" }).click()
   await done.click()
-  await expect(page).toHaveURL(/\/projects$/)
-  await expect(page.getByRole("heading", { level: 1, name: "Projects" })).toBeVisible()
+  await expect(page).toHaveURL(/\/overview$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible()
   // The single org shows by name, without a switcher.
   await expect(page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: owner.org })).toBeVisible()
   await expect(page.getByRole("button", { name: /Switch organization/ })).toHaveCount(0)
@@ -59,8 +59,8 @@ test("first run: setup, TOTP enrollment, sign out, sign in with TOTP", async ({ 
   await expect(page.getByRole("heading", { level: 1, name: "Setup is already done" })).toBeVisible()
   await review(page, "setup-completed")
 
-  // Sign out from the account menu.
-  await page.goto("/projects")
+  // Sign out from the account menu (on the home page, so the sign-in page has nothing to return to).
+  await page.goto("/overview")
   await page.getByRole("button", { name: `Account: ${owner.name}` }).click()
   await page.getByRole("menuitem", { name: "Sign out" }).click()
   await expect(page).toHaveURL(/\/login$/)

@@ -3823,6 +3823,33 @@ export interface paths {
         patch: operations["updateOrg"];
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/attention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What needs attention in an org (and the instance, for its admins).
+         * @description Every item is filtered by the permission of the page that shows it:
+         *     resources and backups by `resource:read` / `backup:read` on each
+         *     resource, approvals by who may decide them, servers and clusters by
+         *     `instance:servers` or an org-wide `server:read`, org certificates by
+         *     `org:read`, and the instance's items by `instance:mail` (mail),
+         *     `instance:settings` (instance certificates, Kubeify's own backup) and
+         *     `instance:update` (releases). Cheap enough to poll: database reads
+         *     only.
+         */
+        get: operations["listAttention"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/audit": {
         parameters: {
             query?: never;
@@ -6873,6 +6900,70 @@ export interface components {
             /** @description Its name. */
             name: string;
         };
+        /** @description One thing to look at. */
+        AttentionItem: {
+            /**
+             * @description When it happened or was last seen (RFC 3339): a server's last
+             *     heartbeat, a certificate's expiry, a backup's or run's end.
+             */
+            at?: string | null;
+            /**
+             * Format: int64
+             * @description How many (security updates, waiting requests).
+             */
+            count?: number | null;
+            /** @description A short qualifier (a cluster's status, a run's kind, a version). */
+            detail?: string | null;
+            environment?: components["schemas"]["AttentionRef"] | null;
+            /**
+             * @description It belongs to the instance (instance settings, the server pool,
+             *     Kubeify's own backup), not to the org.
+             */
+            instance: boolean;
+            /** @description What it is. */
+            kind: components["schemas"]["AttentionKind"];
+            project?: components["schemas"]["AttentionRef"] | null;
+            /** @description Where the dashboard shows it. */
+            section: components["schemas"]["AttentionSection"];
+            /** @description How bad. */
+            severity: components["schemas"]["AttentionSeverity"];
+            subject?: components["schemas"]["AttentionRef"] | null;
+            /**
+             * Format: int64
+             * @description Out of how many (all pending packages).
+             */
+            total?: number | null;
+        };
+        /**
+         * @description What needs attention.
+         * @enum {string}
+         */
+        AttentionKind: "resource_failed" | "resource_degraded" | "deploy_failed" | "approvals_waiting" | "server_offline" | "cluster_unhealthy" | "security_updates" | "reboot_required" | "host_update_failed" | "backup_failed" | "backup_partial" | "self_backup_failed" | "mail_not_configured" | "certificate_expired" | "certificate_failed" | "certificate_expiring" | "certificate_renewal_failing" | "kubeify_update";
+        /** @description Everything that needs attention, problems first. */
+        AttentionList: {
+            /** @description Items. */
+            items: components["schemas"]["AttentionItem"][];
+        };
+        /** @description An object an item is about. */
+        AttentionRef: {
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Display name. */
+            name: string;
+        };
+        /**
+         * @description The dashboard section it belongs to.
+         * @enum {string}
+         */
+        AttentionSection: "projects" | "servers" | "backups" | "settings";
+        /**
+         * @description How bad it is: a `warning` should be looked at, a `problem` is broken.
+         * @enum {string}
+         */
+        AttentionSeverity: "problem" | "warning";
         /** @description Who performed an audited action. */
         AuditActorView: {
             /** @description Email at the time (`system` for Kubeify itself). */
@@ -17244,6 +17335,12 @@ export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsReque
 export type SchemaAttachRequest = components['schemas']['AttachRequest'];
 export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
 export type SchemaAttachedMiddleware = components['schemas']['AttachedMiddleware'];
+export type SchemaAttentionItem = components['schemas']['AttentionItem'];
+export type SchemaAttentionKind = components['schemas']['AttentionKind'];
+export type SchemaAttentionList = components['schemas']['AttentionList'];
+export type SchemaAttentionRef = components['schemas']['AttentionRef'];
+export type SchemaAttentionSection = components['schemas']['AttentionSection'];
+export type SchemaAttentionSeverity = components['schemas']['AttentionSeverity'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
 export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
@@ -27977,6 +28074,38 @@ export interface operations {
             };
             /** @description Invalid input. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAttention: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What needs attention, problems first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttentionList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

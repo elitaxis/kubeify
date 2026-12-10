@@ -131,7 +131,7 @@ test("the tab bar navigates at 360 px", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 })
   await open(page, "/projects")
   const tabs = page.getByRole("navigation", { name: "Main" })
-  await expect(tabs.getByRole("link")).toHaveText(["Projects", "Servers", "Backups", "Settings"])
+  await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "Settings"])
   const box = await tabs.boundingBox()
   expect(box?.width ?? 0).toBeLessThanOrEqual(360)
   expect.soft(await smallTargets(page), "tab bar targets").toEqual([])

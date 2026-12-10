@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.server_id, s.scanned_at,\n                  COALESCE(jsonb_array_length(\n                      CASE WHEN jsonb_typeof(s.report -> 'packages') = 'array'\n                           THEN s.report -> 'packages' END), 0)::BIGINT AS \"packages!\",\n                  (SELECT count(*) FROM jsonb_array_elements(\n                       CASE WHEN jsonb_typeof(s.report -> 'packages') = 'array'\n                            THEN s.report -> 'packages' ELSE '[]'::jsonb END) p\n                    WHERE p ->> 'security' = 'true') AS \"security!\",\n                  COALESCE(s.report ->> 'reboot_required' = 'true', false) AS \"reboot_required!\"\n           FROM host_update_scans s\n           JOIN servers sv ON sv.id = s.server_id AND sv.removed_at IS NULL\n           ORDER BY s.server_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_scans",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "scanned_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_scans",
+            "name": "scanned_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "packages!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "security!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "reboot_required!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "43fc37200cccb858786f38e7e5b67499f2bbfea5b57cb9c0f62dbc04369d3ec5"
+}

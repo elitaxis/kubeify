@@ -7,8 +7,8 @@ import { usePathname } from "next/navigation"
 import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
-// The signed-in person as an avatar: at the bottom of the rail, at the end of the phone bar. On Account pages it
-// is the current place, marked like a current rail item.
+// The signed-in person: avatar, name and address at the foot of the sidebar (the avatar alone on the rail), the
+// avatar at the end of the phone bar. On Account pages it is the current place, marked like a current rail item.
 export function UserArea({
   account,
   onSignOut,
@@ -25,16 +25,22 @@ export function UserArea({
   if (account && onSignOut) {
     return (
       <Menu onAction={(value) => (value === "sign-out" ? onSignOut() : undefined)}>
-        <MenuTrigger className={styles.accountButton} data-current={current || undefined}>
+        <MenuTrigger className={styles.accountButton} data-placement={placement} data-current={current || undefined}>
           <span className={styles.avatar} aria-hidden="true">
             {account.initials}
           </span>
+          {placement === "rail" ? (
+            <span className={`${styles.who} ${styles.railText}`} aria-hidden="true">
+              <span className={styles.whoMain}>{account.name}</span>
+              <span className={styles.whoSub}>{account.email}</span>
+            </span>
+          ) : null}
           <span className="visually-hidden">
             Account: {account.name}
             {current ? " (current section)" : ""}
           </span>
         </MenuTrigger>
-        <MenuContent className={styles.menu} sideOffset={8} align={placement === "rail" ? "end" : "end"} side={placement === "rail" ? "right" : "bottom"}>
+        <MenuContent className={styles.menu} sideOffset={8} align="end" side={placement === "rail" ? "right" : "bottom"}>
           <MenuGroup>
             <MenuGroupLabel className={styles.menuWho}>
               <span className={styles.whoName}>{account.name}</span>
@@ -69,15 +75,21 @@ export function UserArea({
   }
   if (account) {
     return (
-      <span className={styles.accountButton} role="img" aria-label={`Signed in as ${account.name}`}>
+      <span className={styles.accountButton} data-placement={placement} role="img" aria-label={`Signed in as ${account.name}`}>
         <span className={styles.avatar} aria-hidden="true">
           {account.initials}
         </span>
+        {placement === "rail" ? (
+          <span className={`${styles.who} ${styles.railText}`} aria-hidden="true">
+            <span className={styles.whoMain}>{account.name}</span>
+            <span className={styles.whoSub}>{account.email}</span>
+          </span>
+        ) : null}
       </span>
     )
   }
   return (
-    <span className={styles.accountButton} role="img" aria-label="Not signed in">
+    <span className={styles.accountButton} data-placement={placement} role="img" aria-label="Not signed in">
       <span className={styles.avatar} data-empty="" aria-hidden="true">
         <UserRound />
       </span>

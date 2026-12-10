@@ -4,6 +4,7 @@ import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuTrigger } f
 import { Check, ChevronsUpDown } from "lucide-react"
 import Link from "next/link"
 import { BrandMark } from "./brand"
+import { HOME_ROUTE } from "./nav-items"
 import type { WorkspaceOrg } from "./workspace"
 import styles from "./shell.module.css"
 
@@ -18,11 +19,15 @@ export function WorkspaceSwitcher({
   currentId?: string
   onSelect?: (id: string) => void
 }) {
-  // The rail's mark. A single org needs no switcher: the UI stays single-org until a second one exists.
+  // The mark and the org's name, leading home. A single org needs no switcher: the UI stays single-org until a
+  // second one exists.
   if (orgs.length < 2) {
     return (
-      <Link href="/projects" className={styles.org} aria-label={org} translate="no">
+      <Link href={HOME_ROUTE} className={styles.org} aria-label={org} translate="no">
         <BrandMark />
+        <span className={`${styles.orgName} ${styles.railText}`} aria-hidden="true">
+          {org}
+        </span>
       </Link>
     )
   }
@@ -31,6 +36,9 @@ export function WorkspaceSwitcher({
     <Menu onAction={(value) => (typeof value === "string" ? onSelect?.(value) : undefined)}>
       <MenuTrigger className={styles.org} aria-label={`Organization: ${org}. Switch organization`}>
         <BrandMark />
+        <span className={`${styles.orgName} ${styles.railText}`} aria-hidden="true" translate="no">
+          {org}
+        </span>
         <ChevronsUpDown aria-hidden="true" className={styles.orgChevron} />
       </MenuTrigger>
       <MenuContent className={styles.menu} side="right" sideOffset={8} align="start">

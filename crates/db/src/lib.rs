@@ -36,6 +36,7 @@
 //! lives in the workspace `.sqlx/` directory; see `docs/migrations.md`.
 
 pub mod activity;
+pub mod attention;
 pub mod audit;
 pub mod auth;
 pub mod backups;

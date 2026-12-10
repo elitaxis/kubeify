@@ -1,6 +1,6 @@
 import type { Route } from "next"
 
-export const DEFAULT_ROUTE = "/projects" as Route
+export const DEFAULT_ROUTE = "/overview" as Route
 
 // Pages a sign-in must not return to (they would loop or restart setup).
 const AUTH_PAGES = ["/login", "/setup", "/signup"]

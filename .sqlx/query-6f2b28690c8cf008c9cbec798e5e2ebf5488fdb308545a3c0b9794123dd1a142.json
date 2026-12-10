@@ -1,0 +1,69 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id!\", run_id AS \"run_id!\", kind AS \"kind!\",\n                  state AS \"state!\", at AS \"at!\"\n           FROM (SELECT DISTINCT ON (r.server_id)\n                        r.server_id, r.id AS run_id, r.kind, r.state,\n                        COALESCE(r.finished_at, r.created_at) AS at\n                 FROM host_update_runs r\n                 JOIN servers sv ON sv.id = r.server_id AND sv.removed_at IS NULL\n                 WHERE r.state IN ('succeeded', 'failed', 'rolled_back')\n                 ORDER BY r.server_id, r.created_at DESC) last\n           WHERE state IN ('failed', 'rolled_back')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "6f2b28690c8cf008c9cbec798e5e2ebf5488fdb308545a3c0b9794123dd1a142"
+}

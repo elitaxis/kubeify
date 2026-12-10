@@ -61,7 +61,7 @@ test("the server answers id routes, their payloads, the root and unknown paths",
 
   const root = await request.get("/", { maxRedirects: 0 })
   expect(root.status()).toBe(307)
-  expect(root.headers()["location"]).toBe("/projects")
+  expect(root.headers()["location"]).toBe("/overview")
 
   const missing = await request.get("/no-such-page")
   expect(missing.status()).toBe(404)
