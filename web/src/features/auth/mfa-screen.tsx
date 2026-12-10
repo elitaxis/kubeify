@@ -13,6 +13,7 @@ import type { MfaMethod, PasskeyOptions, SignInResponse } from "@/lib/api/types"
 import { clearFragment, useLocationParams } from "@/lib/location"
 import { loginRoute, safeReturnTo, useSession } from "@/lib/session"
 import { getPasskey, PasskeyCancelled } from "@/lib/webauthn"
+import { BarTrail } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import { dropMediation } from "./login-screen"
 
@@ -120,6 +121,7 @@ export function MfaScreen() {
         <Button variant="primary" size="lg" block onClick={signInWithPasskey} pendingAnnouncement="Waiting for your passkey">
           <Fingerprint aria-hidden="true" />
           Use passkey
+          <BarTrail />
         </Button>
       ) : (
         <form onSubmit={submit}>
@@ -153,6 +155,7 @@ export function MfaScreen() {
           </div>
           <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
             Verify
+            <BarTrail enter />
           </Button>
         </form>
       )}

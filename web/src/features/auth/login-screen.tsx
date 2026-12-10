@@ -16,6 +16,7 @@ import { useApi } from "@/lib/data"
 import { useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
+import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
@@ -171,11 +172,9 @@ export function LoginScreen() {
                 </Link>
               }
             >
-              <TextInput
-                type="password"
+              <PasswordInput
                 name="password"
                 autoComplete="current-password"
-                inputSize="lg"
                 required
                 value={password}
                 onValueChange={(value: string) => setPassword(value)}
@@ -184,6 +183,7 @@ export function LoginScreen() {
           </div>
           <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
             Sign in
+            <BarTrail enter />
           </Button>
         </form>
       ) : null}
@@ -212,6 +212,7 @@ export function LoginScreen() {
               <Button size="lg" block className={styles.alt} onClick={passkeySignIn} pendingAnnouncement="Waiting for your passkey">
                 <Fingerprint aria-hidden="true" />
                 Sign in with a passkey
+                <BarTrail />
               </Button>
             ) : null}
             {providers.map((provider) => (

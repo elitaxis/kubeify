@@ -16,6 +16,7 @@ import type { SetupStatusView, TotpEnrollment } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { DEFAULT_ROUTE, useSession } from "@/lib/session"
 import { PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
+import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import accountStyles from "@/features/account/account.module.css"
 
@@ -43,6 +44,7 @@ export function SetupScreen() {
         <AuthHeading title="Setup is already done" lead="This instance has an owner. Sign in to continue." />
         <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
+          <BarTrail />
         </Link>
       </div>
     )
@@ -113,11 +115,12 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
           <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={values.email} onValueChange={set("email")} />
         </FormField>
         <FormField label="Password" description="At least 12 characters." error={errors.password}>
-          <TextInput type="password" name="new-password" autoComplete="new-password" inputSize="lg" required minLength={12} value={values.password} onValueChange={set("password")} />
+          <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={values.password} onValueChange={set("password")} />
         </FormField>
       </div>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
         Create owner account
+        <BarTrail enter />
       </Button>
       {error ? <FormError>{error}</FormError> : null}
     </form>
@@ -154,6 +157,7 @@ function SecondFactorStep({ step, setStep }: { step: Step; setStep: (step: Step)
         <AuthHeading step="Step 2 of 2" title="Passkey added" lead={<Status tone="success" label={`${added} is ready for your next sign-in.`} />} />
         <Button variant="primary" size="lg" block onClick={finish}>
           Continue to Kubeify
+          <BarTrail />
         </Button>
       </div>
     )

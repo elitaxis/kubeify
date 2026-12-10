@@ -4,6 +4,7 @@ import { KeyRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "@/lib/api"
 import type { ProviderKind, PublicProvider } from "@/lib/api/types"
+import { BarTrail } from "./auth-controls"
 import styles from "./auth.module.css"
 
 function GitHubMark() {
@@ -47,6 +48,7 @@ export function ProviderButton({ provider, onStart }: { provider: PublicProvider
       <ProviderIcon kind={provider.kind} />
       Continue with {provider.name}
       {provider.kind === "oidc" ? <span className={styles.hint}>OIDC</span> : null}
+      <BarTrail />
     </Button>
   )
 }

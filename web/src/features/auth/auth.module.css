@@ -3,7 +3,7 @@
   display: grid;
   grid-template-areas:
     "top body"
-    ". body"
+    "stage body"
     "foot body";
   grid-template-columns: minmax(0, 1fr) clamp(28rem, 40vw, 40rem);
   grid-template-rows: auto 1fr auto;
@@ -27,6 +27,60 @@
   gap: var(--space-2);
   font-weight: var(--weight-semibold);
 }
+
+/* Schematic frame: a picture of a project canvas, centred in the canvas side. */
+.stage {
+  display: grid;
+  grid-area: stage;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-6);
+  overflow: hidden;
+  container: stage / inline-size;
+}
+
+.schematic {
+  position: relative;
+  flex: none;
+}
+
+@container stage (max-width: 40rem) {
+  .schematic {
+    zoom: 0.8;
+  }
+}
+
+@container stage (max-width: 33rem) {
+  .schematic {
+    zoom: 0.64;
+  }
+}
+
+.schematicEdges {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+.schematicEdges path {
+  fill: none;
+  stroke: var(--color-border-strong);
+  stroke-width: 1;
+}
+
+.schematicEdges circle {
+  fill: var(--color-border-strong);
+}
+
+/* The canvas's tile at a lower contrast: a quieter edge and secondary text. */
+.page .schematicTile {
+  border-color: var(--color-border);
+  color: var(--color-text-2);
+  cursor: default;
+  pointer-events: none;
+}
+
 
 .body {
   display: grid;
@@ -67,26 +121,62 @@
   color: var(--color-text-2);
 }
 
+/* Fields stack as one ruled block (the cells share their rules, see forms.module.css). */
 .fields {
   display: grid;
-  gap: var(--space-4);
 }
 
 .submit {
-  margin-top: var(--space-5);
+  margin-top: var(--space-4);
 }
 
+/* The bar's trailing hint: the Enter key on a submit (an arrow on touch screens), an arrow elsewhere. */
+.trail {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+.trail > svg {
+  width: 1rem;
+  height: 1rem;
+  transition: translate var(--duration-fast) var(--ease-out);
+}
+
+:is(a, button):hover > .trail > svg:not(.enterKey) {
+  translate: 2px 0;
+}
+
+.trail > .enterKey {
+  opacity: 0.7;
+}
+
+.touchArrow {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .enterKey {
+    display: none;
+  }
+
+  .touchArrow {
+    display: block;
+  }
+}
+
+/* Other ways in: "or" on the rule that opens a list of ruled rows, not a second set of boxed buttons. */
 .or {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: auto 1fr;
   align-items: center;
   gap: var(--space-3);
-  margin: var(--space-5) 0;
+  margin-top: var(--space-6);
   color: var(--color-text-3);
   font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
-.or::before,
 .or::after {
   content: "";
   height: 1px;
@@ -95,19 +185,77 @@
 
 .alts {
   display: grid;
-  gap: var(--space-2);
+  border-top: 1px solid var(--color-border);
 }
 
-.alt {
+.or + .alts {
+  border-top: 0;
+}
+
+.page .alt {
   justify-content: flex-start;
   gap: var(--space-3);
+  height: 3rem;
   padding: 0 var(--space-3);
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text);
+}
+
+.page .alt:hover {
+  background: var(--color-fill-hover);
+}
+
+.page .alt:focus-visible {
+  outline-offset: -2px;
+}
+
+.alt > svg:first-child {
+  color: var(--color-text-2);
+}
+
+.alt .trail {
+  color: var(--color-text-3);
+}
+
+.alt:hover .trail {
+  color: var(--color-text);
 }
 
 .hint {
   margin-left: auto;
   color: var(--color-text-3);
   font-weight: var(--weight-regular);
+}
+
+.hint + .trail {
+  margin-left: 0;
+}
+
+/* Caps Lock, said at the end of the password field while it is on. */
+.caps {
+  position: absolute;
+  top: calc(var(--space-1) + 1.5rem);
+  right: var(--space-3);
+  display: flex;
+  align-items: center;
+  height: 2rem;
+  color: var(--color-warn-text);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  pointer-events: none;
+}
+
+/* Outranks the ruled field's padding in forms.module.css. */
+.page input.capsRoom.capsRoom {
+  padding-right: 8.5rem;
+}
+
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .caps {
+    height: calc(var(--control-height) - var(--space-1));
+  }
 }
 
 .githubMark {
@@ -172,6 +320,56 @@
   line-height: var(--leading-xs);
 }
 
+/* Address frame: the footer takes the canvas side, and the address is set to the width of the canvas
+   (Geist Mono's advance is 0.6em, so the size is the width over the number of characters), up to 6rem. */
+.page[data-frame="address"] .foot {
+  grid-row: 2 / span 2;
+  align-self: center;
+}
+
+.page[data-frame="address"] .footMeta {
+  display: none;
+}
+
+.plate {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.plateHost {
+  font-family: var(--font-mono);
+  font-size: clamp(1.75rem, calc(100cqi / var(--chars, 16) / 0.6), 6rem);
+  line-height: 1;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border-strong);
+}
+
+.facts > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.facts dt {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.facts dd {
+  margin: 0;
+}
+
 .narrowOnly {
   display: none;
 }
@@ -203,8 +401,20 @@
     padding: var(--space-4);
   }
 
-  .instance {
+  .instance,
+  .plate,
+  .stage {
     display: none;
+  }
+
+  .page[data-frame="address"] .foot {
+    grid-row: auto;
+    grid-area: foot;
+    align-self: auto;
+  }
+
+  .page[data-frame="address"] .footMeta {
+    display: flex;
   }
 
   .footMeta {
@@ -290,4 +500,23 @@
 
 .skip {
   margin-top: var(--space-4);
+}
+
+.page .schematicKind {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+}
+
+/* Phones: a text button on its own line ("Use a recovery code", "Skip for now") grows its hit area to 44px
+   without moving anything, like the app's standalone links. */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .methods {
+    gap: var(--space-5);
+  }
+
+  .methods .textButton,
+  .skip .textButton {
+    padding-block: 12px;
+    margin-block: -12px;
+  }
 }

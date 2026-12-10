@@ -147,3 +147,23 @@
     width: var(--control-height);
   }
 }
+
+/* ---- Ruled controls (n90), on the sign-in pages for now: squared corners; a full-width button is a bar
+   with its label on the left edge and a trailing hint (an arrow, or the Enter key on a submit). ---- */
+:global([data-controls="ruled"]) .button {
+  border-radius: 0;
+}
+
+:global([data-controls="ruled"]) .block {
+  justify-content: flex-start;
+  gap: var(--space-3);
+  padding: 0 var(--space-3) 0 var(--space-4);
+}
+
+:global([data-controls="ruled"]) .lg {
+  height: 3rem;
+}
+
+:global([data-controls="ruled"]) .button kbd {
+  border-radius: 0;
+}
