@@ -1711,25 +1711,34 @@ async fn purge_is_atomic() {
 
 /// Volume file contents never linger in finished agent commands, even when
 /// the API request that should have cleared them never got to (a crash,
-/// a dropped request): housekeeping sweeps them.
+/// a dropped request): housekeeping sweeps them once they are five minutes
+/// old. A result that just arrived is left for the request waiting on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leftover_volume_file_contents_are_swept() {
     let c = setup().await;
     let server = Uuid::parse_str(&c.server_id).unwrap();
-    let (done, open, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    for (id, kind, state) in [
-        (done, "docker_volume_files", "succeeded"),
-        (open, "docker_volume_files", "running"),
-        (other, "docker_status", "succeeded"),
+    let (done, fresh, open, other) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    for (id, kind, state, finished_ago) in [
+        (done, "docker_volume_files", "succeeded", Some(600)),
+        (fresh, "docker_volume_files", "succeeded", Some(1)),
+        (open, "docker_volume_files", "running", None),
+        (other, "docker_status", "succeeded", Some(600)),
     ] {
         sqlx::query(
-            "INSERT INTO agent_commands (id, server_id, kind, payload, state, deliver_by, result)
-             VALUES ($1, $2, $3, 'file-contents'::bytea, $4, now(), 'result-bytes'::bytea)",
+            "INSERT INTO agent_commands (id, server_id, kind, payload, state, deliver_by, result, finished_at)
+             VALUES ($1, $2, $3, 'file-contents'::bytea, $4, now(), 'result-bytes'::bytea,
+                     now() - make_interval(secs => $5))",
         )
         .bind(id)
         .bind(server)
         .bind(kind)
         .bind(state)
+        .bind(finished_ago.map(f64::from))
         .execute(&c.db.pool)
         .await
         .unwrap();
@@ -1750,6 +1759,11 @@ async fn leftover_volume_file_contents_are_swept() {
         }
     };
     assert_eq!(row(done).await, (0, true), "finished file command cleared");
+    assert_eq!(
+        row(fresh).await,
+        (0, false),
+        "a result that just arrived waits for its request"
+    );
     assert_eq!(row(open).await, (13, false), "a running one is left alone");
     // Every finished command loses its payload as it finishes (the
     // `agent_commands_drop_finished_payload` trigger, secfix-e); the sweep

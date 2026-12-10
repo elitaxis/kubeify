@@ -820,9 +820,10 @@ async fn forced_orders_have_a_cooldown_and_a_daily_cap() {
         age(id.clone()).await;
         let (st, v) = renew().await;
         assert_eq!(st, 202, "forced order {i}: {v}");
-        // Straight away again: cooldown.
+        // Straight away again: cooldown, or a conflict while the order
+        // just started is still running.
         let (st, v) = renew().await;
-        assert_eq!(st, 429, "{v}");
+        assert!(st == 429 || st == 409, "{st}: {v}");
         wait_not_issuing(&db, std::slice::from_ref(&id)).await;
     }
     age(id.clone()).await;

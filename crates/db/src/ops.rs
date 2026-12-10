@@ -1311,14 +1311,18 @@ pub async fn max_log_seq<'e>(e: impl PgExecutor<'e>, resource: Uuid) -> Result<i
     .await?)
 }
 
-/// Forgets the payload and result of every finished volume file command
-/// that still has them (a crash or a dropped request between the command
-/// finishing and [`forget_command_data`]). Returns how many were cleared.
+/// Forgets the payload and result of every volume file command that
+/// finished over five minutes ago and still has them (a crash or a dropped
+/// request between the command finishing and [`forget_command_data`]).
+/// The grace period keeps the sweep from taking a result its API request
+/// has not read yet (a request waits at most about 2.5 minutes). Returns
+/// how many were cleared.
 pub async fn forget_finished_file_commands<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
     Ok(sqlx::query!(
         r#"UPDATE agent_commands SET payload = ''::BYTEA, result = NULL
            WHERE kind = 'docker_volume_files'
              AND state NOT IN ('pending', 'running')
+             AND COALESCE(finished_at, created_at) < now() - interval '5 minutes'
              AND (octet_length(payload) > 0 OR result IS NOT NULL)"#
     )
     .execute(e)
