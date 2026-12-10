@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE host_update_runs\n         SET cancel_requested_at = coalesce(cancel_requested_at, now()),\n             state = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN 'cancelled' ELSE state END,\n             finished_at = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN now() ELSE finished_at END\n         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')\n         RETURNING state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0c4e35ef39e182279f9df4220f7c110908c283f3028d4fa74dbb40a9a23021c1"
+}

@@ -96,11 +96,12 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
         .into_iter()
         .collect();
     for r in waiting {
+        let automatic = super::auto::is_automatic(&r);
         // An automatic run goes ahead only while its policy still selects
         // it and the window it was planned for is open (Sol R1 #1): one
         // that waited past its window or whose policy changed is cancelled
         // with the reason, and a fresh one is planned when it applies.
-        if super::auto::is_automatic(&r)
+        if automatic
             && let super::auto::Revalidation::Stop(code, why) =
                 super::auto::revalidate(state, &r, now).await?
         {
@@ -113,19 +114,25 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
             let m = membership(state, ServerId::from_uuid(r.server_id)).await?;
             let (stored, _) = effective_windows(state, r.server_id, m.cluster_id).await?;
             let ws = weekly(&stored);
+            // Automatic runs only ever wait as `queued_guarded`, which an
+            // older leader does not start (Sol R3 B4).
+            let (queued, scheduled) = if automatic {
+                (super::auto::QUEUED_GUARDED, super::auto::QUEUED_GUARDED)
+            } else {
+                ("queued", "scheduled")
+            };
             match window::open_at(&ws, now) {
                 Some((start, end)) => {
-                    if r.state != "queued" || r.window_start != Some(start) {
-                        db::set_waiting(&state.pool, r.id, "queued", Some(start), Some(end))
-                            .await?;
+                    if r.state != queued || r.window_start != Some(start) {
+                        db::set_waiting(&state.pool, r.id, queued, Some(start), Some(end)).await?;
                     }
                 }
                 None => {
                     // Closed (or no window configured): wait for the next.
                     let next = window::next_after(&ws, now);
                     let (s, e) = next.map_or((None, None), |(s, e)| (Some(s), Some(e)));
-                    if r.state != "scheduled" || r.window_start != s {
-                        db::set_waiting(&state.pool, r.id, "scheduled", s, e).await?;
+                    if r.state != scheduled || r.window_start != s {
+                        db::set_waiting(&state.pool, r.id, scheduled, s, e).await?;
                     }
                     continue;
                 }

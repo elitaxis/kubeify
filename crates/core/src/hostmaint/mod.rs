@@ -16,10 +16,12 @@ pub mod version;
 pub use packages::Component;
 
 /// Agent capability: a `HostUpdateApply` is guarded. The agent honours
-/// `refuse_runtime_changes`, `runtime_drain_resource_ids` and
-/// `write_deadline`, installs exactly the transaction it resolved and
-/// checks afterwards that no Docker Engine or container runtime package
-/// changed unless allowed. Automatic security updates need it (n70).
+/// `refuse_runtime_changes`, `runtime_drain_resource_ids`,
+/// `write_deadline` (checked after the package manager's lock is taken),
+/// `refuse_removals` and `restore`, installs exactly the transaction it
+/// resolved, checks afterwards that nothing outside it changed, and
+/// reports `rolled_back` only after verifying every changed package is
+/// back. Automatic security updates need it (n70).
 pub const GUARDED_APPLY_CAPABILITY: &str = "host_update_guarded";
 
 /// The distro family of a server (from os-release `ID`).

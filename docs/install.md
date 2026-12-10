@@ -137,7 +137,7 @@ warning, `✗` = blocks the install, `–` = not applicable):
 | CPU | 2+ logical CPUs recommended | Warning |
 | Memory | 1 GiB minimum (fails below ~900 MiB), 2 GiB recommended | Blocks / warning |
 | Free disk | on Docker's filesystem: 5 GiB minimum, 20 GiB recommended | Blocks / warning |
-| Time sync | NTP synchronized (chrony, systemd-timesyncd, ntpd) | Enabled for you (in containers the host keeps time) |
+| Time sync | NTP synchronized (chrony, systemd-timesyncd, ntpd). Required, not only recommended, on every server: certificates, sessions and the maintenance-window deadline of host updates (the agent compares the window's end, set by the control plane, with its own clock; [n70](decisions.md#n70)) all rely on it | Enabled for you (in containers the host keeps time) |
 | Docker Engine | 24.0 or newer, running | Installed from Docker's repository, or started; an older Docker blocks (upgrade it yourself) |
 | containerd | comes with Docker | Installed with Docker |
 | WireGuard (`--mesh=wireguard`) | kernel module + `wireguard-tools` | Tools installed for you; a kernel without the module blocks |

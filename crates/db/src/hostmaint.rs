@@ -538,7 +538,9 @@ pub struct NewRun<'a> {
     pub plan: &'a Value,
     /// `now` / `window`.
     pub timing: &'a str,
-    /// Initial state (`queued` / `scheduled`).
+    /// Initial state (`queued` / `scheduled`; automatic runs
+    /// `queued_guarded`, a state the previous release's leader does not
+    /// start).
     pub state: &'a str,
     /// Window bounds.
     pub window_start: Option<OffsetDateTime>,
@@ -615,14 +617,15 @@ pub async fn active_run<'e>(e: impl PgExecutor<'e>, server: Uuid) -> Result<Opti
                 steps, log, error_code, error_message, reboot_required, cluster_operation_id,
                 job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at
          FROM host_update_runs
-         WHERE server_id = $1 AND state IN ('scheduled', 'queued', 'running')",
+         WHERE server_id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
         server
     )
     .fetch_optional(e)
     .await?)
 }
 
-/// Runs waiting to start (`scheduled`, `queued`), oldest first.
+/// Runs waiting to start (`scheduled`, `queued`, `queued_guarded`), oldest
+/// first.
 pub async fn waiting_runs<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Run>, DbError> {
     Ok(sqlx::query_as!(
         Run,
@@ -630,7 +633,7 @@ pub async fn waiting_runs<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Run>, DbErro
                 steps, log, error_code, error_message, reboot_required, cluster_operation_id,
                 job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at
          FROM host_update_runs
-         WHERE state IN ('scheduled', 'queued') ORDER BY created_at, id"
+         WHERE state IN ('scheduled', 'queued', 'queued_guarded') ORDER BY created_at, id"
     )
     .fetch_all(e)
     .await?)
@@ -657,7 +660,7 @@ pub async fn set_waiting<'e>(
 ) -> Result<bool, DbError> {
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = $2, window_start = $3, window_end = $4
-         WHERE id = $1 AND state IN ('scheduled', 'queued')",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded')",
         id,
         state,
         window_start,
@@ -673,7 +676,7 @@ pub async fn set_waiting<'e>(
 pub async fn start_run<'e>(e: impl PgExecutor<'e>, id: Uuid, job: Uuid) -> Result<bool, DbError> {
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = 'running', job_id = $2, started_at = now()
-         WHERE id = $1 AND state IN ('scheduled', 'queued') AND cancel_requested_at IS NULL",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded') AND cancel_requested_at IS NULL",
         id,
         job
     )
@@ -739,7 +742,7 @@ pub async fn finish_run<'e>(
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = $2, error_code = $3, error_message = $4,
              reboot_required = $5, finished_at = now()
-         WHERE id = $1 AND state IN ('scheduled', 'queued', 'running')",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
         id,
         state,
         code,
@@ -761,9 +764,9 @@ pub async fn request_cancel<'e>(
     Ok(sqlx::query_scalar!(
         "UPDATE host_update_runs
          SET cancel_requested_at = coalesce(cancel_requested_at, now()),
-             state = CASE WHEN state IN ('scheduled', 'queued') THEN 'cancelled' ELSE state END,
-             finished_at = CASE WHEN state IN ('scheduled', 'queued') THEN now() ELSE finished_at END
-         WHERE id = $1 AND state IN ('scheduled', 'queued', 'running')
+             state = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN 'cancelled' ELSE state END,
+             finished_at = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN now() ELSE finished_at END
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')
          RETURNING state",
         id
     )

@@ -90,6 +90,76 @@ impl Cmd {
     }
 }
 
+/// The package manager's lock, taken by the agent before its first package
+/// write and held until the apply (and its rollback) ended; released when
+/// dropped.
+pub struct PkgLock {
+    /// apt: the agent holds `/var/lib/dpkg/lock-frontend` itself, so its
+    /// apt commands run with apt's own locking off (they would wait for the
+    /// agent otherwise); dpkg is still told the frontend lock is held. dnf:
+    /// rpm's lock cannot be held across dnf (dnf takes it itself), so it was
+    /// only seen free right before the write.
+    pub held: bool,
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl PkgLock {
+    /// A lock kept alive by `guard`.
+    #[must_use]
+    pub fn new(held: bool, guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            held,
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl std::fmt::Debug for PkgLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkgLock").field("held", &self.held).finish()
+    }
+}
+
+/// apt's frontend lock (every apt and dpkg frontend takes it first).
+const DPKG_FRONTEND_LOCK: &str = "/var/lib/dpkg/lock-frontend";
+/// dpkg's own lock (taken by dpkg while it runs).
+const DPKG_LOCK: &str = "/var/lib/dpkg/lock";
+/// rpm's transaction lock (newer layouts first).
+const RPM_LOCKS: [&str; 2] = ["/usr/lib/sysimage/rpm/.rpm.lock", "/var/lib/rpm/.rpm.lock"];
+
+/// Tries an exclusive `fcntl` lock (the kind dpkg and rpm use) on `file`:
+/// `Ok(false)` when another process holds it.
+fn try_fcntl_lock(file: &std::fs::File) -> std::io::Result<bool> {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    match fcntl_lock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::ACCESS => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether nobody holds the lock of `path` now (a missing file: free).
+/// Taken and released at once; the probe's descriptor is closed.
+fn lock_is_free(path: &Path) -> std::io::Result<bool> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let free = try_fcntl_lock(&file)?;
+    if free {
+        let _ = rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::NonBlockingUnlock);
+    }
+    Ok(free)
+}
+
+/// How often a busy package-manager lock is tried again.
+const LOCK_RETRY: Duration = Duration::from_millis(500);
+
 /// Processes and files of the host.
 #[async_trait::async_trait]
 pub trait Host: Send + Sync + std::fmt::Debug {
@@ -104,6 +174,10 @@ pub trait Host: Send + Sync + std::fmt::Debug {
     fn list(&self, dir: &Path) -> Vec<String>;
     /// Reboots the machine (`systemctl reboot`).
     async fn reboot(&self) -> Result<(), String>;
+    /// Takes the package manager's lock (`apt`: dpkg's frontend lock;
+    /// otherwise rpm's, seen free), waiting at most `wait`. `Ok(None)`:
+    /// another process still holds it.
+    async fn lock_packages(&self, apt: bool, wait: Duration) -> Result<Option<PkgLock>, String>;
     /// A fault injected into health checks (simulated hosts in tests only;
     /// the real host never has one).
     fn injected_health_fault(&self) -> Option<String> {
@@ -160,6 +234,52 @@ impl Host for SystemHost {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    async fn lock_packages(&self, apt: bool, wait: Duration) -> Result<Option<PkgLock>, String> {
+        let until = tokio::time::Instant::now() + wait;
+        if apt {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(DPKG_FRONTEND_LOCK)
+                .map_err(|e| format!("cannot open {DPKG_FRONTEND_LOCK}: {e}"))?;
+            loop {
+                // The frontend lock first (every frontend takes it before
+                // dpkg's), then dpkg's own lock must be free too (a dpkg run
+                // started before frontends existed).
+                if try_fcntl_lock(&file).map_err(|e| format!("{DPKG_FRONTEND_LOCK}: {e}"))? {
+                    if lock_is_free(Path::new(DPKG_LOCK))
+                        .map_err(|e| format!("{DPKG_LOCK}: {e}"))?
+                    {
+                        return Ok(Some(PkgLock::new(true, file)));
+                    }
+                    let _ = rustix::fs::fcntl_lock(
+                        &file,
+                        rustix::fs::FlockOperation::NonBlockingUnlock,
+                    );
+                }
+                if tokio::time::Instant::now() + LOCK_RETRY > until {
+                    return Ok(None);
+                }
+                tokio::time::sleep(LOCK_RETRY).await;
+            }
+        }
+        loop {
+            let mut free = true;
+            for p in RPM_LOCKS {
+                free &= lock_is_free(Path::new(p)).map_err(|e| format!("{p}: {e}"))?;
+            }
+            if free {
+                return Ok(Some(PkgLock::new(false, ())));
+            }
+            if tokio::time::Instant::now() + LOCK_RETRY > until {
+                return Ok(None);
+            }
+            tokio::time::sleep(LOCK_RETRY).await;
+        }
     }
 
     async fn reboot(&self) -> Result<(), String> {

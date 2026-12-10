@@ -174,7 +174,7 @@ impl RunView {
             server_id: r.server_id,
             kind: r.kind,
             timing: r.timing,
-            state: r.state,
+            state: hostmaint::auto::shown_state(r.state),
             items: serde_json::from_value(r.items).unwrap_or_default(),
             plan: serde_json::from_value(r.plan).unwrap_or_default(),
             steps: serde_json::from_value(r.steps).unwrap_or_default(),
@@ -301,7 +301,7 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
             has_window: !ws.is_empty(),
             agent_supported,
             last_run_id: last_auto.as_ref().map(|r| r.id),
-            last_run_state: last_auto.map(|r| r.state),
+            last_run_state: last_auto.map(|r| hostmaint::auto::shown_state(r.state)),
         },
     })
 }
