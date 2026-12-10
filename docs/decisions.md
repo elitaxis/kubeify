@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n58`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n63`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -30,7 +30,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -2089,3 +2089,163 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Renewal of database certificates no longer waits for a deploy: a live
   reload where the engine supports it, else a system redeploy through the
   deploy controls (see security.md, "Databases").
+
+- <a id="n60"></a>**2026-12-10, spec §6 (routing): route from any server.**
+  Every server's edge answers every routed domain, so DNS may point at any
+  Kubeify server or at one *ingress host name* every app domain CNAMEs to
+  (a Coolify migration put `*.example.com` and every app behind
+  `prod.example.com`, often Cloudflare-proxied). Supersedes the
+  per-server-only part of n13; n13's port ownership on control-plane hosts
+  stays.
+  - **TLS: SNI passthrough, not terminate-and-re-encrypt.** A name owned by
+    another server is a TCP router (`HostSNI`, `tls.passthrough`) on the
+    receiving edge's `websecure`, to the owner's new `meshsecure`
+    entrypoint (8451, published on the owner's mesh address only). The owner
+    terminates TLS with the certificate it already has, so certificates are
+    never copied to other edges and the certificate side is unchanged
+    (`set_routed_hosts` still lists a name on its owner only).
+    Terminating at the receiving edge would have meant distributing every
+    org's keys to every server and, for an org-dedicated server, other
+    orgs' keys to it. Port 80 is an HTTP router per forwarded route on
+    `web`: the HTTPS redirect is answered by the receiving edge itself,
+    plain HTTP goes to the owner's `meshweb` (8450). A host name split
+    across servers by path is terminated by its *primary* (the owner of its
+    shortest prefix, ties by server ID), which relays the other owners'
+    paths as HTTP to their `meshweb` (`kubeify_core::routing::forward`).
+  - **No loops.** Forwarding routers exist only on `web`/`websecure`; the
+    mesh entrypoints carry the server's own routers only (and, on a
+    control-plane host, the panel passthrough to the installer's Traefik),
+    and `meshweb` never redirects or forwards. A request crosses the mesh at
+    most twice (receiving edge → primary → path owner).
+  - **ACME.** Unchanged and already server-independent: every edge's
+    `kubeify-acme-http01` router matches the challenge path for any host and
+    sends it to the control plane, which holds the tokens in Postgres. A
+    challenge for a name owned by server A that lands on server B (or on a
+    Cloudflare-proxied name reaching any edge on port 80) is answered.
+  - **Client address.** `meshsecure` trusts PROXY protocol v2 and
+    `meshweb` trusts `X-Forwarded-*` only from the forwarding servers'
+    exact mesh addresses (`/32`, `/128`, from the peer list), not the
+    mesh's whole range: with Tailscale that range is every device of the
+    tailnet, any of which could otherwise claim an allowlisted client
+    address or dodge a rate limit. The public entrypoints trust neither (a
+    client's own `X-Forwarded-For` is dropped). On `meshweb` the
+    address-based middlewares (allowlists, rate limits) read the client
+    from `X-Forwarded-For` (`ipStrategy.excludedIPs` = the same addresses).
+    The list is part of the edge's static configuration, so a server
+    joining or leaving the forwarding servers (its agent starts or stops
+    announcing the capability, its mesh address changes) re-syncs every
+    server and recreates each edge once (≈1 s, n14). An allowlisted name
+    is not forwarded for the receiving server's own containers (as on its
+    owner).
+  - **Panel domain.** Edges that are not on a control-plane host pass the
+    panel domain (and the pending one, and the public base URL's host)
+    through to the control-plane hosts' `meshsecure`, where a TCP router
+    passes it on to the installer's Traefik (PROXY v2 when it trusts it),
+    and redirect it on port 80 themselves.
+  - **Owner unreachable.** Peer transports dial for 3 s: plain HTTP answers
+    502 (refused) or 504 (no answer); a passed-through TLS connection is
+    closed (a Cloudflare-proxied name shows Cloudflare's 52x page). The
+    receiving edge cannot answer HTTPS with an error page without the
+    certificate, which is the price of passthrough.
+  - **Scope and cost.** On by default (`route_from_any_server`, an instance
+    setting) when the instance has a mesh; every app server forwards
+    (build servers and Kubernetes nodes never do; a server dedicated to an
+    org forwards only that org's names and the panel). A server joins only
+    when its agent announces `routing_mesh_ingress`; agents of earlier
+    releases keep per-server routing. Each document carries the other
+    servers' names and paths (no middlewares, headers or secrets of other
+    servers), so changing a domain's options only re-pushes its owner; a
+    name added, removed or moved re-syncs every server (one debounced pass
+    per burst, pushes only where a document's hash changed). Forwarding
+    carries exactly the routes their owners serve (the same filter: a row
+    failing validation, a broken middleware, a route an old agent cannot
+    serve), so a bad row on one server never makes another server's
+    document invalid. Turning the
+    feature on, or a server's mesh address changing, recreates each edge
+    once (≈1 s, n14). `kubeify-edge` binds the mesh ports on the mesh
+    address (the interface exists before Docker starts,
+    `kubeify-network.service`); when the agent (re)creates the edge while
+    the address is missing, or another program already holds 8450/8451
+    there (a workload that published them before they were reserved), it
+    leaves the mesh entrypoints and forwarding out rather than fail the
+    whole edge: the server serves its own domains and reports a warning
+    naming the port and its holder. The host firewall already accepts the
+    mesh interface and never lists 8450/8451 as public.
+  - **Kubernetes mode.** Docker edges do not forward to clusters and
+    cluster ingresses do not forward to Docker servers: a Kubernetes
+    environment's domains point at the cluster as before (and get the
+    per-target DNS check).
+  - **Known behaviour: a path route under another server's wildcard.** A
+    name is passed through by SNI to one primary, chosen among the routes
+    of that exact name. With `*.example.com/` on server A and
+    `a.example.com/api` on server X, every edge passes `a.example.com` to X
+    (an exact name wins over the wildcard), and X has no route for
+    `a.example.com/`: HTTPS requests for it answer 404, whichever server
+    received them. Routing the rest of the name to the wildcard's owner
+    would need X to relay paths it does not own to A; not done. Give the
+    name an explicit `/` route (on A, or on X) instead.
+  - **DNS hints.** With the feature on, a name is `ok` when it resolves to
+    any forwarding server's public address or to what the ingress host
+    name resolves to (an unproxied CNAME resolves the same); Cloudflare's
+    ranges stay `proxied`, naming the ingress host name as the target.
+
+- <a id="n61"></a>**2026-12-10, spec §6 (routing): named middlewares.** An org
+  defines reusable middlewares and attaches an ordered list of them to any
+  domain (app or compose service). Typed only: forward auth (address,
+  response and request header lists), basic auth (bcrypt hashes sealed
+  with the org key, never returned), IP allowlist,
+  custom headers, rate limit and regex redirect; every field is validated
+  in the API and again when the agent checks the document, and Traefik's
+  options are built from those fields alone (no raw configuration).
+  Org-level rather than project-level: the motivating case is one TinyAuth
+  used by apps of several projects, and certificates and DNS providers are
+  org-level too. Permissions as for domains: members read them,
+  `domain:manage` at the org writes them, `domain:manage` on the resource
+  attaches them; every write is audited. They run after the domain's own
+  allowlist, rate limit and basic auth (refused clients spend nothing) and
+  before strip-prefix and headers (a forward-auth sees the original path),
+  always on the owning edge, so they apply whichever edge received the
+  request (n60). **Forward-auth addresses must be `https://` URLs with a
+  public host name or address**: the edge sits on every environment
+  network on its server and next to the control plane, so an internal name
+  or private address would let one org's middleware query another org's
+  containers (and copy their response headers); with HTTPS and certificate
+  verification, a public name pointed at an internal address fails the
+  handshake. A TinyAuth therefore goes through its public name. **A
+  forward-auth always receives the `X-Forwarded-*` headers the edge set**
+  (`trustForwardHeader`): the public entrypoints drop a client's own and
+  `meshweb` accepts them from peer servers only, so a path relayed over
+  the mesh as HTTP still reaches the service as `https` from the client's
+  address (with the switch off it saw `http` and the peer edge). The API's
+  `trust_forward_header` is accepted for compatibility and ignored. A
+  middleware still attached to a domain outside the trash cannot be
+  deleted; domains in the trash (which cannot be edited there) lose it,
+  so a restored one comes back without it (the deletion's audit entry
+  names them). Agents of earlier releases
+  ignore unknown document fields, so a route with named middlewares is
+  never sent to them (it is left out, not served without its
+  forward-auth). Kubernetes mode renders them as Traefik `Middleware`
+  objects (basic auth via a Secret).
+
+- <a id="n62"></a>**2026-12-10, spec §6 (routing): HTTPS backends.** A
+  domain's backend protocol is `http` (default) or `https`, optionally
+  without verifying the backend's certificate (self-signed; Warpgate's web
+  UI only serves TLS). HTTPS backends get their own edge service
+  (`hs-`/`hk-` names next to `h-`) and skip-verify one shared
+  `serversTransport` (`kubeify-upstream-insecure`); a route only ever
+  names it through its service. Kubernetes mode sets `scheme: https` on the
+  IngressRoute service; skip-verify would need a `ServersTransport` object
+  (a new kind for the renderer, the prune list and the cluster role), so it
+  is refused there with `unsupported_in_kubernetes` and the renderer leaves
+  such a route out.
+
+- <a id="n63"></a>**2026-12-10, spec §6 (routing): a single org's base may
+  be the panel's apex.** An org's wildcard base may cover the instance's
+  own names (panel domain, public base URL host) and the panel domain may
+  sit one label under an org's base, **only while the instance has one
+  organization**: generated names skip the instance's names, and the rule
+  protected other organizations, of which there are none. This lets a
+  single-org install use `example.com` as the base with the panel at
+  `cloud.example.com` and custom names like `app.example.com`. With several
+  organizations the earlier rules stay.
+

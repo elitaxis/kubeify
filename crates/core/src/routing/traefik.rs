@@ -39,7 +39,11 @@
 use serde_json::{Map, Value, json};
 use sha2::Digest as _;
 
-use super::model::{AcmeTarget, ControlPlaneRouting, HttpRoute, ServerRouting, www_alias};
+use super::middleware::MiddlewareConfig;
+use super::model::{
+    AcmeTarget, ControlPlaneRouting, Forwarding, HttpForward, HttpRoute, MESH_WEB_PORT,
+    MESH_WEBSECURE_PORT, ServerRouting, Upstream, UpstreamScheme, www_alias,
+};
 
 /// ACME HTTP-01 router priority.
 pub const PRIORITY_ACME: u64 = 1_000_000;
@@ -59,6 +63,27 @@ pub const ACME_ROUTER: &str = "kubeify-acme-http01";
 pub const REGISTRY_TOKEN_PATH: &str = "/registry/token";
 /// Shared HTTP→HTTPS redirect middleware.
 pub const HTTPS_REDIRECT: &str = "kubeify-https-redirect";
+/// The edge's plain-HTTP mesh entrypoint (decision n60).
+pub const MESH_WEB: &str = "meshweb";
+/// The edge's TLS mesh entrypoint (PROXY protocol from peers).
+pub const MESH_WEBSECURE: &str = "meshsecure";
+/// TCP serversTransport of TLS passthrough to peers (PROXY v2, short dial
+/// timeout so an unreachable owner fails fast instead of hanging).
+pub const MESH_TCP_TRANSPORT: &str = "kubeify-mesh-tcp";
+/// HTTP serversTransport of forwards to peers (short dial timeout: an
+/// unreachable owner answers 502 at once).
+pub const MESH_HTTP_TRANSPORT: &str = "kubeify-mesh-http";
+/// How long an edge tries to reach a peer before giving up.
+pub const MESH_DIAL_TIMEOUT: &str = "3s";
+/// HTTP serversTransport of HTTPS backends that skip certificate checks.
+pub const INSECURE_TRANSPORT: &str = "kubeify-upstream-insecure";
+/// TCP router priorities: the control plane's names first, then exact
+/// names, then wildcards (Traefik matches TCP routers before HTTP ones).
+pub const TCP_PRIORITY_PANEL: u64 = 300;
+/// See [`TCP_PRIORITY_PANEL`].
+pub const TCP_PRIORITY_EXACT: u64 = 200;
+/// See [`TCP_PRIORITY_PANEL`].
+pub const TCP_PRIORITY_WILDCARD: u64 = 100;
 
 /// Escapes Go template actions in `s`: every `{{` becomes `{{"{{"}}`,
 /// which the template engine renders back to `{{`. Applied to whole
@@ -105,6 +130,98 @@ pub fn service_name(key: &str, port: u16) -> String {
     format!("h-{c}-{tag}-{port}")
 }
 
+/// Service name of a route key's port with backend options: plain HTTP
+/// keeps [`service_name`]; HTTPS backends get their own service (`hs-`,
+/// or `hk-` when certificates are not verified).
+#[must_use]
+pub fn upstream_service_name(key: &str, port: u16, up: Upstream) -> String {
+    let base = service_name(key, port);
+    match (up.scheme, up.insecure_skip_verify) {
+        (UpstreamScheme::Http, _) => base,
+        (UpstreamScheme::Https, false) => format!("hs-{}", &base[2..]),
+        (UpstreamScheme::Https, true) => format!("hk-{}", &base[2..]),
+    }
+}
+
+/// Name of a named middleware in the edge's file (and its mesh variant).
+#[must_use]
+pub fn named_middleware_name(key: &str, mesh: bool) -> String {
+    let c = compact(key);
+    if mesh {
+        format!("m-{c}-mesh")
+    } else {
+        format!("m-{c}")
+    }
+}
+
+/// `ipStrategy` reading the client from `X-Forwarded-For` behind a peer
+/// edge (mesh entrypoint): the rightmost address that is not a mesh peer.
+fn mesh_ip_strategy(trusted: &[String]) -> Value {
+    json!({"excludedIPs": trusted})
+}
+
+/// Traefik options of a named middleware. `mesh`: the variant for routers
+/// on `meshweb`, where the client address is in `X-Forwarded-For` (set by
+/// the peer edge, trusted from the mesh only).
+#[must_use]
+pub fn render_named(cfg: &MiddlewareConfig, mesh: Option<&[String]>) -> Value {
+    match cfg {
+        MiddlewareConfig::ForwardAuth {
+            address,
+            auth_response_headers,
+            auth_request_headers,
+            ..
+        } => {
+            // Always: the `X-Forwarded-*` headers reaching a router were set
+            // by this edge (public entrypoints drop the client's own) or by
+            // a peer edge (`meshweb` trusts the mesh peers only). Without
+            // it, a request relayed as HTTP over the mesh would reach the
+            // service as `http` from the peer's address (decision n61).
+            let mut fa = json!({"address": address, "trustForwardHeader": true});
+            if !auth_response_headers.is_empty() {
+                fa["authResponseHeaders"] = json!(auth_response_headers);
+            }
+            if !auth_request_headers.is_empty() {
+                fa["authRequestHeaders"] = json!(auth_request_headers);
+            }
+            json!({"forwardAuth": fa})
+        }
+        MiddlewareConfig::BasicAuth { users } => {
+            json!({"basicAuth": {"users": users, "removeHeader": true, "realm": "kubeify"}})
+        }
+        MiddlewareConfig::IpAllowList { source_range } => {
+            let mut a = json!({"sourceRange": source_range});
+            if let Some(t) = mesh {
+                a["ipStrategy"] = mesh_ip_strategy(t);
+            }
+            json!({"ipAllowList": a})
+        }
+        MiddlewareConfig::Headers { request, response } => {
+            let mut h = Map::new();
+            if !request.is_empty() {
+                h.insert("customRequestHeaders".into(), json!(request));
+            }
+            if !response.is_empty() {
+                h.insert("customResponseHeaders".into(), json!(response));
+            }
+            json!({"headers": h})
+        }
+        MiddlewareConfig::RateLimit { average, burst } => {
+            let mut rl = json!({"average": average, "burst": burst, "period": "1s"});
+            if let Some(t) = mesh {
+                rl["sourceCriterion"] = json!({"ipStrategy": mesh_ip_strategy(t)});
+            }
+            json!({"rateLimit": rl})
+        }
+        MiddlewareConfig::RedirectRegex {
+            regex,
+            replacement,
+            permanent,
+        } => json!({"redirectRegex": {"regex": regex, "replacement": replacement,
+                                      "permanent": permanent}}),
+    }
+}
+
 fn escape_regex(s: &str) -> String {
     s.replace('.', "\\.")
 }
@@ -137,41 +254,102 @@ pub fn priority(host: &str, path: &str) -> u64 {
     base + path.len() as u64
 }
 
-fn middlewares(r: &HttpRoute, mw: &mut Map<String, Value>) -> Vec<String> {
+/// The middleware chains of a route: for the public and `meshsecure`
+/// entrypoints (the client address is the connection's, or PROXY
+/// protocol's), and for `meshweb` (`mesh`: the mesh's trusted ranges; the
+/// client address comes from `X-Forwarded-For`).
+///
+/// Order: the domain's IP allowlist → rate limit → basic auth, then its
+/// named middlewares in their order (decision n61; a forward-auth sees the
+/// original path), then strip prefix → headers.
+fn middlewares(
+    r: &HttpRoute,
+    named: &std::collections::BTreeMap<String, MiddlewareConfig>,
+    mesh: Option<&[String]>,
+    mw: &mut Map<String, Value>,
+) -> (Vec<String>, Vec<String>) {
     let id = compact(&r.id);
     let mut chain = Vec::new();
-    let mut add = |suffix: &str, v: Value, chain: &mut Vec<String>| {
+    let mut mesh_chain = Vec::new();
+    // `v`, and the mesh variant when it differs.
+    let add = |mw: &mut Map<String, Value>,
+               suffix: &str,
+               v: Value,
+               mv: Option<Value>,
+               chain: &mut Vec<String>,
+               mc: &mut Vec<String>| {
         let name = format!("d-{id}-{suffix}");
         mw.insert(name.clone(), v);
-        chain.push(name);
+        chain.push(name.clone());
+        match mv {
+            Some(m) if mesh.is_some() => {
+                let mname = format!("{name}-mesh");
+                mw.insert(mname.clone(), m);
+                mc.push(mname);
+            }
+            _ => mc.push(name),
+        }
     };
     if !r.ip_allowlist.is_empty() {
+        let mv = mesh.map(|t| {
+            json!({"ipAllowList": {"sourceRange": r.ip_allowlist, "ipStrategy": mesh_ip_strategy(t)}})
+        });
         add(
+            mw,
             "allow",
             json!({"ipAllowList": {"sourceRange": r.ip_allowlist}}),
+            mv,
             &mut chain,
+            &mut mesh_chain,
         );
     }
     if let Some(rl) = r.rate_limit {
+        let mv = mesh.map(|t| {
+            json!({"rateLimit": {"average": rl.average, "burst": rl.burst, "period": "1s",
+                                 "sourceCriterion": {"ipStrategy": mesh_ip_strategy(t)}}})
+        });
         add(
+            mw,
             "rl",
             json!({"rateLimit": {"average": rl.average, "burst": rl.burst, "period": "1s"}}),
+            mv,
             &mut chain,
+            &mut mesh_chain,
         );
     }
     if !r.basic_auth.is_empty() {
         add(
+            mw,
             "auth",
             json!({"basicAuth": {"users": r.basic_auth, "removeHeader": true,
                                  "realm": r.hostname}}),
+            None,
             &mut chain,
+            &mut mesh_chain,
         );
+    }
+    for key in &r.middlewares {
+        let Some(cfg) = named.get(key) else { continue };
+        let name = named_middleware_name(key, false);
+        mw.insert(name.clone(), render_named(cfg, None));
+        chain.push(name.clone());
+        match mesh {
+            Some(t) if cfg.uses_client_ip() => {
+                let mname = named_middleware_name(key, true);
+                mw.insert(mname.clone(), render_named(cfg, Some(t)));
+                mesh_chain.push(mname);
+            }
+            _ => mesh_chain.push(name),
+        }
     }
     if r.strip_prefix && r.path_prefix != "/" {
         add(
+            mw,
             "strip",
             json!({"stripPrefix": {"prefixes": [r.path_prefix]}}),
+            None,
             &mut chain,
+            &mut mesh_chain,
         );
     }
     if !r.request_headers.is_empty() || !r.response_headers.is_empty() {
@@ -182,9 +360,16 @@ fn middlewares(r: &HttpRoute, mw: &mut Map<String, Value>) -> Vec<String> {
         if !r.response_headers.is_empty() {
             h.insert("customResponseHeaders".into(), json!(r.response_headers));
         }
-        add("hdr", json!({"headers": h}), &mut chain);
+        add(
+            mw,
+            "hdr",
+            json!({"headers": h}),
+            None,
+            &mut chain,
+            &mut mesh_chain,
+        );
     }
-    chain
+    (chain, mesh_chain)
 }
 
 fn redirect_to(target: &str, https: bool) -> Value {
@@ -250,10 +435,21 @@ pub fn edge_routing_guarded(
         json!({"redirectScheme": {"scheme": "https", "permanent": true}}),
     );
     let internal_match = client_ip_matcher(internal);
+    let mesh = spec.mesh.as_ref().map(|m| m.trusted.as_slice());
+    // Local routers listen on the public entrypoints and, with a mesh
+    // address, on the mesh ones (what peers forward); forwarding routers
+    // only ever on the public ones (no loops, decision n60).
+    let tls_eps: Vec<&str> = if mesh.is_some() {
+        vec!["websecure", MESH_WEBSECURE]
+    } else {
+        vec!["websecure"]
+    };
+    let mut insecure = false;
     for r in &spec.routes {
         let id = compact(&r.id);
-        let chain = middlewares(r, &mut mw);
-        let svc = service_name(&r.key, r.target_port);
+        let (chain, mesh_chain) = middlewares(r, &spec.middlewares, mesh, &mut mw);
+        let svc = upstream_service_name(&r.key, r.target_port, r.upstream);
+        insecure |= r.upstream.insecure_skip_verify;
         let plain = rule(&r.hostname, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
         // Allowlisted: this server's own containers never pass.
@@ -272,7 +468,7 @@ pub fn edge_routing_guarded(
             let deny = format!("({plain}) && {m}");
             routers.insert(
                 format!("d-{id}-tls-local"),
-                json!({"entryPoints": ["websecure"], "rule": deny, "priority": prio,
+                json!({"entryPoints": tls_eps, "rule": deny, "priority": prio,
                        "middlewares": [DENY_ALL], "service": "noop@internal", "tls": {}}),
             );
             if !r.https_redirect {
@@ -285,7 +481,7 @@ pub fn edge_routing_guarded(
         }
         routers.insert(
             format!("d-{id}-tls"),
-            json!({"entryPoints": ["websecure"], "rule": rl, "priority": prio,
+            json!({"entryPoints": tls_eps, "rule": rl, "priority": prio,
                    "middlewares": chain, "service": svc, "tls": {}}),
         );
         let web = if r.https_redirect {
@@ -296,6 +492,16 @@ pub fn edge_routing_guarded(
                    "middlewares": chain, "service": svc})
         };
         routers.insert(format!("d-{id}-web"), web);
+        if mesh.is_some() {
+            // What a peer edge forwards as HTTP: its port 80 traffic (the
+            // peer answered the HTTPS redirect itself) or HTTPS it
+            // terminated for a host split across servers. Never redirects.
+            routers.insert(
+                format!("d-{id}-mesh"),
+                json!({"entryPoints": [MESH_WEB], "rule": plain, "priority": prio,
+                       "middlewares": mesh_chain, "service": svc}),
+            );
+        }
         if let Some(alias) = www_alias(&r.hostname, r.www_redirect) {
             let arule = rule(&alias, &r.path_prefix);
             let aprio = priority(&alias, &r.path_prefix);
@@ -304,15 +510,20 @@ pub fn edge_routing_guarded(
                 format!("d-{id}-www-web"),
                 redirect_to(&r.hostname, r.https_redirect),
             );
+            let web_eps: Vec<&str> = if mesh.is_some() {
+                vec!["web", MESH_WEB]
+            } else {
+                vec!["web"]
+            };
             routers.insert(
                 format!("d-{id}-alias-tls"),
-                json!({"entryPoints": ["websecure"], "rule": arule, "priority": aprio,
+                json!({"entryPoints": tls_eps, "rule": arule, "priority": aprio,
                        "middlewares": [format!("d-{id}-www")], "service": "noop@internal",
                        "tls": {}}),
             );
             routers.insert(
                 format!("d-{id}-alias-web"),
-                json!({"entryPoints": ["web"], "rule": arule, "priority": aprio,
+                json!({"entryPoints": web_eps, "rule": arule, "priority": aprio,
                        "middlewares": [format!("d-{id}-www-web")], "service": "noop@internal"}),
             );
         }
@@ -339,20 +550,43 @@ pub fn edge_routing_guarded(
             json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
         );
     }
+    let mut panel_names: Vec<&str> = Vec::new();
     if let Some(cp) = spec.control_plane.as_ref() {
-        for (name, panel) in [
-            ("kubeify-panel-web", cp.panel_domain.as_deref()),
-            ("kubeify-panel-next-web", cp.panel_pending.as_deref()),
-        ] {
-            if let Some(panel) = panel {
-                routers.insert(
-                    name.into(),
-                    json!({"entryPoints": ["web"], "rule": host_rule(panel),
-                           "priority": PRIORITY_PANEL,
-                           "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
-                );
+        panel_names.extend(cp.panel_domain.as_deref());
+        panel_names.extend(cp.panel_pending.as_deref());
+    }
+    if let Some(p) = spec.forwarding.panel.as_ref() {
+        panel_names.extend(p.names.iter().map(String::as_str));
+    }
+    panel_names.sort_unstable();
+    panel_names.dedup();
+    for (i, panel) in panel_names.iter().enumerate() {
+        // The historical names first (control-plane hosts' edges).
+        let name = match (spec.control_plane.as_ref(), i) {
+            (Some(cp), _) if cp.panel_domain.as_deref() == Some(*panel) => {
+                "kubeify-panel-web".to_owned()
             }
-        }
+            (Some(cp), _) if cp.panel_pending.as_deref() == Some(*panel) => {
+                "kubeify-panel-next-web".to_owned()
+            }
+            _ => format!("kubeify-panel-fwd-{}-web", compact(panel)),
+        };
+        routers.insert(
+            name,
+            json!({"entryPoints": ["web"], "rule": host_rule(panel),
+                   "priority": PRIORITY_PANEL,
+                   "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
+        );
+    }
+    let mut tcp = Map::new();
+    if mesh.is_some() {
+        forwarding_routers(
+            spec,
+            internal_match.as_deref(),
+            &mut routers,
+            &mut services,
+            &mut tcp,
+        );
     }
     let mut http = Map::new();
     http.insert("routers".into(), Value::Object(routers));
@@ -360,26 +594,253 @@ pub fn edge_routing_guarded(
     if !services.is_empty() {
         http.insert("services".into(), Value::Object(services));
     }
-    json!({ "http": http })
+    let mut transports = Map::new();
+    if insecure {
+        transports.insert(
+            INSECURE_TRANSPORT.into(),
+            json!({"insecureSkipVerify": true}),
+        );
+    }
+    if http
+        .get("services")
+        .is_some_and(|s| s.to_string().contains(MESH_HTTP_TRANSPORT))
+    {
+        transports.insert(
+            MESH_HTTP_TRANSPORT.into(),
+            json!({"forwardingTimeouts": {"dialTimeout": MESH_DIAL_TIMEOUT}}),
+        );
+    }
+    if !transports.is_empty() {
+        http.insert("serversTransports".into(), Value::Object(transports));
+    }
+    let mut out = json!({ "http": http });
+    if !tcp.is_empty() {
+        out["tcp"] = Value::Object(tcp);
+    }
+    out
+}
+
+/// `host` with brackets for IPv6.
+fn host_port(ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(a) => format!("{a}:{port}"),
+        std::net::IpAddr::V6(a) => format!("[{a}]:{port}"),
+    }
+}
+
+/// HTTP service of a peer's `meshweb` entrypoint.
+pub fn peer_web_service(key: &str) -> String {
+    format!("kubeify-peer-{}-web", compact(key))
+}
+
+/// TCP service of a peer's `meshsecure` entrypoint.
+pub fn peer_tls_service(key: &str) -> String {
+    format!("kubeify-peer-{}-tls", compact(key))
+}
+
+/// Short stable tag of a forwarded name (router names).
+fn tag(parts: &[&str]) -> String {
+    let digest = sha2::Sha256::digest(parts.join("\n").as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The routers and services of [`Forwarding`] (decision n60): TCP
+/// passthrough of other edges' TLS names, port 80 forwards, relays of a
+/// split host's paths, and the control plane's names.
+fn forwarding_routers(
+    spec: &ServerRouting,
+    internal: Option<&str>,
+    routers: &mut Map<String, Value>,
+    services: &mut Map<String, Value>,
+    tcp: &mut Map<String, Value>,
+) {
+    let f: &Forwarding = &spec.forwarding;
+    let addr = |key: &str| f.peers.iter().find(|p| p.key == key).map(|p| p.address);
+    let mut tcp_routers = Map::new();
+    let mut tcp_services = Map::new();
+    let need_tcp = |key: &str, tcp_services: &mut Map<String, Value>| {
+        let ip = addr(key)?;
+        let name = peer_tls_service(key);
+        tcp_services.insert(
+            name.clone(),
+            json!({"loadBalancer": {"serversTransport": MESH_TCP_TRANSPORT,
+                   "servers": [{"address": host_port(ip, MESH_WEBSECURE_PORT)}]}}),
+        );
+        Some(name)
+    };
+    let need_web = |key: &str, services: &mut Map<String, Value>| {
+        let ip = addr(key)?;
+        let name = peer_web_service(key);
+        services.insert(
+            name.clone(),
+            json!({"loadBalancer": {"passHostHeader": true, "serversTransport": MESH_HTTP_TRANSPORT,
+                   "servers": [{"url": format!("http://{}", host_port(ip, MESH_WEB_PORT))}]}}),
+        );
+        Some(name)
+    };
+    // Names this edge terminates itself: a wildcard forward must not
+    // swallow them (TCP routers are matched before HTTP routers).
+    let forwarded: std::collections::BTreeSet<&str> =
+        f.tls.iter().map(|t| t.hostname.as_str()).collect();
+    let mut local: Vec<String> = spec
+        .routes
+        .iter()
+        .flat_map(HttpRoute::tls_names)
+        .filter(|n| !forwarded.contains(n.as_str()))
+        .collect();
+    if let Some(cp) = &spec.control_plane {
+        local.extend(cp.panel_domain.iter().cloned());
+        local.extend(cp.panel_pending.iter().cloned());
+        local.extend(cp.keep_sni.iter().cloned());
+    }
+    if let Some(p) = &f.panel {
+        local.extend(p.names.iter().cloned());
+    }
+    local.sort();
+    local.dedup();
+    let guard = |restricted: bool| internal.filter(|_| restricted);
+    for t in &f.tls {
+        let Some(svc) = need_tcp(&t.peer, &mut tcp_services) else {
+            continue;
+        };
+        let (mut r, prio) = match t.hostname.strip_prefix("*.") {
+            Some(base) => {
+                let mut r = format!("HostSNIRegexp(`^[a-z0-9-]+\\.{}$`)", escape_regex(base));
+                for n in local.iter().filter(|n| one_label_under(n, base)) {
+                    r.push_str(&format!(" && !HostSNI(`{n}`)"));
+                }
+                (r, TCP_PRIORITY_WILDCARD)
+            }
+            None => (format!("HostSNI(`{}`)", t.hostname), TCP_PRIORITY_EXACT),
+        };
+        if let Some(m) = guard(t.restricted) {
+            r = format!("({r}) && !{m}");
+        }
+        tcp_routers.insert(
+            format!("x-{}", tag(&[&t.hostname])),
+            json!({"entryPoints": ["websecure"], "rule": r, "priority": prio,
+                   "service": svc, "tls": {"passthrough": true}}),
+        );
+    }
+    let fwd_rule = |h: &HttpForward| {
+        let plain = rule(&h.hostname, &h.path_prefix);
+        match guard(h.restricted) {
+            Some(m) => format!("({plain}) && !{m}"),
+            None => plain,
+        }
+    };
+    for h in &f.http {
+        let prio = priority(&h.hostname, &h.path_prefix);
+        let name = format!("f-{}-web", tag(&[&h.hostname, &h.path_prefix]));
+        if h.https_redirect {
+            routers.insert(
+                name,
+                json!({"entryPoints": ["web"], "rule": rule(&h.hostname, &h.path_prefix),
+                       "priority": prio, "middlewares": [HTTPS_REDIRECT],
+                       "service": "noop@internal"}),
+            );
+            continue;
+        }
+        let Some(svc) = need_web(&h.peer, services) else {
+            continue;
+        };
+        routers.insert(
+            name,
+            json!({"entryPoints": ["web"], "rule": fwd_rule(h), "priority": prio,
+                   "service": svc}),
+        );
+    }
+    for h in &f.relay {
+        let Some(svc) = need_web(&h.peer, services) else {
+            continue;
+        };
+        routers.insert(
+            format!("f-{}-relay", tag(&[&h.hostname, &h.path_prefix])),
+            json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": fwd_rule(h),
+                   "priority": priority(&h.hostname, &h.path_prefix),
+                   "service": svc, "tls": {}}),
+        );
+    }
+    if let Some(p) = &f.panel {
+        let servers: Vec<Value> = p
+            .peers
+            .iter()
+            .filter_map(|k| addr(k))
+            .map(|ip| json!({"address": host_port(ip, MESH_WEBSECURE_PORT)}))
+            .collect();
+        if !p.names.is_empty() && !servers.is_empty() {
+            let r = p
+                .names
+                .iter()
+                .map(|n| format!("HostSNI(`{n}`)"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            tcp_routers.insert(
+                PANEL_FORWARD.into(),
+                json!({"entryPoints": ["websecure"], "rule": r, "priority": TCP_PRIORITY_PANEL,
+                       "service": PANEL_FORWARD, "tls": {"passthrough": true}}),
+            );
+            tcp_services.insert(
+                PANEL_FORWARD.into(),
+                json!({"loadBalancer": {"serversTransport": MESH_TCP_TRANSPORT, "servers": servers}}),
+            );
+        }
+    }
+    if !tcp_routers.is_empty() {
+        tcp.insert("routers".into(), Value::Object(tcp_routers));
+        tcp.insert("services".into(), Value::Object(tcp_services));
+        tcp.insert(
+            "serversTransports".into(),
+            json!({MESH_TCP_TRANSPORT: {"proxyProtocol": {"version": 2},
+                                        "dialTimeout": MESH_DIAL_TIMEOUT}}),
+        );
+    }
+}
+
+/// Router and service of the control plane's names forwarded from an edge
+/// that is not on a control-plane host.
+pub const PANEL_FORWARD: &str = "kubeify-panel-forward";
+
+/// Whether `name` is one label under `base`.
+fn one_label_under(name: &str, base: &str) -> bool {
+    name.strip_suffix(base)
+        .and_then(|p| p.strip_suffix('.'))
+        .is_some_and(|l| !l.is_empty() && !l.contains('.') && l != "*")
 }
 
 /// HTTP services of one route key: every container port the routing needs,
 /// load-balanced over `backends` (container names). Empty backends give an
 /// empty server list (Traefik answers 503 until replicas run).
 #[must_use]
-pub fn http_services(key: &str, ports: &[u16], backends: &[String]) -> Map<String, Value> {
+pub fn http_services(
+    key: &str,
+    ports: &[(u16, Upstream)],
+    backends: &[String],
+) -> Map<String, Value> {
     let mut out = Map::new();
-    for p in ports {
+    for (p, up) in ports {
+        let scheme = up.scheme.as_str();
         let servers: Vec<Value> = backends
             .iter()
-            .map(|b| json!({"url": format!("http://{b}:{p}")}))
+            .map(|b| json!({"url": format!("{scheme}://{b}:{p}")}))
             .collect();
+        let mut lb = json!({"passHostHeader": true, "servers": servers});
+        if up.insecure_skip_verify && up.scheme == UpstreamScheme::Https {
+            // Defined in the routing file (one shared transport).
+            lb["serversTransport"] = json!(INSECURE_TRANSPORT);
+        }
         out.insert(
-            service_name(key, *p),
-            json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
+            upstream_service_name(key, *p, *up),
+            json!({ "loadBalancer": lb }),
         );
     }
     out
+}
+
+/// The backend URLs of [`http_services`] (the agent's confirmation).
+#[must_use]
+pub fn backend_url(backend: &str, port: u16, up: Upstream) -> String {
+    format!("{}://{backend}:{port}", up.scheme.as_str())
 }
 
 /// Router and service of the control-plane names on an edge that owns 443.
@@ -399,7 +860,11 @@ pub fn edge_control_plane_passthrough(
     cp: &ControlPlaneRouting,
     upstream: &str,
     proxy: bool,
+    entrypoints: &[&str],
 ) -> Option<Value> {
+    if entrypoints.is_empty() {
+        return None;
+    }
     let mut names: Vec<&String> = cp
         .panel_domain
         .iter()
@@ -418,7 +883,8 @@ pub fn edge_control_plane_passthrough(
         .join(" || ");
     let mut lb = json!({"servers": [{"address": upstream}]});
     let mut tcp = json!({
-        "routers": {EDGE_CP_PASSTHROUGH: {"entryPoints": ["websecure"], "rule": rule,
+        "routers": {EDGE_CP_PASSTHROUGH: {"entryPoints": entrypoints, "rule": rule,
+                                          "priority": TCP_PRIORITY_PANEL,
                                           "service": EDGE_CP_PASSTHROUGH,
                                           "tls": {"passthrough": true}}},
     });
@@ -566,6 +1032,8 @@ mod tests {
             basic_auth: Vec::new(),
             ip_allowlist: Vec::new(),
             rate_limit: None,
+            middlewares: Vec::new(),
+            upstream: Upstream::default(),
         }
     }
 
@@ -754,14 +1222,14 @@ mod tests {
     fn services_follow_backends() {
         let s = http_services(
             "0190-res",
-            &[80, 8080],
+            &[(80, Upstream::default()), (8080, Upstream::default())],
             &["web-a-0".into(), "web-a-1".into()],
         );
         assert_eq!(
             s["h-0190res-8080"]["loadBalancer"]["servers"],
             json!([{"url": "http://web-a-0:8080"}, {"url": "http://web-a-1:8080"}])
         );
-        let empty = http_services("k", &[80], &[]);
+        let empty = http_services("k", &[(80, Upstream::default())], &[]);
         assert_eq!(empty["h-k-80"]["loadBalancer"]["servers"], json!([]));
     }
 
@@ -949,7 +1417,8 @@ mod tests {
             bootstrap_disabled: false,
             keep_sni: vec!["kubeify.example.com".into(), "panel.example.com".into()],
         };
-        let t = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", true).unwrap();
+        let t = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", true, &["websecure"])
+            .unwrap();
         let r = &t["routers"][EDGE_CP_PASSTHROUGH];
         assert_eq!(
             r["rule"],
@@ -964,7 +1433,9 @@ mod tests {
             t["serversTransports"]["kubeify-control-plane-proxy"]["proxyProtocol"]["version"],
             2
         );
-        let plain = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", false).unwrap();
+        let plain =
+            edge_control_plane_passthrough(&cp, "kubeify-traefik:443", false, &["websecure"])
+                .unwrap();
         assert!(plain.get("serversTransports").is_none());
         assert!(
             plain["services"][EDGE_CP_PASSTHROUGH]["loadBalancer"]
@@ -972,8 +1443,374 @@ mod tests {
                 .is_none()
         );
         assert!(
-            edge_control_plane_passthrough(&ControlPlaneRouting::default(), "x:443", true)
-                .is_none()
+            edge_control_plane_passthrough(
+                &ControlPlaneRouting::default(),
+                "x:443",
+                true,
+                &["websecure"]
+            )
+            .is_none()
         );
+    }
+
+    fn mesh_spec(routes: Vec<HttpRoute>) -> ServerRouting {
+        use crate::routing::model::{MeshIngress, Peer};
+        ServerRouting {
+            routes,
+            mesh: Some(MeshIngress {
+                address: "10.213.128.2".parse().unwrap(),
+                trusted: vec!["10.213.128.0/17".into()],
+            }),
+            forwarding: Forwarding {
+                peers: vec![
+                    Peer {
+                        key: "srv-a".into(),
+                        address: "10.213.128.1".parse().unwrap(),
+                    },
+                    Peer {
+                        key: "srv-c".into(),
+                        address: "10.213.128.3".parse().unwrap(),
+                    },
+                ],
+                ..Forwarding::default()
+            },
+            ..ServerRouting::default()
+        }
+    }
+
+    /// Route from any server (n60): other edges' TLS names go through by
+    /// SNI to the owner's `meshsecure` with PROXY v2; port 80 is forwarded
+    /// as HTTP to its `meshweb`, or redirected here.
+    #[test]
+    fn other_servers_names_are_passed_through_over_the_mesh() {
+        use crate::routing::model::{HttpForward, TlsForward};
+        let mut spec = mesh_spec(vec![route("l", "local.example.com", "/")]);
+        spec.forwarding.tls = vec![
+            TlsForward {
+                hostname: "app.example.com".into(),
+                peer: "srv-a".into(),
+                restricted: false,
+            },
+            TlsForward {
+                hostname: "*.example.com".into(),
+                peer: "srv-c".into(),
+                restricted: true,
+            },
+        ];
+        spec.forwarding.http = vec![
+            HttpForward {
+                hostname: "app.example.com".into(),
+                path_prefix: "/".into(),
+                https_redirect: true,
+                peer: "srv-a".into(),
+                restricted: false,
+            },
+            HttpForward {
+                hostname: "plain.example.com".into(),
+                path_prefix: "/api".into(),
+                https_redirect: false,
+                peer: "srv-a".into(),
+                restricted: false,
+            },
+        ];
+        let c = edge_routing_guarded(&spec, None, &["172.18.0.0/16".to_owned()]);
+        let tcp = &c["tcp"];
+        let routers = tcp["routers"].as_object().unwrap();
+        let exact = routers
+            .values()
+            .find(|r| r["rule"] == "HostSNI(`app.example.com`)")
+            .unwrap();
+        assert_eq!(exact["entryPoints"], json!(["websecure"]));
+        assert_eq!(exact["tls"]["passthrough"], true);
+        assert_eq!(exact["priority"], TCP_PRIORITY_EXACT);
+        assert_eq!(exact["service"], peer_tls_service("srv-a"));
+        // The wildcard leaves the names this edge terminates alone, and
+        // (allowlisted) never forwards this server's own containers.
+        let wild = routers
+            .values()
+            .find(|r| r["priority"] == TCP_PRIORITY_WILDCARD)
+            .unwrap();
+        assert_eq!(
+            wild["rule"],
+            "(HostSNIRegexp(`^[a-z0-9-]+\\.example\\.com$`) && !HostSNI(`local.example.com`)) && !(ClientIP(`172.18.0.0/16`))"
+        );
+        let svc = &tcp["services"][peer_tls_service("srv-a")]["loadBalancer"];
+        assert_eq!(svc["servers"], json!([{"address": "10.213.128.1:8451"}]));
+        assert_eq!(svc["serversTransport"], MESH_TCP_TRANSPORT);
+        let tr = &tcp["serversTransports"][MESH_TCP_TRANSPORT];
+        assert_eq!(tr["proxyProtocol"]["version"], 2);
+        assert_eq!(tr["dialTimeout"], MESH_DIAL_TIMEOUT);
+        // Port 80: the redirect is answered here, plain HTTP goes on.
+        let http = c["http"]["routers"].as_object().unwrap();
+        let redirect = http
+            .values()
+            .find(|r| r["rule"] == "Host(`app.example.com`)")
+            .unwrap();
+        assert_eq!(redirect["middlewares"], json!([HTTPS_REDIRECT]));
+        assert_eq!(redirect["entryPoints"], json!(["web"]));
+        let fwd = http
+            .values()
+            .find(|r| r["rule"] == "Host(`plain.example.com`) && PathPrefix(`/api`)")
+            .unwrap();
+        assert_eq!(fwd["service"], peer_web_service("srv-a"));
+        assert_eq!(fwd["entryPoints"], json!(["web"]));
+        let web = &c["http"]["services"][peer_web_service("srv-a")]["loadBalancer"];
+        assert_eq!(web["servers"], json!([{"url": "http://10.213.128.1:8450"}]));
+        assert_eq!(
+            c["http"]["serversTransports"][MESH_HTTP_TRANSPORT]["forwardingTimeouts"]["dialTimeout"],
+            MESH_DIAL_TIMEOUT
+        );
+    }
+
+    /// Loop prevention (n60): the mesh entrypoints carry this edge's own
+    /// routes only; every forwarding router is on a public entrypoint.
+    #[test]
+    fn mesh_entrypoints_never_forward() {
+        use crate::routing::model::{HttpForward, PanelForward, TlsForward};
+        let mut spec = mesh_spec(vec![route("l", "local.example.com", "/")]);
+        spec.forwarding.tls = vec![TlsForward {
+            hostname: "a.example.com".into(),
+            peer: "srv-a".into(),
+            restricted: false,
+        }];
+        let fwd = HttpForward {
+            hostname: "a.example.com".into(),
+            path_prefix: "/".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+        };
+        spec.forwarding.http = vec![fwd.clone()];
+        spec.forwarding.panel = Some(PanelForward {
+            names: vec!["cloud.example.com".into()],
+            peers: vec!["srv-c".into()],
+        });
+        let c = edge_routing(&spec, None);
+        let peer_services = |r: &Value| {
+            r["service"].as_str().unwrap_or_default().contains("peer")
+                || r["service"] == PANEL_FORWARD
+        };
+        for section in ["http", "tcp"] {
+            for (name, r) in c[section]["routers"].as_object().unwrap() {
+                let eps = r["entryPoints"].to_string();
+                if peer_services(r) {
+                    assert!(!eps.contains("mesh"), "{section} {name}: {eps}");
+                }
+                if eps.contains(MESH_WEB) || eps.contains(MESH_WEBSECURE) {
+                    assert!(!peer_services(r), "{section} {name}");
+                }
+            }
+        }
+        // The local route is on both mesh entrypoints; on `meshweb` it
+        // never redirects (the forwarding edge answered port 80 itself).
+        let r = &c["http"]["routers"];
+        assert_eq!(
+            r["d-l-tls"]["entryPoints"],
+            json!(["websecure", MESH_WEBSECURE])
+        );
+        assert_eq!(r["d-l-mesh"]["entryPoints"], json!([MESH_WEB]));
+        assert_eq!(r["d-l-mesh"]["service"], r["d-l-tls"]["service"]);
+        assert_eq!(r["d-l-web"]["middlewares"], json!([HTTPS_REDIRECT]));
+        assert_ne!(r["d-l-mesh"]["middlewares"], json!([HTTPS_REDIRECT]));
+        // A relay (primary of a split host) terminates TLS here, on the
+        // public and mesh TLS entrypoints, to the owner's `meshweb`.
+        spec.forwarding.relay = vec![fwd];
+        let c = edge_routing(&spec, None);
+        let relay = c["http"]["routers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(n, _)| n.ends_with("-relay"))
+            .unwrap()
+            .1;
+        assert_eq!(relay["entryPoints"], json!(["websecure", MESH_WEBSECURE]));
+        assert_eq!(relay["service"], peer_web_service("srv-a"));
+        assert_eq!(relay["tls"], json!({}));
+        // The panel goes to the control-plane hosts' edges, by SNI, before
+        // any wildcard; port 80 redirects here.
+        let p = &c["tcp"]["routers"][PANEL_FORWARD];
+        assert_eq!(p["rule"], "HostSNI(`cloud.example.com`)");
+        assert_eq!(p["priority"], TCP_PRIORITY_PANEL);
+        assert_eq!(
+            c["tcp"]["services"][PANEL_FORWARD]["loadBalancer"]["servers"],
+            json!([{"address": "10.213.128.3:8451"}])
+        );
+        let pw = c["http"]["routers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|r| r["rule"] == "Host(`cloud.example.com`)")
+            .unwrap();
+        assert_eq!(pw["middlewares"], json!([HTTPS_REDIRECT]));
+        // Without a mesh address nothing listens on the mesh entrypoints.
+        let plain = edge_routing(
+            &ServerRouting {
+                routes: vec![route("l", "local.example.com", "/")],
+                ..ServerRouting::default()
+            },
+            None,
+        );
+        assert!(!plain.to_string().contains("mesh"));
+    }
+
+    /// Named middlewares (n61) follow the domain's own allowlist, rate
+    /// limit and basic auth, in their order, before strip prefix and
+    /// headers; on `meshweb` the address-based ones read the client from
+    /// `X-Forwarded-For` (excluding mesh peers).
+    #[test]
+    fn named_middleware_chains() {
+        let mut r = route("d", "app.example.com", "/api");
+        r.strip_prefix = true;
+        r.ip_allowlist = vec!["203.0.113.0/24".into()];
+        r.request_headers = BTreeMap::from([("X-A".into(), "1".into())]);
+        r.middlewares = vec!["mw-auth".into(), "mw-allow".into()];
+        let mut spec = mesh_spec(vec![r]);
+        spec.middlewares = BTreeMap::from([
+            (
+                "mw-auth".to_owned(),
+                MiddlewareConfig::ForwardAuth {
+                    address: "https://auth.example.com/api/auth/traefik".into(),
+                    trust_forward_header: true,
+                    auth_response_headers: vec!["Remote-User".into()],
+                    auth_request_headers: Vec::new(),
+                },
+            ),
+            (
+                "mw-allow".to_owned(),
+                MiddlewareConfig::IpAllowList {
+                    source_range: vec!["198.51.100.0/24".into()],
+                },
+            ),
+        ]);
+        let c = edge_routing(&spec, None);
+        let r = &c["http"]["routers"];
+        assert_eq!(
+            r["d-d-tls"]["middlewares"],
+            json!(["d-d-allow", "m-mwauth", "m-mwallow", "d-d-strip", "d-d-hdr"])
+        );
+        assert_eq!(
+            r["d-d-mesh"]["middlewares"],
+            json!([
+                "d-d-allow-mesh",
+                "m-mwauth",
+                "m-mwallow-mesh",
+                "d-d-strip",
+                "d-d-hdr"
+            ])
+        );
+        // The stored switch is ignored (an old row with it off).
+        assert_eq!(
+            render_named(
+                &MiddlewareConfig::ForwardAuth {
+                    address: "https://auth.example.com/".into(),
+                    trust_forward_header: false,
+                    auth_response_headers: Vec::new(),
+                    auth_request_headers: Vec::new(),
+                },
+                None,
+            )["forwardAuth"]["trustForwardHeader"],
+            true
+        );
+        let mw = &c["http"]["middlewares"];
+        assert_eq!(
+            mw["m-mwauth"],
+            json!({"forwardAuth": {"address": "https://auth.example.com/api/auth/traefik",
+                                   "trustForwardHeader": true,
+                                   "authResponseHeaders": ["Remote-User"]}})
+        );
+        assert_eq!(
+            mw["m-mwallow-mesh"]["ipAllowList"]["ipStrategy"]["excludedIPs"],
+            json!(["10.213.128.0/17"])
+        );
+        assert!(mw["m-mwallow"]["ipAllowList"].get("ipStrategy").is_none());
+        assert_eq!(
+            mw["d-d-allow-mesh"]["ipAllowList"]["ipStrategy"]["excludedIPs"],
+            json!(["10.213.128.0/17"])
+        );
+        // Every other kind renders typed options only.
+        let rl = render_named(
+            &MiddlewareConfig::RateLimit {
+                average: 5,
+                burst: 10,
+            },
+            Some(&["10.0.0.0/8".to_owned()]),
+        );
+        assert_eq!(
+            rl["rateLimit"]["sourceCriterion"]["ipStrategy"]["excludedIPs"],
+            json!(["10.0.0.0/8"])
+        );
+        let rr = render_named(
+            &MiddlewareConfig::RedirectRegex {
+                regex: "^https://a/(.*)".into(),
+                replacement: "https://b/${1}".into(),
+                permanent: true,
+            },
+            None,
+        );
+        assert_eq!(rr["redirectRegex"]["permanent"], true);
+        let ba = render_named(
+            &MiddlewareConfig::BasicAuth {
+                users: vec!["ops:$2y$05$abc".into()],
+            },
+            None,
+        );
+        assert_eq!(ba["basicAuth"]["removeHeader"], true);
+    }
+
+    /// Per-domain upstream (n62): HTTPS backends get their own service, and
+    /// skipping certificate checks goes through one shared
+    /// serversTransport.
+    #[test]
+    fn https_upstreams_and_skip_verify() {
+        let mut a = route("a", "warp.example.com", "/");
+        a.upstream = Upstream {
+            scheme: UpstreamScheme::Https,
+            insecure_skip_verify: true,
+        };
+        let mut b = route("b", "plain.example.com", "/");
+        b.target_port = a.target_port;
+        let spec = ServerRouting {
+            routes: vec![a.clone(), b],
+            ..ServerRouting::default()
+        };
+        let c = edge_routing(&spec, None);
+        assert_eq!(
+            c["http"]["routers"]["d-a-tls"]["service"],
+            "hk-0190res-8080"
+        );
+        assert_eq!(c["http"]["routers"]["d-b-tls"]["service"], "h-0190res-8080");
+        assert_eq!(
+            c["http"]["serversTransports"][INSECURE_TRANSPORT]["insecureSkipVerify"],
+            true
+        );
+        let ports = spec.ports_by_key()["0190-res"].clone();
+        let s = http_services("0190-res", &ports, &["web-0".into()]);
+        assert_eq!(
+            s["hk-0190res-8080"]["loadBalancer"]["servers"],
+            json!([{"url": "https://web-0:8080"}])
+        );
+        assert_eq!(
+            s["hk-0190res-8080"]["loadBalancer"]["serversTransport"],
+            INSECURE_TRANSPORT
+        );
+        assert_eq!(
+            s["h-0190res-8080"]["loadBalancer"]["servers"],
+            json!([{"url": "http://web-0:8080"}])
+        );
+        let verified = Upstream {
+            scheme: UpstreamScheme::Https,
+            insecure_skip_verify: false,
+        };
+        assert_eq!(upstream_service_name("k", 443, verified), "hs-k-443");
+        // Without skip-verify no transport is written.
+        a.upstream = verified;
+        let c = edge_routing(
+            &ServerRouting {
+                routes: vec![a],
+                ..ServerRouting::default()
+            },
+            None,
+        );
+        assert!(c["http"].get("serversTransports").is_none());
     }
 }

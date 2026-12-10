@@ -176,6 +176,8 @@ pub struct Context {
     pub quota: NamespaceQuota,
     /// Domains.
     pub routes: Vec<HttpRoute>,
+    /// Named middlewares the domains use (decision n61), by key.
+    pub middlewares: BTreeMap<String, kubeify_core::routing::MiddlewareConfig>,
     /// Certificates for them.
     pub tls: Vec<Tls>,
     /// Mounted volume resources.
@@ -246,10 +248,34 @@ impl Context {
         // Domains of the resource itself (compose stacks do not run in
         // Kubernetes mode).
         let mut routes = Vec::new();
-        for d in kubeify_db::routing::list_for_resource(&state.pool, resource.id).await? {
+        let mut middlewares = BTreeMap::new();
+        let list = kubeify_db::routing::list_for_resource(&state.pool, resource.id).await?;
+        let ids: Vec<uuid::Uuid> = list.iter().map(|d| d.id).collect();
+        let attached = kubeify_db::middlewares::attached(&state.pool, &ids).await?;
+        'domains: for d in list {
             // A database's domain is never an HTTP route.
             if d.component.is_empty() && resource.kind != "database" {
-                let route = crate::routing::http_route(state, &d).await?;
+                let mut route = crate::routing::http_route(state, &d).await?;
+                // Named middlewares become Middleware objects (n61); a
+                // domain whose middleware cannot be rendered is left out,
+                // never served without it.
+                for a in attached.iter().filter(|a| a.domain_id == d.id) {
+                    let key = a.middleware_id.to_string();
+                    if !middlewares.contains_key(&key) {
+                        let cfg = match kubeify_db::middlewares::get(&state.pool, a.middleware_id)
+                            .await?
+                        {
+                            Some(m) => crate::routing::document_middleware(state, &m).await?,
+                            None => None,
+                        };
+                        let Some(cfg) = cfg else {
+                            tracing::warn!(domain = %d.id, "domain skipped: invalid middleware");
+                            continue 'domains;
+                        };
+                        middlewares.insert(key.clone(), cfg);
+                    }
+                    route.middlewares.push(key);
+                }
                 match route.validate() {
                     Ok(()) => routes.push(route),
                     Err(e) => {
@@ -327,6 +353,7 @@ impl Context {
             project_policy,
             quota,
             routes,
+            middlewares,
             tls,
             shared,
             pull,
@@ -366,6 +393,7 @@ impl Context {
             tracks,
             weights: layout.weights.clone(),
             routes: &self.routes,
+            middlewares: &self.middlewares,
             tls: &self.tls,
             shared_volumes: &self.shared,
             pull: &self.pull,

@@ -27,6 +27,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./certs.module.css"
+import { OrgMiddlewares } from "./middlewares"
 import { OrgGeneratedBase } from "./org-generated-base"
 import {
   certificatesPath,
@@ -561,6 +562,7 @@ export function OrgCertificatesScreen() {
             </Section>
             {canProviders ? <ProvidersSection scope={scope} canManage={canProviders} list={providers} /> : null}
             {org ? <OrgGeneratedBase orgId={org.id} canEdit={perms.can("settings:manage")} /> : null}
+            {org ? <OrgMiddlewares orgId={org.id} canManage={canManage} /> : null}
           </div>
         ) : (
           <SkeletonLines lines={4} label="Loading…" />

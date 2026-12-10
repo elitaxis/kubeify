@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET component = $2, hostname = $3, path_prefix = $4,\n               strip_prefix = $5, target_port = $6, https_redirect = $7, www_redirect = $8,\n               request_headers = $9, response_headers = $10, ip_allowlist = $11,\n               rate_limit_average = $12, rate_limit_burst = $13, basic_auth_users = $14,\n               basic_auth_sealed = $15, upstream_scheme = $16, upstream_insecure = $17,\n               updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int4",
+        "Bool",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "TextArray",
+        "Bytea",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e328ffaca62c1e4619ddc516d50f620056a7c4760ea5caae3eec91e8c0a628a"
+}

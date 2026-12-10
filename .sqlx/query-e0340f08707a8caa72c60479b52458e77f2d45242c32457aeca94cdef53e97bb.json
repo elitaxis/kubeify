@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM domain_middlewares dm\n           USING domains d, resources r, environments en, projects p\n           WHERE dm.middleware_id = $1 AND d.id = dm.domain_id AND r.id = d.resource_id\n             AND en.id = r.environment_id AND p.id = r.project_id\n             AND (r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL\n                  OR p.deleted_at IS NOT NULL)\n           RETURNING d.hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e0340f08707a8caa72c60479b52458e77f2d45242c32457aeca94cdef53e97bb"
+}

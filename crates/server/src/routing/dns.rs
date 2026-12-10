@@ -143,12 +143,11 @@ fn join(ips: &[IpAddr]) -> String {
         .join(", ")
 }
 
-/// Resolves `hostname` (5 s at most) and compares with `expected`.
-pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
-    let name = probe_name(hostname);
+/// Resolves `name` (5 s at most), sorted and deduplicated.
+async fn resolve(name: &str) -> Vec<IpAddr> {
     let lookup = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::lookup_host((name.clone(), 443)),
+        tokio::net::lookup_host((name.to_owned(), 443)),
     )
     .await;
     let mut resolved: Vec<IpAddr> = match lookup {
@@ -157,7 +156,109 @@ pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
     };
     resolved.sort();
     resolved.dedup();
+    resolved
+}
+
+/// Resolves `hostname` (5 s at most) and compares with `expected`.
+pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
+    let name = probe_name(hostname);
+    let resolved = resolve(&name).await;
     classify(&name, &resolved, expected)
+}
+
+/// Route from any server (decision n60): `hostname` is fine when it
+/// resolves to any Kubeify server that forwards (`any`), or to what the
+/// ingress host name resolves to (a CNAME to it resolves to the same
+/// addresses). `own`: the address of the server the name is routed on
+/// (for the hint when nothing resolves). A Cloudflare-proxied name stays
+/// `proxied` (it hides the origin), with the ingress host name as the
+/// target to set.
+pub async fn check_any(
+    hostname: &str,
+    own: &[IpAddr],
+    any: &[IpAddr],
+    ingress: Option<&str>,
+) -> DnsCheck {
+    let name = probe_name(hostname);
+    let resolved = resolve(&name).await;
+    let ingress_resolved = match ingress {
+        Some(i) if i != name => resolve(i).await,
+        _ => Vec::new(),
+    };
+    classify_any(&name, &resolved, own, any, ingress, &ingress_resolved)
+}
+
+/// The classification behind [`check_any`].
+#[must_use]
+pub fn classify_any(
+    hostname: &str,
+    resolved: &[IpAddr],
+    own: &[IpAddr],
+    any: &[IpAddr],
+    ingress: Option<&str>,
+    ingress_resolved: &[IpAddr],
+) -> DnsCheck {
+    let target = ingress.map_or_else(
+        || "any Kubeify server's public address".to_owned(),
+        |i| format!("the ingress host name {i} (CNAME)"),
+    );
+    let mut expected: Vec<IpAddr> = any.to_vec();
+    expected.extend(own.iter().copied());
+    expected.sort();
+    expected.dedup();
+    let done = |status: &str, message: String| DnsCheck {
+        hostname: hostname.to_owned(),
+        resolved: resolved.iter().map(ToString::to_string).collect(),
+        expected: expected.iter().map(ToString::to_string).collect(),
+        status: status.to_owned(),
+        message,
+    };
+    if resolved.is_empty() {
+        return done(
+            "unresolved",
+            format!("{hostname} does not resolve yet. Point it at {target}."),
+        );
+    }
+    let via_ingress =
+        !ingress_resolved.is_empty() && resolved.iter().all(|ip| ingress_resolved.contains(ip));
+    if resolved.iter().all(is_cloudflare) && !via_ingress {
+        return done(
+            "proxied",
+            format!(
+                "{hostname} is proxied by Cloudflare ({}), so DNS does not show where it points. Make sure the proxied record targets {target}.",
+                join(resolved)
+            ),
+        );
+    }
+    if via_ingress {
+        return done(
+            "ok",
+            format!(
+                "{hostname} points at the ingress host name {}; every Kubeify server routes it.",
+                ingress.unwrap_or_default()
+            ),
+        );
+    }
+    if resolved.iter().any(|ip| expected.contains(ip)) {
+        return done(
+            "ok",
+            format!("{hostname} points at a Kubeify server; every server routes it to the app."),
+        );
+    }
+    if expected.is_empty() {
+        return done(
+            "unknown",
+            "No Kubeify server's public address is known; set it on the servers' routing settings to check DNS.".to_owned(),
+        );
+    }
+    done(
+        "mismatch",
+        format!(
+            "{hostname} resolves to {}, which is not a Kubeify server ({}). Fine behind a proxy or load balancer; otherwise point it at {target}.",
+            join(resolved),
+            join(&expected)
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -218,6 +319,47 @@ mod tests {
         assert_eq!(
             probe_name("*.apps.example.com"),
             "kubeify-dns-check.apps.example.com"
+        );
+    }
+
+    /// Route from any server (n60): any Kubeify server, or the ingress host
+    /// name (a CNAME resolves to its addresses), is fine; Cloudflare stays
+    /// `proxied`.
+    #[test]
+    fn any_server_or_the_ingress_name_is_fine() {
+        let own = [ip("198.51.99.1")];
+        let any = [ip("198.51.99.1"), ip("198.51.99.2")];
+        let ing = Some("prod.example.com");
+        let ok = classify_any("a.example.com", &[ip("198.51.99.2")], &own, &any, ing, &[]);
+        assert_eq!(ok.status, "ok", "{ok:?}");
+        let cname = classify_any(
+            "a.example.com",
+            &[ip("198.51.99.9")],
+            &own,
+            &any,
+            ing,
+            &[ip("198.51.99.9")],
+        );
+        assert_eq!(cname.status, "ok");
+        assert!(cname.message.contains("prod.example.com"));
+        let cf = [ip("104.21.14.239")];
+        let p = classify_any("a.example.com", &cf, &own, &any, ing, &[]);
+        assert_eq!(p.status, "proxied");
+        assert!(p.message.contains("prod.example.com"), "{p:?}");
+        // Both proxied by Cloudflare the same way: the CNAME is visible.
+        assert_eq!(
+            classify_any("a.example.com", &cf, &own, &any, ing, &cf).status,
+            "ok"
+        );
+        let m = classify_any("a.example.com", &[ip("198.51.99.7")], &own, &any, ing, &[]);
+        assert_eq!(m.status, "mismatch");
+        assert!(m.message.contains("prod.example.com"));
+        let u = classify_any("a.example.com", &[], &own, &any, None, &[]);
+        assert_eq!(u.status, "unresolved");
+        assert!(u.message.contains("any Kubeify server"));
+        assert_eq!(
+            classify_any("a.example.com", &[ip("198.51.99.7")], &[], &[], None, &[]).status,
+            "unknown"
         );
     }
 }

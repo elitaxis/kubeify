@@ -31,6 +31,7 @@ pub mod logs;
 pub mod me;
 pub mod members;
 pub mod mesh;
+pub mod middlewares;
 pub mod notifications;
 pub mod orgs;
 pub mod projects;
@@ -626,6 +627,21 @@ fn routing_routes() -> OpenApiRouter<AppState> {
             routing::get_server_routing,
             routing::update_server_routing
         ))
+        .routes(routes!(
+            middlewares::list_middlewares,
+            middlewares::create_middleware
+        ))
+        .routes(routes!(
+            middlewares::get_middleware,
+            middlewares::update_middleware,
+            middlewares::delete_middleware
+        ))
+        .routes(routes!(
+            middlewares::list_domain_middlewares,
+            middlewares::set_domain_middlewares,
+            middlewares::attach_domain_middleware
+        ))
+        .routes(routes!(middlewares::detach_domain_middleware))
 }
 
 /// TLS certificates and DNS providers (Phase 5). Authenticated like

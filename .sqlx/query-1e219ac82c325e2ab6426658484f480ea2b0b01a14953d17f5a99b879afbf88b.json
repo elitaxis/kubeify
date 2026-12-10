@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n           environment_id AS \"environment_id: EnvironmentId\",\n           resource_id AS \"resource_id: ResourceId\", component, hostname, path_prefix,\n           strip_prefix, target_port, https_redirect, www_redirect, request_headers,\n           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,\n           basic_auth_users, basic_auth_sealed, kind,\n           created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM domains WHERE resource_id = $1 ORDER BY hostname, path_prefix, id",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n           environment_id AS \"environment_id: EnvironmentId\",\n           resource_id AS \"resource_id: ResourceId\", component, hostname, path_prefix,\n           strip_prefix, target_port, https_redirect, www_redirect, request_headers,\n           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,\n           basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,\n           created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM domains WHERE hostname = $1 ORDER BY path_prefix",
   "describe": {
     "columns": [
       {
@@ -225,6 +225,28 @@
       },
       {
         "ordinal": 20,
+        "name": "upstream_scheme",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_scheme"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "upstream_insecure",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_insecure"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -235,7 +257,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -246,7 +268,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -259,7 +281,7 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Text"
       ]
     },
     "nullable": [
@@ -283,10 +305,12 @@
       false,
       true,
       false,
+      false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "e32035c220bd3aa5812bd04bce62248bbd3dfb4b096f856022b8f8aa5edbc4a2"
+  "hash": "1e219ac82c325e2ab6426658484f480ea2b0b01a14953d17f5a99b879afbf88b"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.org_id AS \"org_id: OrgId\", d.project_id AS \"project_id: ProjectId\",\n           d.environment_id AS \"environment_id: EnvironmentId\",\n           d.resource_id AS \"resource_id: ResourceId\", d.component, d.hostname, d.path_prefix,\n           d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,\n           d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,\n           d.basic_auth_users, d.basic_auth_sealed, d.kind,\n           d.created_by AS \"created_by: UserId\", d.created_at, d.updated_at\n           FROM domains d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE r.server_id = $1 AND r.deleted_at IS NULL AND en.deleted_at IS NULL\n             AND p.deleted_at IS NULL AND r.kind <> 'database'\n           ORDER BY d.hostname, d.path_prefix, d.id",
+  "query": "SELECT d.id, d.org_id AS \"org_id: OrgId\", d.project_id AS \"project_id: ProjectId\",\n           d.environment_id AS \"environment_id: EnvironmentId\",\n           d.resource_id AS \"resource_id: ResourceId\", d.component, d.hostname, d.path_prefix,\n           d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,\n           d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,\n           d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,\n           d.created_by AS \"created_by: UserId\", d.created_at, d.updated_at\n           FROM domains d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE r.server_id = $1 AND r.deleted_at IS NULL AND en.deleted_at IS NULL\n             AND p.deleted_at IS NULL AND r.kind <> 'database'\n           ORDER BY d.hostname, d.path_prefix, d.id",
   "describe": {
     "columns": [
       {
@@ -225,6 +225,28 @@
       },
       {
         "ordinal": 20,
+        "name": "upstream_scheme",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_scheme"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "upstream_insecure",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_insecure"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -235,7 +257,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -246,7 +268,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -283,10 +305,12 @@
       false,
       true,
       false,
+      false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "ecc4124be2a3dcb47c303fa692b119a44040ab40478916fb9e9d16c843510b0f"
+  "hash": "ed887ba8c7cb2a91b2c57a5a5bdba2aaa8bd25ccc24444e57618566e9efcd5e4"
 }

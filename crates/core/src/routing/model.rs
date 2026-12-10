@@ -97,6 +97,62 @@ pub struct RateLimit {
     pub burst: u32,
 }
 
+/// Protocol the edge speaks to a domain's backend.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamScheme {
+    /// Plain HTTP (the default).
+    #[default]
+    Http,
+    /// HTTPS (the backend terminates TLS itself, e.g. Warpgate's web UI).
+    Https,
+}
+
+impl UpstreamScheme {
+    /// Stored form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+    /// Parses the stored form (unknown → http).
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        if s == "https" {
+            Self::Https
+        } else {
+            Self::Http
+        }
+    }
+}
+
+/// How the edge connects to a domain's backend (decision n62).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Upstream {
+    /// `http` or `https`.
+    #[serde(default)]
+    pub scheme: UpstreamScheme,
+    /// Accept any certificate from an HTTPS backend (self-signed). Only
+    /// with `https`.
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+
+impl Upstream {
+    /// Whether the combination is allowed (skip-verify only with HTTPS).
+    #[must_use]
+    pub const fn valid(self) -> bool {
+        !self.insecure_skip_verify || matches!(self.scheme, UpstreamScheme::Https)
+    }
+}
+
 /// The user-editable part of a domain (API input; stored as columns).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -135,6 +191,14 @@ pub struct DomainConfig {
     /// Per-client rate limit.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    /// Protocol to the backend (`http` default, `https` for backends that
+    /// only speak TLS).
+    #[serde(default)]
+    pub upstream_scheme: UpstreamScheme,
+    /// With `https`: accept the backend's certificate without verifying it
+    /// (self-signed). The connection is still encrypted.
+    #[serde(default)]
+    pub upstream_insecure_skip_verify: bool,
 }
 
 fn root() -> String {
@@ -158,6 +222,8 @@ impl Default for DomainConfig {
             response_headers: BTreeMap::new(),
             ip_allowlist: Vec::new(),
             rate_limit: None,
+            upstream_scheme: UpstreamScheme::Http,
+            upstream_insecure_skip_verify: false,
         }
     }
 }
@@ -293,6 +359,13 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "proxy-connection",
 ];
 
+/// Whether `name` is a header Kubeify never lets users set (managed by the
+/// proxy or breaking HTTP framing).
+#[must_use]
+pub fn forbidden_header(name: &str) -> bool {
+    FORBIDDEN_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// Parses an IP or CIDR into normalized CIDR form.
 #[must_use]
 pub fn parse_cidr(s: &str) -> Option<String> {
@@ -411,7 +484,7 @@ impl DomainConfig {
                         "header_name_invalid",
                         "letters, digits and '-' only",
                     );
-                } else if FORBIDDEN_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
+                } else if forbidden_header(k) {
                     p.push(
                         &format!("{field}/{k}"),
                         "header_forbidden",
@@ -461,7 +534,23 @@ impl DomainConfig {
                 format!("average and burst between 1 and {MAX_RATE}"),
             );
         }
+        if self.upstream_insecure_skip_verify && self.upstream_scheme != UpstreamScheme::Https {
+            p.push(
+                "upstream_insecure_skip_verify",
+                "requires_https",
+                "skipping certificate verification needs the https backend protocol",
+            );
+        }
         p.into_errors()
+    }
+
+    /// The backend connection options.
+    #[must_use]
+    pub const fn upstream(&self) -> Upstream {
+        Upstream {
+            scheme: self.upstream_scheme,
+            insecure_skip_verify: self.upstream_insecure_skip_verify,
+        }
     }
 }
 
@@ -497,6 +586,12 @@ pub struct HttpRoute {
     pub ip_allowlist: Vec<String>,
     /// Rate limit.
     pub rate_limit: Option<RateLimit>,
+    /// Named middlewares, in order (keys of [`ServerRouting::middlewares`]).
+    #[serde(default)]
+    pub middlewares: Vec<String>,
+    /// How the edge connects to the backend.
+    #[serde(default)]
+    pub upstream: Upstream,
 }
 
 impl HttpRoute {
@@ -552,7 +647,26 @@ impl HttpRoute {
         {
             return bad("rate limit");
         }
+        if self.middlewares.len() > super::middleware::MAX_PER_DOMAIN
+            || !self
+                .middlewares
+                .iter()
+                .all(|m| valid_object_name(m) && m.len() <= 64)
+        {
+            return bad("middleware list");
+        }
+        if !self.upstream.valid() {
+            return bad("upstream");
+        }
         Ok(())
+    }
+
+    /// The names this route answers TLS for (host name and www alias).
+    #[must_use]
+    pub fn tls_names(&self) -> Vec<String> {
+        std::iter::once(self.hostname.clone())
+            .chain(www_alias(&self.hostname, self.www_redirect))
+            .collect()
     }
 }
 
@@ -597,6 +711,148 @@ pub enum AcmeTarget {
     },
 }
 
+/// What an agent able to apply this release's routing documents announces
+/// in its `Hello` capabilities: mesh entrypoints and forwarding (n60),
+/// named middlewares and backend options (n61, n62). Earlier agents ignore
+/// those fields (a forward-auth would silently not apply), so the control
+/// plane leaves out routes that need them and sends no forwarding.
+pub const MESH_INGRESS_CAPABILITY: &str = "routing_mesh_ingress";
+
+/// Port of the edge's plain-HTTP mesh entrypoint (`meshweb`), published
+/// only on the server's mesh address (decision n60).
+pub const MESH_WEB_PORT: u16 = 8450;
+/// Port of the edge's TLS mesh entrypoint (`meshsecure`, TLS passthrough
+/// from other edges with PROXY protocol v2), mesh address only.
+pub const MESH_WEBSECURE_PORT: u16 = 8451;
+
+/// This server's mesh entrypoints: other edges forward the domains this
+/// server owns to `address` (decision n60).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshIngress {
+    /// This server's mesh (overlay or tailnet) address.
+    pub address: IpAddr,
+    /// Sources trusted for PROXY protocol (`meshsecure`) and
+    /// `X-Forwarded-*` headers (`meshweb`): the mesh's address ranges.
+    pub trusted: Vec<String>,
+}
+
+/// Another server's edge, reachable over the mesh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    /// Server ID.
+    pub key: String,
+    /// Its mesh address.
+    pub address: IpAddr,
+}
+
+/// A TLS name another edge terminates: passed through (by SNI, still
+/// encrypted) to that edge's `meshsecure` entrypoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsForward {
+    /// Host name (`*.base` for a wildcard).
+    pub hostname: String,
+    /// The peer (key in [`Forwarding::peers`]).
+    pub peer: String,
+    /// A route of the name has an IP allowlist: this server's own
+    /// containers are not forwarded (as on the owning edge).
+    #[serde(default)]
+    pub restricted: bool,
+}
+
+/// A host name and path prefix another edge routes, forwarded as HTTP to
+/// that edge's `meshweb` entrypoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpForward {
+    /// Host name.
+    pub hostname: String,
+    /// Path prefix.
+    pub path_prefix: String,
+    /// On port 80: answer with a redirect to HTTPS here instead of
+    /// forwarding.
+    #[serde(default)]
+    pub https_redirect: bool,
+    /// The peer.
+    pub peer: String,
+    /// See [`TlsForward::restricted`].
+    #[serde(default)]
+    pub restricted: bool,
+}
+
+/// The control plane's TLS names, forwarded from an edge that is not on a
+/// control-plane host to the control-plane hosts' edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelForward {
+    /// Panel domain, pending panel domain, the public base URL's host.
+    pub names: Vec<String>,
+    /// Control-plane peers.
+    pub peers: Vec<String>,
+}
+
+/// What this edge forwards to other servers' edges (route from any
+/// server, decision n60). Empty when the feature is off, there is no mesh,
+/// or the agent is too old.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarding {
+    /// Peers referenced below.
+    #[serde(default)]
+    pub peers: Vec<Peer>,
+    /// TLS passthrough by SNI (port 443).
+    #[serde(default)]
+    pub tls: Vec<TlsForward>,
+    /// Port 80 routes of other servers.
+    #[serde(default)]
+    pub http: Vec<HttpForward>,
+    /// HTTPS routes of other servers under a host name this server
+    /// terminates (one host name split across servers by path): TLS ends
+    /// here and the request goes on as HTTP to the owner's `meshweb`.
+    #[serde(default)]
+    pub relay: Vec<HttpForward>,
+    /// The control plane's names (servers that are not control-plane
+    /// hosts).
+    #[serde(default)]
+    pub panel: Option<PanelForward>,
+}
+
+impl Forwarding {
+    /// Whether nothing is forwarded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tls.is_empty() && self.http.is_empty() && self.relay.is_empty() && self.panel.is_none()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let peer = |k: &str| self.peers.iter().any(|p| p.key == k);
+        for p in &self.peers {
+            if !valid_object_name(&p.key) {
+                return Err("invalid peer".into());
+            }
+        }
+        for t in &self.tls {
+            if !valid_stored_hostname(&t.hostname) || !peer(&t.peer) {
+                return Err(format!("invalid TLS forward {:?}", t.hostname));
+            }
+        }
+        for h in self.http.iter().chain(&self.relay) {
+            if !valid_stored_hostname(&h.hostname)
+                || !valid_path_prefix(&h.path_prefix)
+                || !peer(&h.peer)
+            {
+                return Err(format!("invalid HTTP forward {:?}", h.hostname));
+            }
+        }
+        if let Some(p) = &self.panel
+            && (p
+                .names
+                .iter()
+                .any(|n| !valid_stored_hostname(n) || n.starts_with("*."))
+                || !p.peers.iter().all(|k| peer(k)))
+        {
+            return Err("invalid control-plane forward".into());
+        }
+        Ok(())
+    }
+}
+
 /// The full routing document of one server (`EdgeApplyRouting`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRouting {
@@ -610,6 +866,16 @@ pub struct ServerRouting {
     /// Set on control-plane servers.
     #[serde(default)]
     pub control_plane: Option<ControlPlaneRouting>,
+    /// Named middlewares the routes use, by key (decision n61; basic auth
+    /// carries `user:hash` lines).
+    #[serde(default)]
+    pub middlewares: BTreeMap<String, super::middleware::MiddlewareConfig>,
+    /// This server's mesh entrypoints (decision n60).
+    #[serde(default)]
+    pub mesh: Option<MeshIngress>,
+    /// What this edge forwards to other edges.
+    #[serde(default)]
+    pub forwarding: Forwarding,
 }
 
 impl ServerRouting {
@@ -619,7 +885,32 @@ impl ServerRouting {
     pub fn validate(&self) -> Result<(), String> {
         for r in &self.routes {
             r.validate()?;
+            if let Some(m) = r
+                .middlewares
+                .iter()
+                .find(|m| !self.middlewares.contains_key(*m))
+            {
+                return Err(format!("route {:?}: unknown middleware {m:?}", r.id));
+            }
         }
+        for (k, m) in &self.middlewares {
+            if !valid_object_name(k) || k.len() > 64 {
+                return Err("invalid middleware key".into());
+            }
+            m.validate()?;
+        }
+        if let Some(mesh) = &self.mesh
+            && !mesh
+                .trusted
+                .iter()
+                .all(|c| parse_cidr(c).as_deref() == Some(c.as_str()))
+        {
+            return Err("invalid mesh trusted range".into());
+        }
+        if self.mesh.is_none() && !self.forwarding.is_empty() {
+            return Err("forwarding without a mesh address".into());
+        }
+        self.forwarding.validate()?;
         if let AcmeTarget::Mesh { urls } = &self.acme
             && !urls.iter().all(|u| valid_mesh_url(u))
         {
@@ -644,20 +935,23 @@ impl ServerRouting {
     #[must_use]
     pub fn http_enabled(&self) -> bool {
         !self.routes.is_empty()
+            || !self.forwarding.is_empty()
             || self
                 .control_plane
                 .as_ref()
                 .is_some_and(|c| c.panel_domain.is_some() || c.panel_pending.is_some())
     }
 
-    /// Container ports each route key needs a service for.
+    /// Container ports (and backend connection options) each route key
+    /// needs a service for.
     #[must_use]
-    pub fn ports_by_key(&self) -> BTreeMap<String, Vec<u16>> {
-        let mut out: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    pub fn ports_by_key(&self) -> BTreeMap<String, Vec<(u16, Upstream)>> {
+        let mut out: BTreeMap<String, Vec<(u16, Upstream)>> = BTreeMap::new();
         for r in &self.routes {
             let v = out.entry(r.key.clone()).or_default();
-            if !v.contains(&r.target_port) {
-                v.push(r.target_port);
+            let want = (r.target_port, r.upstream);
+            if !v.contains(&want) {
+                v.push(want);
             }
         }
         for v in out.values_mut() {
@@ -823,6 +1117,8 @@ mod tests {
             basic_auth: Vec::new(),
             ip_allowlist: Vec::new(),
             rate_limit: None,
+            middlewares: Vec::new(),
+            upstream: Upstream::default(),
         };
         let s = ServerRouting {
             routes: vec![
@@ -838,7 +1134,10 @@ mod tests {
             ..ServerRouting::default()
         };
         assert!(s.http_enabled());
-        assert_eq!(s.ports_by_key()["res"], [80, 8080]);
+        assert_eq!(
+            s.ports_by_key()["res"],
+            [(80, Upstream::default()), (8080, Upstream::default())]
+        );
         assert_eq!(
             s.tls_names(),
             ["api.example.com", "example.com", "www.example.com"]
@@ -871,6 +1170,8 @@ mod tests {
                 average: 5,
                 burst: 10,
             }),
+            middlewares: Vec::new(),
+            upstream: Upstream::default(),
         }
     }
 

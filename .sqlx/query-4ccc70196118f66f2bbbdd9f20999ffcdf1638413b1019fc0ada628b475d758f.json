@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT status, agent_capabilities FROM servers\n         WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_capabilities",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "agent_capabilities"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "4ccc70196118f66f2bbbdd9f20999ffcdf1638413b1019fc0ada628b475d758f"
+}

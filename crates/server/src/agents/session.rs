@@ -943,10 +943,22 @@ async fn open(
     )
     .await
     .map_err(internal)?;
-    let Some(previous) = previous else {
+    let Some(db::SessionOpened {
+        previous,
+        previous_capabilities,
+    }) = previous
+    else {
         // Removed (or unknown) between the handshake and now.
         return Err(Status::permission_denied("this server was removed"));
     };
+    // An agent that starts (or stops) announcing the routing capability
+    // joins (or leaves) every other server's forwarding and trusted peers
+    // (decision n60): all of them re-sync, not only this one.
+    let announces = |caps: &[String]| {
+        caps.iter()
+            .any(|c| c == kubeify_core::routing::model::MESH_INGRESS_CAPABILITY)
+    };
+    let routing_peers_changed = announces(&previous_capabilities) != announces(&hello.capabilities);
     // Re-check under the server row's lock (renewals take it too): a
     // renewal that committed after the handshake check replaced this
     // certificate, so it opens no stream.
@@ -1026,6 +1038,9 @@ async fn open(
     }
     // Only now may commands be routed to this stream.
     hub.register(handle.clone());
+    if routing_peers_changed {
+        hub.routing_changed(super::RoutingEvent::Changed);
+    }
     if let Some(a) = &assignment {
         hub.mesh_mark_pushed(handle, a.revision, &control_endpoints);
     }

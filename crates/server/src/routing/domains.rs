@@ -41,6 +41,22 @@ pub struct DomainRequest {
     /// Basic-auth users (replaces the list; empty = no basic auth).
     #[serde(default)]
     pub basic_auth: Vec<BasicAuthUser>,
+    /// The org's named middlewares to apply, in order (replaces the list;
+    /// omit to keep it). See `PUT /domains/{id}/middlewares`.
+    #[serde(default)]
+    pub middlewares: Option<Vec<Uuid>>,
+}
+
+/// A named middleware attached to a domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AttachedMiddleware {
+    /// Middleware ID.
+    pub id: Uuid,
+    /// Its name.
+    pub name: String,
+    /// Its kind (`forward_auth`, `basic_auth`, `ip_allow_list`, `headers`,
+    /// `rate_limit`, `redirect_regex`).
+    pub kind: String,
 }
 
 /// Rate limit in a view.
@@ -87,6 +103,13 @@ pub struct DomainView {
     pub basic_auth_users: Vec<String>,
     /// `custom`, `generated` or `preview`.
     pub kind: String,
+    /// Backend protocol: `http` or `https`.
+    pub upstream_scheme: kubeify_core::routing::UpstreamScheme,
+    /// With `https`: the backend's certificate is not verified.
+    pub upstream_insecure_skip_verify: bool,
+    /// Named middlewares applied after the domain's own allowlist, rate
+    /// limit and basic auth, in this order.
+    pub middlewares: Vec<AttachedMiddleware>,
     /// The URL (`https://host/prefix`, `http://` without the redirect when
     /// only plain HTTP is guaranteed).
     pub url: String,
@@ -135,6 +158,9 @@ impl From<&db::Domain> for DomainView {
                 .map(|(average, burst)| RateLimitView { average, burst }),
             basic_auth_users: d.basic_auth_users.clone(),
             kind: d.kind.clone(),
+            upstream_scheme: kubeify_core::routing::UpstreamScheme::parse(&d.upstream_scheme),
+            upstream_insecure_skip_verify: d.upstream_insecure,
+            middlewares: Vec::new(),
             url: format!(
                 "{scheme}://{}{path}",
                 d.hostname.replace("*.", "<subdomain>.")
@@ -199,6 +225,18 @@ pub async fn prepare(
         None => ports,
     };
     let mut errors = req.config.normalize(&ports, compose);
+    // Kubernetes mode renders no ServersTransport (decision n62).
+    if req.config.upstream_insecure_skip_verify
+        && crate::k8s::deploy::target(state, r.environment_id)
+            .await?
+            .is_some()
+    {
+        errors.push(field(
+            "upstream_insecure_skip_verify",
+            "unsupported_in_kubernetes",
+            "Kubernetes environments verify HTTPS backends' certificates; give the backend a certificate its cluster trusts",
+        ));
+    }
     if r.kind == "volume" {
         errors.push(field("", "not_routable", "volumes cannot have domains"));
     }
@@ -307,7 +345,153 @@ pub async fn prepare(
         rate_limit_burst: c.rate_limit.map(|r| i32::try_from(r.burst).unwrap_or(1)),
         basic_auth_users: users,
         basic_auth_sealed: sealed,
+        upstream_scheme: c.upstream_scheme.as_str().to_owned(),
+        upstream_insecure: c.upstream_insecure_skip_verify,
     })
+}
+
+/// Hashes basic-auth users for storage: `user:bcrypt` lines (sealed by the
+/// caller) and the user names. Users without a password keep their line
+/// from `old` (by user name). Problems are reported under `field`.
+pub async fn hash_users(
+    users: &[BasicAuthUser],
+    old: &BTreeMap<String, String>,
+    field_prefix: &str,
+) -> Result<(Vec<String>, Zeroizing<String>, Vec<FieldError>), CoreError> {
+    let mut names = Vec::new();
+    let mut lines = Zeroizing::new(String::new());
+    let mut errors = Vec::new();
+    if users.len() > kubeify_core::routing::model::MAX_BASIC_AUTH_USERS {
+        errors.push(field(field_prefix, "too_many", "at most 20 users"));
+    }
+    for (i, u) in users.iter().enumerate() {
+        let at = |f: &str| format!("{field_prefix}/{i}/{f}");
+        if !valid_basic_auth_user(&u.username) {
+            errors.push(field(
+                &at("username"),
+                "username_invalid",
+                "letters, digits and . _ @ - only, at most 64",
+            ));
+            continue;
+        }
+        if names.contains(&u.username) {
+            errors.push(field(&at("username"), "duplicate", "listed twice"));
+            continue;
+        }
+        let line = match u.password.as_deref() {
+            Some(p) if (8..=128).contains(&p.chars().count()) => {
+                let pw = Zeroizing::new(p.to_owned());
+                let hashed = tokio::task::spawn_blocking(move || {
+                    bcrypt::hash_with_result(pw.as_bytes(), BCRYPT_COST)
+                        .map(|h| h.format_for_version(bcrypt::Version::TwoY))
+                })
+                .await
+                .map_err(CoreError::internal)?
+                .map_err(CoreError::internal)?;
+                format!("{}:{hashed}", u.username)
+            }
+            Some(_) => {
+                errors.push(field(
+                    &at("password"),
+                    "password_length",
+                    "between 8 and 128 characters",
+                ));
+                continue;
+            }
+            None => match old.get(&u.username) {
+                Some(l) => l.clone(),
+                None => {
+                    errors.push(field(
+                        &at("password"),
+                        "required",
+                        "a new user needs a password",
+                    ));
+                    continue;
+                }
+            },
+        };
+        names.push(u.username.clone());
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    Ok((names, lines, errors))
+}
+
+/// Fills the `middlewares` of domain views (one query).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn with_middlewares<'e>(
+    e: impl sqlx::PgExecutor<'e>,
+    views: &mut [DomainView],
+) -> Result<(), kubeify_db::DbError> {
+    let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
+    for a in kubeify_db::middlewares::attached(e, &ids).await? {
+        if let Some(v) = views.iter_mut().find(|v| v.id == a.domain_id) {
+            v.middlewares.push(AttachedMiddleware {
+                id: a.middleware_id,
+                name: a.name,
+                kind: a.kind,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks an ordered middleware list for a domain of `org`: at most
+/// [`kubeify_core::routing::middleware::MAX_PER_DOMAIN`], no duplicates,
+/// every one the org's. A database's domain takes none (it routes no
+/// HTTP).
+///
+/// # Errors
+///
+/// `InvalidInput` naming the offending entry; database errors.
+pub async fn check_middleware_list(
+    conn: &mut PgConnection,
+    org: OrgId,
+    is_database: bool,
+    list: &[Uuid],
+) -> Result<(), crate::error::ApiError> {
+    use kubeify_core::routing::middleware::MAX_PER_DOMAIN;
+    let mut errors = Vec::new();
+    if is_database && !list.is_empty() {
+        errors.push(field(
+            "middlewares",
+            "database_domain",
+            "a database's domain only names its public port: no HTTP middlewares",
+        ));
+    }
+    if list.len() > MAX_PER_DOMAIN {
+        errors.push(field(
+            "middlewares",
+            "too_many",
+            format!("at most {MAX_PER_DOMAIN} middlewares per domain"),
+        ));
+    }
+    for (i, id) in list.iter().enumerate() {
+        if list[..i].contains(id) {
+            errors.push(field(
+                &format!("middlewares/{i}"),
+                "duplicate",
+                "listed twice",
+            ));
+            continue;
+        }
+        match kubeify_db::middlewares::get(&mut *conn, *id).await? {
+            Some(m) if m.org_id == org => {}
+            _ => errors.push(field(
+                &format!("middlewares/{i}"),
+                "not_found",
+                "no such middleware in this organization",
+            )),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(errors).into())
+    }
 }
 
 /// The public port a database's domain names, after checking that it may
@@ -459,6 +643,14 @@ pub fn database_domain_errors(req: &DomainRequest) -> Vec<FieldError> {
     if !req.basic_auth.is_empty() {
         errors.push(not_http("basic_auth"));
     }
+    if c.upstream_scheme != kubeify_core::routing::UpstreamScheme::Http
+        || c.upstream_insecure_skip_verify
+    {
+        errors.push(not_http("upstream_scheme"));
+    }
+    if req.middlewares.as_ref().is_some_and(|m| !m.is_empty()) {
+        errors.push(not_http("middlewares"));
+    }
     errors
 }
 
@@ -521,7 +713,29 @@ pub async fn check_ownership(
     settings: &db::RoutingSettings,
     public_host: Option<&str>,
 ) -> Result<(), CoreError> {
-    ownership(conn, org, name, settings, public_host, false).await
+    ownership(conn, org, name, settings, public_host, false, false).await
+}
+
+/// [`check_ownership`] of an org's wildcard base `*.base` (generated names
+/// one label under it). On an instance with a single organization the base
+/// may cover the instance's own names (decision n63: `elitaxis.com` as the
+/// base with the panel at `cloud.elitaxis.com`): generated names skip the
+/// instance's names, and no other organization exists whose names or
+/// certificates the rule protects. With several organizations the rule
+/// stays.
+///
+/// # Errors
+///
+/// `Conflict` as [`check_ownership`]; database errors.
+pub async fn check_org_base(
+    conn: &mut PgConnection,
+    org: OrgId,
+    name: &str,
+    settings: &db::RoutingSettings,
+    public_host: Option<&str>,
+) -> Result<(), CoreError> {
+    let single = kubeify_db::tenancy::count_orgs(&mut *conn).await? <= 1;
+    ownership(conn, org, name, settings, public_host, false, single).await
 }
 
 /// [`check_ownership`]; `routed_here`: the org itself routes `name` (a
@@ -535,13 +749,14 @@ async fn ownership(
     settings: &db::RoutingSettings,
     public_host: Option<&str>,
     routed_here: bool,
+    may_cover_instance: bool,
 ) -> Result<(), CoreError> {
     let conflict = |msg: String| Err(CoreError::Conflict(msg));
     let reserved = instance_names(settings, public_host);
     let instance_base = settings.preview_base_domain.as_deref();
     if let Some(base) = name.strip_prefix("*.") {
         for p in &reserved {
-            if wildcard_covers(name, p) {
+            if wildcard_covers(name, p) && !may_cover_instance {
                 return conflict(format!(
                     "'{name}' would cover '{p}', a name of this Kubeify instance (panel domain or public address)"
                 ));
@@ -653,7 +868,7 @@ pub async fn check_certificate_names(
             )));
         }
         let routed_here = !routed.is_empty() || !aliased.is_empty();
-        ownership(conn, org, name, &settings, public_host, routed_here)
+        ownership(conn, org, name, &settings, public_host, routed_here, false)
             .await
             .map_err(|e| match e {
                 CoreError::Conflict(m) => {
@@ -692,7 +907,11 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
                 "'{name}' is covered by an organization's wildcard domain '{w}'; it would be served by that organization"
             ));
         }
-        if db::any_org_with_base(&mut *conn, &w[2..]).await? {
+        // One label under an org's base: fine on a single-org instance
+        // (n63, generated names skip the instance's names).
+        if db::any_org_with_base(&mut *conn, &w[2..]).await?
+            && kubeify_db::tenancy::count_orgs(&mut *conn).await? > 1
+        {
             return conflict(format!(
                 "'{name}' is under an organization's wildcard base '{}'",
                 &w[2..]

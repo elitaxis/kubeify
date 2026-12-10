@@ -1,0 +1,326 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.server_id AS \"server_id!: ServerId\",\n           d.id, d.org_id AS \"org_id: OrgId\", d.project_id AS \"project_id: ProjectId\",\n           d.environment_id AS \"environment_id: EnvironmentId\",\n           d.resource_id AS \"resource_id: ResourceId\", d.component, d.hostname, d.path_prefix,\n           d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,\n           d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,\n           d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,\n           d.created_by AS \"created_by: UserId\", d.created_at, d.updated_at\n           FROM domains d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE r.server_id IS NOT NULL AND r.deleted_at IS NULL AND en.deleted_at IS NULL\n             AND p.deleted_at IS NULL AND r.kind <> 'database'\n           ORDER BY d.hostname, d.path_prefix, d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "component",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "component"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "path_prefix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "path_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "strip_prefix",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "strip_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "target_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "target_port"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "https_redirect",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "https_redirect"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "www_redirect",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "www_redirect"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "request_headers",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "request_headers"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "response_headers",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "response_headers"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "ip_allowlist",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "ip_allowlist"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "rate_limit_average",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "rate_limit_average"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "rate_limit_burst",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "rate_limit_burst"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "basic_auth_users",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "basic_auth_users"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "basic_auth_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "basic_auth_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "upstream_scheme",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_scheme"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "upstream_insecure",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "upstream_insecure"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "a86c72960310b982180be69f8cdb9a774cdd8aa229b3733a8971a62add9afe61"
+}

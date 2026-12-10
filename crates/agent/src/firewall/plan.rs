@@ -926,6 +926,41 @@ mod tests {
         assert!(!t.contains("br-*"), "no wildcard bridge match");
     }
 
+    /// Route from any server (n60): the edge's mesh entrypoints
+    /// (`meshweb` 8450, `meshsecure` 8451) are Docker-published on the mesh
+    /// address only. They are never public ports; connections to them are
+    /// accepted from the mesh interface (before the drop of DNATed ports
+    /// outside the policy), with every backend.
+    #[test]
+    fn edge_mesh_entrypoints_are_reachable_from_the_mesh_only() {
+        use kubeify_core::routing::model::{MESH_WEB_PORT, MESH_WEBSECURE_PORT};
+        let p = policy();
+        for port in [MESH_WEB_PORT, MESH_WEBSECURE_PORT] {
+            assert!(!p.public_tcp.contains(&port));
+        }
+        for t in [p.nft_table(), p.nft_forward_table()] {
+            let fwd = &t[t.find("chain forward").unwrap()..];
+            let mesh = fwd.find("iifname \"kubeify0\" accept").unwrap();
+            let drop = fwd.find("ct status dnat counter drop").unwrap();
+            assert!(mesh < drop, "{fwd}");
+            assert!(!fwd.contains("8450") && !fwd.contains("8451"));
+        }
+        let ufw = p.ufw_rules();
+        assert!(
+            ufw.iter()
+                .any(|r| r.join(" ") == "allow in on kubeify0 comment kubeify: mesh")
+        );
+        assert!(
+            !ufw.iter()
+                .any(|r| r.join(" ").contains("8450") || r.join(" ").contains("8451"))
+        );
+        assert!(
+            p.firewalld_rules()
+                .iter()
+                .any(|r| r.join(" ") == "--zone=trusted --add-interface=kubeify0")
+        );
+    }
+
     #[test]
     fn workloads_never_reach_the_mesh() {
         let mut p = policy();

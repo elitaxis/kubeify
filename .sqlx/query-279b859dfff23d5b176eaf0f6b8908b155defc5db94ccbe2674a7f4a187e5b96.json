@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE routing_middlewares\n           SET name = $2, config = $3, secret_sealed = $4, description = $5, updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "279b859dfff23d5b176eaf0f6b8908b155defc5db94ccbe2674a7f4a187e5b96"
+}

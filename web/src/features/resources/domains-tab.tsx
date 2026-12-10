@@ -1,6 +1,6 @@
 "use client"
 
-import { Plus, X } from "lucide-react"
+import { ArrowDown, ArrowUp, Plus, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState, type CSSProperties, type ReactNode } from "react"
@@ -20,7 +20,9 @@ import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DnsCheck, Domain, DomainList, RoutingSettings, WouldPublish } from "@/lib/api/types"
+import type { AttachedMiddleware, DnsCheck, Domain, DomainList, MiddlewareList, RoutingSettings, WouldPublish } from "@/lib/api/types"
+import { dnsInstruction, kindLabel, move, upstreamLabel } from "@/features/certs/middleware-model"
+import { middlewaresPath } from "@/features/certs/middlewares"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
@@ -37,7 +39,7 @@ interface UserDraft {
 }
 
 const dnsTone: Record<string, Tone> = { ok: "success", proxied: "idle", mismatch: "warning", unresolved: "warning", unknown: "idle" }
-const dnsLabel: Record<string, string> = { ok: "Points here", proxied: "Behind Cloudflare", mismatch: "Points elsewhere", unresolved: "Not resolving", unknown: "Address unknown" }
+const dnsLabel: Record<string, string> = { ok: "Points to Kubeify", proxied: "Behind Cloudflare", mismatch: "Points elsewhere", unresolved: "Not resolving", unknown: "Address unknown" }
 
 function summary(d: Domain): string {
   const parts: string[] = []
@@ -49,6 +51,9 @@ function summary(d: Domain): string {
   if (d.rate_limit) parts.push(`${d.rate_limit.average} req/s per client`)
   const headers = Object.keys(d.request_headers).length + Object.keys(d.response_headers).length
   if (headers) parts.push(`${headers} ${headers === 1 ? "header" : "headers"}`)
+  if (d.middlewares.length) parts.push(d.middlewares.map((m) => m.name).join(" → "))
+  const upstream = upstreamLabel(d.upstream_scheme, d.upstream_insecure_skip_verify)
+  if (upstream) parts.push(upstream)
   return parts.join(" · ")
 }
 
@@ -261,6 +266,8 @@ function DomainsPanel() {
           domain={editing === "new" ? null : editing}
           ports={list.data?.ports ?? []}
           compose={list.data?.compose ?? false}
+          ingress={list.data?.ingress_hostname ?? null}
+          anyServer={list.data?.route_from_any_server ?? false}
           onClose={() => setEditing(null)}
           onSaved={refresh}
         />
@@ -354,7 +361,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
     ) : null
 
   if (!routed(resource)) {
-    return <p className={styles.muted}>{onAdd ? "No domains yet. Point a DNS record at the server, then add the name here." : "No domains."}</p>
+    return <p className={styles.muted}>{onAdd ? `No domains yet. ${dnsInstruction(list.ingress_hostname, list.route_from_any_server)} Then add the name here.` : "No domains."}</p>
   }
   const at = server ? `${server}’s address` : "the server’s address"
   // One row of actions with one primary: a generated name when one can be made, else (for instance admins, with no
@@ -487,16 +494,25 @@ function DomainDialog({
   domain,
   ports,
   compose,
+  ingress,
+  anyServer,
   onClose,
   onSaved,
 }: {
   domain: Domain | null
   ports: readonly number[]
   compose: boolean
+  ingress: string | null
+  anyServer: boolean
   onClose: () => void
   onSaved: () => Promise<void>
 }) {
   const { resource } = useResource()
+  const [scheme, setScheme] = useState<"http" | "https">(domain?.upstream_scheme ?? "http")
+  const [insecure, setInsecure] = useState(domain?.upstream_insecure_skip_verify ?? false)
+  const [chain, setChain] = useState<AttachedMiddleware[]>(domain?.middlewares ?? [])
+  const available = useApi<MiddlewareList>(middlewaresPath(resource.org_id))
+  const isDatabase = resource.kind === "database"
   const [hostname, setHostname] = useState(domain?.hostname ?? "")
   const [pathPrefix, setPathPrefix] = useState(domain?.path_prefix ?? "/")
   const [strip, setStrip] = useState(domain?.strip_prefix ?? false)
@@ -538,7 +554,7 @@ function DomainDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={domain ? `Edit ${domain.hostname}` : "Add domain"}
-      description="Create an A or AAAA record for the name pointing at this resource’s server first; a CNAME to another name works too."
+      description={dnsInstruction(ingress, anyServer)}
       submitLabel={domain ? "Save domain" : "Add domain"}
       submitDisabled={!host || port === null}
       onSubmit={async () => {
@@ -561,6 +577,9 @@ function DomainDialog({
           basic_auth: users
             .filter((user) => user.username.trim())
             .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
+          upstream_scheme: scheme,
+          upstream_insecure_skip_verify: scheme === "https" && insecure,
+          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id) }),
         }
         try {
           if (domain) await api.put(`/domains/${domain.id}`, body)
@@ -632,6 +651,37 @@ function DomainDialog({
       <FormField label="www redirect" error={errors.www_redirect}>
         <SelectInput options={wwwOptions} value={www} onValueChange={(next) => setWww((next as WwwRedirect | null) ?? "none")} />
       </FormField>
+      <FormField
+        label="Backend protocol"
+        error={errors.upstream_scheme}
+        description="How the edge connects to the container. HTTPS for apps that only serve TLS on their port (Warpgate’s web UI, for example)."
+      >
+        <SelectInput
+          aria-label="Backend protocol"
+          options={[
+            { value: "http", label: "HTTP" },
+            { value: "https", label: "HTTPS" },
+          ]}
+          value={scheme}
+          onValueChange={(next) => setScheme(next === "https" ? "https" : "http")}
+        />
+      </FormField>
+      {scheme === "https" ? (
+        <SwitchField
+          label="Skip the backend’s certificate check"
+          description="For a self-signed certificate. Traffic stays encrypted, but the edge can’t tell it’s talking to your app. Not available in Kubernetes environments."
+          checked={insecure}
+          onCheckedChange={(checked: boolean) => setInsecure(checked)}
+        />
+      ) : null}
+      {errors.upstream_insecure_skip_verify ? (
+        <Notice tone="danger" title="Can’t skip the certificate check here">
+          {errors.upstream_insecure_skip_verify}
+        </Notice>
+      ) : null}
+      {isDatabase ? null : (
+        <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
+      )}
       <FormField label="Basic auth" error={errors.basic_auth} description={users.length ? "Leave a stored user’s password empty to keep it." : "Ask for a user name and password before anything reaches the app."}>
         <div className={styles.listEditor}>
           {users.map((user, index) => (
@@ -682,5 +732,66 @@ function DomainDialog({
         <textarea className={`${styles.code} ${styles.codeShort}`} value={responseHeaders} onChange={(event) => setResponseHeaders(event.target.value)} spellCheck={false} name="domain-response-headers" />
       </FormField>
     </TaskDialog>
+  )
+}
+
+// The ordered named middlewares of a domain (decision n61): they run after the domain's own allowlist, rate limit
+// and basic auth, top to bottom. Defined in Settings → Domains and certificates.
+function MiddlewarePicker({
+  chain,
+  onChange,
+  available,
+  error,
+  loading,
+}: {
+  chain: AttachedMiddleware[]
+  onChange: (next: AttachedMiddleware[]) => void
+  available: readonly { id: string; name: string; kind: string }[]
+  error?: string
+  loading: boolean
+}) {
+  const unused = available.filter((m) => !chain.some((c) => c.id === m.id))
+  return (
+    <FormField
+      label="Middlewares"
+      error={error}
+      description={
+        available.length || chain.length
+          ? "Run in this order, after the allowlist, rate limit and basic auth below."
+          : loading
+            ? "Loading…"
+            : "None defined yet. Add them in Settings → Domains and certificates (a TinyAuth forward-auth, for example)."
+      }
+    >
+      <div className={styles.listEditor}>
+        {chain.map((m, index) => (
+          <div key={m.id} className={styles.inline}>
+            <span className="mono">{m.name}</span>
+            <span className={styles.muted}>{kindLabel(m.kind)}</span>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} up`} disabled={index === 0} onClick={() => onChange(move(chain, index, -1))}>
+              <ArrowUp aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} down`} disabled={index === chain.length - 1} onClick={() => onChange(move(chain, index, 1))}>
+              <ArrowDown aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Remove ${m.name}`} onClick={() => onChange(chain.filter((c) => c.id !== m.id))}>
+              <X aria-hidden="true" />
+            </Button>
+          </div>
+        ))}
+        {unused.length ? (
+          <SelectInput
+            aria-label="Add a middleware"
+            placeholder="Add a middleware…"
+            options={unused.map((m) => ({ value: m.id, label: `${m.name} (${kindLabel(m.kind)})` }))}
+            value={null}
+            onValueChange={(id) => {
+              const m = unused.find((u) => u.id === id)
+              if (m) onChange([...chain, { id: m.id, name: m.name, kind: m.kind }])
+            }}
+          />
+        ) : null}
+      </div>
+    </FormField>
   )
 }

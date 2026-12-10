@@ -110,6 +110,7 @@ fn app_spec() -> ResourceSpec {
 }
 
 struct Fixture {
+    middlewares: BTreeMap<String, kubeify_core::routing::MiddlewareConfig>,
     spec: ResourceSpec,
     env: BTreeMap<String, String>,
     secret_env: Vec<String>,
@@ -125,6 +126,7 @@ struct Fixture {
 impl Fixture {
     fn new(spec: ResourceSpec) -> Self {
         Self {
+            middlewares: BTreeMap::new(),
             spec,
             env: [
                 ("LOG_LEVEL".to_owned(), "info".to_owned()),
@@ -171,6 +173,8 @@ impl Fixture {
                     average: 50,
                     burst: 100,
                 }),
+                middlewares: Vec::new(),
+                upstream: Default::default(),
             }],
             tls: vec![Tls {
                 certificate_id: Uuid::from_u128(0xce),
@@ -239,6 +243,7 @@ impl Fixture {
             }],
             weights: Vec::new(),
             routes: &self.routes,
+            middlewares: &self.middlewares,
             tls: &self.tls,
             shared_volumes: &self.shared,
             pull: &self.pull,
@@ -1196,5 +1201,83 @@ fn malicious_route_fields_never_reach_a_rule() {
             !text.contains(needle),
             "{needle} leaked into the rendered objects"
         );
+    }
+}
+
+/// Named middlewares (n61) become Middleware objects after the domain's own
+/// allowlist, rate limit and basic auth; an HTTPS backend (n62) is a
+/// service with `scheme: https`; skip-verify (no ServersTransport in
+/// Kubernetes mode) and a middleware that is not given leave the domain
+/// out instead of serving it without them.
+#[test]
+fn named_middlewares_and_https_backends() {
+    use kubeify_core::routing::{MiddlewareConfig, Upstream, UpstreamScheme};
+    let mut f = Fixture::new(app_spec());
+    f.middlewares.insert(
+        "mw1".into(),
+        MiddlewareConfig::ForwardAuth {
+            address: "https://auth.example.com/api/auth/traefik".into(),
+            trust_forward_header: true,
+            auth_response_headers: vec!["Remote-User".into()],
+            auth_request_headers: Vec::new(),
+        },
+    );
+    f.middlewares.insert(
+        "mw2".into(),
+        MiddlewareConfig::BasicAuth {
+            users: vec!["ops:$2y$05$hash".into()],
+        },
+    );
+    f.routes[0].middlewares = vec!["mw1".into(), "mw2".into()];
+    f.routes[0].upstream = Upstream {
+        scheme: UpstreamScheme::Https,
+        insecure_skip_verify: false,
+    };
+    let objs = resource(&f.input(ResourceKind::App, RuntimePolicy::default()));
+    let base = l::domain("web", Uuid::from_u128(0xd0));
+    let route = find(&objs, Kind::IngressRoute, &base);
+    let chain: Vec<String> = route["spec"]["routes"][0]["middlewares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            format!("{base}-allow"),
+            format!("{base}-rl"),
+            format!("{base}-auth"),
+            format!("{base}-m0"),
+            format!("{base}-m1"),
+            format!("{base}-hdr"),
+        ]
+    );
+    let fa = find(&objs, Kind::Middleware, &format!("{base}-m0"));
+    assert_eq!(
+        fa["spec"]["forwardAuth"]["address"],
+        "https://auth.example.com/api/auth/traefik"
+    );
+    let ba = find(&objs, Kind::Middleware, &format!("{base}-m1"));
+    assert_eq!(ba["spec"]["basicAuth"]["secret"], format!("{base}-m1-auth"));
+    assert_eq!(route["spec"]["routes"][0]["services"][0]["scheme"], "https");
+    // Skip-verify, or a middleware that was not given: no route at all.
+    for broken in [
+        {
+            let mut f = Fixture::new(app_spec());
+            f.routes[0].upstream = Upstream {
+                scheme: UpstreamScheme::Https,
+                insecure_skip_verify: true,
+            };
+            f
+        },
+        {
+            let mut f = Fixture::new(app_spec());
+            f.routes[0].middlewares = vec!["missing".into()];
+            f
+        },
+    ] {
+        let objs = resource(&broken.input(ResourceKind::App, RuntimePolicy::default()));
+        assert!(!objs.iter().any(|o| o.kind == Kind::IngressRoute));
     }
 }

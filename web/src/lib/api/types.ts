@@ -194,6 +194,14 @@ export type PanelCheck = S["PanelCheck"]
 export type EnvironmentRouting = S["EnvironmentRouting"]
 export type OrgRoutingSettings = S["OrgRoutingView"]
 export type WouldPublish = S["WouldPublish"]
+// Named middlewares (decision n61).
+export type Middleware = S["MiddlewareView"]
+export type MiddlewareList = S["MiddlewareList"]
+export type MiddlewareDetail = S["MiddlewareDetail"]
+export type MiddlewareConfig = S["MiddlewareConfig"]
+export type MiddlewareKind = S["MiddlewareKind"]
+export type AttachedMiddleware = S["AttachedMiddleware"]
+export type UpstreamScheme = S["UpstreamScheme"]
 
 // Phase 6 (clusters): provisioned k3s and imported clusters.
 export type Cluster = S["Cluster"]

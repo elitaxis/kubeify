@@ -47,7 +47,7 @@ fn unique_conflict(e: kubeify_db::DbError) -> ApiError {
     }
 }
 
-fn domain_audit(d: &db::Domain) -> AuditTarget {
+pub(crate) fn domain_audit(d: &db::Domain) -> AuditTarget {
     AuditTarget::org(d.org_id, "domain", d.id, &d.hostname)
         .in_project(d.project_id)
         .in_environment(d.environment_id)
@@ -144,6 +144,12 @@ pub struct DomainList {
     /// Its environment gives apps a generated name automatically (an
     /// explicit opt-in; off for every new environment).
     pub auto_domains: bool,
+    /// Every server's edge answers every domain (decision n60): DNS may
+    /// point at any Kubeify server.
+    pub route_from_any_server: bool,
+    /// The instance's ingress host name: point domains at it with a CNAME
+    /// (null: not set).
+    pub ingress_hostname: Option<String>,
 }
 
 fn generate_refused(reason: &str, message: impl Into<String>) -> ApiError {
@@ -241,14 +247,19 @@ pub async fn list_domains(
         .await?
         .err()
         .map(|(reason, _)| reason.to_owned());
+    let mut views: Vec<DomainView> = list.iter().map(DomainView::from).collect();
+    domains::with_middlewares(&state.pool, &mut views).await?;
+    let settings = db::settings(&state.pool).await?;
     Ok(Json(DomainList {
-        domains: list.iter().map(DomainView::from).collect(),
+        domains: views,
         ports,
         compose,
         routing,
         generated_available: generated_unavailable.is_none(),
         generated_unavailable,
         auto_domains: db::auto_domains(&state.pool, r.environment_id).await?,
+        route_from_any_server: settings.route_from_any_server,
+        ingress_hostname: settings.ingress_hostname,
     }))
 }
 
@@ -366,9 +377,13 @@ pub async fn create_domain(
     )
     .await?;
     let id = Uuid::now_v7();
+    let attach = req.middlewares.clone();
     let w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     domains::lock_database_domain(m.conn(), &r, id).await?;
+    if let Some(list) = &attach {
+        domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
+    }
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, id, &w, public_host.as_deref()).await?;
     db::insert(
@@ -384,10 +399,14 @@ pub async fn create_domain(
     )
     .await
     .map_err(unique_conflict)?;
+    if let Some(list) = &attach {
+        kubeify_db::middlewares::set_for_domain(m.conn(), id, list).await?;
+    }
     let d = db::get(&mut *m.conn(), id)
         .await?
         .ok_or_else(|| not_found("domain", id))?;
-    let view = DomainView::from(&d);
+    let mut view = DomainView::from(&d);
+    domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
     m.commit(
         AuditEntry::new("domain.create", domain_audit(&d))
             .diff(None::<&DomainView>, Some(&view))
@@ -417,7 +436,7 @@ async fn database_domain_changed(state: &AppState, r: &kubeify_db::deploy::Resou
 }
 
 /// Loads a domain and authorizes `permission` on its resource.
-async fn load_domain(
+pub(crate) async fn load_domain(
     state: &AppState,
     caller: &Caller,
     id: Uuid,
@@ -447,7 +466,9 @@ pub async fn get_domain(
     ApiPath(domain_id): ApiPath<Uuid>,
 ) -> Result<Json<DomainView>, ApiError> {
     let (d, _) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
-    Ok(Json(DomainView::from(&d)))
+    let mut view = DomainView::from(&d);
+    domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
+    Ok(Json(view))
 }
 
 #[utoipa::path(
@@ -469,6 +490,7 @@ pub async fn update_domain(
     ApiJson(req): ApiJson<DomainRequest>,
 ) -> Result<Json<DomainView>, ApiError> {
     let (before, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
+    let attach = req.middlewares.clone();
     let w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
     // Generated and preview names belong to Kubeify (the preview URL, the
     // label under the wildcard base): their routing options can change,
@@ -486,16 +508,24 @@ pub async fn update_domain(
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     domains::lock_database_domain(m.conn(), &r, before.id).await?;
+    if let Some(list) = &attach {
+        domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
+    }
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
+    let mut old = DomainView::from(&before);
+    domains::with_middlewares(m.conn(), std::slice::from_mut(&mut old)).await?;
     db::update(m.conn(), before.id, &w)
         .await
         .map_err(unique_conflict)?;
+    if let Some(list) = &attach {
+        kubeify_db::middlewares::set_for_domain(m.conn(), before.id, list).await?;
+    }
     let d = db::get(&mut *m.conn(), before.id)
         .await?
         .ok_or_else(|| not_found("domain", before.id))?;
-    let old = DomainView::from(&before);
-    let view = DomainView::from(&d);
+    let mut view = DomainView::from(&d);
+    domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
     let mut meta = serde_json::json!({"resource_id": r.id});
     if before.basic_auth_sealed != d.basic_auth_sealed {
         meta["basic_auth_changed"] = serde_json::Value::Bool(true);
@@ -529,6 +559,8 @@ pub async fn delete_domain(
 ) -> Result<StatusCode, ApiError> {
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let mut old = DomainView::from(&d);
+    domains::with_middlewares(m.conn(), std::slice::from_mut(&mut old)).await?;
     db::delete(m.conn(), d.id).await?;
     // A generated or preview name removed by hand stays removed (n55):
     // automatic names skip the resource until one is generated on request
@@ -544,8 +576,7 @@ pub async fn delete_domain(
         db::set_generated_declined(m.conn(), r.id, true).await?;
     }
     m.commit(
-        AuditEntry::new("domain.delete", domain_audit(&d))
-            .diff(Some(&DomainView::from(&d)), None::<&DomainView>),
+        AuditEntry::new("domain.delete", domain_audit(&d)).diff(Some(&old), None::<&DomainView>),
     )
     .await?;
     if let Some(s) = r.server_id {
@@ -565,6 +596,35 @@ async fn expected_addresses(state: &AppState, server: Option<ServerId>) -> Vec<I
     }
 }
 
+/// A DNS check of `hostname` routed on `server` for a resource of
+/// `environment`: with route from any server (n60) any Kubeify server's
+/// public address, or the ingress host name's addresses, is fine. Not for
+/// a Kubernetes environment: Docker edges do not forward to clusters, so
+/// its names must point at the cluster (the per-target check).
+pub(crate) async fn dns_check(
+    state: &AppState,
+    hostname: &str,
+    server: Option<ServerId>,
+    environment: kubeify_core::EnvironmentId,
+) -> Result<DnsCheck, ApiError> {
+    let own = expected_addresses(state, server).await;
+    let settings = db::settings(&state.pool).await?;
+    let cluster = server.is_none()
+        || crate::k8s::deploy::target(state, environment)
+            .await?
+            .is_some();
+    if !settings.route_from_any_server || cluster {
+        return Ok(dns::check(hostname, &own).await);
+    }
+    let mut any = own.clone();
+    for s in crate::routing::ingress_servers(state).await? {
+        any.extend(crate::routing::public_address(state, s).await);
+    }
+    any.sort();
+    any.dedup();
+    Ok(dns::check_any(hostname, &own, &any, settings.ingress_hostname.as_deref()).await)
+}
+
 #[utoipa::path(
     get, path = "/api/v1/domains/{domain_id}/dns", tag = "routing", operation_id = "checkDomainDns",
     params(("domain_id" = Uuid, Path, description = "Domain ID")),
@@ -579,8 +639,9 @@ pub async fn check_domain_dns(
     ApiPath(domain_id): ApiPath<Uuid>,
 ) -> Result<Json<DnsCheck>, ApiError> {
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
-    let expected = expected_addresses(&state, r.server_id).await;
-    Ok(Json(dns::check(&d.hostname, &expected).await))
+    Ok(Json(
+        dns_check(&state, &d.hostname, r.server_id, r.environment_id).await?,
+    ))
 }
 
 /// A host name to check before saving.
@@ -605,7 +666,8 @@ pub async fn check_hostname_dns(
     caller: Caller,
     ApiPath(resource_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<DnsCheckRequest>,
-) -> Result<Json<DnsCheck>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
     let r = load_authorized(
         &state,
         &caller,
@@ -620,8 +682,11 @@ pub async fn check_hostname_dns(
             message,
         }])
     })?;
-    let expected = expected_addresses(&state, r.server_id).await;
-    Ok(Json(dns::check(host.as_str(), &expected).await))
+    let check = dns_check(&state, host.as_str(), r.server_id, r.environment_id).await?;
+    // A lookup, not a change (POST only to carry the host name).
+    let mut res = Json(check).into_response();
+    res.extensions_mut().insert(crate::audit::AuditExempt);
+    Ok(res)
 }
 
 // ------------------------------------------------- what a base publishes
@@ -734,6 +799,14 @@ pub struct RoutingSettingsView {
     pub sslip_enabled: bool,
     /// DNS suffix of sslip.io-style names.
     pub sslip_suffix: String,
+    /// Every server's edge answers every domain and forwards it over the
+    /// mesh to the server running the app (decision n60). On by default.
+    pub route_from_any_server: bool,
+    /// The host name app domains point at with a CNAME (e.g.
+    /// `ingress.example.com`, whose A/AAAA records list one or more
+    /// Kubeify servers). Shown in domain setup instructions and accepted by
+    /// DNS checks; Kubeify does not manage its records. Null: not set.
+    pub ingress_hostname: Option<String>,
     /// Things to know about the saved settings (for example custom domains
     /// of organizations already one label under a new wildcard base: they
     /// keep their names, and generated names avoid them).
@@ -754,6 +827,8 @@ impl From<db::RoutingSettings> for RoutingSettingsView {
             preview_base_domain: s.preview_base_domain,
             sslip_enabled: s.sslip_enabled,
             sslip_suffix: s.sslip_suffix,
+            route_from_any_server: s.route_from_any_server,
+            ingress_hostname: s.ingress_hostname,
             warnings: Vec::new(),
             would_publish: None,
         }
@@ -804,6 +879,12 @@ pub struct RoutingSettingsRequest {
     /// sslip.io-style fallback.
     #[serde(default)]
     pub sslip_enabled: Option<bool>,
+    /// Route from any server (n60).
+    #[serde(default)]
+    pub route_from_any_server: Option<bool>,
+    /// Ingress host name ("" to remove).
+    #[serde(default)]
+    pub ingress_hostname: Option<String>,
     /// Typed panel domain, required to disable the bootstrap port.
     #[serde(default)]
     pub confirm: Option<String>,
@@ -893,6 +974,12 @@ pub async fn update_routing_settings(
     }
     if let Some(s) = req.sslip_enabled {
         next.sslip_enabled = s;
+    }
+    if let Some(s) = req.route_from_any_server {
+        next.route_from_any_server = s;
+    }
+    if let Some(h) = &req.ingress_hostname {
+        next.ingress_hostname = name_field("ingress_hostname", h)?;
     }
     if let Some(off) = req.bootstrap_disabled {
         if off && !before.bootstrap_disabled {
@@ -987,6 +1074,13 @@ pub async fn update_routing_settings(
     .await?;
     new.warnings = warnings;
     crate::routing::kick_control_plane(&state);
+    if next.route_from_any_server != before.route_from_any_server
+        || next.panel_domain != before.panel_domain
+        || next.panel_domain_pending != before.panel_domain_pending
+    {
+        // Every server's forwarding (and the panel's names on them).
+        crate::routing::kick_all(&state);
+    }
     if let Some(msg) = not_ready {
         return Err(CoreError::PreconditionFailed(msg).into());
     }
@@ -1042,7 +1136,23 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
             expected.extend(crate::routing::public_address(state, s).await);
         }
     }
-    let mut dns = dns::check(panel, &expected).await;
+    // Route from any server (n60): every app server's edge forwards the
+    // panel domain to the control plane too.
+    let settings = db::settings(&state.pool).await.ok();
+    let mut dns = match settings.filter(|s| s.route_from_any_server) {
+        Some(s) => {
+            let mut any = expected.clone();
+            if let Ok(list) = crate::routing::ingress_servers(state).await {
+                for srv in list {
+                    any.extend(crate::routing::public_address(state, srv).await);
+                }
+            }
+            any.sort();
+            any.dedup();
+            dns::check_any(panel, &expected, &any, s.ingress_hostname.as_deref()).await
+        }
+        None => dns::check(panel, &expected).await,
+    };
     // Valid for the switch: a valid (or expiring) certificate that every
     // control-plane Traefik confirmed it serves.
     let (certificate, delivered) =
@@ -1266,7 +1376,7 @@ pub async fn update_org_routing(
             )),
             other => other,
         };
-        domains::check_ownership(
+        domains::check_org_base(
             m.conn(),
             org.id,
             &wildcard,

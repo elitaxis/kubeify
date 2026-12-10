@@ -53,6 +53,8 @@ fn route(id: &str, host: &str, headers: BTreeMap<String, String>) -> HttpRoute {
         basic_auth: Vec::new(),
         ip_allowlist: Vec::new(),
         rate_limit: None,
+        middlewares: Vec::new(),
+        upstream: Default::default(),
     }
 }
 
@@ -144,6 +146,7 @@ async fn template_payloads_never_reach_or_run_in_traefik() {
         routes: vec![other.clone(), evil.clone()],
         acme: AcmeTarget::None,
         control_plane: None,
+        ..ServerRouting::default()
     };
     let refused =
         kubeify_agent::docker::edge::parse_routing(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
