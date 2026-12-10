@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_vuln_scans (image_digest, arch, image_ref, server_id, requested_at)\n         SELECT $1, s.arch, $2, s.id, now() FROM servers s WHERE s.id = $3\n         ON CONFLICT (image_digest, arch) DO UPDATE\n             SET image_ref = EXCLUDED.image_ref, server_id = EXCLUDED.server_id,\n                 requested_at = COALESCE(image_vuln_scans.requested_at, now())\n             WHERE $4::timestamptz IS NULL\n                OR image_vuln_scans.scanned_at IS NULL\n                OR image_vuln_scans.scanned_at < $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a814ac32c963c641aff7b728dc78e3e146a27a643200bfd14f9822d38d7fbe32"
+}

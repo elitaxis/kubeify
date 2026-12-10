@@ -141,6 +141,27 @@ pub async fn insert_resource(
     .await?)
 }
 
+/// Resources by ID (deleted ones included; missing ones are left out).
+pub async fn get_resources<'e>(
+    e: impl PgExecutor<'e>,
+    ids: &[ResourceId],
+) -> Result<Vec<Resource>, DbError> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+    Ok(sqlx::query_as!(
+        Resource,
+        r#"SELECT id AS "id: ResourceId", org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId", kind, slug, name, description,
+           server_id AS "server_id: ServerId", placement, spec, registry_auth, registry_username,
+           registry_server, desired_state, current_deployment_id AS "current_deployment_id: DeploymentId",
+           status, status_at, created_by AS "created_by: UserId", created_at, updated_at, deleted_at,
+           purge_after
+           FROM resources WHERE id = ANY($1)"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// A resource by ID (deleted ones included).
 pub async fn get_resource<'e>(
     e: impl PgExecutor<'e>,

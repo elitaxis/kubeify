@@ -235,7 +235,9 @@ async fn resource_view(state: &AppState, resource: Uuid) -> Result<ResourceView,
         });
     }
     let digests: Vec<String> = imgs.iter().map(|i| i.digest.clone()).collect();
-    let scans = db::scans(&state.pool, &digests).await?;
+    // As the release's server runs them (its platform's image of a
+    // multi-platform digest).
+    let scans = db::scans(&state.pool, &r.arch, &digests).await?;
     let mut view = ResourceView {
         deployment_id: Some(r.deployment_id),
         ..empty("ok")
@@ -394,15 +396,16 @@ pub async fn list_environment(
     if !db::policy(&state.pool).await?.enabled {
         return Ok(Json(EnvironmentView { items: Vec::new() }));
     }
-    let items = vulnscan::fixable_critical_high(&state, &caller.actor, Some(env.id.as_uuid()))
-        .await?
-        .into_iter()
-        .map(|e| CountView {
-            resource_id: e.resource_id,
-            fixable_critical: e.fixable.critical,
-            fixable_high: e.fixable.high,
-        })
-        .collect();
+    let items =
+        vulnscan::fixable_critical_high(&state, &caller.actor, env.org_id, Some(env.id.as_uuid()))
+            .await?
+            .into_iter()
+            .map(|e| CountView {
+                resource_id: e.resource_id,
+                fixable_critical: e.fixable.critical,
+                fixable_high: e.fixable.high,
+            })
+            .collect();
     Ok(Json(EnvironmentView { items }))
 }
 

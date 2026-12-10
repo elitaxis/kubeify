@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_vuln_scans SET\n             state = $3, error = $4, scanned_at = now(), batch_id = NULL,\n             scanner_version = COALESCE($5, scanner_version),\n             db_updated_at = COALESCE($6, db_updated_at),\n             critical = CASE WHEN $11 THEN $7 ELSE critical END,\n             high = CASE WHEN $11 THEN $8 ELSE high END,\n             fixable_critical = CASE WHEN $11 THEN $9 ELSE fixable_critical END,\n             fixable_high = CASE WHEN $11 THEN $10 ELSE fixable_high END,\n             summary = COALESCE($12, summary),\n             image_id = CASE WHEN $11 THEN $14 ELSE image_id END,\n             platform = CASE WHEN $11 THEN $15 ELSE platform END,\n             requested_at = CASE WHEN requested_at <= $13 THEN NULL ELSE requested_at END\n         WHERE image_digest = $1 AND arch = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Jsonb",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0960981a013526ceb7e96057ecd164ff5d2ade575bfb6f5fe19dbec78f7e037"
+}

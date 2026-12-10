@@ -4,14 +4,17 @@
 //!  request   after a successful deploy (`after_deploy`), on schedule (every
 //!            running image older than the policy's interval), or from the
 //!            API → image_vuln_scans.requested_at
-//!  scan      leader, every minute: per server with requests, one scan at a
-//!            time: agent ImageScan (pinned Trivy, offline scan, database
-//!            refreshed daily) → summary per image digest
+//!  scan      leader, every minute: per server with requests, one batch at a
+//!            time (claimed with a stable ID: the command's key, also across
+//!            leaders): agent ImageScan (pinned Trivy, offline scan, database
+//!            refreshed daily; the local image's platform checked first) →
+//!            summary per image digest and server architecture
 //!  announce  fixable critical/high vulnerabilities that were not announced
 //!            for that image → `vulnerability.found` on every resource whose
-//!            current release runs it
-//!  retain    one row per digest; digests no current release runs are
-//!            deleted 30 days after their last scan
+//!            current release runs it on that architecture (with its own
+//!            reference)
+//!  retain    one row per digest and architecture; images no current
+//!            release runs are deleted 30 days after their last scan
 //! ```
 //!
 //! Docker mode only: Kubernetes-mode images live in the cluster's
@@ -19,7 +22,7 @@
 //! A server that cannot scan (agent too old, no database, no disk) gives
 //! `unavailable` — never a deploy failure.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,7 +92,8 @@ pub fn is_kubernetes(config: &Value) -> bool {
     config.get("kubernetes").is_some_and(|k| !k.is_null())
 }
 
-/// The pinned images of a release: the main image and compose services'.
+/// The pinned images of a release: its compose services', else its main
+/// image (a compose release's main image is its first service's).
 #[must_use]
 pub fn release_images(image_digest: Option<&str>, config: &Value) -> Vec<ReleaseImage> {
     let mut out: Vec<ReleaseImage> = Vec::new();
@@ -106,14 +110,15 @@ pub fn release_images(image_digest: Option<&str>, config: &Value) -> Vec<Release
             });
         }
     };
-    if let Some(r) = image_digest {
+    let services = config["compose"]["services"]
+        .as_array()
+        .filter(|s| !s.is_empty());
+    if services.is_none()
+        && let Some(r) = image_digest
+    {
         push("", r);
     }
-    for s in config["compose"]["services"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    for s in services.into_iter().flatten() {
         if let (Some(name), Some(image)) = (s["name"].as_str(), s["image"].as_str()) {
             push(name, image);
         }
@@ -278,7 +283,7 @@ async fn schedule(state: &AppState) -> Result<(), kubeify_core::Error> {
     let policy = db::policy(&state.pool).await?;
     let before =
         OffsetDateTime::now_utc() - time::Duration::hours(i64::from(policy.interval_hours));
-    let mut current = BTreeSet::new();
+    let mut current: BTreeSet<(String, String)> = BTreeSet::new();
     for r in db::current_releases(&state.pool, None, None).await? {
         if is_kubernetes(&r.config) {
             continue;
@@ -292,10 +297,10 @@ async fn schedule(state: &AppState) -> Result<(), kubeify_core::Error> {
                 Some(before),
             )
             .await?;
-            current.insert(img.digest);
+            current.insert((img.digest, r.arch.clone()));
         }
     }
-    let current: Vec<String> = current.into_iter().collect();
+    let current: Vec<(String, String)> = current.into_iter().collect();
     let gone = db::delete_stale(
         &state.pool,
         &current,
@@ -317,14 +322,21 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
     let capable = kubeify_db::servers::with_capability(&state.pool, vulnscan::CAPABILITY)
         .await?
         .contains(&sid);
-    let online = kubeify_db::servers::get_server(&state.pool, sid)
-        .await?
+    let host = kubeify_db::servers::get_server(&state.pool, sid).await?;
+    let online = host
+        .as_ref()
         .is_some_and(|s| s.removed_at.is_none() && s.status.as_str() == "online");
+    let arch = host.map(|s| s.arch).unwrap_or_default();
     for _ in 0..64 {
-        let batch = db::requested(&state.pool, server, BATCH).await?;
-        if batch.is_empty() {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        let Some(batch) = db::claim_batch(&mut conn, server, BATCH).await? else {
             return Ok(());
-        }
+        };
+        drop(conn);
         let started = OffsetDateTime::now_utc();
         if !capable || !online {
             let why = if online {
@@ -332,29 +344,41 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
             } else {
                 "the server is offline"
             };
-            for (digest, _) in &batch {
-                store(state, digest, started, "unavailable", Some(why), None, None).await?;
+            for w in &batch.items {
+                store(state, w, started, "unavailable", Some(why), None, None).await?;
             }
+            continue;
+        }
+        // Results are kept per architecture: an image wanted for another
+        // one than this server's now is not scanned here.
+        let (items, moved): (Vec<&db::Wanted>, Vec<&db::Wanted>) =
+            batch.items.iter().partition(|w| w.arch == arch);
+        for w in moved {
+            let why = "the server's architecture changed since the scan was requested";
+            store(state, w, started, "failed", Some(why), None, None).await?;
+        }
+        if items.is_empty() {
             continue;
         }
         let Some(hub) = state.agents.clone() else {
             return Ok(());
         };
+        let platform = vulnscan::docker_platform(&arch).unwrap_or_default();
         let cmd = AgentCommand::ImageScan(Box::new(pb::ImageScan {
-            images: batch.iter().map(|(_, r)| r.clone()).collect(),
+            images: items.iter().map(|w| w.image_ref.clone()).collect(),
             scanner_image: vulnscan::TRIVY_IMAGE.to_owned(),
             db_max_age_seconds: u32::try_from(DB_MAX_AGE.as_secs()).unwrap_or(u32::MAX),
             top_findings: u32::try_from(vulnscan::TOP_FINDINGS).unwrap_or(50),
             cpu_millis: 1000,
             memory_mib: 2048,
+            platform: platform.to_owned(),
         }));
+        // The batch's ID: a new leader resuming the same batch gets the
+        // command (and result) of the first; another batch never does.
         let opts = DispatchOptions {
             deliver_within: Duration::from_secs(60),
             timeout: Some(Duration::from_secs(3 * 3600)),
-            idempotency_key: Some(format!(
-                "vulnscan:{server}:{}",
-                started.unix_timestamp() / 60
-            )),
+            idempotency_key: Some(batch_key(batch.id)),
             requested_by: "vulnerability_scans".into(),
         };
         let outcome = hub.run(sid, &cmd, &opts).await;
@@ -369,8 +393,8 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
         };
         match result {
             Err(msg) => {
-                for (digest, _) in &batch {
-                    store(state, digest, started, "failed", Some(&msg), None, None).await?;
+                for w in &items {
+                    store(state, w, started, "failed", Some(&msg), None, None).await?;
                 }
             }
             Ok(r) => {
@@ -380,44 +404,25 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
                 )
                 .ok();
                 let meta = (r.scanner_version.as_str(), db_updated);
-                for (digest, reference) in &batch {
-                    let rep = r.reports.iter().find(|x| &x.image == reference);
-                    match rep {
-                        Some(x) if x.status == "ok" => {
-                            match serde_json::from_str::<Summary>(&x.summary_json) {
-                                Ok(s) => {
-                                    store(state, digest, started, "ok", None, Some(&s), Some(meta))
-                                        .await?;
-                                    announce(state, digest, reference, &s).await;
-                                }
-                                Err(e) => {
-                                    let m = format!("unreadable scan summary: {e}");
-                                    store(
-                                        state,
-                                        digest,
-                                        started,
-                                        "failed",
-                                        Some(&m),
-                                        None,
-                                        Some(meta),
-                                    )
-                                    .await?;
-                                }
-                            }
-                        }
-                        Some(x) => {
-                            let st = if x.status == "unavailable" {
-                                "unavailable"
-                            } else {
-                                "failed"
+                for w in &items {
+                    let rep = r.reports.iter().find(|x| x.image == w.image_ref);
+                    match rep.map(|x| scanned(x, platform)) {
+                        Some(Ok((x, s))) => {
+                            let what = Scanned {
+                                image_id: &x.image_id,
+                                platform: &x.platform,
                             };
-                            store(state, digest, started, st, Some(&x.error), None, Some(meta))
+                            store(state, w, started, "ok", None, Some((&s, what)), Some(meta))
                                 .await?;
+                            announce(state, &w.image_digest, &w.arch, &s).await;
+                        }
+                        Some(Err((st, msg))) => {
+                            store(state, w, started, st, Some(&msg), None, Some(meta)).await?;
                         }
                         None => {
                             store(
                                 state,
-                                digest,
+                                w,
                                 started,
                                 "failed",
                                 Some("the agent did not report this image"),
@@ -434,27 +439,78 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
     Ok(())
 }
 
+/// The agent command key of a scan batch.
+#[must_use]
+pub fn batch_key(batch: Uuid) -> String {
+    format!("vulnscan:{batch}")
+}
+
+/// What the agent scanned.
+#[derive(Debug, Clone, Copy)]
+struct Scanned<'a> {
+    image_id: &'a str,
+    platform: &'a str,
+}
+
+/// A report's summary when it is `ok` and for the image the results are
+/// keyed by (an image of the expected platform, with its local ID); else
+/// the state and message to store.
+fn scanned<'a>(
+    x: &'a pb::ImageScanReport,
+    platform: &str,
+) -> Result<(&'a pb::ImageScanReport, Summary), (&'static str, String)> {
+    match x.status.as_str() {
+        "ok" => {}
+        "unavailable" => return Err(("unavailable", x.error.clone())),
+        _ => return Err(("failed", x.error.clone())),
+    }
+    if !x.image_id.starts_with("sha256:") {
+        return Err((
+            "failed",
+            "the agent did not report the image it scanned".to_owned(),
+        ));
+    }
+    let base = |p: &str| p.split('/').take(2).collect::<Vec<_>>().join("/");
+    if !platform.is_empty() && base(&x.platform) != base(platform) {
+        return Err((
+            "failed",
+            format!(
+                "the agent scanned an image for {}, not {platform}",
+                x.platform
+            ),
+        ));
+    }
+    serde_json::from_str::<Summary>(&x.summary_json)
+        .map(|s| (x, s))
+        .map_err(|e| ("failed", format!("unreadable scan summary: {e}")))
+}
+
 async fn store(
     state: &AppState,
-    digest: &str,
+    w: &db::Wanted,
     started: OffsetDateTime,
     st: &str,
     error: Option<&str>,
-    summary: Option<&Summary>,
+    summary: Option<(&Summary, Scanned<'_>)>,
     meta: Option<(&str, Option<OffsetDateTime>)>,
 ) -> Result<(), kubeify_core::Error> {
+    let scanned = summary.map(|s| s.1);
+    let summary = summary.map(|s| s.0);
     let summary_v = summary.and_then(|s| serde_json::to_value(s).ok());
     let c = summary.map(|s| (s.counts, s.fixable)).unwrap_or_default();
     let n = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     db::put_outcome(
         &state.pool,
-        digest,
+        &w.image_digest,
+        &w.arch,
         started,
         &db::Outcome {
             state: st,
             error,
             scanner_version: meta.map(|m| m.0).filter(|v| !v.is_empty()),
             db_updated_at: meta.and_then(|m| m.1),
+            image_id: scanned.map(|s| s.image_id),
+            platform: scanned.map(|s| s.platform),
             critical: n(c.0.critical),
             high: n(c.0.high),
             fixable_critical: n(c.1.critical),
@@ -485,16 +541,18 @@ pub fn actionable_fingerprint(s: &Summary) -> String {
     )
 }
 
-/// `vulnerability.found` on each resource running `digest`, once per new
-/// set of fixable critical/high vulnerabilities.
-async fn announce(state: &AppState, digest: &str, reference: &str, s: &Summary) {
+/// `vulnerability.found` on each resource running `digest` on `arch`, once
+/// per new set of fixable critical/high vulnerabilities. Each resource's
+/// entry names the image as that resource references it (the same digest
+/// can be pulled through another org's private repository name).
+pub async fn announce(state: &AppState, digest: &str, arch: &str, s: &Summary) {
     let actionable = s.fixable.critical_high();
     let fp = if actionable == 0 {
         String::new()
     } else {
         actionable_fingerprint(s)
     };
-    let changed = db::set_announced(&state.pool, digest, &fp)
+    let changed = db::set_announced(&state.pool, digest, arch, &fp)
         .await
         .unwrap_or(false);
     if !changed || actionable == 0 {
@@ -510,7 +568,10 @@ async fn announce(state: &AppState, digest: &str, reference: &str, s: &Summary) 
         .map(|f| f.id.as_str())
         .take(5)
         .collect();
-    for r in releases {
+    for r in releases
+        .iter()
+        .filter(|r| r.arch == arch && !is_kubernetes(&r.config))
+    {
         let Some(img) = release_images(r.image_digest.as_deref(), &r.config)
             .into_iter()
             .find(|i| i.digest == digest)
@@ -526,7 +587,7 @@ async fn announce(state: &AppState, digest: &str, reference: &str, s: &Summary) 
         .in_project(ProjectId::from_uuid(r.project_id))
         .in_environment(EnvironmentId::from_uuid(r.environment_id));
         let meta = json!({
-            "image": reference,
+            "image": img.reference,
             "image_digest": digest,
             "component": (!img.component.is_empty()).then_some(&img.component),
             "fixable_critical": s.fixable.critical,
@@ -574,9 +635,11 @@ pub struct ResourceExposure {
     pub fixable: Counts,
 }
 
-/// Every resource the actor may read (`resource:read`) whose current
-/// release has fixable critical or high vulnerabilities. Counts per org or
-/// per server are sums over this list. For an attention indicator.
+/// Every resource of `org` (optionally of one environment) the actor may
+/// read (`resource:read`) whose current release has fixable critical or
+/// high vulnerabilities. Counts per org or per server are sums over this
+/// list. For an attention indicator: one org-scoped query that returns
+/// only the counts.
 ///
 /// # Errors
 ///
@@ -584,58 +647,35 @@ pub struct ResourceExposure {
 pub async fn fixable_critical_high(
     state: &AppState,
     actor: &Actor,
+    org: OrgId,
     environment: Option<Uuid>,
 ) -> Result<Vec<ResourceExposure>, kubeify_core::Error> {
-    let releases = db::current_releases(&state.pool, environment, None).await?;
-    let mut digests: BTreeSet<String> = BTreeSet::new();
-    let mut per: Vec<(db::CurrentRelease, Vec<String>)> = Vec::new();
-    for r in releases {
-        if is_kubernetes(&r.config) {
-            continue;
-        }
-        let target = Target::Resource {
-            org_id: OrgId::from_uuid(r.org_id),
-            project_id: ProjectId::from_uuid(r.project_id),
-            environment_id: EnvironmentId::from_uuid(r.environment_id),
-            resource_id: ResourceId::from_uuid(r.resource_id),
-        };
-        if authz::authorize(actor, Permission::ResourceRead, &target).is_err() {
-            continue;
-        }
-        let ds: Vec<String> = release_images(r.image_digest.as_deref(), &r.config)
-            .into_iter()
-            .map(|i| i.digest)
-            .collect();
-        digests.extend(ds.iter().cloned());
-        per.push((r, ds));
-    }
-    let list: Vec<String> = digests.into_iter().collect();
-    let scans: BTreeMap<String, db::Scan> = db::scans(&state.pool, &list)
-        .await?
+    let rows = db::exposures(&state.pool, org.as_uuid(), environment).await?;
+    let count = |v: i64| u32::try_from(v.max(0)).unwrap_or(u32::MAX);
+    Ok(rows
         .into_iter()
-        .map(|s| (s.image_digest.clone(), s))
-        .collect();
-    let mut out = Vec::new();
-    for (r, ds) in per {
-        let mut fixable = Counts::default();
-        for d in ds {
-            if let Some(s) = scans.get(&d).filter(|s| s.scanned_at.is_some()) {
-                fixable.critical += u32::try_from(s.fixable_critical).unwrap_or(0);
-                fixable.high += u32::try_from(s.fixable_high).unwrap_or(0);
-            }
-        }
-        if fixable.critical_high() > 0 {
-            out.push(ResourceExposure {
-                resource_id: r.resource_id,
-                org_id: r.org_id,
-                project_id: r.project_id,
-                environment_id: r.environment_id,
-                server_id: r.server_id,
-                fixable,
-            });
-        }
-    }
-    Ok(out)
+        .filter(|r| {
+            let target = Target::Resource {
+                org_id: org,
+                project_id: ProjectId::from_uuid(r.project_id),
+                environment_id: EnvironmentId::from_uuid(r.environment_id),
+                resource_id: ResourceId::from_uuid(r.resource_id),
+            };
+            authz::authorize(actor, Permission::ResourceRead, &target).is_ok()
+        })
+        .map(|r| ResourceExposure {
+            resource_id: r.resource_id,
+            org_id: org.as_uuid(),
+            project_id: r.project_id,
+            environment_id: r.environment_id,
+            server_id: r.server_id,
+            fixable: Counts {
+                critical: count(r.fixable_critical),
+                high: count(r.fixable_high),
+                ..Counts::default()
+            },
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -656,12 +696,17 @@ mod tests {
             {"name": "redis", "image": "redis:7"},
             {"name": "same", "image": format!("reg/app@{D1}")},
         ]}});
-        let imgs = release_images(Some(&format!("reg/app@{D1}")), &config);
+        // A compose release's main image is its first service's: its
+        // services are its images.
+        let imgs = release_images(Some(&format!("reg/web@{D2}")), &config);
         let got: Vec<(&str, &str)> = imgs
             .iter()
             .map(|i| (i.component.as_str(), i.digest.as_str()))
             .collect();
-        assert_eq!(got, [("", D1), ("web", D2), ("same", D1)]);
+        assert_eq!(got, [("web", D2), ("same", D1)]);
+        let single = release_images(Some(&format!("reg/app@{D1}")), &json!({}));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].component, "");
         assert!(release_images(None, &json!({})).is_empty());
         assert!(is_kubernetes(&json!({"kubernetes": {"overrides": []}})));
         assert!(!is_kubernetes(&json!({})));

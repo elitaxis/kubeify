@@ -310,10 +310,7 @@ async fn projects(
         Some(item)
     };
     // `resource:read` each (checked by `fixable_critical_high`).
-    for e in crate::vulnscan::fixable_critical_high(state, &caller.actor, None).await? {
-        if e.org_id != org.as_uuid() {
-            continue;
-        }
+    for e in crate::vulnscan::fixable_critical_high(state, &caller.actor, org, None).await? {
         let (severity, worst) = if e.fixable.critical > 0 {
             (P, "critical")
         } else {
@@ -374,23 +371,67 @@ fn resource_attention(
     }
 }
 
-/// Deployment requests the caller can decide now.
+/// The most approvals waiting the count shows (`100+` reads as 100).
+const MAX_APPROVALS: usize = 100;
+/// Pending requests looked at.
+const APPROVAL_CANDIDATES: i64 = 400;
+
+/// Deployment requests the caller can decide now: one query of the
+/// pending requests the caller neither made nor decided, then the
+/// permission checks in memory. A caller without `deploy:approve` in the
+/// org (or not a user) has none, without a query.
 async fn approvals(
     state: &AppState,
     caller: &Caller,
     org: OrgId,
     items: &mut Vec<AttentionItem>,
 ) -> Result<(), ApiError> {
-    let filter = kubeify_db::deploy_controls::RequestFilter {
-        project_id: None,
-        environment_id: None,
-        resource_id: None,
-        states: vec!["pending".to_owned()],
-        limit: 400,
+    let Some(user) = caller.user_id() else {
+        return Ok(());
     };
-    let waiting = super::deploy_controls::request_views(state, caller, org, &filter, true, 100)
-        .await?
-        .len();
+    let may_approve = caller
+        .actor
+        .held_anywhere()
+        .contains(Permission::DeployApprove)
+        && caller
+            .actor
+            .grants_in(org)
+            .any(|g| g.permissions.contains(Permission::DeployApprove));
+    if !may_approve {
+        return Ok(());
+    }
+    let rows =
+        kubeify_db::deploy_controls::awaiting_decision(&state.pool, org, user, APPROVAL_CANDIDATES)
+            .await?;
+    let waiting = rows
+        .iter()
+        .filter(|r| {
+            let readable = authz::authorize(
+                &caller.actor,
+                Permission::ResourceRead,
+                &resource_target(
+                    org,
+                    r.resource_project_id,
+                    r.resource_environment_id,
+                    r.resource_id,
+                ),
+            )
+            .is_ok();
+            readable
+                && crate::deploy::controls::approvals::eligible(
+                    &caller.actor,
+                    &Target::Environment {
+                        org_id: org,
+                        project_id: r.project_id,
+                        environment_id: r.environment_id,
+                    },
+                    r.approver_role_id.map(kubeify_core::RoleId::from_uuid),
+                    r.requested_by,
+                )
+                .is_ok()
+        })
+        .take(MAX_APPROVALS)
+        .count();
     if waiting > 0 {
         let mut item = AttentionItem::new(K::ApprovalsWaiting, W, S::Projects);
         item.count = Some(i64::try_from(waiting).unwrap_or(i64::MAX));

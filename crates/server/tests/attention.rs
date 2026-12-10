@@ -363,6 +363,12 @@ async fn attention_lists_what_each_caller_may_open() {
 /// A succeeded deployment of `resource` running `digest` (its current
 /// release).
 async fn release(db: &TestDatabase, resource: &str, digest: &str) {
+    release_of(db, resource, &format!("registry.example.com/app@{digest}")).await;
+}
+
+/// A succeeded deployment of `resource` running the pinned `reference`
+/// (its current release).
+async fn release_of(db: &TestDatabase, resource: &str, reference: &str) {
     let id = uuid::Uuid::now_v7();
     sqlx::query(
         "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
@@ -374,7 +380,7 @@ async fn release(db: &TestDatabase, resource: &str, digest: &str) {
     )
     .bind(id)
     .bind(resource)
-    .bind(format!("registry.example.com/app@{digest}"))
+    .bind(reference)
     .execute(&db.pool)
     .await
     .unwrap();
@@ -397,7 +403,12 @@ async fn scan(db: &TestDatabase, digest: &str, fixable: Option<(i32, i32)>) {
         "INSERT INTO image_vuln_scans (image_digest, image_ref, state, scanned_at,
                                        critical, high, fixable_critical, fixable_high)
          VALUES ($1, 'registry.example.com/app@' || $1, $2,
-                 CASE WHEN $3 THEN now() END, $4, $5, $4, $5)",
+                 CASE WHEN $3 THEN now() END, $4, $5, $4, $5)
+         ON CONFLICT (image_digest, arch) DO UPDATE
+             SET state = EXCLUDED.state, scanned_at = EXCLUDED.scanned_at,
+                 critical = EXCLUDED.critical, high = EXCLUDED.high,
+                 fixable_critical = EXCLUDED.fixable_critical,
+                 fixable_high = EXCLUDED.fixable_high",
     )
     .bind(digest)
     .bind(state)
@@ -612,4 +623,371 @@ async fn attention_lists_security_findings() {
         "{list}"
     );
     assert!(!has(&list, "image_vulnerabilities", "exposed"), "{list}");
+}
+
+/// A deployment request of `resource` in `state`.
+async fn request(
+    db: &TestDatabase,
+    resource: &str,
+    state: &str,
+    requested_by: Option<uuid::Uuid>,
+    approver_role: Option<uuid::Uuid>,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployment_requests (id, org_id, project_id, environment_id, resource_id,
+                                          number, trigger, state, required_approvals,
+                                          approver_role_id, config, config_hash, replicas,
+                                          requested_by, requested_label, expires_at)
+         SELECT $1, r.org_id, r.project_id, r.environment_id, r.id,
+                1 + (SELECT count(*) FROM deployment_requests x WHERE x.resource_id = r.id)::int,
+                'deploy', $3, 1, $5, '{}', 'h', 1, $4, 'someone', now() + interval '1 day'
+         FROM resources r WHERE r.id = $2::uuid",
+    )
+    .bind(id)
+    .bind(resource)
+    .bind(state)
+    .bind(requested_by)
+    .bind(approver_role)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Approvals wait for the users who can decide them: never one's own,
+/// never one already decided, never without `deploy:approve` (or the
+/// environment's approver role).
+#[tokio::test]
+async fn approvals_count_only_what_the_caller_can_decide() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let core = add_server(&db, "core-1", true).await;
+    let shop = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let prod = shop["environments"][0]["id"].as_str().unwrap().to_owned();
+    let shop_api = app(&o, &prod, "shop-api", core).await;
+    let web = app(&o, &prod, "web", core).await;
+    let owner_id = owner.id.as_uuid();
+    // The owner's own request; Kubeify's (an image update); one the owner
+    // already approved; one only owners may approve; a decided one.
+    request(&db, &shop_api, "pending", Some(owner_id), None).await;
+    request(&db, &shop_api, "pending", None, None).await;
+    let approved = request(&db, &web, "pending", None, None).await;
+    sqlx::query(
+        "INSERT INTO deployment_approvals (request_id, user_id, user_label, decision)
+         VALUES ($1, $2, 'owner', 'approve')",
+    )
+    .bind(approved)
+    .bind(owner_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    request(
+        &db,
+        &web,
+        "pending",
+        None,
+        Some(BuiltinRole::Owner.id().as_uuid()),
+    )
+    .await;
+    request(&db, &web, "rejected", None, None).await;
+
+    let waiting = |list: &Value| -> Option<i64> {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "approvals_waiting")
+            .map(|i| i["count"].as_i64().unwrap())
+    };
+    let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    assert_eq!(waiting(&list), Some(2), "{list}");
+
+    // A maintainer: everything pending but the owners-only one.
+    let maintainer = user(&db, "maintainer@example.com").await;
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": maintainer.id, "role_id": BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
+    let m = Api::new(&s, Some(&maintainer));
+    let list = expect(&m.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    assert_eq!(waiting(&list), Some(3), "{list}");
+
+    // A viewer (and a deployer) can't approve: no approval item at all.
+    for (email, role) in [
+        ("viewer@example.com", BuiltinRole::Viewer),
+        ("deployer@example.com", BuiltinRole::Deployer),
+    ] {
+        let u = user(&db, email).await;
+        common::add_member(
+            &o,
+            &format!("/api/v1/orgs/{org}/members"),
+            json!({"user_id": u.id, "role_id": role.id().to_string()}),
+        )
+        .await;
+        let a = Api::new(&s, Some(&u));
+        let list = expect(&a.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+        assert_eq!(waiting(&list), None, "{email}: {list}");
+    }
+}
+
+/// `vulnerability.found` names the image as each recipient references it:
+/// the same digest pulled through two orgs' repositories never shows one
+/// org's repository name to the other.
+#[tokio::test]
+async fn vulnerability_announcements_use_each_resources_own_reference() {
+    use kubeify_core::vulnscan::{Counts, Finding, Severity, Summary};
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let core = add_server(&db, "core-1", true).await;
+    let env_of = |v: &Value| v["environments"][0]["id"].as_str().unwrap().to_owned();
+    let a_env = env_of(&expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Alpha", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    ));
+    let other = expect(&o.post("/api/v1/orgs", json!({"name": "Bravo"})).await, 201)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b_env = env_of(&expect(
+        &o.post(
+            &format!("/api/v1/orgs/{other}/projects"),
+            json!({"name": "Bravo app", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    ));
+    // The test drives scans itself: the scan leader stays out of it.
+    sqlx::query("UPDATE vuln_scan_policy SET enabled = false")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let a_ref = format!("registry.example.com/alpha/app@{D1}");
+    let b_ref = format!("registry.example.com/bravo-private/secret-name@{D1}");
+    let a = app(&o, &a_env, "alpha-app", core).await;
+    release_of(&db, &a, &a_ref).await;
+    let b = app(&o, &b_env, "bravo-app", core).await;
+    release_of(&db, &b, &b_ref).await;
+    // Scanned through org A's reference.
+    sqlx::query(
+        "INSERT INTO image_vuln_scans (image_digest, image_ref, state, scanned_at)
+         VALUES ($1, $2, 'ok', now())
+         ON CONFLICT (image_digest, arch) DO UPDATE
+             SET image_ref = EXCLUDED.image_ref, state = 'ok', scanned_at = now()",
+    )
+    .bind(D1)
+    .bind(&a_ref)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let summary = Summary {
+        counts: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        fixable: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        findings: vec![Finding {
+            id: "CVE-2026-0001".into(),
+            severity: Severity::Critical,
+            package: "openssl".into(),
+            installed: "3.0.0".into(),
+            fixed: Some("3.0.1".into()),
+            source: "os".into(),
+            title: None,
+            url: None,
+        }],
+        ..Summary::default()
+    };
+    kubeify_server::vulnscan::announce(s.state(), D1, "", &summary).await;
+    let found: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT target_id, metadata FROM audit_log WHERE action = 'vulnerability.found'
+         ORDER BY target_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (target, meta) in &found {
+        let want = if *target == a { &a_ref } else { &b_ref };
+        assert_eq!(meta["image"], want.as_str(), "{target}: {meta}");
+        assert_eq!(meta["image_digest"], D1, "{meta}");
+    }
+    let leaked = found
+        .iter()
+        .find(|(t, _)| *t == b)
+        .map(|(_, m)| m.to_string())
+        .unwrap();
+    assert!(!leaked.contains("alpha/app"), "{leaked}");
+}
+
+/// Scan results are per digest and server architecture: the same
+/// multi-platform digest on an amd64 and an arm64 server shows each
+/// resource its own platform's findings. A claimed scan batch keeps its ID
+/// (the agent command key) until its outcomes are stored.
+#[tokio::test]
+async fn scans_are_per_platform_and_batches_keep_their_id() {
+    use kubeify_db::vulnscan as vdb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    // The test drives scans itself: the scan leader stays out of it.
+    sqlx::query("UPDATE vuln_scan_policy SET enabled = false")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let amd = add_server(&db, "amd-1", true).await;
+    let arm = add_server(&db, "arm-1", true).await;
+    for (server, arch) in [(amd, "x86_64"), (arm, "aarch64")] {
+        sqlx::query("UPDATE servers SET arch = $2 WHERE id = $1")
+            .bind(server.as_uuid())
+            .bind(arch)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let shop = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let prod = shop["environments"][0]["id"].as_str().unwrap().to_owned();
+    let on_amd = app(&o, &prod, "on-amd", amd).await;
+    release(&db, &on_amd, D1).await;
+    let on_arm = app(&o, &prod, "on-arm", arm).await;
+    release(&db, &on_arm, D1).await;
+
+    // Requested by each server: one row per architecture.
+    let reference = format!("registry.example.com/app@{D1}");
+    assert!(
+        vdb::request(&db.pool, D1, &reference, amd.as_uuid(), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        vdb::request(&db.pool, D1, &reference, arm.as_uuid(), None)
+            .await
+            .unwrap()
+    );
+    let mut conn = db.pool.acquire().await.unwrap();
+    let first = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].arch, "x86_64");
+    // Claimed again (a new leader): the same batch, the same command key.
+    let again = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(
+        kubeify_server::vulnscan::batch_key(again.id),
+        format!("vulnscan:{}", first.id)
+    );
+    let arm_batch = vdb::claim_batch(&mut conn, arm.as_uuid(), 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(arm_batch.id, first.id);
+    assert_eq!(arm_batch.items[0].arch, "aarch64");
+
+    let summary = |critical: i32| {
+        let c = json!({"critical": critical, "high": 0, "medium": 0, "low": 0, "unknown": 0});
+        json!({"counts": c, "fixable": c, "findings": [], "more_findings": 0})
+    };
+    let (s2, s5) = (summary(2), summary(5));
+    fn outcome<'a>(
+        critical: i32,
+        image_id: &'a str,
+        platform: &'a str,
+        summary: &'a Value,
+    ) -> vdb::Outcome<'a> {
+        vdb::Outcome {
+            state: "ok",
+            error: None,
+            scanner_version: Some("0.76.2"),
+            db_updated_at: None,
+            image_id: Some(image_id),
+            platform: Some(platform),
+            critical,
+            high: 0,
+            fixable_critical: critical,
+            fixable_high: 0,
+            summary: Some(summary),
+        }
+    }
+    let started = time::OffsetDateTime::now_utc();
+    vdb::put_outcome(
+        &db.pool,
+        D1,
+        "x86_64",
+        started,
+        &outcome(2, "sha256:aaa", "linux/amd64", &s2),
+    )
+    .await
+    .unwrap();
+    vdb::put_outcome(
+        &db.pool,
+        D1,
+        "aarch64",
+        started,
+        &outcome(5, "sha256:bbb", "linux/arm64", &s5),
+    )
+    .await
+    .unwrap();
+    // Stored: nothing left to claim; a new request is a new batch.
+    assert!(
+        vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    vdb::request(&db.pool, D1, &reference, amd.as_uuid(), None)
+        .await
+        .unwrap();
+    let next = vdb::claim_batch(&mut conn, amd.as_uuid(), 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(next.id, first.id);
+    drop(conn);
+
+    sqlx::query("UPDATE vuln_scan_policy SET enabled = true")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    assert_eq!(item(&list, "image_vulnerabilities", "on-amd")["count"], 2);
+    assert_eq!(item(&list, "image_vulnerabilities", "on-arm")["count"], 5);
+    let view = expect(
+        &o.get(&format!("/api/v1/resources/{on_arm}/vulnerabilities"))
+            .await,
+        200,
+    );
+    assert_eq!(view["fixable"]["critical"], 5, "{view}");
 }

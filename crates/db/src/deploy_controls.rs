@@ -891,6 +891,60 @@ pub async fn list_requests<'e>(
     .await?)
 }
 
+/// A pending request someone may still decide (see [`awaiting_decision`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undecided {
+    /// The request.
+    pub id: Uuid,
+    /// Its environment's project.
+    pub project_id: ProjectId,
+    /// Its environment.
+    pub environment_id: EnvironmentId,
+    /// Its resource.
+    pub resource_id: ResourceId,
+    /// The resource's project (its `resource:read` target).
+    pub resource_project_id: ProjectId,
+    /// The resource's environment.
+    pub resource_environment_id: EnvironmentId,
+    /// Approver role the environment requires.
+    pub approver_role_id: Option<Uuid>,
+    /// Requester.
+    pub requested_by: Option<UserId>,
+}
+
+/// Pending requests of `org` that `user` neither made nor decided yet,
+/// newest first, at most `limit`: the candidates of an approver's "waiting
+/// for you" count (one query; the caller applies the permission checks).
+pub async fn awaiting_decision<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+    user: UserId,
+    limit: i64,
+) -> Result<Vec<Undecided>, DbError> {
+    Ok(sqlx::query_as!(
+        Undecided,
+        r#"SELECT dr.id, dr.project_id AS "project_id: ProjectId",
+                  dr.environment_id AS "environment_id: EnvironmentId",
+                  dr.resource_id AS "resource_id: ResourceId",
+                  r.project_id AS "resource_project_id: ProjectId",
+                  r.environment_id AS "resource_environment_id: EnvironmentId",
+                  dr.approver_role_id, dr.requested_by AS "requested_by: UserId"
+           FROM deployment_requests dr
+           JOIN resources r ON r.id = dr.resource_id
+           WHERE dr.org_id = $1 AND dr.state = 'pending'
+             AND dr.requested_by IS DISTINCT FROM $2
+             AND NOT EXISTS (SELECT 1 FROM deployment_approvals a
+                             WHERE a.request_id = dr.id AND a.user_id = $2)
+           ORDER BY dr.created_at DESC, dr.id DESC
+           LIMIT $3"#,
+        org as OrgId,
+        user as UserId,
+        limit,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Open requests (pending or approved) of a resource, oldest first.
 pub async fn open_requests<'e>(
     e: impl PgExecutor<'e>,

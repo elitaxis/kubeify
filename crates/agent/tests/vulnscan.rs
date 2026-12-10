@@ -57,6 +57,7 @@ fn command(images: &[&str], db_max_age_seconds: u32) -> pb::ImageScan {
         top_findings: 20,
         cpu_millis: 2000,
         memory_mib: 2048,
+        platform: String::new(),
     }
 }
 
@@ -93,6 +94,12 @@ async fn scans_an_old_image_offline_with_the_cached_database() {
         return skip(&format!("scanning unavailable here: {}", first.error));
     }
     assert_eq!(first.status, "ok", "{}", first.error);
+    // What was scanned: the local (platform-specific) image.
+    assert!(first.image_id.starts_with("sha256:"), "{}", first.image_id);
+    assert_eq!(
+        first.platform,
+        vulnscan::docker_platform(std::env::consts::ARCH).unwrap()
+    );
     assert!(r.scanner_version.starts_with("0."), "{}", r.scanner_version);
     assert!(!r.db_updated_at.is_empty());
     let s: Summary = serde_json::from_str(&first.summary_json).unwrap();
@@ -123,6 +130,21 @@ async fn scans_an_old_image_offline_with_the_cached_database() {
         offline.reports[0].error
     );
     assert!(offline.db_error.is_empty());
+
+    // The local image is checked against the platform the server keys the
+    // results by before anything is scanned.
+    let mut other = command(&[OLD_IMAGE], 0);
+    other.platform = "linux/s390x".into();
+    let r = kubeify_agent::docker::vulnscan::scan(&rt, &other, &Quiet, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(r.reports[0].status, "failed");
+    assert!(
+        r.reports[0].error.contains("not linux/s390x"),
+        "{}",
+        r.reports[0].error
+    );
+    assert!(r.reports[0].image_id.is_empty());
 
     // Nothing is left behind: no scanner containers, no saved images.
     assert!(
