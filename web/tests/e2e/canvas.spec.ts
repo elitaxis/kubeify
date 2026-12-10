@@ -267,6 +267,43 @@ test.describe("canvas", () => {
     await expect(tile(page, "api")).not.toContainText("#1483")
   })
 
+  test("a rolling deploy shows its phases and its old and new replicas live", async ({ page }) => {
+    await installSampleApi(page, { apiDeploying: true })
+    const at = (ms: number) => new Date(Date.now() - ms).toISOString()
+    await page.routeWebSocket(/\/deployments\/[^/]+\/events/, (ws) => {
+      ws.send(
+        JSON.stringify({
+          type: "snapshot",
+          deployment: {
+            id: sampleIds.dep.d1483, number: 1483, resource_id: sampleIds.res.api, environment_id: sampleIds.env.production, server_id: sampleIds.servers.ams1,
+            release_id: sampleIds.dep.d1483, state: "deploying", trigger: "deploy", current: false, kept_previous: false, built_images: [], config_hash: "c0ffee",
+            commit: "e71d0c38aa41b0c2", image: "ghcr.io/larchwood/api:4.12.2", image_digest: null, replicas: 3, requested_by: null, requested_label: "mira",
+            rollback_available: false, source_type: "image", builder: null, origin: null, created_at: at(90_000), started_at: at(90_000), finished_at: null, duration_seconds: null,
+            stages: [
+              { stage: "queued", state: "succeeded", started_at: at(90_000), finished_at: at(88_000), message: "" },
+              { stage: "build", state: "skipped", started_at: null, finished_at: null, message: "" },
+              { stage: "push", state: "skipped", started_at: null, finished_at: null, message: "" },
+              {
+                stage: "roll_out", state: "running", started_at: at(88_000), finished_at: null, message: "health: api-7c1d-1 is healthy (1/3)",
+                rollout: { strategy: "rolling", phase: "health", detail: "api-7c1d-1 is healthy (1/3)", old_total: 3, old_serving: 3, new_total: 3, new_healthy: 1 },
+              },
+              { stage: "healthy", state: "pending", started_at: null, finished_at: null, message: "" },
+            ],
+          },
+        }),
+      )
+    })
+    await page.goto(canvasPath("&resource=api&tab=deployments"))
+    await hydrated(page)
+    const rollout = panel(page).getByRole("list", { name: "Rollout" })
+    await expect(rollout).toBeVisible()
+    await expect(rollout.getByRole("listitem")).toHaveText([/Pull.*done/, /Start new.*done/, /Health gate.*in progress/, /Switch traffic.*not started/, /Drain old.*not started/])
+    await expect(panel(page).getByText("Rolling update: new replicas pass the health gate before the old ones stop.")).toBeVisible()
+    await expect(panel(page).getByText("3 serving")).toBeVisible()
+    await expect(panel(page).getByText("1 of 3 healthy")).toBeVisible()
+    await expectAccessibleInBothThemes(page)
+  })
+
   test("closing replaces the URL, so Back doesn't reopen the panel", async ({ page }) => {
     await installSampleApi(page)
     await page.goto("/projects")

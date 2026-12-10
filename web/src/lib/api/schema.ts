@@ -4966,6 +4966,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/image-updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A resource's image updates (`resource:read`). */
+        get: operations["getImageUpdates"];
+        /**
+         * Turns image updates on or off (`resource:update` and `deploy:create`:
+         *     an enabled watch deploys on its own). Audited as
+         *     `resource.image_updates`.
+         */
+        put: operations["setImageUpdates"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/image-updates/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks the watched tags now (`deploy:create`). With image updates on, a
+         *     new digest starts a deployment as a scheduled check would; with them
+         *     off, the result only says whether one is available.
+         */
+        post: operations["checkImageUpdates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/kubernetes": {
         parameters: {
             query?: never;
@@ -8693,6 +8736,8 @@ export interface components {
             branch: string;
             /** @description Full 40-character commit SHA the build is pinned to. */
             commit: string;
+            /** @description Image updates: the new digest (`sha256:…`) of the watched tag. */
+            digest?: string | null;
             /**
              * @description Pull requests: the head repository is a fork of the base repository
              *     (untrusted code; never receives secrets).
@@ -10970,6 +11015,54 @@ export interface components {
              */
             server_id: string;
         };
+        /** @description Changes a resource's image updates. */
+        ImageUpdatesRequest: {
+            /** @description Roll out new digests automatically. */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Minutes between checks (5–10080; default 60).
+             */
+            interval_minutes?: number | null;
+        };
+        /** @description A resource's image updates. */
+        ImageUpdatesView: {
+            /**
+             * @description Whether anything can be watched (an image by tag, or compose
+             *     services pulling images by tag, of a deployed release).
+             */
+            eligible: boolean;
+            /** @description Roll out new digests of the watched tags automatically. */
+            enabled: boolean;
+            /** @description What is watched. */
+            images: components["schemas"]["WatchedImageView"][];
+            /** @description Why not (when `eligible` is false). */
+            ineligible_reason?: string | null;
+            /**
+             * Format: int32
+             * @description Minutes between checks (each check is jittered by up to a tenth).
+             */
+            interval_minutes: number;
+            /**
+             * Format: date-time
+             * @description The last check.
+             */
+            last_checked_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The deployment the last update started.
+             */
+            last_deployment_id?: string | null;
+            /** @description What the last check found or why it failed. */
+            last_message?: string | null;
+            /** @description `up_to_date`, `update_found`, `waiting`, `not_eligible` or `error`. */
+            last_result?: string | null;
+            /**
+             * Format: date-time
+             * @description The next check (while enabled).
+             */
+            next_check_at?: string | null;
+        };
         /** @description Registers an existing GitHub App. */
         ImportAppRequest: {
             /** @description API URL (default derived from `web_url`). */
@@ -12930,7 +13023,7 @@ export interface components {
          * @description What triggered a deployment request.
          * @enum {string}
          */
-        OriginKind: "manual" | "push" | "pull_request";
+        OriginKind: "manual" | "push" | "pull_request" | "image_update";
         /** @description Operating system. */
         OsFacts: {
             /** @description `x86_64` or `aarch64`. */
@@ -14861,6 +14954,61 @@ export interface components {
             /** @description The release it returns to. */
             target_version?: string | null;
         };
+        /** @description A rollout's live state (the `roll_out` stage of a deployment). */
+        RolloutProgress: {
+            /** @description Compose stacks: the service rolling out now. */
+            component?: string | null;
+            /** @description The phase's last message. */
+            detail?: string | null;
+            /**
+             * Format: int32
+             * @description Of those, past the health gate.
+             */
+            new_healthy?: number | null;
+            /**
+             * Format: int32
+             * @description New replicas this rollout starts.
+             */
+            new_total?: number | null;
+            /**
+             * Format: int32
+             * @description Of those, still serving.
+             */
+            old_serving?: number | null;
+            /**
+             * Format: int32
+             * @description Replicas of the previous release when the rollout started (kept
+             *     ones included).
+             */
+            old_total?: number | null;
+            /**
+             * @description Current phase: `pull`, `pre_deploy`, `stop_old`, `start`, `health`,
+             *     `switch`, `post_deploy`, `drain`, `healthy` (done). Absent until the
+             *     agent reports.
+             */
+            phase?: string | null;
+            /**
+             * @description Why `stop_first`: `database` (one server per data volume) or
+             *     `host_network` (replicas hold the host's ports).
+             */
+            reason?: string | null;
+            /**
+             * Format: int32
+             * @description Compose stacks: the number of services.
+             */
+            service_count?: number | null;
+            /**
+             * Format: int32
+             * @description Compose stacks: its position (1-based) and the number of services.
+             */
+            service_index?: number | null;
+            /**
+             * @description How running replicas are replaced: `rolling` (new replicas pass the
+             *     health gate before old ones stop), `stop_first` (old replicas stop
+             *     first; see `reason`), or in Kubernetes mode `blue_green`/`canary`.
+             */
+            strategy?: string | null;
+        };
         /** @description How a new release replaces the running one. */
         RolloutStrategy: {
             /**
@@ -15980,6 +16128,7 @@ export interface components {
             finished_at?: string | null;
             /** @description Last message. */
             message: string;
+            rollout?: components["schemas"]["RolloutProgress"] | null;
             /** @description `queued`, `build`, `push`, `roll_out`, `healthy`. */
             stage: string;
             /** @description Started. */
@@ -17168,6 +17317,17 @@ export interface components {
              */
             name: string;
         };
+        /** @description One image the watch follows. */
+        WatchedImageView: {
+            /** @description The digest the current release runs. */
+            current_digest?: string | null;
+            /** @description The reference as configured (a tag). */
+            image: string;
+            /** @description The digest the tag pointed at in the last check. */
+            latest_digest?: string | null;
+            /** @description Compose stacks: the service. */
+            service?: string | null;
+        };
         /** @description What the webhook endpoint answers. */
         WebhookAck: {
             /**
@@ -17452,6 +17612,8 @@ export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest']
 export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaIgnoreContractHostRequest = components['schemas']['IgnoreContractHostRequest'];
 export type SchemaIgnoredHostView = components['schemas']['IgnoredHostView'];
+export type SchemaImageUpdatesRequest = components['schemas']['ImageUpdatesRequest'];
+export type SchemaImageUpdatesView = components['schemas']['ImageUpdatesView'];
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportClusterRequest = components['schemas']['ImportClusterRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
@@ -17676,6 +17838,7 @@ export type SchemaRoleRequest = components['schemas']['RoleRequest'];
 export type SchemaRoleSummary = components['schemas']['RoleSummary'];
 export type SchemaRollbackRequest = components['schemas']['RollbackRequest'];
 export type SchemaRollbackView = components['schemas']['RollbackView'];
+export type SchemaRolloutProgress = components['schemas']['RolloutProgress'];
 export type SchemaRolloutStrategy = components['schemas']['RolloutStrategy'];
 export type SchemaRotateCredentialsRequest = components['schemas']['RotateCredentialsRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
@@ -17805,6 +17968,7 @@ export type SchemaVolumeAccessMode = components['schemas']['VolumeAccessMode'];
 export type SchemaVolumeList = components['schemas']['VolumeList'];
 export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
+export type SchemaWatchedImageView = components['schemas']['WatchedImageView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
 export type SchemaWeekday = components['schemas']['Weekday'];
 export type SchemaWouldPublish = components['schemas']['WouldPublish'];
@@ -31441,6 +31605,133 @@ export interface operations {
             };
             /** @description Invalid input. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings and the last check. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImageUpdatesRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description Missing resource:update or deploy:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Nothing to watch (`reason: not_eligible`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Interval out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The check ran (its outcome is `last_result`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description Missing deploy:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

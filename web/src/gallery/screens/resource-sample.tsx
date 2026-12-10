@@ -58,7 +58,9 @@ function stages(finishedAt: number, build: boolean): StageView[] {
   return plan.map(([stage, seconds]) => {
     const started = at
     at += seconds
-    return { stage, state: seconds === 0 ? "skipped" : "succeeded", started_at: iso(started), finished_at: iso(at), message: "" }
+    const rollout =
+      stage === "roll_out" ? { strategy: "rolling", phase: "healthy", detail: "3 replica(s) serving", old_total: 3, old_serving: 0, new_total: 3, new_healthy: 3 } : undefined
+    return { stage, state: seconds === 0 ? "skipped" : "succeeded", started_at: iso(started), finished_at: iso(at), message: "", ...(rollout ? { rollout } : {}) }
   })
 }
 

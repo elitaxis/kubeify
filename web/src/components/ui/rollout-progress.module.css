@@ -1,0 +1,108 @@
+/* A rollout: the strategy in one sentence, the phases as a ruled row of steps (done ones checked, the one
+   running marked with the progress dot, the rest quiet), then old and new replicas. Color only in dots. */
+.rollout {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.strategy,
+.service {
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: var(--text-sm);
+}
+
+.service {
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+}
+
+.phases {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+  list-style: none;
+}
+
+.phase {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.75rem;
+  padding: 0 var(--space-3);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.phase:first-child {
+  padding-left: 0;
+}
+
+.phase + .phase {
+  border-left: 1px solid var(--color-border);
+}
+
+.phase[data-state="current"] {
+  font-weight: var(--weight-medium);
+}
+
+.phase[data-state="waiting"] {
+  color: var(--color-text-3);
+}
+
+.icon {
+  width: 0.875rem !important;
+  height: 0.875rem !important;
+}
+
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+}
+
+.counts div {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.counts dt {
+  color: var(--color-text-3);
+}
+
+.counts dd {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+  margin: 0;
+}
+
+.rollout[data-compact] .phase {
+  min-height: 2.25rem;
+}
+
+@media (max-width: 56.25rem) {
+  .phase {
+    padding: 0 var(--space-2);
+  }
+
+  .phase:first-child {
+    padding-left: 0;
+  }
+
+  .phase + .phase {
+    border-left: 0;
+  }
+
+  .rollout[data-compact] .phase {
+    min-height: 2.75rem;
+  }
+}
