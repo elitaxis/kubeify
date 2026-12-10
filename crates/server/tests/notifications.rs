@@ -262,9 +262,32 @@ fn count(v: &[String], what: &str) -> usize {
 
 // ------------------------------------------------------------------ tests
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// The body awaits one future per source (image updates, automatic
+/// security updates and image scans added theirs), and debug code does not
+/// reuse stack slots: more than the 2 MiB of a test thread. It runs on a
+/// thread of its own with a large stack (as `k8s_workloads.rs` does); the
+/// server's tasks still run on ordinary runtime workers.
+#[test]
+fn every_source_reaches_the_right_channels_exactly_once() {
+    let body = std::thread::Builder::new()
+        .name("notifications-every-source".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(every_source());
+        })
+        .unwrap();
+    if let Err(e) = body.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-async fn every_source_reaches_the_right_channels_exactly_once() {
+async fn every_source() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let org = org.to_string();
