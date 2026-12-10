@@ -2310,6 +2310,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     is published, no firewall or network changes, no new container. The
     process Docker reports must carry the container's ID in its cgroup
     (the agent shares Docker's PID namespace), otherwise nothing is bound.
+    The cgroup check and the namespace go through one handle on the process
+    (a pidfd on Linux 5.8+, plus its `/proc/<pid>` directory, files opened
+    relative to it), and the bind thread joins that namespace file, so a
+    PID reused in between cannot put the socket elsewhere; the container
+    (ID, PID, namespace) is confirmed again before the route is installed
+    (Sol R1 #10).
     Bounded: 64 connections at once, 8 KiB heads within 5 s, one request
     per connection; Traefik rate-limits the catch-all per client (50/s,
     burst 100).
