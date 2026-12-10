@@ -27,7 +27,7 @@ import { PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
 import styles from "./account.module.css"
 import screen from "@/features/shared/screens.module.css"
 import { ReauthCancelled, useReauth } from "./reauth"
-import { defaultPasskeyName, PasskeyNameField, RecoveryCodesView, registerPasskey, TotpSetup } from "./second-factor"
+import { defaultPasskeyName, PasskeyNameField, RecoveryCodesStep, registerPasskey, TotpSetup } from "./second-factor"
 
 const refreshAccount = () => invalidate("/me", "/me/passkeys", "/me/identities")
 
@@ -164,7 +164,7 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
               <span className={styles.factorLabel}>Authenticator app</span>
               {factor.totp ? <Status tone="success" label="On" /> : <Status tone="idle" label="Off" />}
             </span>
-            {factor.totp ? (
+            {enrolling ? null : factor.totp ? (
               <Button
                 size="sm"
                 onClick={async () => {
@@ -179,13 +179,13 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
               >
                 Turn off
               </Button>
-            ) : enrolling ? null : (
+            ) : (
               <Button size="sm" variant="primary" onClick={() => setEnrolling(true)}>
                 Set up
               </Button>
             )}
           </div>
-          {factor.totp && factor.recovery_codes_remaining >= 0 ? (
+          {factor.totp && factor.recovery_codes_remaining >= 0 && !enrolling && !codes ? (
             <div className={styles.factorRow}>
               <span className={styles.factorName}>
                 <span className={styles.factorLabel}>Recovery codes</span>
@@ -208,30 +208,16 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
             </div>
           ) : null}
         </div>
-        {enrolling && !factor.totp ? (
+        {/* Stays mounted once the app is on: confirming returns the recovery codes, shown in this same step. */}
+        {enrolling ? (
           <TotpSetup
             start={() => run((proof) => api.post<TotpEnrollment>("/me/totp", proof))}
             onConfirmed={() => void onChange()}
             onDone={() => setEnrolling(false)}
+            onCancel={() => setEnrolling(false)}
           />
         ) : null}
-        {enrolling && !factor.totp ? (
-          <div>
-            <Button size="sm" variant="ghost" onClick={() => setEnrolling(false)}>
-              Cancel
-            </Button>
-          </div>
-        ) : null}
-        {codes ? (
-          <>
-            <RecoveryCodesView codes={codes} />
-            <div>
-              <Button size="sm" variant="primary" onClick={() => setCodes(null)}>
-                Done
-              </Button>
-            </div>
-          </>
-        ) : null}
+        {codes ? <RecoveryCodesStep codes={codes} size="sm" onDone={() => setCodes(null)} /> : null}
       </div>
     </Section>
   )

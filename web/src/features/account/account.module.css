@@ -26,6 +26,11 @@
   color: var(--color-text-2);
 }
 
+.codesStep {
+  display: grid;
+  gap: var(--space-4);
+}
+
 .codesBlock {
   display: grid;
   gap: var(--space-4);

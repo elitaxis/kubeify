@@ -43,7 +43,11 @@ test("first run: setup, TOTP enrollment, sign out, sign in with TOTP", async ({ 
   await review(page, "setup-recovery-codes")
   saveOwnerInfo({ totpSecret: secret, lastStep: enrollStep })
 
-  await page.getByRole("button", { name: "Continue to Kubeify" }).click()
+  // Leaving needs the explicit acknowledgement: nothing shows these codes again.
+  const done = page.getByRole("button", { name: "Continue to Kubeify" })
+  await expect(done).toBeDisabled()
+  await page.getByRole("checkbox", { name: "I’ve saved these codes somewhere safe" }).click()
+  await done.click()
   await expect(page).toHaveURL(/\/projects$/)
   await expect(page.getByRole("heading", { level: 1, name: "Projects" })).toBeVisible()
   // The single org shows by name, without a switcher.

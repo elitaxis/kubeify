@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
-import { owner, unique } from "./support/backend"
+import { Api, defaultOrg, inviteMember, owner, ownerStatePath, roleId, totp, totpStep, unique } from "./support/backend"
 import { review, settledPage } from "./support/ui"
 
 // Creating a token needs a recent sign-in; past 10 minutes the dashboard asks for the password first.
@@ -69,6 +69,46 @@ test("profile and security show the real account", async ({ page }) => {
   await expect(twoFactor.getByText("On", { exact: true })).toBeVisible()
   await expect(twoFactor.getByText(/codes left/)).toBeVisible()
   await review(page, "account-security")
+})
+
+// A member without two-factor turns on an authenticator app: the recovery codes appear in the same step,
+// and it closes only after they're confirmed saved.
+test("turning on an authenticator app shows the recovery codes right away", async ({ browser }, testInfo) => {
+  const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
+  const api = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(api)
+  const member = await inviteMember(api, org.id, await roleId(api, org.id, "viewer"), "totp-enroll", testInfo.outputPath("member-state.json"), baseURL)
+  await api.dispose()
+
+  const context = await browser.newContext({ storageState: member.statePath, viewport: { width: 1280, height: 800 } })
+  const page = await context.newPage()
+  await page.goto("/account/security")
+  await settledPage(page)
+  const twoFactor = page.getByRole("region", { name: "Two-factor authentication" })
+  await expect(twoFactor.getByText("Off", { exact: true })).toBeVisible()
+  await twoFactor.getByRole("button", { name: "Set up" }).click()
+
+  await expect(twoFactor.getByRole("img", { name: "QR code for your authenticator app" })).toBeVisible()
+  const secret = (await twoFactor.getByRole("button", { name: "Copy setup key" }).locator("xpath=preceding-sibling::code").textContent())?.trim() ?? ""
+  expect(secret).toMatch(/^[A-Z2-7]{16,}$/)
+  await twoFactor.getByLabel("Code from the app").fill(totp(secret, totpStep()))
+
+  const codes = twoFactor.getByRole("list", { name: "Recovery codes" }).getByRole("listitem")
+  await expect(codes).toHaveCount(10)
+  await expect(twoFactor.getByText("On", { exact: true })).toBeVisible()
+  // The codes stay up while the account reloads; nothing that would replace them is offered meanwhile.
+  await expect(codes).toHaveCount(10)
+  await expect(twoFactor.getByRole("button", { name: "Generate new codes" })).toHaveCount(0)
+  await expect(twoFactor.getByRole("button", { name: "Cancel" })).toHaveCount(0)
+  await review(page, "account-security-recovery-codes")
+
+  const done = twoFactor.getByRole("button", { name: "Done" })
+  await expect(done).toBeDisabled()
+  await twoFactor.getByRole("checkbox", { name: "I’ve saved these codes somewhere safe" }).click()
+  await done.click()
+  await expect(codes).toHaveCount(0)
+  await expect(twoFactor.getByText("10 codes left")).toBeVisible()
+  await context.close()
 })
 
 test("the account menu and the palette reach account pages", async ({ page }) => {
