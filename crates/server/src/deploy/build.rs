@@ -1126,6 +1126,10 @@ pub async fn run(
                 "cap_drop": s.cap_drop,
                 "read_only": s.read_only,
                 "init": s.init,
+                "container_name": s.container_name,
+                // The reference as written (tag), before pinning: image
+                // updates watch it.
+                "requested_image": s.image,
                 "environment": s.environment.iter().map(|e| json!({
                     "name": e.name, "secret": e.secret,
                     "value": if e.secret { Value::Null } else { Value::String(e.value.clone()) },
@@ -1552,9 +1556,16 @@ fn service_workload(
         .collect();
     w.files = Vec::new();
     w.aliases = vec![format!("{}-{}", resource.slug, name.replace('_', "-"))];
+    // `container_name` is another host name on the stack's network (the
+    // containers keep their per-rollout names: old and new replicas of a
+    // service run side by side during a rolling update).
+    let mut stack_aliases = vec![name.clone()];
+    if let Some(c) = svc["container_name"].as_str().filter(|c| *c != name) {
+        stack_aliases.push(c.to_owned());
+    }
     w.extra_networks = vec![pb::NetworkAttachment {
         name: naming::stack_network(resource.id.as_uuid()),
-        aliases: vec![name.clone()],
+        aliases: stack_aliases,
     }];
     w.cap_add = str_list(&svc["cap_add"]);
     w.cap_drop = str_list(&svc["cap_drop"]);
