@@ -2449,8 +2449,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   against its pull limit) asking for an index first (the digest `docker
   pull` records), with the registry credentials a deploy would use; Docker
   token authentication (`WWW-Authenticate: Bearer`) and Basic are
-  followed; the credentials go to a token realm only on the registry's own
-  site. A 429 defers the next check by its `Retry-After` (1 h without
+  followed; the credentials go only to the registry's exact origin
+  (scheme, host and port) and, across origins, only to the known token
+  service of that registry (`TOKEN_SERVICES`: `auth.docker.io` for
+  `registry-1.docker.io`/`index.docker.io`, `gitlab.com` for
+  `registry.gitlab.com`; GHCR, Quay, GCR/Artifact Registry, ACR and public
+  ECR serve their token endpoint on the registry host); any other realm is
+  asked for an anonymous token, and a refusal says why (Sol review R1 #6,
+  2026-12-10: the earlier "same registrable domain" rule grouped hosts
+  under public suffixes like `co.uk` and other ports of the registry host).
+  A 429 defers the next check by its `Retry-After` (1 h without
   one), a 5xx by 10 minutes. Requests go through the notification SSRF
   guard (no loopback, link-local, metadata or Kubeify's own networks unless
   allowed; no redirects); registries on `localhost` are spoken to over
@@ -2461,7 +2469,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   interval), allowed sources, runtime policies, quotas, approvals (a
   deployment request), the health gate and keeping the previous release on
   failure all apply. It deploys the resource's current settings, like a
-  push deploy. A digest set is started once: when its deploy fails, the
+  push deploy, **with the checked digests pinned** (Sol review R1 #3,
+  2026-12-10): the request carries every watched image's checked digest
+  (per compose service) into the snapshot (`image_update.pins`, kept with a
+  deployment request through its approval), and the deployment pulls
+  `repo:tag@sha256:<checked>`, never what the tag points at by then; the
+  audited `to` digest is the deployed digest. Before deploying (at start,
+  and again when the deploy job pulls: for a compose stack when its file
+  is read) the watched services and tags must still be what the current
+  release runs and what the resource's settings now pull; otherwise the
+  deployment ends `cancelled` with `configuration_changed`, the release
+  keeps running, and the watch shows **skipped** ("skipped: the
+  configuration changed …"; deploying the change by hand rolls it out). An
+  image update's deployment request keeps `only_if_running`: dispatched
+  after approval onto a resource stopped meanwhile, it is not started; the
+  request goes `stale` (`resource_stopped`, audited
+  `deployment_request.stale`). A digest set is started once: when its deploy fails, the
   next new digest starts another (no retry loop against a broken image).
   The deployments list shows it as "Image update"; `resource.image_update`
   (images, old and new digests, the deployment) and `resource.image_updates`
@@ -2558,10 +2581,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     one the scan is `unavailable` (with the reason), never an error and
     never a deploy failure. Agents of earlier releases, offline servers and
     full disks are `unavailable` too. The last good results stay visible.
+  - **Platform.** Results are per image digest **and CPU architecture of
+    the servers that run it** (`servers.arch`): a multi-platform index
+    digest is a different image on amd64 and arm64 servers (Sol review R1
+    #9, 2026-12-10). The command names the platform (`linux/arm64`); before
+    scanning, the agent checks that the local image is that platform and
+    carries the requested digest, and reports the local image ID and
+    platform it scanned (stored with the result). A resource shows the
+    results for its server's architecture.
   - **Limits.** One scan at a time per server (the agent's lock and the
     control plane's per-server queue), at most four images per command,
     1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
-    workloads win under load.
+    workloads win under load. Each batch is claimed with a stable ID
+    (`image_vuln_scans.batch_id`, kept until its outcomes are stored): the
+    agent command's idempotency key, so a new leader resumes the same
+    command while a different batch never reuses another's result (Sol
+    review R1 #8).
   - **Docker mode only** (**deviation**): images of Kubernetes deployments
     are not in a Docker Engine the agent can save from (they live in the
     cluster's container runtime); their Security tab says so. The control
@@ -2578,7 +2613,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `POST /resources/{id}/vulnerabilities/scan`, `resource:operate`).
     Scanning is on by default and can be turned off for the instance
     (`PUT /vulnerability-scanning/policy`, `instance:servers`).
-  - **What is kept.** One row per image digest (`image_vuln_scans`): the
+  - **What is kept.** One row per image digest and architecture
+    (`image_vuln_scans`, see [n71](#n71)): the scanned local image ID and
+    platform, the
     state, the last scan's time, scanner version and database date, counts
     by severity (all and fixable) and the 50 most severe findings (package,
     installed, fixed version, ID, title, advisory link), most severe first
@@ -2590,14 +2627,19 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     runs, not history.
   - **Events.** `vulnerability.found` (group `vulnerability`, resource
     readers; error severity when a critical one is fixable) on each
-    resource whose current release runs the image, when a scan finds
+    resource whose current release runs the image on that architecture,
+    naming the image as that resource references it (the same digest can
+    be pulled through another org's private repository name; Sol review R1
+    #5), when a scan finds
     fixable critical or high vulnerabilities that were not announced for
     that image (a fingerprint of the fixable critical/high IDs), with a
     system audit entry. Medium and lower are shown, not announced.
   - **Indicators.** The canvas tile (and the phone list) shows "N fixable
     vulnerabilities" with the worst severity when the release's images have
     fixable critical or high ones; `vulnscan::fixable_critical_high` lists
-    them per resource for the caller (`resource:read`); the attention list
+    them per resource of one org for the caller (`resource:read`), from one
+    org-scoped query that sums the distinct images of each release (a
+    compose release's images are its services'); the attention list
     ([n73](#n73)) and the resource's Security tab dot read it.
   - **Fixing.** The Security tab's action is a normal rolling deploy of the
     current configuration: **Rebuild with updated base** for built images
@@ -2638,6 +2680,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Not listed: images that were scanned and have only medium or lower
   findings, failed scans (the Security tab says why), and per-org
   vulnerability totals (the Overview lists per resource).
+  *Cost* (Sol review R1 #11, 2026-12-10): the dashboard polls this list, so
+  each signal stays one small query: vulnerabilities are summed in SQL for
+  the requested org only (counts and IDs, no snapshots; indexes
+  `resources_org_live_idx`, `deployment_requests_org_pending_idx`);
+  `approvals_waiting` is one query of the org's pending requests the
+  caller neither made nor decided, checked in memory, and skipped without
+  a query for callers holding no `deploy:approve` grant in the org.
 
 - <a id="n90"></a>**2026-12-10, spec §12 (dashboard): ruled controls and the
   sign-in canvas, second pass on [n64](#n64).** The owner found the sign-in
