@@ -1,0 +1,196 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT image_digest, image_ref, server_id, state, requested_at, scanned_at, error,\n                scanner_version, db_updated_at, critical, high, fixable_critical, fixable_high,\n                summary, announced\n         FROM image_vuln_scans WHERE image_digest = ANY($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "image_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "image_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "scanned_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "scanned_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "scanner_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "scanner_version"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "db_updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "db_updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "critical",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "critical"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "high",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "high"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "fixable_critical",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "fixable_critical"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "fixable_high",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "fixable_high"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "summary",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "summary"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "announced",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "announced"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "dc44fc6db257d9ee37eade8c5c023f63b15ec921fa6fe09ba9efde08d5f2dc86"
+}

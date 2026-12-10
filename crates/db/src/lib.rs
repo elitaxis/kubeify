@@ -71,6 +71,7 @@ pub mod servers;
 pub mod tenancy;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod vulnscan;
 
 pub use error::DbError;
 pub use leader::{LeaderConfig, LeaderElection, LeaderHandle, Leadership};

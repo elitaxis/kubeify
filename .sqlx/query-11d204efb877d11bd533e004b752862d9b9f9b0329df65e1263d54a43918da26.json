@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT auto_security_updates, auto_security_include_docker\n         FROM host_maintenance_overrides\n         WHERE ($1::uuid IS NOT NULL AND server_id = $1)\n            OR ($2::uuid IS NOT NULL AND cluster_id = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "auto_security_updates",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_overrides",
+            "name": "auto_security_updates"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "auto_security_include_docker",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_overrides",
+            "name": "auto_security_include_docker"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "11d204efb877d11bd533e004b752862d9b9f9b0329df65e1263d54a43918da26"
+}

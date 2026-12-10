@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM host_maintenance_overrides\n             WHERE ($1::uuid IS NOT NULL AND server_id = $1)\n                OR ($2::uuid IS NOT NULL AND cluster_id = $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "40ec66b3116965bc843d87fdb5568cd811c6f95e9be688c269a7ef6a9d8ba22f"
+}

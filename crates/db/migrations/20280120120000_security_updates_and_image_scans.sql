@@ -1,0 +1,74 @@
+-- Security updates (decisions n80-n82): automatic security-only host
+-- updates inside maintenance windows, and vulnerability scans of deployed
+-- images. Expand-only (new columns with defaults, new tables).
+
+-- Instance-wide: install security updates of host packages automatically
+-- inside maintenance windows (never reboots), optionally also Docker and
+-- containerd (a planned outage of the server's workloads).
+ALTER TABLE host_maintenance_policy
+    ADD COLUMN auto_security_updates BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN auto_security_include_docker BOOLEAN NOT NULL DEFAULT false;
+
+-- Per server or per cluster: NULL inherits (server → its cluster → the
+-- instance).
+CREATE TABLE host_maintenance_overrides (
+    id                           UUID PRIMARY KEY,
+    server_id                    UUID UNIQUE REFERENCES servers (id) ON DELETE CASCADE,
+    cluster_id                   UUID UNIQUE REFERENCES clusters (id) ON DELETE CASCADE,
+    auto_security_updates        BOOLEAN,
+    auto_security_include_docker BOOLEAN,
+    updated_at                   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by                   UUID REFERENCES users (id) ON DELETE SET NULL,
+    CHECK ((server_id IS NULL) <> (cluster_id IS NULL))
+);
+
+-- The last automatic security run of a server and the set of packages it
+-- was for: a failed set is not tried again automatically.
+CREATE TABLE host_auto_updates (
+    server_id   UUID PRIMARY KEY REFERENCES servers (id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    run_id      UUID NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Image vulnerability scanning (singleton).
+CREATE TABLE vuln_scan_policy (
+    id             SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    enabled        BOOLEAN NOT NULL DEFAULT true,
+    -- Scan every running image again this often (new CVEs against
+    -- unchanged images).
+    interval_hours INTEGER NOT NULL DEFAULT 24 CHECK (interval_hours BETWEEN 6 AND 720),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by     UUID REFERENCES users (id) ON DELETE SET NULL
+);
+INSERT INTO vuln_scan_policy (id) VALUES (1);
+
+-- The latest scan of an image, by digest (`sha256:…`). One row per
+-- digest: a rescan replaces it; digests no deployment references any more
+-- are deleted.
+CREATE TABLE image_vuln_scans (
+    image_digest     TEXT PRIMARY KEY CHECK (image_digest ~ '^sha256:[0-9a-f]{64}$'),
+    -- The pinned reference scanned (`repo@sha256:…`).
+    image_ref        TEXT NOT NULL,
+    -- The server that has it (where the next scan runs).
+    server_id        UUID REFERENCES servers (id) ON DELETE SET NULL,
+    state            TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (state IN ('pending', 'ok', 'unavailable', 'failed')),
+    -- A scan is wanted (after a deploy, on schedule, on request).
+    requested_at     TIMESTAMPTZ,
+    scanned_at       TIMESTAMPTZ,
+    error            TEXT,
+    scanner_version  TEXT,
+    db_updated_at    TIMESTAMPTZ,
+    critical         INTEGER NOT NULL DEFAULT 0,
+    high             INTEGER NOT NULL DEFAULT 0,
+    fixable_critical INTEGER NOT NULL DEFAULT 0,
+    fixable_high     INTEGER NOT NULL DEFAULT 0,
+    -- kubeify_core::vulnscan::Summary (all counts, top findings).
+    summary          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- Fixable critical/high IDs last announced (`vulnerability.found`).
+    announced        TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX image_vuln_scans_requested ON image_vuln_scans (server_id, requested_at)
+    WHERE requested_at IS NOT NULL;

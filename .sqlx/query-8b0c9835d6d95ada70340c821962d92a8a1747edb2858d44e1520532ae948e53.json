@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT concurrency, detect_interval_minutes, disk_low_percent, updated_at\n         FROM host_maintenance_policy WHERE id = 1",
+  "query": "SELECT concurrency, detect_interval_minutes, disk_low_percent, auto_security_updates,\n                auto_security_include_docker, updated_at\n         FROM host_maintenance_policy WHERE id = 1",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,28 @@
       },
       {
         "ordinal": 3,
+        "name": "auto_security_updates",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "auto_security_updates"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "auto_security_include_docker",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "auto_security_include_docker"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -55,8 +77,10 @@
       false,
       false,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "5d6fe7455167c832a5079aef9445b758bd2da473d051b748e1eb053ca818ea7c"
+  "hash": "8b0c9835d6d95ada70340c821962d92a8a1747edb2858d44e1520532ae948e53"
 }
