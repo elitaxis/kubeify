@@ -1556,7 +1556,10 @@ published on its mesh address only: `meshweb` (8450, trusts
 `X-Forwarded-*`) and `meshsecure` (8451, trusts PROXY v2), each only from
 the forwarding servers' exact mesh addresses (`MeshIngress.trusted`, also
 the allowlists' and rate limits' `excludedIPs` there). A trust list that
-changes (a server joins or leaves) recreates the edges once. Its local routers listen there too (`d-<id>-tls`
+changes (a server joins or leaves) recreates the edges once.
+When the mesh address is missing or another program holds 8450/8451, the
+agent leaves the mesh entrypoints and forwarding out and reports a warning
+instead of failing the edge. Its local routers listen there too (`d-<id>-tls`
 on `websecure` + `meshsecure`, `d-<id>-mesh` on `meshweb` with the
 `X-Forwarded-For`-reading variants of allowlists and rate limits, never a
 redirect). The document's `forwarding` section lists, per other server

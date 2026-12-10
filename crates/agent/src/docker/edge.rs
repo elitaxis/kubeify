@@ -1082,6 +1082,9 @@ struct Desired {
     /// Source ranges of this server's own containers (its Docker bridge
     /// networks, loopback): allowlisted routes never serve them.
     internal: Vec<String>,
+    /// Why the mesh entrypoints and forwarding were left out, if they were
+    /// (reported to the control plane as a warning).
+    mesh_warning: Option<String>,
 }
 
 impl Desired {
@@ -1092,12 +1095,17 @@ impl Desired {
         // Docker could not publish the mesh entrypoints, so serve this
         // server's own routes only until it is back (no router may name an
         // entrypoint that does not exist).
-        if routing
+        let mut mesh_warning = None;
+        if let Some(m) = routing
             .mesh
             .as_ref()
-            .is_some_and(|m| !address_is_local(m.address))
+            .filter(|m| !address_is_local(m.address))
         {
             tracing::warn!("the mesh address is not on this host: serving local routes only");
+            mesh_warning = Some(format!(
+                "the mesh address {} is not on this server, so it neither forwards other servers' domains nor receives them; it serves its own domains only until the mesh is back",
+                m.address
+            ));
             routing.mesh = None;
             routing.forwarding = kubeify_core::routing::Forwarding::default();
         }
@@ -1143,7 +1151,18 @@ impl Desired {
             local_acme,
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
+            mesh_warning,
         }
+    }
+
+    /// Leaves out the mesh entrypoints and forwarding (they cannot be
+    /// published): the edge serves this server's own routes only.
+    fn drop_mesh(&mut self, warning: String) {
+        self.routing.mesh = None;
+        self.routing.forwarding = kubeify_core::routing::Forwarding::default();
+        self.layout.mesh = None;
+        self.layout.http = self.routing.http_enabled();
+        self.mesh_warning = Some(warning);
     }
 
     fn front_door(&self) -> bool {
@@ -1275,6 +1294,50 @@ pub fn unavailable_ports(ports: &BTreeSet<(u16, String)>) -> Vec<(u16, String)> 
         })
         .cloned()
         .collect()
+}
+
+/// The TCP `ports` of `address` something else already listens on.
+fn busy_ports(address: std::net::IpAddr, ports: &[u16]) -> Vec<u16> {
+    ports
+        .iter()
+        .copied()
+        .filter(|p| std::net::TcpListener::bind((address, *p)).is_err())
+        .collect()
+}
+
+/// The container publishing host port `port`, if a container does.
+async fn port_holder(docker: &Docker, port: u16) -> Option<String> {
+    let list = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            all: false,
+            ..Default::default()
+        }))
+        .await
+        .ok()?;
+    list.into_iter()
+        .find(|c| {
+            c.ports
+                .iter()
+                .flatten()
+                .any(|p| p.public_port == Some(port))
+        })
+        .and_then(|c| c.names?.into_iter().next())
+        .map(|n| n.trim_start_matches('/').to_owned())
+}
+
+/// The warning when the mesh ports are taken: which port, and by what.
+fn mesh_ports_busy_warning(address: std::net::IpAddr, holders: &[(u16, Option<String>)]) -> String {
+    let list: Vec<String> = holders
+        .iter()
+        .map(|(port, holder)| match holder {
+            Some(c) => format!("{port}/tcp (published by container {c})"),
+            None => format!("{port}/tcp (held by another program)"),
+        })
+        .collect();
+    format!(
+        "the mesh port {} on {address} is in use, so this server neither forwards other servers' domains nor receives them; it serves its own domains only until the port is free (move that workload to another port)",
+        list.join(", ")
+    )
 }
 
 /// The ports a layout label publishes (raw part and `web`/`websecure`).
@@ -1589,6 +1652,28 @@ async fn converge(
     // tenant's first deploy) re-renders it: allowlisted routes refuse it.
     let ranges_changed = refresh_internal(docker, edge_dir, &mut d).await;
     let current = current_edge(docker).await;
+    // Mesh ports the running edge does not hold yet must be free on the
+    // mesh address. When another program holds one (a workload published
+    // 8450/8451 before they were reserved), the edge serves its own routes
+    // without the mesh entrypoints rather than fail every routing change.
+    if let Some(address) = d.layout.mesh().map(|m| m.address) {
+        let held = matches!(&current, Some((label, true, _))
+            if label.contains(&format!(";mesh={address};")));
+        let busy = if held {
+            Vec::new()
+        } else {
+            busy_ports(address, &[MESH_WEB_PORT, MESH_WEBSECURE_PORT])
+        };
+        if !busy.is_empty() {
+            let mut holders = Vec::new();
+            for port in busy {
+                holders.push((port, port_holder(docker, port).await));
+            }
+            let warning = mesh_ports_busy_warning(address, &holders);
+            tracing::warn!(warning = %warning, "serving local routes only");
+            d.drop_mesh(warning);
+        }
+    }
     let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
         *running && *label == d.layout.label() && *image == settings.image
     });
@@ -1624,17 +1709,7 @@ async fn converge(
         };
         let fresh: BTreeSet<(u16, String)> =
             d.layout.host_ports().difference(&held).cloned().collect();
-        let mut busy = unavailable_ports(&fresh);
-        let held_mesh = matches!(&current, Some((label, true, _)) if label.contains(";mesh="));
-        if let Some(m) = d.layout.mesh()
-            && !held_mesh
-        {
-            for port in [MESH_WEB_PORT, MESH_WEBSECURE_PORT] {
-                if std::net::TcpListener::bind((m.address, port)).is_err() {
-                    busy.push((port, "tcp".to_owned()));
-                }
-            }
-        }
+        let busy = unavailable_ports(&fresh);
         if !busy.is_empty() {
             let list: Vec<String> = busy
                 .iter()
@@ -1934,12 +2009,7 @@ pub async fn apply_routing(
     // one removed) the revision is not applied. The edge already serves the
     // new routing; the server retries the whole (idempotent) command.
     apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
-    if let Some(m) = spec.mesh.as_ref().filter(|_| d.routing.mesh.is_none()) {
-        warnings.push(format!(
-            "the mesh address {} is not on this server, so it neither forwards other servers' domains nor receives them; it serves its own domains only until the mesh is back",
-            m.address
-        ));
-    }
+    warnings.extend(d.mesh_warning.clone());
     for r in &spec.routes {
         if d.missing_networks.contains(&r.network) {
             warnings.push(format!(
@@ -2094,6 +2164,93 @@ mod tests {
         assert_eq!(empty["tcp"]["routers"]["b"], 2);
         assert!(address_is_local("127.0.0.1".parse().unwrap()));
         assert!(!address_is_local("192.0.2.77".parse().unwrap()));
+    }
+
+    /// Mesh ports another program holds leave the mesh out (the edge
+    /// serves its own routes, with a warning naming the port and holder)
+    /// instead of failing the whole convergence.
+    #[test]
+    fn busy_mesh_ports_drop_the_mesh_not_the_edge() {
+        use kubeify_core::routing::model::{Forwarding, MeshIngress, Peer, TlsForward};
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let free = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(busy_ports(lo, &[port, free]), [port]);
+
+        let mesh = MeshIngress {
+            address: "10.213.128.2".parse().unwrap(),
+            trusted: vec!["10.213.128.2/32".into(), "10.213.128.3/32".into()],
+        };
+        // Forwarding only: nothing of its own to serve once the mesh is out.
+        let routing = ServerRouting {
+            mesh: Some(mesh.clone()),
+            forwarding: Forwarding {
+                peers: vec![Peer {
+                    key: "srv-b".into(),
+                    address: "10.213.128.3".parse().unwrap(),
+                }],
+                tls: vec![TlsForward {
+                    hostname: "shop.example.com".into(),
+                    peer: "srv-b".into(),
+                    restricted: false,
+                }],
+                ..Forwarding::default()
+            },
+            ..ServerRouting::default()
+        };
+        let mut d = Desired {
+            routes: Vec::new(),
+            layout: Layout {
+                http: routing.http_enabled(),
+                web: 80,
+                websecure: Some(443),
+                mesh: Some(MeshLayout {
+                    address: mesh.address,
+                    trusted: mesh.trusted.clone(),
+                }),
+                ..Layout::default()
+            },
+            routing,
+            cp: None,
+            local_acme: None,
+            missing_networks: BTreeSet::new(),
+            internal: Vec::new(),
+            mesh_warning: None,
+        };
+        assert!(d.layout.mesh().is_some() && d.layout.needed());
+        let warning = mesh_ports_busy_warning(
+            mesh.address,
+            &[
+                (MESH_WEB_PORT, Some("legacy-app-1".into())),
+                (MESH_WEBSECURE_PORT, None),
+            ],
+        );
+        assert!(
+            warning.contains("8450/tcp (published by container legacy-app-1)")
+                && warning.contains("8451/tcp (held by another program)")
+                && warning.contains("10.213.128.2"),
+            "{warning}"
+        );
+        d.drop_mesh(warning.clone());
+        assert!(d.routing.mesh.is_none() && d.routing.forwarding.is_empty());
+        assert!(d.layout.mesh.is_none());
+        assert!(!d.layout.label().contains(";mesh="));
+        // Nothing left to serve: no edge rather than a failed one.
+        assert!(!d.layout.http && !d.layout.needed());
+        assert_eq!(d.mesh_warning.as_deref(), Some(warning.as_str()));
+        // The routing file names no mesh entrypoint.
+        let files = d.files(None);
+        let routing_file = files
+            .iter()
+            .find(|(n, _)| n == ROUTING_FILE)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        assert!(!routing_file.contains("mesh"), "{routing_file}");
+        drop(taken);
     }
 
     #[test]
@@ -2519,6 +2676,7 @@ mod tests {
             local_acme: None,
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
+            mesh_warning: None,
         };
         let desired =
             |websecure: Option<u16>, cp: Option<CpTraefik>| desired_mesh(websecure, cp, false);

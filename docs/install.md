@@ -477,7 +477,7 @@ Without the installer, set the server settings yourself
 | `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), the HTTP-01 challenge route for other servers' edges and clusters, and the managed registry's token endpoint for k3s nodes (`/registry/token`), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
-| `8450/tcp`, `8451/tcp` on the mesh address only | `kubeify-edge` mesh entrypoints (`meshweb`, `meshsecure`) | Route from any server (n60): other servers' edges forward the domains this server runs here (plain HTTP to 8450, TLS passed through with PROXY protocol to 8451). Bound to the mesh address; the forwarded client address (PROXY protocol, `X-Forwarded-For`) is trusted only from the other Kubeify servers' exact mesh addresses; the host firewall accepts the mesh interface and never lists them as public. Nothing to open in cloud firewalls. |
+| `8450/tcp`, `8451/tcp` on the mesh address only | `kubeify-edge` mesh entrypoints (`meshweb`, `meshsecure`) | Route from any server (n60): other servers' edges forward the domains this server runs here (plain HTTP to 8450, TLS passed through with PROXY protocol to 8451). Bound to the mesh address; the forwarded client address (PROXY protocol, `X-Forwarded-For`) is trusted only from the other Kubeify servers' exact mesh addresses; the host firewall accepts the mesh interface and never lists them as public. If another program already holds one of them, the edge serves its own domains only and reports a warning. Nothing to open in cloud firewalls. |
 | `8449/tcp` on the mesh address only | `kubeify-agent` mesh backup store (servers used as a mesh backup destination) | Other agents write backups here over the mesh (TLS 1.3, mutual node certificates, a token per destination). Port `backup_settings.mesh_store_port`; it may never equal the managed registry's port. Nothing to open in cloud firewalls. |
 
 Every server's `kubeify-edge` serves app domains on 80 and 443 (on a
@@ -1332,6 +1332,16 @@ for some organization (`last_app_server`, naming them; a server or cluster
 dedicated to one organization counts only for it; an install with a shared
 Kubernetes cluster can make every Docker server a build server, its apps
 run on the cluster).
+
+**Route from any server after the update (ports 8450/8451).** Each
+server's edge now publishes 8450 and 8451 on its mesh address (n60), and
+new workloads can no longer publish those host ports. A workload that
+already publishes one of them keeps running: that server's edge then
+serves its own domains only, without the mesh entrypoints (it neither
+forwards other servers' domains nor receives forwarded ones), and the
+server's routing status shows a warning naming the port and the container
+holding it. Move that workload to another host port; the next routing
+change (or the 3-minute re-sync) brings the mesh entrypoints up.
 
 **Public databases after the update to 1.2 (TLS).** Public one-click
 databases now serve TLS with a certificate from Kubeify's CA (or the

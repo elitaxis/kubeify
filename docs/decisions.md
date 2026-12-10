@@ -2165,9 +2165,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     once (≈1 s, n14). `kubeify-edge` binds the mesh ports on the mesh
     address (the interface exists before Docker starts,
     `kubeify-network.service`); when the agent (re)creates the edge while
-    the address is missing, it leaves the mesh entrypoints out rather than
-    fail the whole edge. The host firewall already accepts
-    the mesh interface and never lists 8450/8451 as public.
+    the address is missing, or another program already holds 8450/8451
+    there (a workload that published them before they were reserved), it
+    leaves the mesh entrypoints and forwarding out rather than fail the
+    whole edge: the server serves its own domains and reports a warning
+    naming the port and its holder. The host firewall already accepts the
+    mesh interface and never lists 8450/8451 as public.
   - **Kubernetes mode.** Docker edges do not forward to clusters and
     cluster ingresses do not forward to Docker servers: a Kubernetes
     environment's domains point at the cluster as before.
