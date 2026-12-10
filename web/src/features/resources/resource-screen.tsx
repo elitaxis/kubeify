@@ -187,7 +187,12 @@ export function ResourceFrame({
   panel?: PanelChrome
   children: (tab: string) => ReactNode
 }) {
-  const tabs = panel ? RESOURCE_TABS.map((label) => ({ value: label.toLowerCase(), label, href: panel.tabHref(label.toLowerCase()) })) : tabsFrom(RESOURCE_TABS, hrefBase)
+  const tabs = panel
+    ? RESOURCE_TABS.map((label) => {
+        const tabValue = label.toLowerCase()
+        return { value: tabValue, label, href: panel.tabHref(tabValue), attentionHref: resourceHref(value.resource.id, tabValue === "overview" ? undefined : tabValue) }
+      })
+    : tabsFrom(RESOURCE_TABS, hrefBase)
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />

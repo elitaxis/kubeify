@@ -492,14 +492,17 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   instance, subject?: {id, name}, project?, environment?, count?, total?,
   detail?, at?}]}`, problems first. Each item is filtered by the
   permission of the page that shows it (`resource:read` / `backup:read` per
-  resource, who may decide a request, `instance:servers` or an org-wide
-  `server:read` for the pool, `org:read` for org certificates,
-  `instance:mail`, `instance:settings` for instance certificates and
-  Kubeify's own backup, `instance:update` for releases). Database reads
-  only, so the dashboard polls it once a minute. Kinds: `resource_failed`,
-  `resource_degraded`, `deploy_failed`, `approvals_waiting`,
-  `server_offline`, `cluster_unhealthy`, `security_updates`,
-  `reboot_required`, `host_update_failed`, `backup_failed`,
+  resource, also for image vulnerabilities and image update checks, who
+  may decide a request, `instance:servers` or an org-wide `server:read`
+  for the pool, `org:read` for org certificates, `instance:mail`,
+  `instance:settings` for instance certificates and Kubeify's own backup,
+  `instance:update` for releases). Database reads only, so the dashboard
+  polls it once a minute. Kinds: `resource_failed`, `resource_degraded`,
+  `deploy_failed`, `image_vulnerabilities` (`count`: fixable critical +
+  high; `detail`: `critical` or `high`, the worst; [n73](decisions.md#n73)),
+  `image_update_failed`, `approvals_waiting`, `server_offline`,
+  `cluster_unhealthy`, `security_updates`, `reboot_required`,
+  `host_update_failed`, `auto_security_update_failed`, `backup_failed`,
   `backup_partial`, `self_backup_failed`, `mail_not_configured`,
   `certificate_expired`, `certificate_failed`, `certificate_expiring`,
   `certificate_renewal_failing`, `kubeify_update`; clients should skip

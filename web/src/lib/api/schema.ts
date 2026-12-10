@@ -3877,8 +3877,8 @@ export interface paths {
         /**
          * What needs attention in an org (and the instance, for its admins).
          * @description Every item is filtered by the permission of the page that shows it:
-         *     resources and backups by `resource:read` / `backup:read` on each
-         *     resource, approvals by who may decide them, servers and clusters by
+         *     resources (states, image vulnerabilities, image update checks) and
+         *     backups by `resource:read` / `backup:read` on each resource, approvals by who may decide them, servers and clusters by
          *     `instance:servers` or an org-wide `server:read`, org certificates by
          *     `org:read`, and the instance's items by `instance:mail` (mail),
          *     `instance:settings` (instance certificates, Kubeify's own backup) and
@@ -7108,7 +7108,7 @@ export interface components {
          * @description What needs attention.
          * @enum {string}
          */
-        AttentionKind: "resource_failed" | "resource_degraded" | "deploy_failed" | "approvals_waiting" | "server_offline" | "cluster_unhealthy" | "security_updates" | "reboot_required" | "host_update_failed" | "backup_failed" | "backup_partial" | "self_backup_failed" | "mail_not_configured" | "certificate_expired" | "certificate_failed" | "certificate_expiring" | "certificate_renewal_failing" | "kubeify_update";
+        AttentionKind: "resource_failed" | "resource_degraded" | "deploy_failed" | "image_vulnerabilities" | "image_update_failed" | "approvals_waiting" | "server_offline" | "cluster_unhealthy" | "security_updates" | "reboot_required" | "host_update_failed" | "auto_security_update_failed" | "backup_failed" | "backup_partial" | "self_backup_failed" | "mail_not_configured" | "certificate_expired" | "certificate_failed" | "certificate_expiring" | "certificate_renewal_failing" | "kubeify_update";
         /** @description Everything that needs attention, problems first. */
         AttentionList: {
             /** @description Items. */

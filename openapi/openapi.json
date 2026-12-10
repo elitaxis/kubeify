@@ -13320,7 +13320,7 @@
           "orgs"
         ],
         "summary": "What needs attention in an org (and the instance, for its admins).",
-        "description": "Every item is filtered by the permission of the page that shows it:\nresources and backups by `resource:read` / `backup:read` on each\nresource, approvals by who may decide them, servers and clusters by\n`instance:servers` or an org-wide `server:read`, org certificates by\n`org:read`, and the instance's items by `instance:mail` (mail),\n`instance:settings` (instance certificates, Kubeify's own backup) and\n`instance:update` (releases). Cheap enough to poll: database reads\nonly.",
+        "description": "Every item is filtered by the permission of the page that shows it:\nresources (states, image vulnerabilities, image update checks) and\nbackups by `resource:read` / `backup:read` on each resource, approvals by who may decide them, servers and clusters by\n`instance:servers` or an org-wide `server:read`, org certificates by\n`org:read`, and the instance's items by `instance:mail` (mail),\n`instance:settings` (instance certificates, Kubeify's own backup) and\n`instance:update` (releases). Cheap enough to poll: database reads\nonly.",
         "operationId": "listAttention",
         "parameters": [
           {
@@ -25458,12 +25458,15 @@
           "resource_failed",
           "resource_degraded",
           "deploy_failed",
+          "image_vulnerabilities",
+          "image_update_failed",
           "approvals_waiting",
           "server_offline",
           "cluster_unhealthy",
           "security_updates",
           "reboot_required",
           "host_update_failed",
+          "auto_security_update_failed",
           "backup_failed",
           "backup_partial",
           "self_backup_failed",

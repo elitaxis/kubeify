@@ -359,3 +359,257 @@ async fn attention_lists_what_each_caller_may_open() {
     let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
     assert!(!has(&list, "server_offline", "edge-2"), "{list}");
 }
+
+/// A succeeded deployment of `resource` running `digest` (its current
+/// release).
+async fn release(db: &TestDatabase, resource: &str, digest: &str) {
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image_digest)
+         SELECT $1, r.org_id, r.project_id, r.environment_id, r.id, r.server_id,
+                1 + (SELECT count(*) FROM deployments d WHERE d.resource_id = r.id)::int,
+                'deploy', 'succeeded', now(), $3
+         FROM resources r WHERE r.id = $2::uuid",
+    )
+    .bind(id)
+    .bind(resource)
+    .bind(format!("registry.example.com/app@{digest}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2::uuid")
+        .bind(id)
+        .bind(resource)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    set_status(db, resource, "running").await;
+}
+
+/// The latest scan of `digest`: `None` counts for one not scanned yet.
+async fn scan(db: &TestDatabase, digest: &str, fixable: Option<(i32, i32)>) {
+    let (state, scanned, (critical, high)) = match fixable {
+        Some(f) => ("ok", true, f),
+        None => ("pending", false, (0, 0)),
+    };
+    sqlx::query(
+        "INSERT INTO image_vuln_scans (image_digest, image_ref, state, scanned_at,
+                                       critical, high, fixable_critical, fixable_high)
+         VALUES ($1, 'registry.example.com/app@' || $1, $2,
+                 CASE WHEN $3 THEN now() END, $4, $5, $4, $5)",
+    )
+    .bind(digest)
+    .bind(state)
+    .bind(scanned)
+    .bind(critical)
+    .bind(high)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// An image update watch of `resource` whose last check ended in `result`.
+async fn watch(db: &TestDatabase, resource: &str, enabled: bool, result: &str) {
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_checked_at,
+                                           last_result, last_message)
+         SELECT r.id, r.org_id, $2, now(), $3, 'registry said no'
+         FROM resources r WHERE r.id = $1::uuid",
+    )
+    .bind(resource)
+    .bind(enabled)
+    .bind(result)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// A finished update run of `server`; `automatic`: started by the
+/// automatic security updates policy (`plan.automatic`).
+async fn host_run(db: &TestDatabase, server: ServerId, state: &str, automatic: bool) {
+    sqlx::query(
+        "INSERT INTO host_update_runs (id, server_id, group_key, kind, items, plan, timing, state,
+                                       finished_at)
+         VALUES (gen_random_uuid(), $1, 'pool', 'update', '[]', jsonb_build_object('automatic', $2),
+                 'window', $3, now())",
+    )
+    .bind(server.as_uuid())
+    .bind(automatic)
+    .bind(state)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const D2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+const D3: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+const D4: &str = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+const D5: &str = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+
+/// Image vulnerabilities, image update checks and automatic security
+/// updates (decisions n68, n70-n72), filtered like the rest.
+#[tokio::test]
+async fn attention_lists_security_findings() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let core = add_server(&db, "core-1", true).await;
+    let edge = add_server(&db, "edge-2", true).await;
+    let shop = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop", "environments": ["production", "staging"]}),
+        )
+        .await,
+        201,
+    );
+    let shop_id = shop["project"]["id"].as_str().unwrap().to_owned();
+    let prod = shop["environments"][0]["id"].as_str().unwrap().to_owned();
+    let staging = shop["environments"][1]["id"].as_str().unwrap().to_owned();
+
+    // production: exposed (fixable critical + high), clean (nothing
+    // fixable), fresh (not scanned yet); staging: patchy (fixable high).
+    let exposed = app(&o, &prod, "exposed", core).await;
+    release(&db, &exposed, D1).await;
+    scan(&db, D1, Some((1, 2))).await;
+    let clean = app(&o, &prod, "clean", core).await;
+    release(&db, &clean, D2).await;
+    scan(&db, D2, Some((0, 0))).await;
+    let fresh = app(&o, &prod, "fresh", core).await;
+    release(&db, &fresh, D3).await;
+    scan(&db, D3, None).await;
+    let patchy = app(&o, &staging, "patchy", core).await;
+    release(&db, &patchy, D4).await;
+    scan(&db, D4, Some((0, 1))).await;
+
+    // Image updates: patchy's check fails; clean's watch (also failing) is off.
+    watch(&db, &patchy, true, "error").await;
+    watch(&db, &clean, false, "error").await;
+    watch(&db, &fresh, true, "up_to_date").await;
+
+    // Another org's vulnerable resource stays in that org.
+    let other = expect(&o.post("/api/v1/orgs", json!({"name": "Bravo"})).await, 201)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let elsewhere = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{other}/projects"),
+            json!({"name": "Elsewhere", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let elsewhere_env = elsewhere["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign = app(&o, &elsewhere_env, "foreign", core).await;
+    release(&db, &foreign, D5).await;
+    scan(&db, D5, Some((3, 0))).await;
+
+    // core-1: its last run was an automatic security update, rolled back;
+    // edge-2: an update someone started failed.
+    host_run(&db, core, "rolled_back", true).await;
+    host_run(&db, edge, "failed", false).await;
+
+    let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    let v = item(&list, "image_vulnerabilities", "exposed");
+    assert_eq!(v["severity"], "problem", "{v}");
+    assert_eq!(v["section"], "projects", "{v}");
+    assert_eq!(v["count"], 3, "{v}");
+    assert_eq!(v["detail"], "critical", "{v}");
+    assert_eq!(v["instance"], false, "{v}");
+    assert_eq!(v["project"]["id"], shop_id.as_str(), "{v}");
+    assert_eq!(v["environment"]["name"], "production", "{v}");
+    let v = item(&list, "image_vulnerabilities", "patchy");
+    assert_eq!(v["severity"], "warning", "{v}");
+    assert_eq!(v["count"], 1, "{v}");
+    assert_eq!(v["detail"], "high", "{v}");
+    assert!(!has(&list, "image_vulnerabilities", "clean"), "{list}");
+    assert!(!has(&list, "image_vulnerabilities", "fresh"), "{list}");
+    assert!(!has(&list, "image_vulnerabilities", "foreign"), "{list}");
+    let u = item(&list, "image_update_failed", "patchy");
+    assert_eq!(u["severity"], "warning", "{u}");
+    assert_eq!(u["environment"]["name"], "staging", "{u}");
+    assert!(u["at"].is_string(), "{u}");
+    assert!(!has(&list, "image_update_failed", "clean"), "{list}");
+    assert!(!has(&list, "image_update_failed", "fresh"), "{list}");
+    let a = item(&list, "auto_security_update_failed", "core-1");
+    assert_eq!(a["severity"], "problem", "{a}");
+    assert_eq!(a["section"], "servers", "{a}");
+    assert_eq!(a["instance"], true, "{a}");
+    assert!(!has(&list, "host_update_failed", "core-1"), "{list}");
+    assert_eq!(
+        item(&list, "host_update_failed", "edge-2")["detail"],
+        "update"
+    );
+    assert!(
+        !has(&list, "auto_security_update_failed", "edge-2"),
+        "{list}"
+    );
+
+    // The other org lists its own.
+    let list = expect(
+        &o.get(&format!("/api/v1/orgs/{other}/attention")).await,
+        200,
+    );
+    assert!(has(&list, "image_vulnerabilities", "foreign"), "{list}");
+    assert!(!has(&list, "image_vulnerabilities", "exposed"), "{list}");
+
+    // A member granted only staging: staging's findings, none of the pool.
+    let scoped = user(&db, "staging@example.com").await;
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": scoped.id, "role_id": BuiltinRole::Viewer.id().to_string(),
+               "project_id": shop_id, "environment_id": staging}),
+    )
+    .await;
+    let sv = Api::new(&s, Some(&scoped));
+    let list = expect(&sv.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    let mut got = kinds(&list);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("image_update_failed".to_owned(), "patchy".to_owned()),
+            ("image_vulnerabilities".to_owned(), "patchy".to_owned()),
+        ],
+        "{list}"
+    );
+
+    // An org-wide viewer reads the pool too.
+    let viewer = user(&db, "viewer@example.com").await;
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
+    let vw = Api::new(&s, Some(&viewer));
+    let list = expect(&vw.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    assert!(has(&list, "image_vulnerabilities", "exposed"), "{list}");
+    assert!(
+        has(&list, "auto_security_update_failed", "core-1"),
+        "{list}"
+    );
+
+    // A newer manual run that succeeded clears it; a fixed image clears its
+    // finding.
+    host_run(&db, core, "succeeded", false).await;
+    sqlx::query("UPDATE image_vuln_scans SET fixable_critical = 0, fixable_high = 0 WHERE image_digest = $1")
+        .bind(D1)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let list = expect(&o.get(&format!("/api/v1/orgs/{org}/attention")).await, 200);
+    assert!(
+        !has(&list, "auto_security_update_failed", "core-1"),
+        "{list}"
+    );
+    assert!(!has(&list, "image_vulnerabilities", "exposed"), "{list}");
+}

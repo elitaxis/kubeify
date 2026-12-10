@@ -202,3 +202,38 @@ test("the canvas tile carries a badge for fixable critical and high vulnerabilit
   await expect(tile.locator("[data-vulnerabilities]")).toContainText("1 critical")
   await review(page, "canvas-vulnerability-badge", shots)
 })
+
+test("needs attention: the Overview lists both, and the Security and Updates tabs carry the dot (n73)", async ({ page }) => {
+  await page.goto("/overview")
+  await settledPage(page)
+  const list = page.locator("[data-attention-list]")
+  const vulnerable = list.getByRole("link", { name: /3 fixable vulnerabilities in pyapi/ })
+  await expect(vulnerable).toHaveAttribute("href", `/resources/${resourceId}/security`)
+  // A fixable critical one among them: a problem.
+  await expect(vulnerable).toHaveAttribute("data-tone", "danger")
+  await expect(vulnerable).toContainText("worst is critical")
+  const pending = list.getByRole("link", { name: new RegExp(`3 security updates on ${serverName}`) })
+  await expect(pending).toHaveAttribute("href", `/servers/${serverId}/updates`)
+  await expect(pending).toHaveAttribute("data-tone", "warning")
+
+  await vulnerable.click()
+  await expect(page).toHaveURL(new RegExp(`/resources/${resourceId}/security$`))
+  await settledPage(page)
+  const tabs = page.getByRole("tablist", { name: "pyapi" })
+  await expect(tabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Logs/ })).not.toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Security/ }).locator("[data-attention-dot]")).toHaveAttribute("data-tone", "danger")
+
+  // The canvas panel's tabs link into the canvas but carry the same dot.
+  await page.goto(`/projects/${projectId}?environment=production&resource=pyapi&tab=security`)
+  await settledPage(page)
+  const panelTabs = page.getByRole("tablist", { name: "pyapi sections" })
+  await expect(panelTabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
+  await expect(panelTabs.getByRole("tab", { name: /^Domains/ })).not.toHaveAccessibleName(/needs attention/)
+
+  await page.goto(`/servers/${serverId}/updates`)
+  await settledPage(page)
+  const serverTabs = page.getByRole("tablist", { name: serverName })
+  await expect(serverTabs.getByRole("tab", { name: /^Updates/ })).toHaveAccessibleName(/needs attention/)
+  await expect(serverTabs.getByRole("tab", { name: /^Terminal/ })).not.toHaveAccessibleName(/needs attention/)
+})

@@ -59,6 +59,8 @@ pub struct FailedHostRun {
     pub kind: String,
     /// `failed` or `rolled_back`.
     pub state: String,
+    /// The automatic security updates policy started it (`plan.automatic`).
+    pub automatic: bool,
     /// When it finished (or was created).
     pub at: OffsetDateTime,
 }
@@ -69,9 +71,10 @@ pub async fn failed_host_runs<'e>(e: impl PgExecutor<'e>) -> Result<Vec<FailedHo
     Ok(sqlx::query_as!(
         FailedHostRun,
         r#"SELECT server_id AS "server_id!", run_id AS "run_id!", kind AS "kind!",
-                  state AS "state!", at AS "at!"
+                  state AS "state!", automatic AS "automatic!", at AS "at!"
            FROM (SELECT DISTINCT ON (r.server_id)
                         r.server_id, r.id AS run_id, r.kind, r.state,
+                        COALESCE(r.plan ->> 'automatic' = 'true', false) AS automatic,
                         COALESCE(r.finished_at, r.created_at) AS at
                  FROM host_update_runs r
                  JOIN servers sv ON sv.id = r.server_id AND sv.removed_at IS NULL
@@ -123,6 +126,41 @@ pub async fn unhealthy_backups<'e>(
                    AND b.trigger <> 'pre_restore'
                  ORDER BY b.resource_id, b.created_at DESC) last
            WHERE status IN ('failed', 'partial')"#,
+        org as OrgId
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// A resource whose image update watch is on and whose last check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedImageUpdate {
+    /// Resource (live).
+    pub resource_id: Uuid,
+    /// The resource's name.
+    pub resource_name: String,
+    /// Project.
+    pub project_id: Uuid,
+    /// Environment.
+    pub environment_id: Uuid,
+    /// When the check ran.
+    pub at: Option<OffsetDateTime>,
+}
+
+/// Live resources of `org` whose enabled image update watch last ended in
+/// `error` (decision n68).
+pub async fn failed_image_updates<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<FailedImageUpdate>, DbError> {
+    Ok(sqlx::query_as!(
+        FailedImageUpdate,
+        r#"SELECT r.id AS resource_id, r.name AS resource_name, r.project_id,
+                  r.environment_id, w.last_checked_at AS at
+           FROM image_update_watches w
+           JOIN resources r ON r.id = w.resource_id AND r.deleted_at IS NULL
+           WHERE w.org_id = $1 AND w.enabled AND w.last_result = 'error'
+           ORDER BY r.id"#,
         org as OrgId
     )
     .fetch_all(e)

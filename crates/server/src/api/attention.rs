@@ -36,6 +36,12 @@ pub enum AttentionKind {
     /// The latest deploy of a running resource failed; the previous
     /// release still runs.
     DeployFailed,
+    /// A resource's running images have vulnerabilities with a fix
+    /// (`count`: fixable critical + high; `detail`: `critical` or `high`,
+    /// the worst of them).
+    ImageVulnerabilities,
+    /// A resource's image update watch could not check or start an update.
+    ImageUpdateFailed,
     /// Deployment requests wait for the caller's decision (`count`).
     ApprovalsWaiting,
     /// A server's agent is not connected.
@@ -49,6 +55,10 @@ pub enum AttentionKind {
     /// A server's last update or reboot run failed or was rolled back
     /// (`detail`: `update` or `reboot`).
     HostUpdateFailed,
+    /// A server's last run was an automatic security update that failed or
+    /// was rolled back; the same packages are not tried again
+    /// automatically.
+    AutoSecurityUpdateFailed,
     /// A resource's newest backup failed.
     BackupFailed,
     /// A resource's newest backup is stored on some destinations only.
@@ -198,8 +208,8 @@ use AttentionSeverity::{Problem as P, Warning as W};
 /// What needs attention in an org (and the instance, for its admins).
 ///
 /// Every item is filtered by the permission of the page that shows it:
-/// resources and backups by `resource:read` / `backup:read` on each
-/// resource, approvals by who may decide them, servers and clusters by
+/// resources (states, image vulnerabilities, image update checks) and
+/// backups by `resource:read` / `backup:read` on each resource, approvals by who may decide them, servers and clusters by
 /// `instance:servers` or an org-wide `server:read`, org certificates by
 /// `org:read`, and the instance's items by `instance:mail` (mail),
 /// `instance:settings` (instance certificates, Kubeify's own backup) and
@@ -264,12 +274,12 @@ async fn projects(
         .into_iter()
         .map(|p| (p.id, p.name))
         .collect();
-    for r in rows {
+    for r in &rows {
         let target = resource_target(org, r.project_id, r.environment_id, r.resource_id);
         if authz::authorize(&caller.actor, Permission::ResourceRead, &target).is_err() {
             continue;
         }
-        let Some((kind, severity)) = resource_attention(&r) else {
+        let Some((kind, severity)) = resource_attention(r) else {
             continue;
         };
         let mut item = AttentionItem::new(kind, severity, S::Projects)
@@ -283,6 +293,52 @@ async fn projects(
             name: r.environment_name.clone(),
         });
         items.push(item);
+    }
+    let by_id: HashMap<Uuid, &tenancy::ProjectResourceState> =
+        rows.iter().map(|r| (r.resource_id.as_uuid(), r)).collect();
+    let about = |item: AttentionItem, resource: Uuid| -> Option<AttentionItem> {
+        let r = by_id.get(&resource)?;
+        let mut item = item.subject(resource, r.resource_name.clone());
+        item.project = Some(AttentionRef {
+            id: r.project_id.as_uuid(),
+            name: names.get(&r.project_id).cloned().unwrap_or_default(),
+        });
+        item.environment = Some(AttentionRef {
+            id: r.environment_id.as_uuid(),
+            name: r.environment_name.clone(),
+        });
+        Some(item)
+    };
+    // `resource:read` each (checked by `fixable_critical_high`).
+    for e in crate::vulnscan::fixable_critical_high(state, &caller.actor, None).await? {
+        if e.org_id != org.as_uuid() {
+            continue;
+        }
+        let (severity, worst) = if e.fixable.critical > 0 {
+            (P, "critical")
+        } else {
+            (W, "high")
+        };
+        let mut item = AttentionItem::new(K::ImageVulnerabilities, severity, S::Projects);
+        item.count = Some(i64::from(e.fixable.critical_high()));
+        if let Some(item) = about(item.detail(worst), e.resource_id) {
+            items.push(item);
+        }
+    }
+    for w in db::failed_image_updates(&state.pool, org).await? {
+        let target = resource_target(
+            org,
+            ProjectId::from_uuid(w.project_id),
+            EnvironmentId::from_uuid(w.environment_id),
+            ResourceId::from_uuid(w.resource_id),
+        );
+        if authz::authorize(&caller.actor, Permission::ResourceRead, &target).is_err() {
+            continue;
+        }
+        let item = AttentionItem::new(K::ImageUpdateFailed, W, S::Projects).at(w.at);
+        if let Some(item) = about(item, w.resource_id) {
+            items.push(item);
+        }
     }
     Ok(())
 }
@@ -381,17 +437,18 @@ async fn servers(
                 .detail(c.status.clone()),
         );
     }
-    for u in db::host_update_summaries(&state.pool).await? {
+    // The same reading automatic security updates use (decision n70).
+    for u in crate::hostmaint::auto::pending_security_updates(state).await? {
         let Some(name) = names.get(&u.server_id) else {
             continue;
         };
-        if u.security > 0 {
+        if u.security_updates > 0 {
             let mut item = AttentionItem::new(K::SecurityUpdates, W, S::Servers)
                 .instance()
                 .subject(u.server_id, name.clone())
                 .at(Some(u.scanned_at));
-            item.count = Some(u.security);
-            item.total = Some(u.packages);
+            item.count = Some(i64::from(u.security_updates));
+            item.total = Some(i64::from(u.packages));
             items.push(item);
         }
         if u.reboot_required {
@@ -407,8 +464,13 @@ async fn servers(
         let Some(name) = names.get(&run.server_id) else {
             continue;
         };
+        let kind = if run.automatic {
+            K::AutoSecurityUpdateFailed
+        } else {
+            K::HostUpdateFailed
+        };
         items.push(
-            AttentionItem::new(K::HostUpdateFailed, P, S::Servers)
+            AttentionItem::new(kind, P, S::Servers)
                 .instance()
                 .subject(run.server_id, name.clone())
                 .detail(run.kind)

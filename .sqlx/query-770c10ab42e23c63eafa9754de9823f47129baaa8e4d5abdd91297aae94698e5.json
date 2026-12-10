@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT server_id AS \"server_id!\", run_id AS \"run_id!\", kind AS \"kind!\",\n                  state AS \"state!\", at AS \"at!\"\n           FROM (SELECT DISTINCT ON (r.server_id)\n                        r.server_id, r.id AS run_id, r.kind, r.state,\n                        COALESCE(r.finished_at, r.created_at) AS at\n                 FROM host_update_runs r\n                 JOIN servers sv ON sv.id = r.server_id AND sv.removed_at IS NULL\n                 WHERE r.state IN ('succeeded', 'failed', 'rolled_back')\n                 ORDER BY r.server_id, r.created_at DESC) last\n           WHERE state IN ('failed', 'rolled_back')",
+  "query": "SELECT server_id AS \"server_id!\", run_id AS \"run_id!\", kind AS \"kind!\",\n                  state AS \"state!\", automatic AS \"automatic!\", at AS \"at!\"\n           FROM (SELECT DISTINCT ON (r.server_id)\n                        r.server_id, r.id AS run_id, r.kind, r.state,\n                        COALESCE(r.plan ->> 'automatic' = 'true', false) AS automatic,\n                        COALESCE(r.finished_at, r.created_at) AS at\n                 FROM host_update_runs r\n                 JOIN servers sv ON sv.id = r.server_id AND sv.removed_at IS NULL\n                 WHERE r.state IN ('succeeded', 'failed', 'rolled_back')\n                 ORDER BY r.server_id, r.created_at DESC) last\n           WHERE state IN ('failed', 'rolled_back')",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,12 @@
       },
       {
         "ordinal": 4,
+        "name": "automatic!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
         "name": "at!",
         "type_info": "Timestamptz",
         "origin": "Expression"
@@ -62,8 +68,9 @@
       false,
       false,
       false,
+      null,
       null
     ]
   },
-  "hash": "6f2b28690c8cf008c9cbec798e5e2ebf5488fdb308545a3c0b9794123dd1a142"
+  "hash": "770c10ab42e23c63eafa9754de9823f47129baaa8e4d5abdd91297aae94698e5"
 }

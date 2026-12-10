@@ -27,6 +27,16 @@ const views: Record<AttentionKind, (item: AttentionItem) => { href: Route; title
     title: `The latest deploy of ${subjectName(item)} failed`,
     detail: [where(item), "the previous release still runs"].filter(Boolean).join(", "),
   }),
+  image_vulnerabilities: (item) => ({
+    href: r(`/resources/${item.subject?.id}/security`),
+    title: `${plural(item.count ?? 1, "fixable vulnerability", "fixable vulnerabilities")} in ${subjectName(item)}`,
+    detail: [where(item), `worst is ${item.detail === "critical" ? "critical" : "high"}`].filter(Boolean).join(", "),
+  }),
+  image_update_failed: (item) => ({
+    href: r(`/resources/${item.subject?.id}/settings`),
+    title: `Image updates of ${subjectName(item)} failed`,
+    detail: [where(item), "the last check couldn’t finish"].filter(Boolean).join(", "),
+  }),
   approvals_waiting: (item) => ({ href: r("/projects/approvals"), title: `${plural(item.count ?? 1, "deploy")} waiting for your approval` }),
   server_offline: (item) => ({ href: r(`/servers/${item.subject?.id}`), title: `${subjectName(item)} is offline`, detail: "Its agent isn’t connected." }),
   cluster_unhealthy: (item) => ({ href: r(`/servers/clusters/${item.subject?.id}`), title: `Cluster ${subjectName(item)} is ${item.detail ?? "unhealthy"}` }),
@@ -37,6 +47,11 @@ const views: Record<AttentionKind, (item: AttentionItem) => { href: Route; title
   }),
   reboot_required: (item) => ({ href: r(`/servers/${item.subject?.id}/updates`), title: `${subjectName(item)} needs a reboot`, detail: "To finish installing updates." }),
   host_update_failed: (item) => ({ href: r(`/servers/${item.subject?.id}/updates`), title: `The last ${item.detail === "reboot" ? "reboot" : "update"} of ${subjectName(item)} failed` }),
+  auto_security_update_failed: (item) => ({
+    href: r(`/servers/${item.subject?.id}/updates`),
+    title: `The automatic security update of ${subjectName(item)} failed`,
+    detail: "These packages won’t be tried again automatically.",
+  }),
   backup_failed: (item) => ({ href: r(`/backups/resources/${item.subject?.id}`), title: `The last backup of ${subjectName(item)} failed` }),
   backup_partial: (item) => ({ href: r(`/backups/resources/${item.subject?.id}`), title: `The last backup of ${subjectName(item)} is missing a copy`, detail: "Stored on some destinations only." }),
   self_backup_failed: () => ({ href: r("/backups/kubeify"), title: "Kubeify’s own backup failed", detail: "No newer backup succeeded." }),

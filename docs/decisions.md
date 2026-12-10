@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n72`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n73`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -2529,9 +2529,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     notification `update.automatic` (group `update`, server pool readers).
   - **Prominence.** The server's Updates tab leads with "N security updates
     pending" and what happens to them (installed in the next window, or
-    waiting for a person). For an attention indicator,
-    `hostmaint::auto::pending_security_updates` lists servers with pending
-    security updates or a pending reboot (callers check pool read access).
+    waiting for a person). The attention list ([n73](#n73)) reads
+    `hostmaint::auto::pending_security_updates` (servers with pending
+    security updates or a pending reboot; callers check pool read access).
 
 - <a id="n71"></a>**2026-12-10, spec §9 / §10 (dependency updates): image
   vulnerability scanner.** Deployed images are scanned with **Trivy**,
@@ -2597,8 +2597,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Indicators.** The canvas tile (and the phone list) shows "N fixable
     vulnerabilities" with the worst severity when the release's images have
     fixable critical or high ones; `vulnscan::fixable_critical_high` lists
-    them per resource for the caller (`resource:read`), to be summed per
-    org, environment or server by an attention indicator.
+    them per resource for the caller (`resource:read`); the attention list
+    ([n73](#n73)) and the resource's Security tab dot read it.
   - **Fixing.** The Security tab's action is a normal rolling deploy of the
     current configuration: **Rebuild with updated base** for built images
     (git, Dockerfile, Railpack, compose services with `build`) sends
@@ -2608,3 +2608,33 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     resolves the tag to a digest again. Deploy controls (approvals, freeze
     windows, policies) apply as to any deploy; the new release is scanned
     when it is up.
+
+- <a id="n73"></a>**2026-12-10, spec §12 (dashboard): security findings in
+  "needs attention".** The attention list ([n66](#n66)) now also carries
+  the batch's security signals, under the same per-page permission filter:
+  - `image_vulnerabilities` (Projects; `resource:read`): a resource whose
+    current release's images have fixable critical or high
+    vulnerabilities ([n71](#n71), [n72](#n72)). A problem (red) when a
+    fixable critical one is among them, otherwise a warning (amber);
+    `count` is fixable critical + high, `detail` the worst. It links to,
+    and dots, the resource's Security tab (also in the canvas panel).
+    Images not scanned yet, unscannable or Kubernetes-mode count as
+    nothing.
+  - `image_update_failed` (Projects; `resource:read`, a warning): an
+    enabled image update watch whose last check ended in `error`
+    ([n68](#n68)); links to the resource's Settings, where the watch and
+    its message are. A deploy the watch started that fails is already
+    `deploy_failed` / `resource_failed`, so it is not listed twice.
+  - `auto_security_update_failed` (Servers; pool read, a problem): the
+    server's newest finished run failed or was rolled back and the
+    automatic security updates policy started it (`plan.automatic`,
+    [n70](#n70)); listed instead of `host_update_failed`, saying the same
+    packages are not tried again automatically. Links to the server's
+    Updates tab.
+  - `security_updates` / `reboot_required` count through
+    `hostmaint::auto::pending_security_updates`, the packages automatic
+    updates act on (`security` set in the last detection), so the
+    dashboard and the policy never disagree on what is pending.
+  Not listed: images that were scanned and have only medium or lower
+  findings, failed scans (the Security tab says why), and per-org
+  vulnerability totals (the Overview lists per resource).

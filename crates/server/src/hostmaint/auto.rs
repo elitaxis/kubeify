@@ -372,16 +372,21 @@ async fn start_run(
 pub struct PendingSecurity {
     /// Server.
     pub server_id: Uuid,
-    /// Security updates listed.
+    /// When it was detected.
+    pub scanned_at: OffsetDateTime,
+    /// Security updates listed (the packages [`pending_security`] counts).
     pub security_updates: u32,
+    /// Upgradable packages in all.
+    pub packages: u32,
     /// A reboot is pending (a staged kernel or libraries).
     pub reboot_required: bool,
 }
 
 /// Servers whose last detection lists security updates or a pending
 /// reboot. Servers are an install-wide pool: callers check pool read
-/// access (`instance:servers` or an org-level `server:read`) first. For an
-/// attention indicator.
+/// access (`instance:servers` or an org-level `server:read`) first. The
+/// attention list reads it, so the dashboard and automatic updates count
+/// the same packages (those whose `security` flag is set).
 ///
 /// # Errors
 ///
@@ -389,20 +394,19 @@ pub struct PendingSecurity {
 pub async fn pending_security_updates(
     state: &AppState,
 ) -> Result<Vec<PendingSecurity>, kubeify_core::Error> {
-    let mut out = Vec::new();
-    for (server, report) in db::all_scans(&state.pool).await? {
-        let r: ScanReport = serde_json::from_value(report).unwrap_or_default();
-        let n = pending_security(&r);
-        if n > 0 || r.reboot_required {
-            out.push(PendingSecurity {
-                server_id: server,
-                security_updates: n,
-                reboot_required: r.reboot_required,
-            });
-        }
-    }
-    out.sort_by_key(|p| p.server_id);
-    Ok(out)
+    let clamp = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(kubeify_db::attention::host_update_summaries(&state.pool)
+        .await?
+        .into_iter()
+        .filter(|s| s.security > 0 || s.reboot_required)
+        .map(|s| PendingSecurity {
+            server_id: s.server_id,
+            scanned_at: s.scanned_at,
+            security_updates: clamp(s.security),
+            packages: clamp(s.packages),
+            reboot_required: s.reboot_required,
+        })
+        .collect())
 }
 
 #[cfg(test)]
