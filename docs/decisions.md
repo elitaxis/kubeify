@@ -2419,8 +2419,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   apps (their replicas hold the host's ports, so a second copy cannot
   start); it now has its own `stop_old` phase, and the dashboard says why
   and that a short interruption is expected. Every old replica must be
-  confirmed stopped (Docker reports it gone or not running) before a new
-  one starts: when a stop fails and the old process lives on, or Docker
+  confirmed stopped (Docker reports it gone, or its inspect says
+  `Running: false` and neither restarting nor paused; an inspect without
+  `State` or `Running` counts as unknown, Sol R2) before a new one starts: when a stop fails and the old process lives on, or Docker
   cannot tell, the rollout fails with `stop_old_failed`, starts nothing
   and keeps the previous release, saying it is (or may be) still serving
   (Sol R1 #4). (3) Compose `container_name`
@@ -2580,16 +2581,30 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     changing the host is never interrupted (n31 (6)); later items carry no
     deadline. Agent and control-plane clocks are assumed to be in sync
     (NTP); the deadline is a wall-clock time.
-  - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
-    the distributions' (`docker.io`, `docker-cli`, `docker-buildx`,
-    `moby-*`) and the runtime under them (`containerd`, `containerd.io`,
-    `runc`) are the Docker/containerd items, never OS packages. Because a
-    quiet update can still pull one of them in as a dependency, the agent
-    resolves the package transaction first (`apt-get -s`, `dnf --assumeno`):
-    an automatic run without the Docker opt-in refuses it before any change
-    (`runtime_change_refused`); with the opt-in, and for a person's run,
-    the server's workloads drain around it like a Docker item and the
-    runtime packages are saved and restored with the rest on failure.
+  - **The Engine in any packaging** (Sol R1 #2, R2 #3). Docker's own
+    packages, the distributions' (`docker.io`, `docker-cli`,
+    `docker-buildx`, `moby-*`) and the runtime under them (`containerd`,
+    `containerd.io`, `runc`) are the Docker/containerd items, never OS
+    packages. Because a quiet update can still pull one of them in as a
+    dependency, the agent resolves every forward update first (`apt-get
+    -s`, `dnf --assumeno`, under `LC_ALL=C`): an automatic run without the
+    Docker opt-in refuses it before any change (`runtime_change_refused`);
+    with the opt-in, and for a person's run, the server's workloads drain
+    around it like a Docker item and the runtime packages are saved and
+    restored with the rest on failure. Reading the transaction fails
+    closed: apt's rows must add up to its summary line, dnf sections and
+    rows must be ones Kubeify knows (dnf 4's `replacing NAME.ARCH` rows
+    lose the architecture suffix; fixtures of apt, dnf 4 and dnf 5 are
+    tested), anything else is `transaction_unresolved` with nothing
+    changed. The install then commits exactly that transaction: every
+    package pinned (apt `NAME=VERSION`, dnf `NAME-EVR.ARCH`), recommends
+    and weak dependencies off, apt with `--no-remove` unless the resolution
+    removed something and never `--allow-change-held-packages`; new
+    dependencies are marked automatic again. Because the repository can
+    still change between resolving and installing, the agent compares the
+    runtime packages' installed versions before and after: one that
+    changed without being allowed (any, for a refused run) fails the update
+    (`runtime_changed`) and is restored with the rest.
   - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
     agent support, advertised as the capability `host_update_guarded`; an
     older agent ignores the new command fields. Automatic runs start only
