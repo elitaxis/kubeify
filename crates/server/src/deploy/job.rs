@@ -716,7 +716,8 @@ impl DeployHandler {
                 let end = End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
                 let done = finish(state, &d, &mut stages, end).await;
                 // After the deployment ended (see `image_updates::check`).
-                super::image_updates::skipped(state, resource.id, &m).await;
+                let key = super::image_updates::key_of(&d.config);
+                super::image_updates::skipped(state, resource.id, &m, key.as_deref()).await;
                 return done;
             }
             if d.image_digest.is_none() && d.config["compose"]["services"].is_array() {

@@ -90,6 +90,10 @@ pub struct Request {
     /// is skipped (`configuration_changed`) when the release it was made
     /// from is no longer current or no longer runs the checked tags.
     pub image_pins: Vec<super::image_updates::ImagePin>,
+    /// An image update's watch key (the digest set its watch deploys
+    /// once): kept in the snapshot, released when the update is skipped
+    /// before it ran, so the same digests can start it again.
+    pub image_update_key: Option<String>,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -123,6 +127,7 @@ impl Request {
             only_if_running: false,
             refresh_base: false,
             image_pins: Vec::new(),
+            image_update_key: None,
         }
     }
 }
@@ -275,7 +280,13 @@ async fn image_update_source(
         .map_err(changed)?;
     // A new release from the current one's snapshot.
     let mut s = from_release(release, replicas, true)?;
-    repin_snapshot(&mut s.config, release.id, &req.image_pins).map_err(changed)?;
+    repin_snapshot(
+        &mut s.config,
+        release.id,
+        &req.image_pins,
+        req.image_update_key.as_deref(),
+    )
+    .map_err(changed)?;
     if let Some(o) = &req.origin {
         s.config["origin"] =
             serde_json::to_value(o).map_err(|e| ApiError::from(CoreError::internal(e)))?;

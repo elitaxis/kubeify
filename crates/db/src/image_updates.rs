@@ -169,3 +169,38 @@ pub async fn record<'e>(
     .await?;
     Ok(())
 }
+
+/// Forgets that the digest set `key` was started (its update was skipped
+/// before it ran), unless a later update replaced it, and frees the
+/// idempotency key `request_key` its finished deployment or request held
+/// (else starting the same digests again would answer with the skipped
+/// one).
+pub async fn release<'e>(
+    e: impl PgExecutor<'e>,
+    id: ResourceId,
+    key: &str,
+    request_key: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH d AS (
+               UPDATE deployments SET idempotency_key = NULL
+                WHERE resource_id = $1 AND idempotency_key = $3
+                  AND state IN ('succeeded', 'failed', 'cancelled')
+           ), q AS (
+               UPDATE deployment_requests SET idempotency_key = NULL
+                WHERE resource_id = $1 AND idempotency_key = $3
+                  AND state NOT IN ('pending', 'approved')
+           ), w AS (
+               UPDATE image_update_watches SET last_triggered = NULL, updated_at = now()
+                WHERE resource_id = $1 AND last_triggered = $2
+               RETURNING 1
+           )
+           SELECT count(*) AS "n!" FROM w"#,
+        id as ResourceId,
+        key,
+        request_key,
+    )
+    .fetch_one(e)
+    .await?
+        == 1)
+}

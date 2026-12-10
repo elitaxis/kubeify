@@ -1164,3 +1164,231 @@ async fn an_image_update_job_is_not_claimed_by_an_older_worker() {
     .await;
     worker.shutdown().await;
 }
+
+/// The release of a resource placed on an offline server, as a deploy left
+/// it: `image` pulled by tag, `replicas` running. Returns its ID.
+async fn insert_release(
+    db: &TestDatabase,
+    rid: uuid::Uuid,
+    server: uuid::Uuid,
+    number: i32,
+    spec: &Value,
+    replicas: i32,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    let digest = format!("docker.io/library/nginx:stable@sha256:{}", "d".repeat(64));
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, image_digest, config,
+                                  config_hash, secrets_ciphertext, replicas)
+         SELECT $1, r.org_id, r.project_id, r.environment_id, r.id, $3, $4, 'deploy',
+                'succeeded', now(), 'nginx:stable', $5, $6, 'release-hash', decode('00', 'hex'), $7
+         FROM resources r WHERE r.id = $2",
+    )
+    .bind(id)
+    .bind(rid)
+    .bind(server)
+    .bind(number)
+    .bind(&digest)
+    .bind(json!({"spec": spec, "image_digest": digest}))
+    .bind(replicas)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE resources SET current_deployment_id = $1, desired_state = 'running' WHERE id = $2",
+    )
+    .bind(id)
+    .bind(rid)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A single-image resource on an offline server (`protected`: its
+/// environment needs one approval). Returns (resource, server, spec).
+async fn watched_image_resource(
+    o: &Api,
+    db: &TestDatabase,
+    org: &str,
+    protected: bool,
+) -> (uuid::Uuid, uuid::Uuid, Value) {
+    let server = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO servers (id, name, status) VALUES ($1, 'app-1', 'offline')")
+        .bind(server)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let project = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Watched", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if protected {
+        expect(
+            &o.put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1}),
+            )
+            .await,
+            200,
+        );
+    }
+    let created = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "Web", "slug": "web", "kind": "app",
+                   "placement": {"server_id": server},
+                   "spec": {"source": {"type": "image", "image": "nginx:stable"}, "replicas": 2}}),
+        )
+        .await,
+        201,
+    );
+    (
+        created["id"].as_str().unwrap().parse().unwrap(),
+        server,
+        created["spec"].clone(),
+    )
+}
+
+/// Sol R3 F1: approval and execution use one base check. An image update
+/// approved after a redeploy of the same snapshot (another release) is
+/// stale at dispatch, not skipped later by its job; the watch forgets the
+/// digest set so the next check starts it again (a new request, not the
+/// stale one replayed).
+#[tokio::test]
+async fn an_image_update_skipped_before_it_ran_releases_its_digests() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::image_updates::ImagePin;
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), true).await;
+    let release = insert_release(&db, rid, server, 1, &spec, 2).await;
+    let checked = format!("sha256:{}", "e".repeat(64));
+    let key = format!("={checked}");
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result, last_triggered)
+         SELECT id, org_id, true, 'update_found', $2 FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .bind(&key)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let state = s.state();
+    let load = || async {
+        let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+            .await
+            .unwrap()
+            .unwrap();
+        let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (r, p, e)
+    };
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    // As the watch starts it (its idempotency key derives from the set).
+    let req = || Request {
+        only_if_running: true,
+        idempotency_key: Some(kubeify_server::deploy::image_updates::request_key(&key)),
+        image_pins: vec![ImagePin {
+            service: None,
+            image: "nginx:stable".into(),
+            digest: checked.clone(),
+        }],
+        image_update_key: Some(key.clone()),
+        ..Request::new(Trigger::Deploy)
+    };
+    let (r, p, e) = load().await;
+    let Outcome::AwaitingApproval { request, .. } =
+        ops::start(state, &caller, &r, &p, &e, req()).await.unwrap()
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert_eq!(request.config["image_update"]["key"], key.as_str());
+
+    // A redeploy of the same snapshot while it waits: same config and
+    // image, another release.
+    let redeploy = insert_release(&db, rid, server, 2, &spec, 2).await;
+    assert_ne!(redeploy, release);
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{}/approve", request.id),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "stale", "{decided}");
+    let (code, deployments, triggered, result): (
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT (SELECT error_code FROM deployment_requests WHERE id = $1),
+                (SELECT count(*) FROM deployments WHERE resource_id = $2 AND state <> 'succeeded'),
+                (SELECT last_triggered FROM image_update_watches WHERE resource_id = $2),
+                (SELECT last_result FROM image_update_watches WHERE resource_id = $2)",
+    )
+    .bind(request.id)
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(code.as_deref(), Some("configuration_changed"));
+    assert_eq!(deployments, 0, "nothing was queued");
+    assert_eq!(triggered, None, "the digest set is released");
+    assert_eq!(result.as_deref(), Some("skipped"));
+    let held: Option<String> =
+        sqlx::query_scalar("SELECT idempotency_key FROM deployment_requests WHERE id = $1")
+            .bind(request.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, None, "the stale request frees its key");
+
+    // The next check starts the same digests again, against the new
+    // release: a new request.
+    let (r, p, e) = load().await;
+    let Outcome::AwaitingApproval {
+        request: again,
+        created,
+    } = ops::start(state, &caller, &r, &p, &e, req()).await.unwrap()
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(created);
+    assert_ne!(again.id, request.id);
+    assert_eq!(
+        again.config["image_update"]["base"],
+        redeploy.to_string(),
+        "{}",
+        again.config
+    );
+}
