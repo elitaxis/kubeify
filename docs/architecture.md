@@ -648,8 +648,11 @@ The agent converges a resource to N healthy replicas of a release
    through `nc`, reading only the status line: 2xx/3xx are healthy and
    redirects are never followed), command probes inside the replica;
    failures count once per interval after the start period; a replica that
-   exits or restarts fails at once. Failure → the new replicas are removed
-   and the old ones never stopped serving (`kept_previous`);
+   exits or restarts fails at once. Without a health check a replica must
+   run for two seconds and, when it declares a TCP port, accept connections
+   on it (at most 60 s; past that the switch happens with a warning in the
+   log). Failure → the new replicas are removed and the old ones never
+   stopped serving (`kept_previous`);
 5. **switch**: new replicas are reconnected with the service alias (the
    resource slug) and, for published ports, the edge router's backend set
    is replaced and the change confirmed through its API;
@@ -662,6 +665,25 @@ The agent converges a resource to N healthy replicas of a release
 Cancellation is honoured until the switch; afterwards the rollout
 completes. Scale and start keep healthy replicas of the same release and
 config hash and only add or drain the difference.
+
+Every replacement in Docker mode takes this path — deploy, build, compose
+service, redeploy, rollback, restart, variable changes (they ship with a
+deploy), scale, image updates and system redeploys (database TLS
+renewals); [n70](decisions.md#n70) lists each one. Two kinds of workload
+are **stop-first** instead (the old replicas stop after the pull, before
+the new ones start): one-click databases (one server per data volume) and
+host-network apps (their replicas hold the host's ports). Each phase is
+reported as structured progress (`{"stage", "detail", "rollout": {strategy,
+reason, old/new replica counts}}`), which the control plane keeps on the
+deployment's `roll_out` stage (`StageView.rollout`) and the dashboard shows
+live.
+
+**Image updates** ([n71](decisions.md#n71)) are opt-in per resource: the
+maintenance leader queues an `image_update.check` job for each watch that
+is due (interval ± 10 %); the check sends a `HEAD` manifest request for the
+tag the current release was deployed from (through the SSRF guard, with
+the resource's registry credentials) and starts a normal `Deploy` with an
+`image_update` origin when the digest changed.
 
 ```mermaid
 sequenceDiagram
