@@ -168,6 +168,8 @@ pub enum AgentCommand {
     SelfUpdateAgent(Box<pb::SelfUpdateAgent>),
     /// Self-update: restore the agent's previous binary and restart.
     SelfUpdateAgentRollback,
+    /// Image vulnerability scanning with the pinned scanner.
+    ImageScan(Box<pb::ImageScan>),
 }
 
 impl AgentCommand {
@@ -222,6 +224,7 @@ impl AgentCommand {
             Self::SelfUpdateHostStatus(_) => "self_update_host_status",
             Self::SelfUpdateAgent(_) => "self_update_agent",
             Self::SelfUpdateAgentRollback => "self_update_agent_rollback",
+            Self::ImageScan(_) => "image_scan",
         }
     }
 
@@ -365,6 +368,7 @@ impl AgentCommand {
             Self::SelfUpdateAgentRollback => {
                 pb::command::Kind::SelfUpdateAgentRollback(pb::SelfUpdateAgentRollback {})
             }
+            Self::ImageScan(c) => pb::command::Kind::ImageScan((**c).clone()),
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -469,6 +473,8 @@ pub enum CommandOutput {
     SelfUpdateHost(Box<pb::SelfUpdateHostReport>),
     /// `self_update_agent`, `self_update_agent_rollback`.
     SelfUpdateAgent(Box<pb::SelfUpdateAgentResult>),
+    /// `image_scan`.
+    ImageScan(Box<pb::ImageScanResult>),
     /// No output.
     None,
 }
@@ -577,6 +583,7 @@ impl CommandOutput {
             Some(pb::command_result::Output::SelfUpdateAgent(r)) => {
                 Self::SelfUpdateAgent(Box::new(r.clone()))
             }
+            Some(pb::command_result::Output::ImageScan(r)) => Self::ImageScan(Box::new(r.clone())),
             None => Self::None,
         }
     }

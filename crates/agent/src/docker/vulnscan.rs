@@ -1,0 +1,713 @@
+//! Image vulnerability scanning (`ImageScan`).
+//!
+//! ```text
+//!  scanner   pinned Trivy image (by digest), pulled like any system image
+//!  database  named volume `kubeify-vulndb` (Trivy's cache directory):
+//!            refreshed when older than the command allows, in a container
+//!            with network but no capabilities; air-gapped servers keep
+//!            scanning with whatever database they have (none: unavailable)
+//!  image     saved from the Engine by ID to <state>/vulnscan/<run>/image.tar
+//!            (vulnscan/ is root-only), scanned in a container with no network, no
+//!            capabilities, a read-only root and the database read-only;
+//!            the report is reduced to a summary here (reports of large
+//!            images are tens of megabytes) and the files are removed
+//!  limits    one scan at a time per agent; CPU and memory capped, low CPU
+//!            shares (yields to workloads)
+//! ```
+//!
+//! Java archives need Trivy's separate Java database (about 1.5 GB): it is
+//! downloaded only the first time an image has them.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use bollard::Docker;
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountTypeEnum};
+use futures::StreamExt;
+use kubeify_core::deploy::naming;
+use kubeify_core::vulnscan::{self, DbInfo};
+use kubeify_proto::agent::v1 as pb;
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+use super::{Report, Runtime, RuntimeError};
+
+/// The vulnerability database volume (Trivy's cache directory).
+pub const DB_VOLUME: &str = "kubeify-vulndb";
+/// Label role of scanner containers and the database volume.
+pub const ROLE_VULNSCAN: &str = "vulnscan";
+/// Images per command.
+pub const MAX_IMAGES: usize = 16;
+/// Free space needed on Docker's data root before a database download.
+const DB_SPACE: u64 = 4 << 30;
+/// Free space kept besides a saved image.
+const IMAGE_SPACE_MARGIN: u64 = 1 << 30;
+/// Longest database download.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Longest scan of one image.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Largest report read back.
+const MAX_REPORT: u64 = 512 << 20;
+
+fn lock() -> &'static tokio::sync::Mutex<()> {
+    static L: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn suffix() -> String {
+    let mut b = [0_u8; 6];
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// How a scanner container may reach things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Reads the database, no network (version, scans).
+    Offline,
+    /// Writes the database, with network (downloads).
+    Download,
+}
+
+/// The limits of the command.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    nano_cpus: i64,
+    memory: i64,
+}
+
+impl Limits {
+    fn of(cmd: &pb::ImageScan) -> Self {
+        let millis = if cmd.cpu_millis == 0 {
+            1000
+        } else {
+            cmd.cpu_millis.clamp(100, 8000)
+        };
+        let mib = if cmd.memory_mib == 0 {
+            2048
+        } else {
+            cmd.memory_mib.clamp(512, 16384)
+        };
+        Self {
+            nano_cpus: i64::from(millis) * 1_000_000,
+            memory: i64::from(mib) * 1024 * 1024,
+        }
+    }
+}
+
+/// The scanner container's settings (no capabilities, no privilege gain,
+/// read-only root; network only to download the database).
+fn container_body(
+    image: &str,
+    args: Vec<String>,
+    access: Access,
+    work: Option<&Path>,
+    limits: Limits,
+) -> ContainerCreateBody {
+    let mut mounts = vec![Mount {
+        target: Some("/cache".into()),
+        source: Some(DB_VOLUME.into()),
+        typ: Some(MountTypeEnum::VOLUME),
+        read_only: Some(access == Access::Offline),
+        ..Default::default()
+    }];
+    let mut env = vec!["TRIVY_NO_PROGRESS=true".to_owned()];
+    if let Some(w) = work {
+        mounts.push(Mount {
+            target: Some("/work".into()),
+            source: Some(w.to_string_lossy().into_owned()),
+            typ: Some(MountTypeEnum::BIND),
+            read_only: Some(false),
+            ..Default::default()
+        });
+        env.push("TMPDIR=/work/tmp".into());
+    } else if access == Access::Download {
+        // The root is read-only: downloads unpack next to the database.
+        env.push("TMPDIR=/cache".into());
+    }
+    let offline = access == Access::Offline;
+    ContainerCreateBody {
+        image: Some(image.to_owned()),
+        cmd: Some(args),
+        env: Some(env),
+        user: Some("0:0".into()),
+        labels: Some(HashMap::from([
+            (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (naming::LABEL_ROLE.to_owned(), ROLE_VULNSCAN.to_owned()),
+        ])),
+        network_disabled: offline.then_some(true),
+        host_config: Some(HostConfig {
+            network_mode: offline.then(|| "none".into()),
+            readonly_rootfs: Some(true),
+            cap_drop: Some(vec!["ALL".into()]),
+            security_opt: Some(vec!["no-new-privileges:true".into()]),
+            pids_limit: Some(512),
+            memory: Some(limits.memory),
+            nano_cpus: Some(limits.nano_cpus),
+            // A quarter of the default weight: workloads win under load.
+            cpu_shares: Some(256),
+            mounts: Some(mounts),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// How a scanner container ended.
+struct Ran {
+    code: i64,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs one scanner container to completion (removed afterwards).
+async fn run(
+    docker: &Docker,
+    body: ContainerCreateBody,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Ran, RuntimeError> {
+    let name = format!("kubeify-vulnscan-{}", suffix());
+    docker
+        .create_container(
+            Some(bollard::query_parameters::CreateContainerOptions {
+                name: Some(name.clone()),
+                platform: String::new(),
+            }),
+            body,
+        )
+        .await
+        .map_err(|e| RuntimeError::docker("scan_failed", "creating the scanner container", &e))?;
+    let result = async {
+        docker
+            .start_container(
+                &name,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .map_err(|e| {
+                RuntimeError::docker("scan_failed", "starting the scanner container", &e)
+            })?;
+        let mut waiter =
+            docker.wait_container(&name, None::<bollard::query_parameters::WaitContainerOptions>);
+        let code = tokio::select! {
+            r = waiter.next() => match r {
+                Some(Ok(resp)) => resp.status_code,
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
+                Some(Err(e)) => return Err(RuntimeError::docker("scan_failed", "waiting for the scanner", &e)),
+                None => return Err(RuntimeError::new("scan_failed", "the scanner reported no exit status")),
+            },
+            () = tokio::time::sleep(timeout) => {
+                return Err(RuntimeError::new("scan_timed_out", format!("the scanner did not finish within {} minutes", timeout.as_secs() / 60)));
+            }
+            () = cancel.cancelled() => return Err(RuntimeError::new("cancelled", "cancelled")),
+        };
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        let mut logs = docker.logs(
+            &name,
+            Some(bollard::query_parameters::LogsOptions {
+                stdout: true,
+                stderr: true,
+                tail: "200".into(),
+                ..Default::default()
+            }),
+        );
+        while let Some(Ok(chunk)) = logs.next().await {
+            match chunk {
+                bollard::container::LogOutput::StdErr { message } => {
+                    stderr.push_str(&String::from_utf8_lossy(&message));
+                }
+                other => stdout.push_str(&String::from_utf8_lossy(&other.into_bytes())),
+            }
+        }
+        Ok(Ran {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+    .await;
+    let _ = super::stop_and_remove(docker, &name, 1).await;
+    result
+}
+
+/// The last meaningful line of the scanner's error output.
+fn last_error(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("the scanner failed");
+    let line = line
+        .split_once("FATAL")
+        .map_or(line, |(_, rest)| rest.trim());
+    line.chars().take(400).collect()
+}
+
+async fn db_info(
+    docker: &Docker,
+    image: &str,
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> DbInfo {
+    let args = ["version", "--cache-dir", "/cache", "--format", "json"]
+        .map(str::to_owned)
+        .to_vec();
+    match run(
+        docker,
+        container_body(image, args, Access::Offline, None, limits),
+        Duration::from_secs(120),
+        cancel,
+    )
+    .await
+    {
+        Ok(r) if r.code == 0 => vulnscan::parse_trivy_version(r.stdout.trim().as_bytes()),
+        _ => DbInfo::default(),
+    }
+}
+
+/// Downloads the vulnerability (or Java) database.
+async fn download(
+    docker: &Docker,
+    image: &str,
+    java: bool,
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let what = if java {
+        "--download-java-db-only"
+    } else {
+        "--download-db-only"
+    };
+    let args = [
+        "image",
+        "--cache-dir",
+        "/cache",
+        what,
+        "--quiet",
+        "--no-progress",
+        "--skip-version-check",
+        "--disable-telemetry",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    match run(
+        docker,
+        container_body(image, args, Access::Download, None, limits),
+        DOWNLOAD_TIMEOUT,
+        cancel,
+    )
+    .await
+    {
+        Ok(r) if r.code == 0 => Ok(()),
+        Ok(r) => Err(last_error(&r.stderr)),
+        Err(e) => Err(e.message),
+    }
+}
+
+fn older_than(rfc3339: &str, max: Duration) -> bool {
+    let Ok(t) =
+        time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+    else {
+        return true;
+    };
+    (time::OffsetDateTime::now_utc() - t).whole_seconds()
+        > i64::try_from(max.as_secs()).unwrap_or(i64::MAX)
+}
+
+fn report(image: &str, status: &str, error: impl Into<String>) -> pb::ImageScanReport {
+    pb::ImageScanReport {
+        image: image.to_owned(),
+        status: status.to_owned(),
+        error: error.into(),
+        summary_json: String::new(),
+    }
+}
+
+/// Scans `cmd.images`.
+///
+/// # Errors
+///
+/// Invalid command or Docker unreachable; per-image problems are reported
+/// per image (`unavailable` / `failed`).
+pub async fn scan(
+    rt: &Runtime,
+    cmd: &pb::ImageScan,
+    progress: &dyn Report,
+    cancel: &CancellationToken,
+) -> Result<pb::ImageScanResult, RuntimeError> {
+    if cmd.images.is_empty() || cmd.images.len() > MAX_IMAGES {
+        return Err(RuntimeError::new(
+            "invalid_command",
+            format!("name 1 to {MAX_IMAGES} images"),
+        ));
+    }
+    if !kubeify_core::validate::ImageRef::parse(&cmd.scanner_image).is_ok_and(|r| r.is_pinned()) {
+        return Err(RuntimeError::new(
+            "invalid_command",
+            "the scanner image is not pinned by digest",
+        ));
+    }
+    let docker = rt.client()?;
+    // One scan at a time on this server.
+    let _guard = tokio::select! {
+        g = lock().lock() => g,
+        () = cancel.cancelled() => return Err(RuntimeError::new("cancelled", "cancelled")),
+    };
+    let limits = Limits::of(cmd);
+    let scanner = &cmd.scanner_image;
+    let mut out = pb::ImageScanResult::default();
+    let all = |status: &str, msg: &str| -> Vec<pb::ImageScanReport> {
+        cmd.images.iter().map(|i| report(i, status, msg)).collect()
+    };
+    if let Err(e) = super::pull(&docker, scanner, None, &super::ops::Quiet).await {
+        out.reports = all(
+            "unavailable",
+            &format!("cannot pull the scanner image: {}", e.message),
+        );
+        return Ok(out);
+    }
+    docker
+        .create_volume(bollard::models::VolumeCreateRequest {
+            name: Some(DB_VOLUME.into()),
+            labels: Some(HashMap::from([
+                (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (naming::LABEL_ROLE.to_owned(), ROLE_VULNSCAN.to_owned()),
+            ])),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| RuntimeError::docker("scan_failed", "creating the database volume", &e))?;
+
+    super::stage(
+        progress,
+        5,
+        "database",
+        "checking the vulnerability database",
+    );
+    let mut info = db_info(&docker, scanner, limits, cancel).await;
+    let max_age = Duration::from_secs(u64::from(cmd.db_max_age_seconds));
+    let stale = info.updated_at.is_empty() || older_than(&info.downloaded_at, max_age);
+    if cmd.db_max_age_seconds > 0 && stale {
+        let root = docker
+            .info()
+            .await
+            .ok()
+            .and_then(|i| i.docker_root_dir)
+            .unwrap_or_else(|| "/var/lib/docker".into());
+        let (_, free) = crate::facts::disk(Path::new(&root));
+        if free != 0 && free < DB_SPACE {
+            out.db_error = format!(
+                "not enough disk space to download the vulnerability database ({} MiB free on {root}, 4096 MiB needed)",
+                free >> 20
+            );
+        } else {
+            super::stage(
+                progress,
+                10,
+                "database",
+                "downloading the vulnerability database",
+            );
+            if let Err(e) = download(&docker, scanner, false, limits, cancel).await {
+                out.db_error = format!("cannot download the vulnerability database: {e}");
+            }
+            info = db_info(&docker, scanner, limits, cancel).await;
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(RuntimeError::new("cancelled", "cancelled"));
+    }
+    out.scanner_version = info.version.clone();
+    out.db_updated_at = info.updated_at.clone();
+    if info.updated_at.is_empty() {
+        let why = if out.db_error.is_empty() {
+            "no vulnerability database on this server".to_owned()
+        } else {
+            out.db_error.clone()
+        };
+        out.reports = all("unavailable", &why);
+        return Ok(out);
+    }
+
+    let base = rt.state_dir().join("vulnscan");
+    let mut java_tried = false;
+    let n = u32::try_from(cmd.images.len()).unwrap_or(1).max(1);
+    for (i, image) in cmd.images.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::new("cancelled", "cancelled"));
+        }
+        let pct = 20 + u32::try_from(i).unwrap_or(0) * 75 / n;
+        super::stage(progress, pct, "scan", &format!("scanning {image}"));
+        let r = scan_one(
+            &docker,
+            scanner,
+            image,
+            &base,
+            cmd,
+            limits,
+            &mut java_tried,
+            cancel,
+        )
+        .await;
+        out.reports.push(r);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_one(
+    docker: &Docker,
+    scanner: &str,
+    image: &str,
+    base: &Path,
+    cmd: &pb::ImageScan,
+    limits: Limits,
+    java_tried: &mut bool,
+    cancel: &CancellationToken,
+) -> pb::ImageScanReport {
+    let inspect = match docker.inspect_image(image).await {
+        Ok(i) => i,
+        Err(e) if super::docker_status(&e) == Some(404) => {
+            return report(image, "failed", "the image is not on this server");
+        }
+        Err(e) => {
+            return report(
+                image,
+                "failed",
+                format!("inspecting the image: {}", super::docker_message(&e)),
+            );
+        }
+    };
+    let Some(id) = inspect.id.filter(|i| i.starts_with("sha256:")) else {
+        return report(image, "failed", "the Engine reported no image ID");
+    };
+    let size = u64::try_from(inspect.size.unwrap_or(0)).unwrap_or(0);
+    // The parent stays private (0700): the scanner, root without
+    // capabilities, only sees the run's own directory, which it must be
+    // able to write whoever owns it.
+    if let Err(e) = dir_with_mode(base, 0o700) {
+        return report(image, "failed", e.message);
+    }
+    let (_, free) = crate::facts::disk(base);
+    if free != 0 && free < size.saturating_add(IMAGE_SPACE_MARGIN) {
+        return report(
+            image,
+            "unavailable",
+            format!(
+                "not enough disk space to scan it ({} MiB free, {} MiB needed)",
+                free >> 20,
+                (size + IMAGE_SPACE_MARGIN) >> 20
+            ),
+        );
+    }
+    let work = base.join(suffix());
+    let result = async {
+        dir_with_mode(&work, 0o777)?;
+        dir_with_mode(&work.join("tmp"), 0o777)?;
+        save(docker, &id, &work.join("image.tar"), cancel).await?;
+        loop {
+            let args = [
+                "image",
+                "--input",
+                "/work/image.tar",
+                "--cache-dir",
+                "/cache",
+                "--skip-db-update",
+                "--skip-java-db-update",
+                "--offline-scan",
+                "--cache-backend",
+                "memory",
+                "--scanners",
+                "vuln",
+                "--list-all-pkgs=false",
+                "--format",
+                "json",
+                "--output",
+                "/work/report.json",
+                "--quiet",
+                "--no-progress",
+                "--skip-version-check",
+                "--disable-telemetry",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            let ran = run(
+                docker,
+                container_body(scanner, args, Access::Offline, Some(&work), limits),
+                SCAN_TIMEOUT,
+                cancel,
+            )
+            .await?;
+            if ran.code == 0 {
+                break;
+            }
+            if vulnscan::needs_java_db(&ran.stderr) {
+                if *java_tried || cmd.db_max_age_seconds == 0 {
+                    return Err(RuntimeError::new(
+                        "scan_unavailable",
+                        "the image has Java archives and this server has no Java vulnerability database",
+                    ));
+                }
+                *java_tried = true;
+                if let Err(e) = download(docker, scanner, true, limits, cancel).await {
+                    return Err(RuntimeError::new(
+                        "scan_unavailable",
+                        format!("the image has Java archives and the Java vulnerability database cannot be downloaded: {e}"),
+                    ));
+                }
+                continue;
+            }
+            return Err(RuntimeError::new("scan_failed", last_error(&ran.stderr)));
+        }
+        let path = work.join("report.json");
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len == 0 || len > MAX_REPORT {
+            return Err(RuntimeError::new(
+                "scan_failed",
+                format!("the scanner's report is empty or too large ({len} bytes)"),
+            ));
+        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| RuntimeError::new("scan_failed", format!("reading the report: {e}")))?;
+        let top = if cmd.top_findings == 0 {
+            vulnscan::TOP_FINDINGS
+        } else {
+            (cmd.top_findings as usize).min(500)
+        };
+        let summary = vulnscan::summarize_trivy(&bytes, top)
+            .map_err(|e| RuntimeError::new("scan_failed", e.to_string()))?;
+        serde_json::to_string(&summary)
+            .map_err(|e| RuntimeError::new("scan_failed", e.to_string()))
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&work);
+    match result {
+        Ok(summary_json) => pb::ImageScanReport {
+            image: image.to_owned(),
+            status: "ok".into(),
+            error: String::new(),
+            summary_json,
+        },
+        Err(e) if e.code == "scan_unavailable" => report(image, "unavailable", e.message),
+        Err(e) => report(image, "failed", e.message),
+    }
+}
+
+fn dir_with_mode(p: &Path, mode: u32) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(p)
+        .and_then(|()| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)))
+        .map_err(|e| {
+            RuntimeError::new(
+                "scan_failed",
+                format!("cannot prepare {}: {e}", p.display()),
+            )
+        })
+}
+
+/// Saves an image (by ID) as a `docker save` archive (inside the private
+/// run directory).
+async fn save(
+    docker: &Docker,
+    id: &str,
+    to: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), RuntimeError> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(to)
+        .await
+        .map_err(|e| {
+            RuntimeError::new("scan_failed", format!("cannot write {}: {e}", to.display()))
+        })?;
+    let mut stream = docker.export_image(id);
+    loop {
+        let chunk = tokio::select! {
+            c = stream.next() => c,
+            () = cancel.cancelled() => return Err(RuntimeError::new("cancelled", "cancelled")),
+        };
+        match chunk {
+            Some(Ok(bytes)) => file
+                .write_all(&bytes)
+                .await
+                .map_err(|e| RuntimeError::new("scan_failed", format!("saving the image: {e}")))?,
+            Some(Err(e)) => {
+                return Err(RuntimeError::docker("scan_failed", "saving the image", &e));
+            }
+            None => break,
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| RuntimeError::new("scan_failed", format!("saving the image: {e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_run_without_network_or_capabilities() {
+        let limits = Limits::of(&pb::ImageScan::default());
+        assert_eq!(limits.nano_cpus, 1_000_000_000);
+        assert_eq!(limits.memory, 2048 << 20);
+        let b = container_body(
+            "scanner@sha256:x",
+            vec![],
+            Access::Offline,
+            Some(Path::new("/var/lib/kubeify-agent/vulnscan/a")),
+            limits,
+        );
+        let h = b.host_config.unwrap();
+        assert_eq!(h.network_mode.as_deref(), Some("none"));
+        assert_eq!(b.network_disabled, Some(true));
+        assert_eq!(h.cap_drop, Some(vec!["ALL".to_owned()]));
+        assert!(h.cap_add.is_none());
+        assert_eq!(h.readonly_rootfs, Some(true));
+        let mounts = h.mounts.unwrap();
+        assert_eq!(mounts[0].read_only, Some(true), "the database is read-only");
+        assert_eq!(mounts[1].target.as_deref(), Some("/work"));
+        assert!(h.cpu_shares.unwrap() < 1024);
+
+        let d = container_body("s@sha256:x", vec![], Access::Download, None, limits);
+        let h = d.host_config.unwrap();
+        assert_eq!(h.network_mode, None, "downloads use the default network");
+        assert_eq!(h.mounts.unwrap()[0].read_only, Some(false));
+        assert_eq!(h.cap_drop, Some(vec!["ALL".to_owned()]));
+    }
+
+    #[test]
+    fn limits_are_clamped() {
+        let l = Limits::of(&pb::ImageScan {
+            cpu_millis: 1,
+            memory_mib: 1 << 30,
+            ..Default::default()
+        });
+        assert_eq!(l.nano_cpus, 100_000_000);
+        assert_eq!(l.memory, 16384 << 20);
+    }
+
+    #[test]
+    fn errors_and_ages() {
+        assert_eq!(
+            last_error("2026-12-10T17:21:47Z\tFATAL\tFatal error\trun error: boom\n\n"),
+            "Fatal error\trun error: boom"
+        );
+        assert_eq!(last_error(""), "the scanner failed");
+        assert!(older_than("", Duration::from_secs(60)));
+        assert!(older_than("2020-01-01T00:00:00Z", Duration::from_secs(60)));
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        assert!(!older_than(&now, Duration::from_secs(3600)));
+    }
+}

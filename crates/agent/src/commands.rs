@@ -686,6 +686,7 @@ impl Executor {
                 | Kind::SelfUpdateAgent(_)
                 | Kind::SelfUpdateAgentRollback(_)),
             ) => self.execute_selfupdate(k).await,
+            Some(Kind::ImageScan(c)) => self.execute_image_scan(request_id, &c, cancel).await,
             None => result(
                 Status::Unsupported,
                 "this agent does not support the command (update the agent)",
@@ -755,6 +756,38 @@ impl Executor {
             _ => String::new(),
         };
         crate::hostmaint::execute(&hm, docker.as_ref(), kind, &report, &cancel, k3s_version).await
+    }
+
+    /// Image vulnerability scanning.
+    async fn execute_image_scan(
+        &self,
+        request_id: &str,
+        cmd: &pb::ImageScan,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        use pb::command_result::{Output, Status};
+        let Some(rt) = &self.docker else {
+            return result(
+                Status::Failed,
+                "Docker is not available on this agent",
+                "docker_unavailable",
+            );
+        };
+        let report = ExecReport {
+            exec: self.clone(),
+            request_id: request_id.to_owned(),
+            offset: Mutex::new(0),
+        };
+        match crate::docker::vulnscan::scan(rt, cmd, &report, &cancel).await {
+            Ok(r) => pb::CommandResult {
+                status: Status::Succeeded.into(),
+                error_message: String::new(),
+                error_code: String::new(),
+                output: Some(Output::ImageScan(r)),
+            },
+            Err(e) if e.code == "cancelled" => result(Status::Cancelled, &e.message, e.code),
+            Err(e) => result(Status::Failed, &e.message, e.code),
+        }
     }
 
     /// Backups (Phase 7). Never logs keys or credentials.
