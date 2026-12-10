@@ -81,18 +81,23 @@ impl Severity {
 pub struct Counts {
     /// Critical.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub critical: u32,
     /// High.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub high: u32,
     /// Medium.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub medium: u32,
     /// Low.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub low: u32,
     /// Not rated.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub unknown: u32,
 }
 

@@ -44090,6 +44090,13 @@
       "SeverityCounts": {
         "type": "object",
         "description": "Vulnerability counts by severity.",
+        "required": [
+          "critical",
+          "high",
+          "medium",
+          "low",
+          "unknown"
+        ],
         "properties": {
           "critical": {
             "type": "integer",

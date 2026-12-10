@@ -16168,27 +16168,27 @@ export interface components {
              * Format: int32
              * @description Critical.
              */
-            critical?: number;
+            critical: number;
             /**
              * Format: int32
              * @description High.
              */
-            high?: number;
+            high: number;
             /**
              * Format: int32
              * @description Low.
              */
-            low?: number;
+            low: number;
             /**
              * Format: int32
              * @description Medium.
              */
-            medium?: number;
+            medium: number;
             /**
              * Format: int32
              * @description Not rated.
              */
-            unknown?: number;
+            unknown: number;
         };
         /** @description What the sign-in page can offer. */
         SignInOptions: {
