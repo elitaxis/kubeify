@@ -25,12 +25,14 @@
 //! policy was turned off, Docker was taken out of it, a package is no
 //! longer a security update, the window closed or the agent cannot run a
 //! guarded update, the run is cancelled with the reason ([`invalidate`],
-//! audited as `host_update.invalidated`) instead of going ahead. A run that
+//! audited as `host_update.invalidated`) instead of going ahead. What that
+//! last check decided goes into the agent command ([`Decision`]: refuse a
+//! runtime change, begin no write after the window's end). A run that
 //! started changing the host is never interrupted (n31 (6)).
 //!
 //! Only servers whose agent advertises
 //! [`kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY`] update
-//! automatically: an older agent would ignore the refusal.
+//! automatically: an older agent would ignore the refusal and the deadline.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -458,11 +460,33 @@ pub fn is_automatic(run: &db::Run) -> bool {
     serde_json::from_value::<DrainPlan>(run.plan.clone()).is_ok_and(|p| p.automatic)
 }
 
-/// A waiting run (or one about to change the host) that must not go ahead:
-/// `(code, reason)`. Window runs need their window open now (an automatic
-/// run: the very window it was planned for); automatic runs need an agent
-/// that runs guarded updates and the policy that applies now to still
-/// select every item and package.
+/// What the latest check decided for a run about to change the host; it
+/// goes into the agent command, never an earlier capture (Sol R2 #2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Decision {
+    /// The agent refuses a package transaction that changes the Docker
+    /// Engine or container runtime (an automatic run without the Docker
+    /// opt-in).
+    pub refuse_runtime: bool,
+    /// The agent begins no write after this (a window run: the open
+    /// window's end; `None`: a run started by hand outside a window).
+    pub write_deadline: Option<OffsetDateTime>,
+}
+
+/// The outcome of [`revalidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revalidation {
+    /// Must not go ahead: `(code, reason)`.
+    Stop(&'static str, String),
+    /// May go ahead, as decided.
+    Go(Decision),
+}
+
+/// A waiting run (or one about to change the host) checked again. Window
+/// runs need their window open now (an automatic run: the very window it
+/// was planned for); automatic runs need an agent that runs guarded
+/// updates and the policy that applies now to still select every item and
+/// package.
 ///
 /// # Errors
 ///
@@ -471,10 +495,11 @@ pub async fn revalidate(
     state: &AppState,
     run: &db::Run,
     now: OffsetDateTime,
-) -> Result<Option<(&'static str, String)>, kubeify_core::Error> {
+) -> Result<Revalidation, kubeify_core::Error> {
     let automatic = is_automatic(run);
+    let mut d = Decision::default();
     if run.timing != "window" && !automatic {
-        return Ok(None);
+        return Ok(Revalidation::Go(d));
     }
     let m = membership(state, ServerId::from_uuid(run.server_id)).await?;
     if run.timing == "window" {
@@ -486,18 +511,19 @@ pub async fn revalidate(
             (Some(_), _) => true,
         };
         if !same {
-            return Ok(Some((
+            return Ok(Revalidation::Stop(
                 "window_closed",
                 "the maintenance window closed before the run started; nothing was changed".into(),
-            )));
+            ));
         }
+        d.write_deadline = open.map(|(_, end)| end);
     }
     if automatic {
         if !guarded_agents(state).await?.contains(&run.server_id) {
-            return Ok(Some((
+            return Ok(Revalidation::Stop(
                 "agent_outdated",
                 "the server's agent is too old for automatic security updates (update the agent); the automatic run was cancelled before changing anything".into(),
-            )));
+            ));
         }
         let e = effective_for(state, run.server_id, m.cluster_id).await?;
         let items: Vec<RunItem> = serde_json::from_value(run.items.clone()).unwrap_or_default();
@@ -506,13 +532,14 @@ pub async fn revalidate(
             .and_then(|s| serde_json::from_value(s.report).ok())
             .unwrap_or_default();
         if let Some(why) = mismatch(&items, e, &report) {
-            return Ok(Some((
+            return Ok(Revalidation::Stop(
                 "policy_changed",
                 format!("{why}; the automatic run was cancelled before changing anything"),
-            )));
+            ));
         }
+        d.refuse_runtime = !e.include_docker;
     }
-    Ok(None)
+    Ok(Revalidation::Go(d))
 }
 
 /// Cancels a run that no longer matches ([`revalidate`]) before it changed

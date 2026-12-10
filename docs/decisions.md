@@ -2553,17 +2553,33 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name a person gives. Because Docker's own repository does not mark
     security releases, an included Docker/containerd item is updated in
     full. k3s, Traefik and the agent are never part of it.
-  - **Checked again before it runs** (Sol R1 #1). A queued automatic run is
-    checked when the leader dispatches it and once more by the worker right
-    before its first host change: the policy that applies now must still
-    be on, still include Docker for a Docker/containerd item, every other
-    package must still be listed as a security update by the latest
-    detection, and the window it was planned for must still be open (a
-    person's window run: some window open). Otherwise it is cancelled with
-    the reason (`agent_outdated` / `policy_changed` / `window_closed`,
-    shown on the server's Updates tab, audited `host_update.invalidated`) and its package set may
-    be tried again in a later window. A run that started changing the host
-    is never interrupted (n31 (6)).
+  - **Checked again before it runs** (Sol R1 #1, R2 #2). A queued
+    automatic run is checked when the leader dispatches it and again by the
+    worker right before each item while the host is still unchanged: the
+    agent must run guarded updates (below), the policy that applies now
+    must still be on, still include Docker for a Docker/containerd item,
+    every other package must still be listed as a security update by the
+    latest detection, and the window it was planned for must still be open
+    (a person's window run: some window open). Otherwise it is cancelled
+    with the reason (`agent_outdated` / `policy_changed` / `window_closed`,
+    shown on the server's Updates tab, audited `host_update.invalidated`)
+    and its package set may be tried again in a later window. What that
+    last check decided goes into the agent command, never an earlier
+    capture: refuse a runtime change (automatic without Docker) and a
+    **write deadline**, the open window's end (none for a person's run
+    started outside a window). The agent begins no write (drain or package
+    change) past the deadline: it answers `window_closed` and the run is
+    cancelled the same way, the host untouched (resolving the transaction
+    and saving rollback packages can take minutes after delivery). The run
+    log names both. A step marked running is not a change that began: each
+    package step records whether its command started writing (`wrote`,
+    from the command's `write_started_at`); a step resumed after an
+    interruption re-attaches to a command that wrote, and stops one still
+    pending or running without a write (cancel, wait for its answer) so it
+    is checked again and sent as a new command. A run that started
+    changing the host is never interrupted (n31 (6)); later items carry no
+    deadline. Agent and control-plane clocks are assumed to be in sync
+    (NTP); the deadline is a wall-clock time.
   - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
     the distributions' (`docker.io`, `docker-cli`, `docker-buildx`,
     `moby-*`) and the runtime under them (`containerd`, `containerd.io`,
@@ -2576,15 +2592,15 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     runtime packages are saved and restored with the rest on failure.
   - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
     agent support, advertised as the capability `host_update_guarded`; an
-    older agent ignores the runtime refusal and drain fields. Automatic
-    runs start only on servers whose agent has it (the Updates tab says "update the agent
+    older agent ignores the new command fields. Automatic runs start only
+    on servers whose agent has it (the Updates tab says "update the agent
     to enable automatic security updates"; a queued run for an agent that
     lost it is cancelled `agent_outdated`); a person's plan on such a
     server says what the older agent does not do. Runs are queued as
     `host_update.guarded` jobs, a kind older control planes do not claim
     (workers claim only kinds they have handlers for), so during a rolling
     upgrade an older worker never sends a guarded run's apply without the
-    refusal; `host_update.run` jobs an older leader queued are
+    refusal and deadline; `host_update.run` jobs an older leader queued are
     still run by the new worker. Residual: while an older instance holds
     the host-maintenance leadership it starts waiting runs as
     `host_update.run` jobs, which an older worker may claim (an older

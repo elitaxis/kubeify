@@ -580,6 +580,66 @@ async fn manual_runs_drain_when_the_runtime_is_pulled_in() {
     assert_eq!(quiet.version("curl"), "2");
 }
 
+/// Sol R2 #2: past its write deadline (the window's end) the agent does not
+/// begin: `window_closed`, nothing resolved, drained or installed.
+#[tokio::test]
+async fn no_first_write_after_the_deadline() {
+    let host = FakeHost::apt().with("curl", "1", Some(("2", "trixie-security")));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let past = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("curl", "2")],
+                rollback_on_failure: true,
+                run_id: "run-late".into(),
+                write_deadline: Some(prost_types::Timestamp {
+                    seconds: past,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            },
+            &latch,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.error.map(|e| e.code), Some("window_closed"));
+    assert!(latch.calls_at_latch.lock().unwrap().is_none(), "no write");
+    assert_eq!(host.version("curl"), "1");
+    assert!(host.calls().iter().all(|c| !c.contains(" install ")));
+    assert!(past_deadline(Some(past)).is_some());
+    let later = time::OffsetDateTime::now_utc().unix_timestamp() + 3600;
+    assert!(past_deadline(Some(later)).is_none());
+    assert!(past_deadline(None).is_none());
+
+    // Before the deadline it goes ahead.
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("curl", "2")],
+                rollback_on_failure: true,
+                run_id: "run-late".into(),
+                write_deadline: Some(prost_types::Timestamp {
+                    seconds: later,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("curl"), "2");
+}
+
 /// Sol R2 #3: the install commits exactly the resolved transaction: every
 /// package pinned (new dependencies too, marked automatic again after),
 /// weak dependencies / recommends off.

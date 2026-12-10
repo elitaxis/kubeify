@@ -5,9 +5,9 @@
 //!
 //! ```text
 //!  apply:  resolve the transaction (refuse / drain for a runtime change)
-//!          → save installed versions (package files) → drain (stop
-//!          apps, then databases) → install exactly the resolved
-//!          transaction → no runtime package changed unless
+//!          → save installed versions (package files) → [write deadline]
+//!          → drain (stop apps, then databases) → install exactly the
+//!          resolved transaction → no runtime package changed unless
 //!          allowed? → Docker answers? → start (databases, then apps) and
 //!          wait healthy
 //!          failure → install the saved versions → Docker → start again
@@ -290,6 +290,10 @@ impl HostMaint {
         }
         let mut names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
         let forward = !cmd.allow_downgrade;
+        let deadline = cmd.write_deadline.as_ref().map(|t| t.seconds);
+        if let Some(e) = past_deadline(deadline) {
+            return fail(e.code, e.message, result);
+        }
         let present = m.installed(self.host.as_ref(), &names).await;
         let missing: Vec<&str> = names
             .iter()
@@ -476,6 +480,11 @@ impl HostMaint {
             BTreeMap::new()
         };
 
+        // The first write must begin before the deadline (the maintenance
+        // window's end, Sol R2 #2): resolving and saving took time.
+        if let Some(e) = past_deadline(deadline) {
+            return fail(e.code, e.message, result);
+        }
         // From here the host changes (drain, packages): the operation runs
         // to completion even past cancellation or the command's timeout,
         // and the control plane is told so it waits for the answer too (DS
@@ -1011,6 +1020,17 @@ fn now() -> prost_types::Timestamp {
         seconds: t.unix_timestamp(),
         nanos: 0,
     }
+}
+
+/// `window_closed` when the write deadline (Unix seconds) has passed.
+fn past_deadline(deadline: Option<i64>) -> Option<RuntimeError> {
+    let d = deadline?;
+    (time::OffsetDateTime::now_utc().unix_timestamp() >= d).then(|| {
+        RuntimeError::new(
+            "window_closed",
+            "the maintenance window closed before the update could begin; nothing was changed",
+        )
+    })
 }
 
 /// Runtime packages whose installed version changed (or that appeared or

@@ -397,15 +397,40 @@ async fn host_maintenance_end_to_end() {
     .await
     .unwrap();
     assert_eq!(reported, [true]);
-    // Sol R2 #1: a person's run is a guarded job too.
-    let kind: String = sqlx::query_scalar(
-        "SELECT j.kind FROM jobs j JOIN host_update_runs r ON r.job_id = j.id WHERE r.id = $1::uuid",
-    )
-    .bind(run["id"].as_str().unwrap())
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(kind, "host_update.guarded");
+    // Sol R2 #1/#2: a person's run started now is a guarded job; its apply
+    // has no write deadline (no window) and does not refuse a runtime
+    // change (it drains for one instead).
+    {
+        let run_id = run["id"].as_str().unwrap();
+        let kind: String = sqlx::query_scalar(
+            "SELECT j.kind FROM jobs j JOIN host_update_runs r ON r.job_id = j.id WHERE r.id = $1::uuid",
+        )
+        .bind(run_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, "host_update.guarded");
+        let log = run["log"].as_str().unwrap();
+        assert!(
+            !log.contains("begins no change after") && !log.contains("is refused"),
+            "{log}"
+        );
+        // The agent resolved first and installed exactly that, pinned.
+        assert!(
+            sim1.calls
+                .iter()
+                .any(|c| c.contains("apt-get -s") && c.contains("curl=8.14.1-2+deb13u1")),
+            "{:?}",
+            sim1.calls
+        );
+        assert!(
+            sim1.calls.iter().any(|c| !c.contains(" -s ")
+                && c.contains("--no-remove")
+                && c.ends_with(" curl=8.14.1-2+deb13u1")),
+            "{:?}",
+            sim1.calls
+        );
+    }
     assert_eq!(audit_actions(&api, "update.succeeded", &server).await, 1);
     assert_eq!(audit_actions(&api, "host_update.request", &server).await, 1);
 

@@ -10,8 +10,16 @@
 //!
 //! Runs started by this release are `host_update.guarded` jobs: a kind an
 //! older control plane does not claim during a rolling upgrade (its worker
-//! would send the apply without the runtime refusal).
-//! `host_update.run` jobs an older leader queued are still run.
+//! would send the apply without the runtime refusal and the write
+//! deadline). `host_update.run` jobs an older leader queued are still run.
+//!
+//! Before the host first changes, each item is checked again
+//! ([`super::auto::revalidate`]) and what that check decided goes into the
+//! agent command. A step marked running is not the same as a step whose
+//! agent started writing: the step data records `wrote`, and a step resumed
+//! after an interruption looks at its command — one that started writing
+//! is re-attached; one still pending or running without a write is
+//! cancelled and, after the check, sent again as a new command.
 //!
 //! Verification compares against a **baseline** taken before the first
 //! step: a workload that was healthy must be healthy again, Docker must
@@ -73,6 +81,13 @@ pub struct HostUpdateHandler {
     /// Server state.
     pub state: AppState,
 }
+
+/// Step data: whether the step's agent command started writing (or the
+/// step otherwise changed the host).
+const WROTE: &str = "wrote";
+/// Step data: how many apply commands of the step were stopped before they
+/// wrote (each new one gets its own idempotency key).
+const GENERATION: &str = "dispatch";
 
 /// One step of a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -196,6 +211,9 @@ enum Outcome {
     Skipped(String),
     RolledBack(String),
     Failed(String, &'static str),
+    /// Did not begin (the agent refused its first write past the deadline):
+    /// the run is cancelled with `(code, reason)`.
+    Invalidated(&'static str, String),
 }
 
 /// The health a verification compares against.
@@ -259,10 +277,6 @@ struct Exec<'a> {
     items: Vec<RunItem>,
     steps: Vec<Step>,
     reboot_required: bool,
-    /// An automatic run whose policy does not include Docker: the agent
-    /// refuses a package transaction that would change the Docker Engine or
-    /// container runtime (pulled in as a dependency, Sol R1 #2).
-    refuse_runtime: bool,
 }
 
 impl JobHandler for HostUpdateHandler {
@@ -314,18 +328,12 @@ impl HostUpdateHandler {
         let m = membership(&self.state, server.id)
             .await
             .map_err(JobError::retryable)?;
-        let refuse_runtime = super::auto::is_automatic(&run)
-            && !super::auto::effective_for(&self.state, run.server_id, m.cluster_id)
-                .await
-                .map_err(JobError::retryable)?
-                .include_docker;
         let mut exec = Exec {
             state: &self.state,
             plan: serde_json::from_value(run.plan.clone()).unwrap_or_default(),
             items: serde_json::from_value(run.items.clone()).unwrap_or_default(),
             steps: serde_json::from_value(run.steps.clone()).unwrap_or_default(),
             reboot_required: run.reboot_required,
-            refuse_runtime,
             run,
             server,
             m,
@@ -427,6 +435,33 @@ async fn finish(
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
+}
+
+/// See `Exec::host_changed`.
+fn host_changed(steps: &[Step]) -> bool {
+    steps.iter().any(|s| {
+        s.key != "baseline"
+            && match s.state.as_str() {
+                "pending" | "skipped" | "cancelled" => false,
+                "running" => step_flag(s, WROTE) == Some(true),
+                _ => step_flag(s, WROTE) != Some(false),
+            }
+    })
+}
+
+fn step_flag(s: &Step, key: &str) -> Option<bool> {
+    s.data.get(key).and_then(Value::as_bool)
+}
+
+/// What became of a resumed step's earlier apply command.
+enum Settled {
+    /// It started writing: re-attach, nothing is checked again.
+    Wrote,
+    /// It ended without being stopped by a resume: its outcome is the
+    /// step's.
+    Ended,
+    /// None was sent, or it was stopped before writing: check, then send.
+    None,
 }
 
 impl Exec<'_> {
@@ -641,11 +676,10 @@ impl Exec<'_> {
         }
     }
 
-    /// Right before the first host change (Sol R1 #1): a window run whose
-    /// window closed meanwhile, or an automatic run its policy no longer
-    /// selects, is cancelled with the reason instead of going ahead. Once
-    /// a step past the baseline started, nothing is re-checked: a change
-    /// that began always finishes (n31 (6)).
+    /// Right before a reboot run's first change (Sol R1 #1): a window run
+    /// whose window closed meanwhile is cancelled with the reason instead
+    /// of going ahead. Once a step past the baseline started, nothing is
+    /// re-checked: a change that began always finishes (n31 (6)).
     async fn recheck_before_change(&mut self) -> Result<Option<Finish>, JobError> {
         if self
             .steps
@@ -654,20 +688,173 @@ impl Exec<'_> {
         {
             return Ok(None);
         }
-        let Some((code, why)) = super::auto::revalidate(self.state, &self.run, now())
+        match self.revalidate().await? {
+            Ok(_) => Ok(None),
+            Err(f) => Ok(Some(f)),
+        }
+    }
+
+    /// [`super::auto::revalidate`] now; a run that must not go ahead is
+    /// cancelled with the reason ([`super::auto::invalidate`]).
+    async fn revalidate(&mut self) -> Result<Result<super::auto::Decision, Finish>, JobError> {
+        match super::auto::revalidate(self.state, &self.run, now())
             .await
             .map_err(JobError::retryable)?
-        else {
-            return Ok(None);
-        };
+        {
+            super::auto::Revalidation::Go(d) => Ok(Ok(d)),
+            super::auto::Revalidation::Stop(code, why) => {
+                Ok(Err(self.invalidate(code, why).await?))
+            }
+        }
+    }
+
+    async fn invalidate(&mut self, code: &'static str, why: String) -> Result<Finish, JobError> {
         super::auto::invalidate(self.state, &self.run, &mut self.steps, code, &why)
             .await
             .map_err(JobError::retryable)?;
-        Ok(Some(Finish {
+        Ok(Finish {
             state: "cancelled",
             code: Some(code.into()),
             message: Some(why),
-        }))
+        })
+    }
+
+    /// Whether the run changed the host already: a step past the baseline
+    /// whose command started writing (`wrote`), or one that finished
+    /// without saying it did not (steps of earlier releases count as
+    /// changes).
+    fn host_changed(&self) -> bool {
+        host_changed(&self.steps)
+    }
+
+    fn set_data(&mut self, i: usize, key: &str, v: Value) {
+        if let Some(s) = self.steps.get_mut(i) {
+            let mut data = match &s.data {
+                Value::Object(m) => m.clone(),
+                _ => serde_json::Map::new(),
+            };
+            data.insert(key.into(), v);
+            s.data = Value::Object(data);
+        }
+    }
+
+    /// The apply command's key of step `i` (a new one per generation).
+    fn apply_key(&self, i: usize, component: &str) -> String {
+        match self
+            .steps
+            .get(i)
+            .and_then(|s| s.data.get(GENERATION))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+        {
+            0 => format!("apply:{component}"),
+            g => format!("apply:{component}:{g}"),
+        }
+    }
+
+    /// The decision once the host changed: no deadline (a change that
+    /// began finishes), the runtime refusal from the policy now.
+    async fn decision_after_change(&self) -> Result<super::auto::Decision, JobError> {
+        let refuse_runtime = super::auto::is_automatic(&self.run)
+            && !super::auto::effective_for(self.state, self.run.server_id, self.m.cluster_id)
+                .await
+                .map_err(JobError::retryable)?
+                .include_docker;
+        Ok(super::auto::Decision {
+            refuse_runtime,
+            write_deadline: None,
+        })
+    }
+
+    /// Before item `i` starts: while the host is unchanged, the run is
+    /// checked again and the decision goes into the command (Sol R1 #1,
+    /// R2 #2). A package step resumed after an interruption first settles
+    /// its earlier command.
+    async fn before_item(
+        &mut self,
+        i: usize,
+        item: &RunItem,
+    ) -> Result<Result<super::auto::Decision, Finish>, JobError> {
+        if self.host_changed() {
+            return Ok(Ok(self.decision_after_change().await?));
+        }
+        let package = !matches!(item.component.as_str(), "k3s" | "traefik");
+        if package && self.steps[i].state == "running" {
+            match self.settle(i, &item.component).await? {
+                Settled::Wrote => {
+                    self.set_data(i, WROTE, Value::Bool(true));
+                    self.save_steps().await?;
+                    return Ok(Ok(self.decision_after_change().await?));
+                }
+                // Its outcome is the step's (re-attached by key).
+                Settled::Ended => return Ok(Ok(super::auto::Decision::default())),
+                Settled::None => {}
+            }
+        }
+        self.revalidate().await
+    }
+
+    /// The earlier apply command of a resumed step `i`.
+    async fn settle(&mut self, i: usize, component: &str) -> Result<Settled, JobError> {
+        let key = format!(
+            "hostupdate:{}:{}",
+            self.run.id,
+            self.apply_key(i, component)
+        );
+        let pool = &self.state.pool;
+        let Some(id) = kubeify_db::servers::command_id_by_key(pool, self.server.id, &key).await?
+        else {
+            return Ok(Settled::None);
+        };
+        if kubeify_db::servers::write_started(pool, id)
+            .await?
+            .is_some()
+        {
+            return Ok(Settled::Wrote);
+        }
+        let rec = kubeify_db::servers::get_command(pool, id)
+            .await?
+            .ok_or_else(|| JobError::retryable("the earlier command disappeared"))?;
+        if rec.state.is_terminal() && rec.cancel_requested_at.is_none() {
+            return Ok(Settled::Ended);
+        }
+        if !rec.state.is_terminal() {
+            // Pending, or running without a write: stop it, so what the
+            // agent gets is decided now (and it cannot begin later).
+            let hub = hub(self.state).map_err(JobError::retryable)?;
+            hub.cancel(
+                id,
+                "checked again after an interruption of the control plane",
+            )
+            .await
+            .map_err(JobError::retryable)?;
+            let _ = hub.wait(id, Duration::from_secs(900)).await;
+            if kubeify_db::servers::write_started(pool, id)
+                .await?
+                .is_some()
+            {
+                return Ok(Settled::Wrote);
+            }
+            let rec = kubeify_db::servers::get_command(pool, id)
+                .await?
+                .ok_or_else(|| JobError::retryable("the earlier command disappeared"))?;
+            if !rec.state.is_terminal() {
+                return Err(JobError::retryable(
+                    "the agent has not answered whether the interrupted update started",
+                ));
+            }
+        }
+        // Stopped before it wrote: the next dispatch is a new command.
+        let g = self.steps[i]
+            .data
+            .get(GENERATION)
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.set_data(i, GENERATION, Value::from(g + 1));
+        self.save_steps().await?;
+        self.log("the interrupted update had not started changing the server; checking it again before starting it")
+            .await;
+        Ok(Settled::None)
     }
 
     async fn update(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
@@ -675,9 +862,6 @@ impl Exec<'_> {
             Ok(b) => b,
             Err(f) => return Ok(f),
         };
-        if let Some(f) = self.recheck_before_change().await? {
-            return Ok(f);
-        }
         let mut final_state = "succeeded";
         let mut error: Option<(String, String)> = None;
         let items = self.items.clone();
@@ -703,12 +887,21 @@ impl Exec<'_> {
             if self.cancelled(ctx).await? {
                 return Ok(self.cancel_rest().await);
             }
+            let decision = match self.before_item(i, item).await? {
+                Ok(d) => d,
+                Err(f) => return Ok(f),
+            };
+            let package = !matches!(item.component.as_str(), "k3s" | "traefik");
+            if !package {
+                // These change the host as soon as they start.
+                self.set_data(i, WROTE, Value::Bool(true));
+            }
             self.set_step(i, "running", "").await?;
             self.log(&format!("{}: starting", item.label)).await;
             let outcome = match item.component.as_str() {
                 "k3s" => self.k3s(item, ctx).await,
                 "traefik" => self.traefik(&b).await,
-                _ => self.packages(item, &b).await,
+                _ => self.packages(i, item, &b, decision).await,
             };
             match outcome {
                 Outcome::Done(d) => {
@@ -732,6 +925,10 @@ impl Exec<'_> {
                     final_state = "failed";
                     error = Some((code.into(), format!("{}: {d}", item.label)));
                     break;
+                }
+                Outcome::Invalidated(code, why) => {
+                    self.log(&format!("{}: {why}", item.label)).await;
+                    return self.invalidate(code, why).await;
                 }
             }
         }
@@ -812,7 +1009,13 @@ impl Exec<'_> {
 
     /// A package item: apply (agent drains, verifies locally and rolls
     /// back by itself), then verify from here; roll back on regressions.
-    async fn packages(&mut self, item: &RunItem, b: &Baseline) -> Outcome {
+    async fn packages(
+        &mut self,
+        i: usize,
+        item: &RunItem,
+        b: &Baseline,
+        decision: super::auto::Decision,
+    ) -> Outcome {
         if item.packages.is_empty() {
             return Outcome::Skipped("no packages selected".into());
         }
@@ -856,12 +1059,33 @@ impl Exec<'_> {
             rollback_on_failure: true,
             run_id: self.run.id.to_string(),
             verify_docker: docker,
-            refuse_runtime_changes: self.refuse_runtime,
+            refuse_runtime_changes: decision.refuse_runtime,
             runtime_drain_resource_ids: runtime_drain.clone(),
+            write_deadline: decision.write_deadline.map(|t| prost_types::Timestamp {
+                seconds: t.unix_timestamp(),
+                nanos: 0,
+            }),
         }));
+        if let Some(t) = decision.write_deadline {
+            self.log(&format!(
+                "{}: the agent begins no change after {} (the maintenance window's end)",
+                item.label,
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default()
+            ))
+            .await;
+        }
+        if decision.refuse_runtime {
+            self.log(&format!(
+                "{}: a change of the Docker Engine or container runtime is refused (automatic updates without Docker)",
+                item.label
+            ))
+            .await;
+        }
+        let key = self.apply_key(i, &item.component);
         let o = match self
             .command(
-                &format!("apply:{}", item.component),
+                &key,
                 &cmd,
                 Duration::from_secs(900),
                 Duration::from_secs(2 * 3600),
@@ -871,6 +1095,12 @@ impl Exec<'_> {
             Ok(o) => o,
             Err(e) => return Outcome::Failed(e, "agent_unavailable"),
         };
+        // Whether the agent began changing the host (a step resumed later
+        // must not be checked again or sent anew once it did).
+        let wrote = matches!(
+            kubeify_db::servers::write_started(&self.state.pool, o.id).await,
+            Ok(Some(_))
+        );
         let applied = match &o.output {
             Some(CommandOutput::HostUpdateApplied(a)) => Some((**a).clone()),
             _ => None,
@@ -886,12 +1116,26 @@ impl Exec<'_> {
         // resumed after a control-plane restart must still roll back to
         // them, even if that attempt saw nothing left to change.
         let changes = self.remember_changes(&item.component, changes).await;
+        self.set_data(i, WROTE, Value::Bool(wrote || !changes.is_empty()));
+        if o.error_code.as_deref() == Some("window_closed") && !wrote && changes.is_empty() {
+            return Outcome::Invalidated(
+                "window_closed",
+                "the maintenance window closed before the update could begin; nothing was changed"
+                    .into(),
+            );
+        }
         let summary = if changes.is_empty() {
             "nothing changed".to_owned()
         } else {
             changes
                 .iter()
-                .map(|c| format!("{} {} → {}", c.name, c.from_version, c.to_version))
+                .map(|c| {
+                    if c.to_version.is_empty() {
+                        format!("{} {} removed", c.name, c.from_version)
+                    } else {
+                        format!("{} {} → {}", c.name, c.from_version, c.to_version)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -942,6 +1186,7 @@ impl Exec<'_> {
                     verify_docker: docker,
                     refuse_runtime_changes: false,
                     runtime_drain_resource_ids: runtime_drain,
+                    write_deadline: None,
                 }));
                 match self
                     .command(
@@ -1335,6 +1580,47 @@ mod tests {
             to_version: to.into(),
             rollback_available: false,
         }
+    }
+
+    /// Sol R2 #2: a step marked running is not a change that began; only
+    /// a command that started writing (or a finished step that did not
+    /// record otherwise) is.
+    #[test]
+    fn running_is_not_writing() {
+        let step = |key: &str, state: &str, data: Value| Step {
+            state: state.into(),
+            data,
+            ..Step::new(key, key)
+        };
+        let base = step("baseline", "succeeded", Value::Null);
+        assert!(!host_changed(&[
+            base.clone(),
+            step("os", "pending", Value::Null)
+        ]));
+        assert!(!host_changed(&[
+            base.clone(),
+            step("os", "running", Value::Null)
+        ]));
+        assert!(!host_changed(&[
+            base.clone(),
+            step("os", "running", json!({"wrote": false}))
+        ]));
+        assert!(host_changed(&[
+            base.clone(),
+            step("os", "running", json!({"wrote": true}))
+        ]));
+        // Finished without writing (nothing to install): still unchanged.
+        assert!(!host_changed(&[
+            base.clone(),
+            step("os", "succeeded", json!({"wrote": false})),
+            step("kernel", "pending", Value::Null),
+        ]));
+        // A finished step of an earlier release counts as a change.
+        assert!(host_changed(&[
+            base.clone(),
+            step("os", "succeeded", Value::Null)
+        ]));
+        assert!(!host_changed(&[base, step("os", "skipped", Value::Null)]));
     }
 
     /// Council R1 (DS F4): a resumed package step rolls back to the

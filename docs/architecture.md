@@ -2991,7 +2991,11 @@ and a capped log. At most one unfinished run per server (unique index).
   persisted and agent commands carry idempotency keys derived from the run
   and step, so a job interrupted by a control-plane restart — a Docker
   update or reboot of the control-plane host restarts Kubeify itself —
-  re-attaches to the command it had started and skips finished steps.
+  re-attaches to the command it had started and skips finished steps. A
+  command that had not started writing is stopped and, after the run is
+  checked again, sent anew; until the host first changes, each item is
+  checked again and its apply carries the decision (runtime refusal, the
+  window's end as write deadline).
   A **baseline** (Docker answers, edge serves, which workloads are healthy)
   is recorded first; verification after each item compares against it, so
   problems that existed before do not fail an update.

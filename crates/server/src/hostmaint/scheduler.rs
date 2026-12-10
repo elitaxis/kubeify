@@ -101,7 +101,8 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
         // that waited past its window or whose policy changed is cancelled
         // with the reason, and a fresh one is planned when it applies.
         if super::auto::is_automatic(&r)
-            && let Some((code, why)) = super::auto::revalidate(state, &r, now).await?
+            && let super::auto::Revalidation::Stop(code, why) =
+                super::auto::revalidate(state, &r, now).await?
         {
             let mut steps: Vec<super::run::Step> =
                 serde_json::from_value(r.steps.clone()).unwrap_or_default();
@@ -144,7 +145,7 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
 /// Queues the job of a run and marks it running (atomically). The job is
 /// `host_update.guarded`, a kind control planes before the guarded updates
 /// never claim (they would send the agent commands without the runtime
-/// refusal; Sol R2 #1).
+/// refusal and the write deadline; Sol R2 #1).
 async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_core::Error> {
     let queue = JobQueue::new(state.pool.clone());
     let mut tx = state
