@@ -65,6 +65,59 @@ test.describe("canvas", () => {
     await expect(tile(page, "api")).toBeFocused()
   })
 
+  test("the resource panel resizes by drag and keyboard, remembers its width, resets on double-click, and maximizes in place", async ({ page }) => {
+    await openCanvas(page, "&resource=api")
+    const handle = panel(page).getByRole("separator", { name: "Resize panel" })
+    await expect(handle).toBeVisible()
+    const before = (await panel(page).boundingBox())!
+
+    // Drag left by 120px to make the panel wider.
+    const grip = (await handle.boundingBox())!
+    const cx = grip.x + grip.width / 2
+    const cy = grip.y + grip.height / 2
+    await page.mouse.move(cx, cy)
+    await page.mouse.down()
+    await page.mouse.move(cx - 120, cy, { steps: 6 })
+    await page.mouse.up()
+    const widened = (await panel(page).boundingBox())!
+    expect(widened.width).toBeGreaterThan(before.width + 80)
+
+    // Keyboard resize widens further and persists across reloads.
+    await handle.focus()
+    await page.keyboard.press("Shift+ArrowLeft")
+    const keyWidened = (await panel(page).boundingBox())!
+    expect(keyWidened.width).toBeGreaterThan(widened.width)
+    await page.reload()
+    await hydrated(page)
+    await expect(panel(page)).toBeVisible()
+    const reloaded = (await panel(page).boundingBox())!
+    expect(Math.abs(reloaded.width - keyWidened.width)).toBeLessThanOrEqual(2)
+
+    // Double-click resets back to the responsive default.
+    await panel(page).getByRole("separator", { name: "Resize panel" }).dblclick()
+    const reset = (await panel(page).boundingBox())!
+    expect(Math.abs(reset.width - before.width)).toBeLessThanOrEqual(2)
+
+    // Maximize in place expands over the canvas stage, then restores.
+    const maxButton = panel(page).getByRole("button", { name: "Maximize panel" })
+    await maxButton.click()
+    const stage = (await page.locator("[data-bleed]").boundingBox())!
+    const maximized = (await panel(page).boundingBox())!
+    expect(Math.abs(maximized.width - stage.width)).toBeLessThanOrEqual(2)
+    await expect(panel(page).getByRole("separator", { name: "Resize panel" })).toHaveCount(0)
+    await panel(page).getByRole("button", { name: "Restore panel" }).click()
+    const restored = (await panel(page).boundingBox())!
+    expect(Math.abs(restored.width - before.width)).toBeLessThanOrEqual(2)
+
+    // Home and End go to the separator's own minimum and maximum width.
+    const separator = panel(page).getByRole("separator", { name: "Resize panel" })
+    await separator.focus()
+    await page.keyboard.press("Home")
+    await expect(separator).toHaveAttribute("aria-valuenow", (await separator.getAttribute("aria-valuemin"))!)
+    await page.keyboard.press("End")
+    await expect(separator).toHaveAttribute("aria-valuenow", (await separator.getAttribute("aria-valuemax"))!)
+  })
+
   test("arrows move the selection spatially, Enter opens, and the panel follows", async ({ page }) => {
     await openCanvas(page)
     await tile(page, "web").focus()

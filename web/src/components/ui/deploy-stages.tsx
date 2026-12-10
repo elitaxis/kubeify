@@ -73,7 +73,7 @@ export function DeployStages({ stages, label, layout = "steps" }: DeployStagesPr
   const style =
     layout === "proportional"
       ? ({
-          "--stage-columns": placed.map(({ stage }) => `minmax(4rem, ${Math.max(1, seconds(stage.duration))}fr)`).join(" "),
+          "--stage-columns": placed.map(({ stage }) => `minmax(5rem, ${Math.max(1, seconds(stage.duration))}fr)`).join(" "),
         } as CSSProperties)
       : ({ "--stage-count": stages.length } as CSSProperties)
   return (

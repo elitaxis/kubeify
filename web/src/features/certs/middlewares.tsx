@@ -181,7 +181,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
         }
       }}
     >
-      <div className={resourceStyles.listRow} style={{ "--cols": 2 } as CSSProperties}>
+      <div className={resourceStyles.formPair}>
         <FormField label="Name" error={err("name")} description="Lowercase letters, digits and dashes.">
           <TextInput mono value={d.name} onValueChange={(name: string) => set({ name })} spellCheck={false} autoCapitalize="off" autoFocus={!middleware} placeholder="tinyauth" name="middleware-name" />
         </FormField>
@@ -262,7 +262,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
         </>
       ) : null}
       {d.kind === "rate_limit" ? (
-        <div className={resourceStyles.listRow} style={{ "--cols": 2 } as CSSProperties}>
+        <div className={resourceStyles.formPair}>
           <FormField label="Requests per second" error={err("config", "average")}>
             <NumberField value={d.average} onValueChange={(average: number | null) => set({ average })} min={1} max={100000} format={{ useGrouping: false }} />
           </FormField>

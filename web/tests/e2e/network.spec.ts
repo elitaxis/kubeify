@@ -28,10 +28,8 @@ test("instance admins change the key rotation interval on the Private network pa
 
   await page.goto("/settings")
   await settledPage(page)
-  // Instance settings have their own list, one step in from the organization's.
-  await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Instance" }).click()
-  await expect(page).toHaveURL(/\/settings\/instance\/overview$/)
-  await page.getByRole("navigation", { name: "Instance settings" }).getByRole("link", { name: "Private network" }).click()
+  // Instance settings are their own group, below the organization's in the same list.
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Instance" }).getByRole("link", { name: "Private network" }).click()
   await expect(page).toHaveURL(/\/settings\/instance\/network$/)
   await expect(page.getByRole("heading", { level: 1, name: "Private network" })).toBeVisible()
   await expect(page.getByRole("definition").filter({ hasText: "WireGuard (built in)" })).toBeVisible()

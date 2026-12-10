@@ -43,11 +43,13 @@
 
 /* The Servers page: the list (or its empty state), clusters and join commands, 40px apart. */
 .blocks {
+  display: grid;
+  gap: var(--space-7);
   min-width: 0;
 }
 
-.blocks > * + * {
-  margin-top: var(--space-7);
+.blocks > * {
+  min-width: 0;
 }
 
 /* Add server */
@@ -109,16 +111,6 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
-  min-width: 0;
-}
-
-.blocks {
-  display: grid;
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-.blocks > * {
   min-width: 0;
 }
 

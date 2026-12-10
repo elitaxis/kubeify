@@ -2,8 +2,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
-  margin-bottom: var(--space-4);
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-5);
 }
 
 .filter {
@@ -118,4 +118,14 @@
 .errorBlock {
   margin-bottom: var(--space-3);
   color: var(--color-bad-text);
+}
+
+/* Secondary action block inside a settings section, cleanly separated from the form above it. */
+.subBlock {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
 }

@@ -115,7 +115,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         <FormField label="Domain" error={error} description="Point an A or AAAA record at the control-plane host first. Leave empty to use only the bootstrap port.">
           <TextInput mono value={panel} onValueChange={(next: string) => setPanel(next)} spellCheck={false} autoCapitalize="off" placeholder="kubeify.example.com" name="panel-domain" />
         </FormField>
-        <div className={styles.actions}>
+        <div className={styles.formActions}>
           <Button type="submit" variant="primary" disabled={!changed || saving}>
             Save panel domain
           </Button>
@@ -131,7 +131,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           tone="warning"
           title={`Switching to ${data.panel_domain_pending}`}
           action={
-            <div className={styles.actions}>
+            <div className={styles.formActions}>
               <Button
                 size="sm"
                 variant="primary"
@@ -186,7 +186,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         />
       ) : null}
       {data.panel_domain ? (
-        <div>
+        <div className={styles.subBlock}>
           <p className={styles.muted}>
             {data.bootstrap_disabled
               ? "The bootstrap port no longer serves the dashboard. It still carries the agents’ join endpoint."
@@ -280,7 +280,7 @@ function Ingress({ data }: { data: RoutingSettings }) {
           <TextInput mono value={ingress} onValueChange={(value: string) => setIngress(value)} spellCheck={false} autoCapitalize="off" placeholder="prod.example.com" name="ingress-hostname" />
         </FormField>
         {next && !anyServer ? <Notice title="Only the servers it points at serve everything">With routing from any server off, a domain works only where its own server is.</Notice> : null}
-        <div className={styles.actions}>
+        <div className={styles.formActions}>
           <Button type="submit" variant="primary" disabled={!changed}>
             Save ingress
           </Button>
@@ -345,7 +345,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
           onCheckedChange={(checked: boolean) => setSslip(checked)}
         />
         {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a wildcard base you control.</Notice> : null}
-        <div className={styles.actions}>
+        <div className={styles.formActions}>
           <Button type="submit" variant="primary" disabled={!changed}>
             Save generated names
           </Button>

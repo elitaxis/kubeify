@@ -596,7 +596,7 @@ function DomainDialog({
       }}
     >
       <FormField label="Domain" error={errors.hostname} description="A name like app.example.com, or *.example.com for every subdomain.">
-        <span className={styles.inline}>
+        <div className={styles.inputRow}>
           <TextInput
             mono
             value={hostname}
@@ -610,13 +610,13 @@ function DomainDialog({
             placeholder="app.example.com"
             name="domain-hostname"
           />
-          <Button size="sm" onClick={() => void checkDns()} disabled={!host || dns === "checking"}>
+          <Button onClick={() => void checkDns()} disabled={!host || dns === "checking"}>
             Check DNS
           </Button>
-        </span>
+        </div>
       </FormField>
       {dns === "checking" ? <Status tone="progress" label="Looking up…" live /> : dns ? <DnsResult check={dns} /> : null}
-      <div className={styles.listRow} style={{ "--cols": 2 } as CSSProperties}>
+      <div className={styles.formPair}>
         <FormField label="Path prefix" error={errors.path_prefix} description="/ routes every path.">
           <TextInput mono value={pathPrefix} onValueChange={(next: string) => setPathPrefix(next)} spellCheck={false} placeholder="/" name="domain-path" />
         </FormField>
@@ -642,6 +642,7 @@ function DomainDialog({
       {pathPrefix.trim() !== "/" && pathPrefix.trim() !== "" ? (
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
+      <p className={styles.dialogDivider}>TLS and backend</p>
       <SwitchField
         label="Redirect HTTP to HTTPS"
         description="Off serves plain HTTP too. Certificate challenges always work over HTTP."
@@ -679,6 +680,7 @@ function DomainDialog({
           {errors.upstream_insecure_skip_verify}
         </Notice>
       ) : null}
+      <p className={styles.dialogDivider}>Access, limits and headers</p>
       {isDatabase ? null : (
         <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
       )}
@@ -716,7 +718,7 @@ function DomainDialog({
       </FormField>
       <SwitchField label="Rate limit" description="Per client address; extra requests get 429." checked={limited} onCheckedChange={(checked: boolean) => setLimited(checked)} />
       {limited ? (
-        <div className={styles.listRow} style={{ "--cols": 2 } as CSSProperties}>
+        <div className={styles.formPair}>
           <FormField label="Requests per second" error={errors.rate_limit}>
             <NumberField value={average} onValueChange={(next: number | null) => setAverage(next)} min={1} max={100000} format={{ useGrouping: false }} />
           </FormField>
@@ -765,18 +767,20 @@ function MiddlewarePicker({
     >
       <div className={styles.listEditor}>
         {chain.map((m, index) => (
-          <div key={m.id} className={styles.inline}>
+          <div key={m.id} className={styles.middlewareRow}>
             <span className="mono">{m.name}</span>
             <span className={styles.muted}>{kindLabel(m.kind)}</span>
-            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} up`} disabled={index === 0} onClick={() => onChange(move(chain, index, -1))}>
-              <ArrowUp aria-hidden="true" />
-            </Button>
-            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} down`} disabled={index === chain.length - 1} onClick={() => onChange(move(chain, index, 1))}>
-              <ArrowDown aria-hidden="true" />
-            </Button>
-            <Button variant="ghost" size="sm" iconOnly aria-label={`Remove ${m.name}`} onClick={() => onChange(chain.filter((c) => c.id !== m.id))}>
-              <X aria-hidden="true" />
-            </Button>
+            <span className={styles.middlewareControls}>
+              <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} up`} disabled={index === 0} onClick={() => onChange(move(chain, index, -1))}>
+                <ArrowUp aria-hidden="true" />
+              </Button>
+              <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} down`} disabled={index === chain.length - 1} onClick={() => onChange(move(chain, index, 1))}>
+                <ArrowDown aria-hidden="true" />
+              </Button>
+              <Button variant="ghost" size="sm" iconOnly aria-label={`Remove ${m.name}`} onClick={() => onChange(chain.filter((c) => c.id !== m.id))}>
+                <X aria-hidden="true" />
+              </Button>
+            </span>
           </div>
         ))}
         {unused.length ? (

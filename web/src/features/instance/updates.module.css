@@ -54,11 +54,19 @@
   font-size: var(--text-mono);
   line-height: var(--leading-mono, 1.65);
   resize: vertical;
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.textarea:hover {
+  border-color: var(--color-text-2);
 }
 
 .textarea:focus-visible {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 1px;
+  border-color: var(--color-text);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--color-text);
 }
 
 .steps {

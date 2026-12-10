@@ -1,8 +1,8 @@
 "use client"
 
-import { Plus, X } from "lucide-react"
+import { Maximize2, Minimize2, Plus, X } from "lucide-react"
 import type { Route } from "next"
-import { useState, type CSSProperties } from "react"
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
 import { ActivityFeed } from "@/components/ui/activity"
 import { ApprovalCard } from "@/components/ui/approval-card"
 import { buttonClass } from "@/components/ui/button-class"
@@ -11,6 +11,7 @@ import { Segmented } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
+import { Hint } from "@/components/ui/tooltip"
 import { notify } from "@/components/ui/toast"
 import { usePageApprovals, usePageView } from "@/components/shell/shell-actions"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
@@ -19,12 +20,14 @@ import { ProjectCanvas } from "@/features/canvas/canvas"
 import { CanvasTable } from "@/features/canvas/canvas-table"
 import type { CanvasNode, Edge } from "@/features/canvas/model"
 import { PanelShell } from "@/features/canvas/panel-shell"
+import { usePanelResize, type PanelKind } from "@/features/canvas/panel-resize"
 import { PhoneRows } from "@/features/canvas/phone-list"
 import { EnvironmentSwitcher, ProjectSwitcher } from "@/features/canvas/switchers"
 import { DeploymentView, PanelDeploymentsView } from "@/features/resources/deployments-tab"
 import { OverviewView } from "@/features/resources/overview-tab"
 import { ResourceFrame } from "@/features/resources/resource-screen"
 import { useNow } from "@/lib/data"
+import { useIsPhone } from "@/lib/media"
 import { activity, deployLog, mockRoutes, pendingChanges } from "../fixtures"
 import { SampleTag } from "../sample-tag"
 import type { GhostDraft } from "@/features/create/parts"
@@ -70,6 +73,7 @@ const projects = [
 // in the panel on a tab. The gallery switches everything in place; the real screen keeps it in the URL.
 export function CanvasMock({ initialOpen = null, initialTab = "overview", deploying = false, initialAdd = false }: { initialOpen?: string | null; initialTab?: string; deploying?: boolean; initialAdd?: boolean }) {
   const now = useNow(60_000)
+  const phone = useIsPhone()
   const sample = useResourceSample()
   const keys = useSingleKeyShortcuts()
   const [open, setOpen] = useState<string | null>(initialOpen)
@@ -78,6 +82,25 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
   const [activityOpen, setActivityOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(initialAdd)
   const [ghost, setGhost] = useState<GhostDraft | null>(null)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const panelRef = useRef<HTMLElement | null>(null)
+  const activeKind: PanelKind | null = open ? "resource" : addOpen ? "add" : activityOpen ? "activity" : null
+  const [measuredInset, setMeasuredInset] = useState(0)
+  useEffect(() => {
+    const el = panelRef.current
+    if (!el || phone || !activeKind) {
+      setMeasuredInset(0)
+      return
+    }
+    const observer = new ResizeObserver(() => setMeasuredInset(el.offsetWidth))
+    observer.observe(el)
+    setMeasuredInset(el.offsetWidth)
+    return () => observer.disconnect()
+  }, [phone, activeKind])
+  const resize = usePanelResize({ kind: activeKind, enabled: !phone && activeKind !== null, stageRef: rootRef, panelRef, measuredWidth: measuredInset })
+  const toggleMaximize = useCallback(() => resize.setMaximized((current) => !current), [resize])
+  const insetPx = phone || !activeKind ? 0 : resize.maximized ? resize.stageWidth : (resize.width ?? measuredInset)
+  const insetCss = phone || !activeKind ? "0px" : resize.maximized ? "100%" : resize.width !== null ? `${resize.width}px` : measuredInset > 0 ? `${measuredInset}px` : activeKind === "activity" ? "26rem" : "clamp(26.25rem, 45%, 42.5rem)"
   const nodes = sampleNodes(now || Date.UTC(2026, 11, 2, 13), deploying)
   usePageApprovals(deploying ? 0 : 1, activityOpen, () => {
     setOpen(null)
@@ -101,12 +124,12 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
       <TopbarPortal slot="end">
         <SampleTag />
       </TopbarPortal>
-      <div className={styles.root} data-bleed="" style={{ "--panel-w": open || addOpen ? "clamp(26.25rem, 45%, 42.5rem)" : activityOpen ? "26rem" : "0px" } as CSSProperties}>
+      <div ref={rootRef} className={styles.root} data-bleed="" data-resizing={resize.resizing ? "" : undefined} style={{ "--panel-w": insetCss } as CSSProperties}>
         <div className={styles.stage}>
           <h1 className="visually-hidden">larchwood, production</h1>
           <div className={styles.desktopOnly}>
             {view === "canvas" ? (
-              <ProjectCanvas label="production resources, canvas" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} insetRight={open || addOpen ? 620 : activityOpen ? 416 : 0} resetKey="production" ghost={addOpen ? ghost : null} />
+              <ProjectCanvas label="production resources, canvas" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} insetRight={insetPx || (open || addOpen ? 620 : activityOpen ? 416 : 0)} resizing={resize.resizing} resetKey="production" ghost={addOpen ? ghost : null} />
             ) : (
               <CanvasTable label="Resources in production" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} />
             )}
@@ -183,7 +206,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
           </div>
         </div>
         {open && sample ? (
-          <PanelShell kind="resource" labelledBy="sample-panel-title" modal={false}>
+          <PanelShell ref={panelRef} kind="resource" labelledBy="sample-panel-title" modal={false} resize={resize}>
             <ResourceFrame
               value={sample.value}
               tab={tab}
@@ -192,6 +215,8 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                 headingId: "sample-panel-title",
                 onClose: () => setOpen(null),
                 expandHref: "/_gallery/screens/resource-sample" as Route,
+                maximized: resize.maximized,
+                onToggleMaximize: toggleMaximize,
                 backLabel: "larchwood / production",
                 tabHref: () => mockRoutes.app,
               }}
@@ -224,26 +249,39 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
             </ResourceFrame>
           </PanelShell>
         ) : open ? (
-          <PanelShell kind="resource" labelledBy="sample-panel-loading" modal={false}>
+          <PanelShell ref={panelRef} kind="resource" labelledBy="sample-panel-loading" modal={false} resize={resize}>
             <h2 id="sample-panel-loading" className="visually-hidden">
               api
             </h2>
             <SkeletonLines lines={6} label="Loading sample…" />
           </PanelShell>
         ) : addOpen ? (
-          <PanelShell kind="add" labelledBy="sample-add-title" modal={false}>
-            <CreateMock onClose={() => setAddOpen(false)} onGhost={setGhost} />
+          <PanelShell ref={panelRef} kind="add" labelledBy="sample-add-title" modal={false} resize={resize}>
+            <CreateMock onClose={() => setAddOpen(false)} onGhost={setGhost} maximized={resize.maximized} onToggleMaximize={toggleMaximize} />
           </PanelShell>
         ) : activityOpen ? (
-          <PanelShell kind="activity" labelledBy="sample-activity-title" modal={false}>
+          <PanelShell ref={panelRef} kind="activity" labelledBy="sample-activity-title" modal={false} resize={resize}>
             <div className={styles.activityHead}>
               <h2 id="sample-activity-title" tabIndex={-1} className={styles.activityTitle}>
                 Activity
               </h2>
               <span className={styles.quiet}>larchwood · all environments</span>
-              <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={() => setActivityOpen(false)}>
-                <X aria-hidden="true" />
-              </button>
+              <div className={styles.activityActions}>
+                <Hint
+                  hint={resize.maximized ? "Restore panel size" : "Maximize panel"}
+                  side="bottom"
+                  className={buttonClass({ variant: "ghost", iconOnly: true })}
+                  aria-label={resize.maximized ? "Restore panel" : "Maximize panel"}
+                  aria-pressed={resize.maximized}
+                  onClick={toggleMaximize}
+                  data-panel-maximize=""
+                >
+                  {resize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+                </Hint>
+                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={() => setActivityOpen(false)}>
+                  <X aria-hidden="true" />
+                </Hint>
+              </div>
             </div>
             <div className={styles.activityBody}>
               <Section id="sample-approvals" title="Waiting for approval" description="1">
