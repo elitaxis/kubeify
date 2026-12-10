@@ -66,11 +66,6 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
 
   return (
     <div>
-      {!configured ? (
-        <Notice tone="warning" title="Mail isn’t set up">
-          Invites, password resets and security alerts can’t be emailed until it is.
-        </Notice>
-      ) : null}
       <form
         onSubmit={async (event) => {
           event.preventDefault()
@@ -95,6 +90,11 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
           }
         }}
       >
+        {!configured ? (
+          <Notice tone="warning" title="Mail isn’t set up">
+            Invites, password resets and security alerts can’t be emailed until it is.
+          </Notice>
+        ) : null}
         <Section id="sender" title="Sender" description="Who the email comes from." layout="aside">
           <div className={styles.form}>
             <FormField label="From address" error={errors.from_address}>

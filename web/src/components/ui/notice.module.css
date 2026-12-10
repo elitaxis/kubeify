@@ -30,11 +30,20 @@
 
 .title {
   color: var(--color-text);
+  font-weight: var(--weight-medium);
 }
 
+/* The detail starts its own line under the title, aligned with it past the hanging dot. */
 .body {
-  margin-left: var(--space-1);
+  display: block;
+  margin-top: 2px;
   color: var(--color-text-2);
+  text-indent: 0;
+}
+
+/* Notices stacked in a plain form keep apart; grid and flex stacks space them with their own gap. */
+form > .notice + .notice {
+  margin-top: var(--space-2);
 }
 
 .body code {

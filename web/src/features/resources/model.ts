@@ -104,6 +104,8 @@ export function clock(total: number): string {
 
 export function formatDuration(total: number | null | undefined): string {
   if (total === null || total === undefined) return "—"
+  // Durations are whole seconds; a scale or restart that finished inside one reads as such, not "0s".
+  if (total < 1) return "<1s"
   if (total < 60) return `${total}s`
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)

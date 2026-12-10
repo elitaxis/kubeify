@@ -2249,3 +2249,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `cloud.example.com` and custom names like `app.example.com`. With several
   organizations the earlier rules stay.
 
+- <a id="n64"></a>**2026-12-10, spec §12 (dashboard): sign-in layout, recovery
+  codes acknowledgement, sub-second durations.** The signed-out pages use
+  the app's own canvas/panel layout instead of a centered column: the dotted
+  canvas names the instance (its address in large mono type, the version
+  under a hairline) and the form sits in a docked panel on the right, so
+  someone running several instances sees which one they are signing in to.
+  Turning on an authenticator app shows the recovery codes in the same step
+  (the confirm call already returns them; nothing changed server-side) and
+  the step closes only after "I've saved these codes somewhere safe" is
+  checked; regenerated codes use the same acknowledgement. Deploy durations
+  under one second read "<1s" instead of "0s".

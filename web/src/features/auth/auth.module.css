@@ -1,13 +1,24 @@
+/* Wide: the canvas (brand, instance) on the left, the form in a docked panel on the right. */
 .page {
   display: grid;
+  grid-template-areas:
+    "top body"
+    ". body"
+    "foot body";
+  grid-template-columns: minmax(0, 1fr) clamp(28rem, 40vw, 40rem);
   grid-template-rows: auto 1fr auto;
   min-height: 100dvh;
-  padding: var(--space-5) var(--space-6);
+  background-color: var(--color-bg);
+  background-image: radial-gradient(circle, var(--color-canvas-dot) 1px, transparent 1.3px);
+  background-position: 10px 10px;
+  background-size: 20px 20px;
 }
 
 .top {
   display: flex;
+  grid-area: top;
   align-items: center;
+  padding: var(--space-5) var(--space-6);
 }
 
 .brand {
@@ -19,8 +30,13 @@
 
 .body {
   display: grid;
-  place-items: center;
-  padding: var(--space-8) 0;
+  grid-area: body;
+  align-content: center;
+  justify-items: start;
+  min-width: 0;
+  padding: var(--space-8) clamp(var(--space-6), 4.5vw, var(--space-9));
+  border-left: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
 }
 
 .body:focus {
@@ -116,29 +132,90 @@
 }
 
 .foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
+  display: grid;
+  grid-area: foot;
+  gap: var(--space-5);
+  min-width: 0;
+  padding: var(--space-6);
+}
+
+/* The address you're signing in to, the one thing on the canvas worth reading from across the room. */
+.instance {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.instanceLabel {
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
 }
 
-.footEnd {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-3);
-  margin-left: auto;
+.instanceHost {
+  font-family: var(--font-mono);
+  font-size: clamp(1.5rem, 2.25vw, 2.25rem);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
 }
 
+.footMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  max-width: 32rem;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border-strong);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.narrowOnly {
+  display: none;
+}
+
+/* Narrow: one column, top bar, form, footer; the canvas folds away. */
 @media (max-width: 56.25rem) {
   .page {
+    grid-template-areas:
+      "top"
+      "body"
+      "foot";
+    grid-template-columns: minmax(0, 1fr);
+    background-image: none;
+  }
+
+  .top {
     padding: var(--space-4);
   }
 
   .body {
-    padding: var(--space-6) 0;
+    align-content: start;
+    justify-items: stretch;
+    padding: var(--space-6) var(--space-4);
+    border-left: 0;
+    background: none;
+  }
+
+  .foot {
+    padding: var(--space-4);
+  }
+
+  .instance {
+    display: none;
+  }
+
+  .footMeta {
+    justify-content: space-between;
+    max-width: none;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .narrowOnly {
+    display: inline;
   }
 }
 
@@ -154,7 +231,6 @@
 .switch {
   margin-top: var(--space-6);
   color: var(--color-text-2);
-  text-align: center;
 }
 
 .textButton {
@@ -214,5 +290,4 @@
 
 .skip {
   margin-top: var(--space-4);
-  text-align: center;
 }

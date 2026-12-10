@@ -16,7 +16,7 @@ import { useApi } from "@/lib/data"
 import { useLocationParams } from "@/lib/location"
 import { safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
-import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
+import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
 export function mfaRoute(response: { mfa_token: string; methods: string[] }, returnTo: string): Route {
@@ -48,6 +48,7 @@ export function LoginScreen() {
   const [resent, setResent] = useState(false)
   const [pending, setPending] = useState(false)
   const autofill = useRef<AbortController | null>(null)
+  const host = useInstanceHost()
 
   useLeaveWhenSignedIn(returnTo, ready)
 
@@ -137,11 +138,10 @@ export function LoginScreen() {
   const { password: passwordOn, passkeys, providers, registration_mode } = options.data
   const canSignUp = registration_mode === "open" || registration_mode === "email_domain"
   const hasAlternatives = passkeys || providers.length > 0
-  const host = typeof window === "undefined" ? "" : window.location.host
 
   return (
     <div className={styles.form}>
-      <AuthHeading title="Sign in" lead={host ? <>to <span translate="no">{host}</span></> : undefined} />
+      <AuthHeading title="Sign in" lead={host ? <>to <span translate="no">{host}</span></> : undefined} narrowLead />
       {oauthError ? (
         <div className={styles.notice}>
           <Notice tone="danger" title={reasonMessage(oauthError) ?? "Sign-in didn’t finish. Try again."} live />

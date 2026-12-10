@@ -145,7 +145,7 @@ export function DeploymentTable({
       cell: (row) => {
         const status = deploymentStatus(row)
         return (
-          <span className={styles.inline}>
+          <span className={styles.stateCell}>
             <Status tone={status.tone} label={status.label} />
             {row.current ? <Tag>Current</Tag> : null}
           </span>
@@ -178,7 +178,7 @@ export function DeploymentTable({
     },
     { key: "by", header: "By", cell: (row) => actor(row), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
     { key: "when", header: "When", cell: (row) => formatRelative(row.created_at, now || undefined), muted: true, sortValue: (row) => row.created_at, hideOnNarrow: true },
-    { key: "took", header: "Took", cell: (row) => formatDuration(deploymentDuration(row, now)), align: "end", muted: true, width: "6rem" },
+    { key: "took", header: "Took", cell: (row) => <span className={styles.nowrap}>{formatDuration(deploymentDuration(row, now))}</span>, align: "end", muted: true, width: "6rem" },
     ...(canRollback
       ? [
           {
@@ -547,11 +547,13 @@ export function DeploymentView({
       {variant === "panel" ? (
         <div className={styles.deployHead} data-deploy-head="">
           <div className={styles.deployHeadRow}>
-            <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
+            <span className={styles.stateCell}>
+              <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
+              {deployment.current ? <Tag>Current</Tag> : null}
+            </span>
             <span className={styles.muted}>
               {(triggerPast[deployment.trigger] ?? deployment.trigger).toLowerCase()} by {actor(deployment)}
             </span>
-            {deployment.current ? <Tag>Current</Tag> : null}
             {actions ? <span className={styles.deployActions}>{actions}</span> : null}
           </div>
           <div className={styles.deployMeta}>
