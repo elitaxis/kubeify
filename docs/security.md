@@ -198,6 +198,17 @@ certificates plus per-namespace tokens); the store refuses to bind every
 address (`0.0.0.0`/`::`), like the managed registry. WireGuard's UDP
 socket belongs to the kernel.
 
+One more socket is not on the host at all: the "no site here" page (n64)
+listens on `127.0.0.1:9181` *inside the network namespaces* of the edge
+and of the installer's Traefik (the agent binds it there with `setns(2)`
+from a short-lived thread), so only those Traefik processes can connect.
+It answers every request with the same static `404` page (the requested
+host HTML-escaped, `Cache-Control: no-store`, a CSP allowing only the
+inline style, no version or instance details), reads at most 8 KiB of
+request head within 5 s, serves 64 connections at once, and Traefik
+rate-limits the route per client. The agent binds only into a process
+whose cgroup names the container's ID.
+
 ## Private mesh (Phase 2b, D7)
 
 Spec §1: a pluggable `MeshProvider`, chosen at install (`--mesh`) and
