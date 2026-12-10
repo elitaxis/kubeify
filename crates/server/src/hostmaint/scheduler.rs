@@ -42,7 +42,13 @@ pub async fn run(state: AppState, leadership: Leadership) {
     );
     let mut last_detect: Option<tokio::time::Instant> = None;
     let mut last_disk: Option<tokio::time::Instant> = None;
+    let mut last_auto: Option<tokio::time::Instant> = None;
     loop {
+        // Automatic security updates whose window is open (n80).
+        if last_auto.is_none_or(|t| t.elapsed() >= TICK) {
+            last_auto = Some(tokio::time::Instant::now());
+            super::auto::tick(&state, OffsetDateTime::now_utc()).await;
+        }
         if let Err(e) = dispatch(&state, OffsetDateTime::now_utc()).await {
             tracing::warn!(error = %e, "host maintenance: dispatching runs failed");
         }

@@ -2102,6 +2102,100 @@
         }
       }
     },
+    "/api/v1/clusters/{cluster_id}/maintenance-policy": {
+      "get": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "A cluster's own automatic security updates setting (its servers inherit\nit unless they set their own).",
+        "operationId": "getClusterMaintenancePolicy",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "description": "Cluster ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cluster's setting.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenancePolicyOverride"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown cluster.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "Sets a cluster's own automatic security updates setting\n(`instance:servers`); `null` fields inherit from the instance.",
+        "operationId": "setClusterMaintenancePolicy",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "description": "Cluster ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaintenancePolicyOverride"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenancePolicyOverride"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown cluster.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clusters/{cluster_id}/maintenance-windows": {
       "get": {
         "tags": [
@@ -6514,6 +6608,49 @@
         }
       }
     },
+    "/api/v1/environments/{environment_id}/vulnerabilities": {
+      "get": {
+        "tags": [
+          "vulnerabilities"
+        ],
+        "summary": "Resources of an environment whose current release has fixable critical\nor high vulnerabilities (only resources the caller may read).",
+        "operationId": "listEnvironmentVulnerabilities",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resources with fixable critical or high vulnerabilities.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentVulnerabilities"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/freeze-windows/{freeze_window_id}": {
       "delete": {
         "tags": [
@@ -7365,7 +7502,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/HostMaintenancePolicy"
+                "$ref": "#/components/schemas/HostMaintenancePolicyUpdate"
               }
             }
           },
@@ -21255,6 +21392,112 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/vulnerabilities": {
+      "get": {
+        "tags": [
+          "vulnerabilities"
+        ],
+        "summary": "Vulnerabilities in the images of a resource's current release\n(`resource:read`): counts by severity, fixable counts, the most severe\nfindings with package, installed and fixed version, and when it was\nlast scanned.",
+        "operationId": "getResourceVulnerabilities",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The scan results.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceVulnerabilities"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/vulnerabilities/scan": {
+      "post": {
+        "tags": [
+          "vulnerabilities"
+        ],
+        "summary": "Scans the images of a resource's current release again\n(`resource:operate`). The scan runs on the resource's server in the\nbackground, one scan at a time per server.",
+        "operationId": "scanResourceVulnerabilities",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceVulnerabilities"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Scanning is off, never deployed, or a Kubernetes deployment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/roles/{role_id}": {
       "get": {
         "tags": [
@@ -22274,6 +22517,100 @@
           },
           "429": {
             "description": "Too many open sessions.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/maintenance-policy": {
+      "get": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "A server's automatic security updates setting.",
+        "operationId": "getServerMaintenancePolicy",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's setting and what applies.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerMaintenancePolicy"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "Sets a server's own automatic security updates setting\n(`instance:servers`); `null` fields inherit.",
+        "operationId": "setServerMaintenancePolicy",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaintenancePolicyOverride"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerMaintenancePolicy"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -24172,6 +24509,66 @@
           }
         }
       }
+    },
+    "/api/v1/vulnerability-scanning/policy": {
+      "get": {
+        "tags": [
+          "vulnerabilities"
+        ],
+        "summary": "The scanning policy.",
+        "operationId": "getVulnerabilityScanPolicy",
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VulnerabilityScanPolicy"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "vulnerabilities"
+        ],
+        "summary": "Changes the scanning policy (`instance:servers`).",
+        "operationId": "setVulnerabilityScanPolicy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VulnerabilityScanPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VulnerabilityScanPolicy"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Out of range.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -25352,6 +25749,42 @@
             "description": "WebAuthn relying party ID in use."
           }
         }
+      },
+      "AutomaticSecurityUpdates": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EffectiveAutoSecurity",
+            "description": "What applies (and where it comes from)."
+          },
+          {
+            "type": "object",
+            "required": [
+              "has_window"
+            ],
+            "properties": {
+              "has_window": {
+                "type": "boolean",
+                "description": "A maintenance window applies (automatic runs only start in one)."
+              },
+              "last_run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid",
+                "description": "The last automatic run."
+              },
+              "last_run_state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Its state."
+              }
+            }
+          }
+        ],
+        "description": "Automatic security updates on a server."
       },
       "Autoscaling": {
         "type": "object",
@@ -31267,6 +31700,29 @@
         },
         "additionalProperties": false
       },
+      "EffectiveAutoSecurity": {
+        "type": "object",
+        "description": "The automatic security updates setting that applies to a server.",
+        "required": [
+          "enabled",
+          "include_docker",
+          "source"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Security updates install automatically in maintenance windows."
+          },
+          "include_docker": {
+            "type": "boolean",
+            "description": "Docker and containerd updates are included (a planned outage)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/PolicySource",
+            "description": "Where `enabled` comes from."
+          }
+        }
+      },
       "EmailRequest": {
         "type": "object",
         "description": "An email address.",
@@ -31471,6 +31927,22 @@
             "type": "integer",
             "format": "int64",
             "description": "Live resources (the target can change only while there are none)."
+          }
+        }
+      },
+      "EnvironmentVulnerabilities": {
+        "type": "object",
+        "description": "Resources with fixable critical or high vulnerabilities.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourceVulnerabilityCount"
+            },
+            "description": "Resources the caller may read, with any."
           }
         }
       },
@@ -33085,9 +33557,19 @@
         "required": [
           "concurrency",
           "detect_interval_minutes",
-          "disk_low_percent"
+          "disk_low_percent",
+          "auto_security_updates",
+          "auto_security_include_docker"
         ],
         "properties": {
+          "auto_security_include_docker": {
+            "type": "boolean",
+            "description": "Automatic security updates also update Docker and containerd: a\nplanned outage of the server's workloads (stopped and started again\nin order) inside the window."
+          },
+          "auto_security_updates": {
+            "type": "boolean",
+            "description": "Install security updates of host packages automatically inside each\nserver's maintenance window (security packages only; nothing\nreboots automatically; servers without a window are left alone).\nServers and clusters can override it."
+          },
           "concurrency": {
             "type": "integer",
             "format": "int32",
@@ -33104,6 +33586,51 @@
             "description": "`disk.low` below this share of free disk (percent)."
           }
         }
+      },
+      "HostMaintenancePolicyUpdate": {
+        "type": "object",
+        "description": "Changes to the host-maintenance policy (omitted fields keep their\nvalue).",
+        "properties": {
+          "auto_security_include_docker": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Automatic security updates include Docker and containerd."
+          },
+          "auto_security_updates": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Automatic security updates."
+          },
+          "concurrency": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Servers of one group updated at the same time (1–50)."
+          },
+          "detect_interval_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Detection interval, minutes (15 minutes to 7 days)."
+          },
+          "disk_low_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`disk.low` threshold, percent free (1–50)."
+          }
+        },
+        "additionalProperties": false
       },
       "HostMount": {
         "type": "object",
@@ -33221,6 +33748,10 @@
           "notes"
         ],
         "properties": {
+          "automatic": {
+            "type": "boolean",
+            "description": "Started by the automatic security updates policy (security\npackages only; never a reboot)."
+          },
           "cluster_upgrade": {
             "type": [
               "string",
@@ -33735,6 +34266,103 @@
             ],
             "format": "date-time",
             "description": "The next check (while enabled)."
+          }
+        }
+      },
+      "ImageVulnerabilities": {
+        "type": "object",
+        "description": "The scan of one image of a release.",
+        "required": [
+          "image",
+          "digest",
+          "state",
+          "scanning",
+          "counts",
+          "fixable",
+          "findings",
+          "more_findings"
+        ],
+        "properties": {
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose service (`null` for the main image)."
+          },
+          "counts": {
+            "$ref": "#/components/schemas/SeverityCounts",
+            "description": "Distinct vulnerabilities by severity."
+          },
+          "database_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the vulnerability database it used was built."
+          },
+          "digest": {
+            "type": "string",
+            "description": "`sha256:…`."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is unavailable or failed (counts are then the last known)."
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VulnerabilityFinding"
+            },
+            "description": "Most severe first (fixable first within a severity)."
+          },
+          "fixable": {
+            "$ref": "#/components/schemas/SeverityCounts",
+            "description": "Those with a fixed version available."
+          },
+          "image": {
+            "type": "string",
+            "description": "Pinned reference."
+          },
+          "more_findings": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Findings not listed.",
+            "minimum": 0
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The image's operating system."
+          },
+          "scanned_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last scan."
+          },
+          "scanner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Scanner and version (`trivy 0.76.2`)."
+          },
+          "scanning": {
+            "type": "boolean",
+            "description": "A scan is queued or running."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending` (never scanned yet), `ok`, `unavailable` (no database,\nagent too old, not enough disk, server offline: try later),\n`failed`."
           }
         }
       },
@@ -35510,6 +36138,27 @@
             ]
           }
         }
+      },
+      "MaintenancePolicyOverride": {
+        "type": "object",
+        "description": "A server's or cluster's own automatic security updates setting.",
+        "properties": {
+          "auto_security_include_docker": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include Docker and containerd; `null` inherits."
+          },
+          "auto_security_updates": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`/`false`: this server's (cluster's) own setting; `null`:\ninherit (server → its cluster → the instance)."
+          }
+        },
+        "additionalProperties": false
       },
       "MaintenanceWindow": {
         "type": "object",
@@ -38535,6 +39184,15 @@
         },
         "additionalProperties": false
       },
+      "PolicySource": {
+        "type": "string",
+        "description": "Where an effective setting comes from.",
+        "enum": [
+          "server",
+          "cluster",
+          "instance"
+        ]
+      },
       "PolicyView": {
         "type": "object",
         "description": "A backup schedule.",
@@ -41340,6 +41998,97 @@
           }
         }
       },
+      "ResourceVulnerabilities": {
+        "type": "object",
+        "description": "Vulnerabilities of a resource's current release.",
+        "required": [
+          "state",
+          "scanning",
+          "counts",
+          "fixable",
+          "images"
+        ],
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/SeverityCounts",
+            "description": "Sums over the images."
+          },
+          "deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release scanned."
+          },
+          "fix_action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VulnerabilityFixAction",
+                "description": "How fixes are picked up (`null` when nothing is fixable)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fixable": {
+            "$ref": "#/components/schemas/SeverityCounts",
+            "description": "Fixable, summed over the images."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageVulnerabilities"
+            },
+            "description": "Per image."
+          },
+          "scanned_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Newest scan of any image."
+          },
+          "scanning": {
+            "type": "boolean",
+            "description": "A scan is queued or running."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`; `pending`, `unavailable` or `failed` (the first image that is\nnot `ok`); `disabled` (scanning is off), `kubernetes` (images of\nKubernetes deployments are not scanned), `no_release` (never\ndeployed), `no_images` (no image pinned by digest)."
+          }
+        }
+      },
+      "ResourceVulnerabilityCount": {
+        "type": "object",
+        "description": "Fixable critical and high vulnerabilities of one resource.",
+        "required": [
+          "resource_id",
+          "fixable_critical",
+          "fixable_high"
+        ],
+        "properties": {
+          "fixable_critical": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Fixable critical.",
+            "minimum": 0
+          },
+          "fixable_high": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Fixable high.",
+            "minimum": 0
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          }
+        }
+      },
       "RestartPolicy": {
         "type": "string",
         "description": "Docker restart policy.",
@@ -43215,6 +43964,27 @@
           }
         }
       },
+      "ServerMaintenancePolicy": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MaintenancePolicyOverride",
+            "description": "The server's own settings."
+          },
+          {
+            "type": "object",
+            "required": [
+              "effective"
+            ],
+            "properties": {
+              "effective": {
+                "$ref": "#/components/schemas/EffectiveAutoSecurity",
+                "description": "What applies after inheritance."
+              }
+            }
+          }
+        ],
+        "description": "A server's maintenance policy: its own settings and what applies."
+      },
       "ServerMeshView": {
         "type": "object",
         "description": "A server's mesh membership and the state its agent reported.",
@@ -43564,7 +44334,9 @@
           "newest_kernel",
           "warnings",
           "windows",
-          "window_source"
+          "window_source",
+          "security_updates",
+          "automatic"
         ],
         "properties": {
           "active_run": {
@@ -43577,6 +44349,10 @@
                 "type": "null"
               }
             ]
+          },
+          "automatic": {
+            "$ref": "#/components/schemas/AutomaticSecurityUpdates",
+            "description": "Automatic security updates for this server."
           },
           "cluster_id": {
             "type": [
@@ -43630,6 +44406,12 @@
             ],
             "format": "date-time",
             "description": "Last detection (none yet: `null`)."
+          },
+          "security_updates": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Security updates listed (all items).",
+            "minimum": 0
           },
           "server_id": {
             "type": "string",
@@ -43885,6 +44667,49 @@
           "status": {
             "type": "string",
             "description": "`available`, `completed` (an owner exists; setup is permanently\ndisabled) or `no_token` (the installer's setup token is missing)."
+          }
+        }
+      },
+      "SeverityCounts": {
+        "type": "object",
+        "description": "Vulnerability counts by severity.",
+        "required": [
+          "critical",
+          "high",
+          "medium",
+          "low",
+          "unknown"
+        ],
+        "properties": {
+          "critical": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Critical.",
+            "minimum": 0
+          },
+          "high": {
+            "type": "integer",
+            "format": "int32",
+            "description": "High.",
+            "minimum": 0
+          },
+          "low": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Low.",
+            "minimum": 0
+          },
+          "medium": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Medium.",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Not rated.",
+            "minimum": 0
           }
         }
       },
@@ -44971,6 +45796,10 @@
               "null"
             ],
             "description": "Why: required with `override_freeze`; shown to approvers of a\nprotected environment (at most 1000 characters)."
+          },
+          "refresh_base": {
+            "type": "boolean",
+            "description": "Deploy only: rebuild against updated base images — every base image\nis resolved from its registry again and no cached layers are used\n(a build's own cache is refreshed). Image sources ignore it: a\ndeploy always resolves their tag again."
           }
         },
         "additionalProperties": false
@@ -46963,6 +47792,99 @@
           }
         }
       },
+      "VulnerabilityFinding": {
+        "type": "object",
+        "description": "One vulnerable package.",
+        "required": [
+          "id",
+          "severity",
+          "package",
+          "installed",
+          "source"
+        ],
+        "properties": {
+          "fixed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first version with the fix (`null`: no fix yet)."
+          },
+          "id": {
+            "type": "string",
+            "description": "`CVE-…`, `GHSA-…`, `DLA-…`."
+          },
+          "installed": {
+            "type": "string",
+            "description": "Installed version."
+          },
+          "package": {
+            "type": "string",
+            "description": "Package name."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/VulnerabilitySeverity",
+            "description": "Severity."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where it was found: `os` (the distribution's packages) or the\nlanguage ecosystem (`python-pkg`, `jar`, `gobinary`, `npm`, …)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-line title, when the database has one."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Advisory page."
+          }
+        }
+      },
+      "VulnerabilityFixAction": {
+        "type": "string",
+        "description": "How to pick up fixes: rebuild (built images, with updated base images)\nor redeploy (image sources: the tag is resolved again).",
+        "enum": [
+          "rebuild",
+          "redeploy"
+        ]
+      },
+      "VulnerabilityScanPolicy": {
+        "type": "object",
+        "description": "The instance's image scanning policy.",
+        "required": [
+          "enabled",
+          "interval_hours"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Scan deployed images (after each deploy and on schedule). Each\nserver keeps a vulnerability database of about 2 GB (another 1.5 GB\nonce an image has Java archives)."
+          },
+          "interval_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Scan every running image again this often, hours (6 to 720): new\nvulnerabilities are published against unchanged images."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VulnerabilitySeverity": {
+        "type": "string",
+        "description": "A vulnerability's severity (Trivy's scale).",
+        "enum": [
+          "unknown",
+          "low",
+          "medium",
+          "high",
+          "critical"
+        ]
+      },
       "WatchedImageView": {
         "type": "object",
         "description": "One image the watch follows.",
@@ -47196,6 +48118,10 @@
     {
       "name": "maintenance",
       "description": "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."
+    },
+    {
+      "name": "vulnerabilities",
+      "description": "Vulnerability scans of deployed images (Docker mode): after each deploy and on a schedule, a pinned scanner on the resource's server reports vulnerabilities in the image's OS packages and language dependencies (counts by severity, fixable counts, the most severe findings with package, installed and fixed version). Results are kept per image digest. Reads need `resource:read`; a rescan `resource:operate`; the instance policy is changed with `instance:servers`. Rebuild with updated base images: `POST /resources/{id}/deploy` with `refresh_base`."
     },
     {
       "name": "updates",

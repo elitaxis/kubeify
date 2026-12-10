@@ -264,6 +264,22 @@ pub const CATALOGUE: &[KindInfo] = &[
         Audience::ServerPool,
     ),
     kind(
+        "update.automatic",
+        "update",
+        "Automatic security update",
+        "Security updates of a server's packages started automatically in its maintenance window.",
+        Severity::Info,
+        Audience::ServerPool,
+    ),
+    kind(
+        "vulnerability.found",
+        "vulnerability",
+        "Fixable vulnerabilities found",
+        "A scan found critical or high vulnerabilities with a fix in an image a resource runs.",
+        Severity::Warning,
+        Audience::Resource,
+    ),
+    kind(
         "kubeify.update_available",
         "update",
         "Kubeify update available",
@@ -329,6 +345,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("certificate", "Certificates"),
     ("server", "Servers"),
     ("update", "Updates"),
+    ("vulnerability", "Vulnerabilities"),
     ("security", "Security"),
     ("notification", "Notifications"),
 ];

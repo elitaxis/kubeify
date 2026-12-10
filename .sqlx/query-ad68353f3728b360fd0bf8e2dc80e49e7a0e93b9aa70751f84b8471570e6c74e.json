@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO host_auto_updates (server_id, fingerprint, run_id) VALUES ($1, $2, $3)\n         ON CONFLICT (server_id) DO UPDATE\n             SET fingerprint = EXCLUDED.fingerprint, run_id = EXCLUDED.run_id, created_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ad68353f3728b360fd0bf8e2dc80e49e7a0e93b9aa70751f84b8471570e6c74e"
+}

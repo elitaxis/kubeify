@@ -16,7 +16,7 @@ export interface ResourceTab {
   count?: number
 }
 
-export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Settings"] as const
+export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"] as const
 export const SERVER_TABS = ["Overview", "Workloads", "Updates", "Terminal", "Settings"] as const
 
 export function tabsFrom(labels: readonly string[], base?: string): ResourceTab[] {

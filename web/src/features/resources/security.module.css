@@ -1,0 +1,114 @@
+/* Resource Security tab: vulnerability counts by severity and the findings of each image. */
+
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.muted {
+  margin: 0;
+  color: var(--color-text-2);
+}
+
+.version {
+  white-space: nowrap;
+}
+
+/* Five severities in one row of hairline-separated cells; two rows on phones. */
+.counts {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.count {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-3) var(--space-3) 0;
+}
+
+.count + .count {
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--color-border);
+}
+
+.count dt {
+  font-size: var(--text-xs);
+}
+
+.count dd {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+}
+
+.number {
+  font-size: var(--text-xl);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.fixable {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}
+
+@media (max-width: 640px) {
+  .counts {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .count:nth-child(4) {
+    padding-left: 0;
+    border-left: 0;
+    border-top: 1px solid var(--color-border);
+  }
+
+  .count:nth-child(5) {
+    border-top: 1px solid var(--color-border);
+  }
+}
+
+.image {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.imageHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.imageTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.imageRef {
+  flex: 1 1 16rem;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

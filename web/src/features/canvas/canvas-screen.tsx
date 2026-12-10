@@ -35,7 +35,7 @@ import { useServerAccess } from "@/features/servers/access"
 import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
-import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, EnvironmentVulnerabilities, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
@@ -53,7 +53,7 @@ import { EnvironmentSwitcher, ProjectSwitcher, type EnvironmentChoice } from "./
 import { kindIcon } from "./tile"
 import styles from "./canvas.module.css"
 
-const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "settings"] as const
+const TABS = ["overview", "deployments", "logs", "terminal", "environment", "domains", "security", "settings"] as const
 
 // Where the canvas is, all in the URL so every state can be shared and Back undoes it:
 // /projects/{id}?environment=production&view=table&resource=api&tab=logs&deployment=…&panel=activity, or the add
@@ -205,6 +205,12 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const { edges } = useReferenceEdges(resources, !phone)
   const addresses = useTileAddresses(resources, !phone)
   const addressSignature = JSON.stringify(addresses)
+  // Fixable critical/high vulnerabilities per resource (image scans), for the tiles' badge.
+  const vulnerabilitiesKey = `/environments/${selected.id}/vulnerabilities`
+  const vulnerabilities = useApi<EnvironmentVulnerabilities>(vulnerabilitiesKey)
+  usePolling(vulnerabilitiesKey, 300_000)
+  const vulnerable = vulnerabilities.data?.items
+  const vulnerableSignature = JSON.stringify(vulnerable ?? [])
 
   const nodes = useMemo<CanvasNode[]>(
     () =>
@@ -214,10 +220,11 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           pending.find((request) => request.resource_id === resource.id && request.environment_id === selected.id),
           now,
           addresses[resource.id],
+          ((v) => (v ? { critical: v.fixable_critical, high: v.fixable_high } : undefined))(vulnerable?.find((item) => item.resource_id === resource.id)),
         ),
       ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `addressSignature` stands for `addresses`
-    [resources, pending, selected.id, now, addressSignature],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `addressSignature` and `vulnerableSignature` stand for `addresses` and `vulnerable`
+    [resources, pending, selected.id, now, addressSignature, vulnerableSignature],
   )
   const open = useMemo(() => (resourceSlug ? resources.find((item) => item.slug === resourceSlug) : undefined), [resourceSlug, resources])
   const openId = useMemo(() => open?.id ?? null, [open])

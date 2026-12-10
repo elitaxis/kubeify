@@ -141,10 +141,26 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
           <span className={styles.tilePendingAge}>{node.pending.age}</span>
         </span>
       ) : null}
+      {node.vulnerabilities ? <VulnerabilityStrip counts={node.vulnerabilities} /> : null}
       {progress ? <StageBar progress={progress} /> : null}
     </button>
   )
 })
+
+// Fixable critical or high vulnerabilities in the running images: the count, and the worst severity on the right.
+export function VulnerabilityStrip({ counts }: { counts: { critical: number; high: number } }) {
+  const total = counts.critical + counts.high
+  return (
+    <span className={styles.tileVulnerabilities} data-vulnerabilities="">
+      <StatusDot tone={counts.critical > 0 ? "danger" : "warning"} />
+      {total === 1 ? "1 fixable vulnerability" : `${total} fixable vulnerabilities`}
+      <span className={styles.tilePendingAge}>
+        {counts.critical > 0 ? `${counts.critical} critical` : `${counts.high} high`}
+        {counts.critical > 0 && counts.high > 0 ? <span className="visually-hidden">, {counts.high} high</span> : null}
+      </span>
+    </span>
+  )
+}
 
 const ghostIcon: Record<GhostDraft["kind"], LucideIcon> = { app: Box, service: Cog, database: Database, volume: HardDrive }
 

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO host_maintenance_overrides\n                 (id, server_id, auto_security_updates, auto_security_include_docker, updated_by)\n             VALUES ($1, $2, $3, $4, $5)\n             ON CONFLICT (server_id) DO UPDATE\n                 SET auto_security_updates = EXCLUDED.auto_security_updates,\n                     auto_security_include_docker = EXCLUDED.auto_security_include_docker,\n                     updated_by = EXCLUDED.updated_by, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "91067daa2a6c1423be25769348391638d4f5c67e6530134b0e0fcb06d02fd579"
+}

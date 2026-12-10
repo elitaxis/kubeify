@@ -52,7 +52,7 @@ test.describe("canvas", () => {
     const heading = panel(page).getByRole("heading", { level: 2, name: "api" })
     await expect(heading).toBeFocused()
     await expect(panel(page)).not.toHaveAttribute("role", "dialog")
-    await expect(panel(page).getByRole("tablist", { name: "api sections" }).getByRole("tab")).toHaveText(["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Settings"])
+    await expect(panel(page).getByRole("tablist", { name: "api sections" }).getByRole("tab")).toHaveText(["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"])
     await expect(panel(page).getByRole("button", { name: "Redeploy" })).toHaveCount(1)
     await expect(panel(page).getByRole("button", { name: "Roll back to #1481" })).toBeVisible()
     // The canvas stays visible beside the panel, and the open tile is marked.

@@ -886,6 +886,8 @@ pub async fn run(
             cache_key: cache_key.unwrap_or_default(),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             untrusted,
+            // "Rebuild with updated base" (the resource's Security tab).
+            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false),
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
             railpack: builds

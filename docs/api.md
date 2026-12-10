@@ -1542,7 +1542,7 @@ detections that change nothing are dry runs.
 
 | Route | Purpose |
 |---|---|
-| `GET /servers/{id}/updates` | `ServerUpdates`: `scanned_at`, `scan_error`, `package_manager` (`apt`/`dnf`), `items` (`UpdateItem`: `component` — `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`, `wireguard`, `tailscale`, `agent` —, `label`, `current`, `latest`, `update_available`, `security_updates`, `changelog_url`, `affects_workloads`, `action` — `update`, `self_update` (the agent updates with Kubeify's release process), `none` —, `note`, `packages` with per-package `security`, `advisories`, `url`, and `target` for k3s), `reboot_required` + `reboot_reasons`, kernels, `warnings`, the `windows` that apply (`window_source`: `server`, `cluster`, `none`) and `active_run`. |
+| `GET /servers/{id}/updates` | `ServerUpdates`: `scanned_at`, `scan_error`, `package_manager` (`apt`/`dnf`), `items` (`UpdateItem`: `component` — `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`, `wireguard`, `tailscale`, `agent` —, `label`, `current`, `latest`, `update_available`, `security_updates`, `changelog_url`, `affects_workloads`, `action` — `update`, `self_update` (the agent updates with Kubeify's release process), `none` —, `note`, `packages` with per-package `security`, `advisories`, `url`, and `target` for k3s), `reboot_required` + `reboot_reasons`, kernels, `warnings`, the `windows` that apply (`window_source`: `server`, `cluster`, `none`) and `active_run`; `security_updates` (all items) and `automatic` (`enabled`, `include_docker`, `source`, `has_window`, `last_run_id`, `last_run_state` of the last automatic run). |
 | `POST /servers/{id}/updates/detect` | Detects now (refreshes the package lists on the server) → `ServerUpdates`. Audited (`host_update.detect`). `503` when the agent is unreachable. Detection also runs every `detect_interval_minutes`. |
 | `POST /servers/{id}/updates/plan` | Dry run of `{items, os_packages?}` → `{items (exact packages and versions), plan: {stop_order, restarts_docker, cluster_upgrade, reboot_after, reboots, confirm_required, notes}, confirm_text}`. `items: ["all"]` = every item with `action: update`. `412` before the first detection; `422` codes: `unknown_item`, `nothing_to_update`, `self_update_item`, `unknown_package`. |
 | `GET/POST /servers/{id}/updates/runs` | History (`?limit=`, newest first, without logs) / start or schedule: `{items, os_packages?, when?: now\|window, confirm?}` → `201 HostUpdateRun`. `confirm` (the server's name) is required when the plan says `confirm_required` (Docker, containerd, k3s). `409 reason: run_active` (one unfinished run per server); `422` `confirmation_mismatch`, `no_maintenance_window`. |
@@ -1553,7 +1553,9 @@ detections that change nothing are dry runs.
 | `GET/POST /servers/{id}/maintenance-windows` | The server's own windows / add one: `{weekdays: [1..7], start_time: "HH:MM", duration_minutes: 30..1440, timezone}` (IANA). `422` codes: `invalid_weekdays`, `invalid_time`, `out_of_range`, `invalid_timezone`. |
 | `GET/POST /clusters/{id}/maintenance-windows` | The same for a cluster; nodes without own windows use them. |
 | `PUT/DELETE /maintenance-windows/{window}` | Change / remove a window. Runs waiting for a window keep waiting. |
-| `GET/PUT /host-maintenance/policy` | `{concurrency (1..50, default 1: one server at a time per cluster, and for the Docker-mode pool), detect_interval_minutes (15..10080, default 360), disk_low_percent (1..50, default 10)}`. |
+| `GET/PUT /host-maintenance/policy` | `{concurrency (1..50, default 1: one server at a time per cluster, and for the Docker-mode pool), detect_interval_minutes (15..10080, default 360), disk_low_percent (1..50, default 10), auto_security_updates (default false), auto_security_include_docker (default false)}`; `PUT` takes any subset (omitted fields keep their value). Automatic security updates (n80): security packages only, inside maintenance windows, never a reboot. |
+| `GET/PUT /servers/{id}/maintenance-policy` | The server's own `{auto_security_updates, auto_security_include_docker}` (`null` inherits: server → its cluster → the instance) and, on reads, `effective: {enabled, include_docker, source: server|cluster|instance}`. |
+| `GET/PUT /clusters/{id}/maintenance-policy` | The cluster's own setting, inherited by its nodes without their own (API-only). |
 | `GET /servers/{id}/disk` | `instance:servers` (it asks the agent to measure Docker's data; readers see the stored totals in the server's metrics): `{disk_total_bytes, disk_available_bytes, docker: {images_bytes, containers_bytes, volumes_bytes, build_cache_bytes, reclaimable_bytes}, disk_low_percent, low}`. |
 | `POST /servers/{id}/docker/prune/plan` | Dry run → `DockerPrunePlan` (valid 30 minutes): `candidates` (`kind` image/container/volume/build_cache, `id`, `name`, `size`, `kubeify`, `default_selected`, `reason`), `protected` (what stays, with the reason), `usage`, `default_bytes`. |
 | `POST /servers/{id}/docker/prune` | `{plan_id, ids?, volumes?, confirm: name, confirm_volumes?}` → `{removed, skipped, reclaimed_bytes}`. `ids` defaults to the pre-selected candidates; volumes are never implied — each is listed under `volumes` and `confirm_volumes` must be `delete N volume(s)`. A plan executes once (`409`). The request is audited (`docker.prune`) before the agent runs, the outcome after (`docker.prune.result` / `docker.prune.failed`). `422` codes: `not_in_plan`, `volume_needs_explicit_listing`, `nothing_selected`, `confirmation_mismatch`. |
@@ -1561,10 +1563,34 @@ detections that change nothing are dry runs.
 Events (system audit entries on the server, for Phase 9 notifications):
 `update.available` (once per change of what is available),
 `update.succeeded`, `update.failed` (with `rolled_back`), `disk.low` (at
-most daily per server while it lasts). User actions: `host_update.detect`,
+most daily per server while it lasts), `update.automatic` and the system
+audit entry `host_update.auto_request` (an automatic security run was
+queued). User actions: `host_update.detect`,
 `host_update.request`, `host_update.cancel`, `server.reboot.request`,
 `maintenance_window.create|update|delete`,
-`host_maintenance.policy.update`, `docker.prune` (with the exact objects).
+`host_maintenance.policy.update`,
+`host_maintenance.server_policy.update`,
+`host_maintenance.cluster_policy.update`, `docker.prune` (with the exact
+objects).
+
+### Image vulnerabilities: routes
+
+Docker-mode images are scanned with a pinned Trivy on the server that runs
+them, after each deploy, on a schedule and on request (n81, n82). Results
+are per image digest; `unavailable` (no database, agent too old, offline
+server, disk) is a soft state that keeps the last results.
+
+| Route | Notes |
+|---|---|
+| `GET/PUT /vulnerability-scanning/policy` | `{enabled (default true), interval_hours (6..720, default 24)}`. Reads like the server pool; `PUT` needs `instance:servers`. |
+| `GET /resources/{id}/vulnerabilities` | `resource:read` → `ResourceVulnerabilities`: `state` (`ok`, `pending`, `unavailable`, `failed`, `disabled`, `kubernetes`, `no_release`, `no_images`), `scanning`, `deployment_id`, summed `counts`/`fixable` (`critical`, `high`, `medium`, `low`, `unknown`), `scanned_at`, `fix_action` (`rebuild` / `redeploy`, when something is fixable) and `images` (per image: `component`, `image`, `digest`, `state`, `error`, `scanned_at`, `database_updated_at`, `scanner`, `os`, `counts`, `fixable`, `findings` — `id`, `severity`, `package`, `installed`, `fixed`, `source` (`os` or the ecosystem), `title`, `url` — and `more_findings`). |
+| `POST /resources/{id}/vulnerabilities/scan` | `resource:operate` → `202` with the view; the scan runs on the resource's server in the background (`412` when scanning is off, never deployed or a Kubernetes deployment). Audited `vulnerability.scan_request`. |
+| `GET /environments/{id}/vulnerabilities` | `{items: [{resource_id, fixable_critical, fixable_high}]}`: the environment's resources (that the caller may read) with fixable critical or high vulnerabilities (canvas badges). |
+| `POST /resources/{id}/deploy` `{refresh_base: true}` | Rebuild against updated base images: every `FROM` is resolved again and no layer cache is used. Image sources need no flag: a deploy resolves the tag again. |
+
+Events: `vulnerability.found` (system audit entry on the resource and a
+notification, once per new set of fixable critical/high vulnerabilities in
+an image); `vulnerability_scanning.policy.update`.
 
 ### Updates screens (Phase 8)
 
@@ -1691,8 +1717,8 @@ the ones held back or failed since the last message.
 Event kinds: `deploy.started|succeeded|failed`, `approval.requested`,
 `backup.succeeded|partial|failed|missed|restore_test_failed`,
 `restore.succeeded|failed`, `certificate.expiring`, `certificate.issue_failed` (a first issuance failed three times; once until issued), `server.offline`,
-`disk.low`, `update.available|succeeded|failed`,
-`kubeify.update_available`, `security.new_sign_in|factor_added|two_factor_disabled|token_created|brute_force`,
+`disk.low`, `update.available|succeeded|failed|automatic`,
+`vulnerability.found`, `kubeify.update_available`, `security.new_sign_in|factor_added|two_factor_disabled|token_created|brute_force`,
 `notification.channel_disabled`.
 
 ### Webhook payloads and signatures

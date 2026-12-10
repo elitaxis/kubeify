@@ -624,6 +624,8 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // Mesh entrypoints, forwarding, named middlewares and backend
         // options in routing documents.
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),
+        // `ImageScan` (vulnerability scans of local images).
+        kubeify_core::vulnscan::CAPABILITY.to_owned(),
     ];
     caps.extend(mesh.capabilities());
     caps

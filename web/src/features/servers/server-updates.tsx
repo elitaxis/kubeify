@@ -25,8 +25,10 @@ import type {
   HostUpdateRun,
   MaintenanceWindow,
   PruneCandidate,
+  MaintenancePolicyOverride,
   Server,
   ServerDisk,
+  ServerMaintenancePolicy,
   ServerUpdates,
   UpdateItem,
 } from "@/lib/api/types"
@@ -149,6 +151,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
               </Notice>
             ) : null}
             {active ? <ActiveRun run={active} canManage={canManage} onOpen={() => setOpenRun(active.id)} onCancel={() => setCancelling(active)} /> : null}
+            <SecurityNotice updates={data} onOpenRun={setOpenRun} />
             {data.scan_error ? (
               <Notice tone="warning" title="The last check failed">
                 {data.scan_error}
@@ -180,7 +183,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
             {!canManage ? <p className={styles.hint}>{MANAGE_REASON}</p> : null}
             {!data.reboot_required && canManage ? (
               <p className={styles.hint}>
-                <button type="button" className="link muted" disabled={busy} onClick={() => setRebooting(true)}>
+                <button type="button" className={`link muted ${styles.textButton}`} disabled={busy} onClick={() => setRebooting(true)}>
                   Reboot this server…
                 </button>
               </p>
@@ -191,6 +194,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
 
       <HistorySection runs={runs} onOpen={setOpenRun} />
       <WindowsSection server={server} updates={data} canManage={canManage} />
+      <AutomaticSection server={server} canManage={canManage} />
       <DiskSection server={server} canManage={canManage} connected={connected} />
 
       {dialogItems && data ? <UpdateDialog server={server} updates={data} items={dialogItems} onClose={() => setDialogItems(null)} /> : null}
@@ -540,6 +544,120 @@ function RebootDialog({ server, hasWindow, onClose }: { server: Server; hasWindo
         onClose()
       }}
     />
+  )
+}
+
+// Pending security updates up front, with what will happen to them (n80): the policy installs them in the next
+// window, or they wait for someone. A failed automatic run is never retried for the same packages, so it's named.
+function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpenRun: (id: string) => void }) {
+  const auto = updates.automatic
+  const failed = auto.last_run_id && (auto.last_run_state === "failed" || auto.last_run_state === "rolled_back")
+  const n = updates.security_updates
+  const nextWindow = updates.windows.map((w) => w.next_start).filter((t): t is string => Boolean(t)).sort()[0]
+  return (
+    <>
+      {failed ? (
+        <Notice
+          tone="warning"
+          title="The automatic security update didn’t go through"
+          action={
+            <Button size="sm" variant="secondary" onClick={() => onOpenRun(auto.last_run_id!)}>
+              View run
+            </Button>
+          }
+        >
+          {auto.last_run_state === "rolled_back" ? "It was rolled back." : "It failed."} The same packages aren’t tried again automatically; update them by hand once the cause is fixed.
+        </Notice>
+      ) : null}
+      {n > 0 ? (
+        <Notice tone="warning" title={`${plural(n, "security update", "security updates")} pending`}>
+          {auto.enabled
+            ? auto.has_window
+              ? `They install automatically in the next maintenance window${nextWindow ? `, ${formatDateTime(nextWindow)}` : ""}. Nothing reboots on its own.`
+              : "Automatic security updates are on, but this server has no maintenance window, so they wait for you. Add a window below or update now."
+            : "Update now, or turn on automatic security updates below to install them in the maintenance window."}
+        </Notice>
+      ) : null}
+    </>
+  )
+}
+
+type Choice = "inherit" | "on" | "off"
+const toChoice = (v: boolean | null | undefined): Choice => (v === true ? "on" : v === false ? "off" : "inherit")
+const fromChoice = (c: Choice): boolean | null => (c === "on" ? true : c === "off" ? false : null)
+const SOURCE: Record<string, string> = { instance: "instance default", cluster: "cluster setting", server: "this server" }
+
+// This server's own choice over the instance (and cluster) setting: each field can follow the default.
+function AutomaticSection({ server, canManage }: { server: Server; canManage: boolean }) {
+  const key = `/servers/${server.id}/maintenance-policy`
+  const policy = useApi<ServerMaintenancePolicy>(key)
+  const [saving, setSaving] = useState(false)
+  const data = policy.data
+  const save = async (patch: Partial<MaintenancePolicyOverride>) => {
+    if (!data) return
+    setSaving(true)
+    try {
+      const body: MaintenancePolicyOverride = {
+        auto_security_updates: data.auto_security_updates ?? null,
+        auto_security_include_docker: data.auto_security_include_docker ?? null,
+        ...patch,
+      }
+      await api.put(key, body)
+      notify.success("Saved")
+      await invalidate(key, `/servers/${server.id}/updates`)
+    } catch (caught) {
+      notify.error("Couldn’t save", { description: errorMessage(caught) })
+    } finally {
+      setSaving(false)
+    }
+  }
+  const effective = data?.effective
+  const label = (on: boolean) => (on ? "on" : "off")
+  return (
+    <Section
+      id="automatic-security-updates"
+      title="Automatic security updates"
+      description={
+        effective
+          ? `${effective.enabled ? "On" : "Off"} (${SOURCE[effective.source] ?? effective.source}). Security packages install in the maintenance window; nothing reboots on its own.`
+          : undefined
+      }
+    >
+      {policy.error && !data ? (
+        <LoadError error={policy.error} onRetry={() => policy.reload()} what="the setting" />
+      ) : !data || !effective ? (
+        <SkeletonLines lines={2} label="Loading the setting…" />
+      ) : (
+        <div className={styles.content}>
+          <FormField label="Install security updates">
+            <Segmented
+              aria-label="Install security updates automatically"
+              value={toChoice(data.auto_security_updates)}
+              disabled={!canManage || saving}
+              onValueChange={(v: string | null) => void save({ auto_security_updates: fromChoice((v as Choice) ?? "inherit") })}
+              options={[
+                { value: "inherit", label: data.auto_security_updates == null ? `Default (${label(effective.enabled)})` : "Default" },
+                { value: "on", label: "Automatically" },
+                { value: "off", label: "By hand" },
+              ]}
+            />
+          </FormField>
+          <FormField label="Docker and containerd" description="Updating them stops this server’s workloads and starts them again.">
+            <Segmented
+              aria-label="Include Docker and containerd"
+              value={toChoice(data.auto_security_include_docker)}
+              disabled={!canManage || saving || !effective.enabled}
+              onValueChange={(v: string | null) => void save({ auto_security_include_docker: fromChoice((v as Choice) ?? "inherit") })}
+              options={[
+                { value: "inherit", label: data.auto_security_include_docker == null ? `Default (${effective.include_docker ? "included" : "left out"})` : "Default" },
+                { value: "on", label: "Include" },
+                { value: "off", label: "Leave out" },
+              ]}
+            />
+          </FormField>
+        </div>
+      )}
+    </Section>
   )
 }
 

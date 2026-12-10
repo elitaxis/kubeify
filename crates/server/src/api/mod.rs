@@ -45,6 +45,7 @@ pub mod servers;
 pub mod system;
 pub mod terminal;
 pub mod variables;
+pub mod vulnscan;
 
 use std::sync::OnceLock;
 
@@ -105,6 +106,7 @@ use crate::state::AppState;
         (name = "kubernetes", description = "Kubernetes-mode resources (Phase 6): status (pods, restarts, drift, node pressure in plain language), the generated YAML per object, validated override patches (JSON Patch or merge patch; runtime policy re-checked; server-side dry run), pods (restart), pod logs (including a crashed container's previous run), events, PersistentVolumeClaims with a read-only file browser, and CronJob run history. Terminals into pods use `GET /resources/{id}/terminal`; stored logs and the live tail use `/resources/{id}/logs`. Guide: `docs/api.md` (Kubernetes resource screens)."),
         (name = "backups", description = "Backups (Phase 7): backup destinations (S3-compatible, SFTP, local disk, another server over the mesh), workload backups of databases and volumes, restores, and Kubeify self-backups of the control plane (instance admins) with the offline recovery key. Guide: `docs/api.md` (Backups screens)."),
         (name = "maintenance", description = "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."),
+        (name = "vulnerabilities", description = "Vulnerability scans of deployed images (Docker mode): after each deploy and on a schedule, a pinned scanner on the resource's server reports vulnerabilities in the image's OS packages and language dependencies (counts by severity, fixable counts, the most severe findings with package, installed and fixed version). Results are kept per image digest. Reads need `resource:read`; a rescan `resource:operate`; the instance policy is changed with `instance:servers`. Rebuild with updated base images: `POST /resources/{id}/deploy` with `refresh_base`."),
         (name = "updates", description = "Kubeify self-update (Phase 8, `instance:update`): the running release and live control-plane instances, channel (stable/beta) and the optional automatic-update window, available releases (discovered on the channel or uploaded for air-gapped installs; minisign-verified with the embedded release key), the plan preview (images by digest, expand/contract migrations, hosts, agent batches), rolling update runs with per-step progress and logs, cancel before the point of no return, rollback while the contract migrations have not run, and every server's agent version with \"update this agent\". Guide: `docs/api.md` (Settings → Updates)."),
         (name = "notifications", description = "Notifications (Phase 9): org channels (email, Slack, Discord, Telegram, generic webhooks with HMAC-signed payloads; credentials encrypted and write-only), test sends, routing rules (org defaults and per-project rules by event kind/group and minimum severity), personal email settings, the event catalogue and the delivery log (status, attempts, last error). Channels and org rules need `notification:manage`; project rules `notification:manage` or `project:update`. Guide and webhook verification: `docs/api.md` (Notifications)."),
         (name = "jobs", description = "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, certificate order, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."),
@@ -339,6 +341,19 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(hostmaint::update_window, hostmaint::delete_window))
         .routes(routes!(hostmaint::get_policy, hostmaint::set_policy))
+        .routes(routes!(
+            hostmaint::get_server_policy,
+            hostmaint::set_server_policy
+        ))
+        .routes(routes!(
+            hostmaint::get_cluster_policy,
+            hostmaint::set_cluster_policy
+        ))
+        // Vulnerability scans of deployed images.
+        .routes(routes!(vulnscan::get_policy, vulnscan::set_policy))
+        .routes(routes!(vulnscan::get_resource))
+        .routes(routes!(vulnscan::scan_resource))
+        .routes(routes!(vulnscan::list_environment))
         .routes(routes!(hostmaint::get_disk))
         .routes(routes!(hostmaint::plan_prune))
         .routes(routes!(hostmaint::execute_prune))

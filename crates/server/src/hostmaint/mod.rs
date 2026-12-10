@@ -21,6 +21,7 @@
 //!  disk     leader: latest metrics below the threshold → `disk.low`
 //! ```
 
+pub mod auto;
 pub mod events;
 pub mod items;
 pub mod plan;

@@ -1,0 +1,316 @@
+//! Automatic security updates (decision n80) end to end: a real control
+//! plane and an in-process agent whose package manager is simulated (the
+//! agent's `hostmaint-sim` test feature: nothing on this machine is
+//! installed or rebooted). With the server's policy on and its maintenance
+//! window open, the leader updates exactly the security packages, stages
+//! the kernel without rebooting, leaves Docker alone, records the run as
+//! automatic, and does not try the same set again.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::print_stderr)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kubeify_agent::config::Paths;
+use kubeify_agent::control::{self, Exit, Timing};
+use kubeify_agent::hostmaint::sim::{self, SimState};
+use kubeify_agent::mesh::NoMesh;
+use kubeify_db::testing::TestDatabase;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use common::ports::free_port;
+use common::{Api, expect};
+
+fn timing() -> Timing {
+    Timing {
+        initial_backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(500),
+        connect_timeout: Duration::from_secs(5),
+        renew_check: Duration::from_secs(3600),
+        suspended_backoff: Duration::from_millis(200),
+    }
+}
+
+fn paths(dir: &Path) -> Paths {
+    Paths {
+        config_dir: dir.join("etc"),
+        state_dir: dir.join("var"),
+    }
+}
+
+fn sim_file(dir: &Path) -> std::path::PathBuf {
+    paths(dir).state_dir.join("hostmaint").join("simulate.json")
+}
+
+fn pkg(s: &mut SimState, name: &str, installed: &str, candidate: Option<(&str, &str)>) {
+    s.installed.insert(name.into(), installed.into());
+    s.repo
+        .entry(name.into())
+        .or_default()
+        .insert(installed.into());
+    if let Some((c, suite)) = candidate {
+        s.candidates.insert(name.into(), (c.into(), suite.into()));
+        s.repo.entry(name.into()).or_default().insert(c.into());
+    }
+}
+
+async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !f().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn runs(api: &Api, server: &str) -> Vec<Value> {
+    expect(
+        &api.get(&format!("/api/v1/servers/{server}/updates/runs?limit=20"))
+            .await,
+        200,
+    )
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn security_updates_install_themselves_in_the_window() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _org) = common::first_owner(&db).await;
+    let (enroll, ctl) = (free_port(), free_port());
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            (
+                "KUBEIFY_AGENT_ENROLL_LISTEN",
+                &format!("127.0.0.1:{enroll}"),
+            ),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", &format!("127.0.0.1:{ctl}")),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
+            (
+                "KUBEIFY_AGENT_CONTROL_ENDPOINTS",
+                &format!("127.0.0.1:{ctl}"),
+            ),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server = enrolled.server_id.clone();
+
+    // A simulated Debian host: two security updates (one a kernel), one
+    // ordinary update, and a Docker Engine update.
+    std::fs::create_dir_all(sim_file(dir.path()).parent().unwrap()).unwrap();
+    let mut st = SimState {
+        manager: "apt".into(),
+        ..SimState::default()
+    };
+    pkg(
+        &mut st,
+        "curl",
+        "8.14.1-2",
+        Some(("8.14.1-2+deb13u1", "trixie-security")),
+    );
+    pkg(
+        &mut st,
+        "base-files",
+        "13.8",
+        Some(("13.8+deb13u2", "stable")),
+    );
+    pkg(
+        &mut st,
+        "docker-ce",
+        "5:29.0.0-1~debian.13~trixie",
+        Some(("5:29.1.0-1~debian.13~trixie", "trixie")),
+    );
+    pkg(
+        &mut st,
+        "linux-image-amd64",
+        "6.12.38-1",
+        Some(("6.12.48-1", "trixie-security")),
+    );
+    sim::write_file(&sim_file(dir.path()), &st).unwrap();
+
+    let stop = CancellationToken::new();
+    let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
+        control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
+    );
+    wait_for("server online", Duration::from_secs(60), || async {
+        expect(&api.get(&format!("/api/v1/servers/{server}")).await, 200)["status"] == "online"
+    })
+    .await;
+    expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/updates/detect"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+
+    // Off by default: nothing happens even with an open window.
+    let policy = expect(
+        &api.get(&format!("/api/v1/servers/{server}/maintenance-policy"))
+            .await,
+        200,
+    );
+    assert_eq!(policy["effective"]["enabled"], false, "{policy}");
+    assert_eq!(policy["effective"]["source"], "instance");
+
+    // A window open now (every day, from ten minutes ago, three hours).
+    let now = time::OffsetDateTime::now_utc() - time::Duration::minutes(10);
+    expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/maintenance-windows"),
+            json!({
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "start_time": format!("{:02}:{:02}", now.hour(), now.minute()),
+                "duration_minutes": 180,
+                "timezone": "UTC",
+            }),
+        )
+        .await,
+        201,
+    );
+    let u = expect(
+        &api.get(&format!("/api/v1/servers/{server}/updates")).await,
+        200,
+    );
+    assert_eq!(u["security_updates"], 2, "{u}");
+    assert_eq!(u["automatic"]["enabled"], false);
+    assert_eq!(u["automatic"]["has_window"], true);
+
+    // The instance policy stays off; this server opts in.
+    let policy = expect(
+        &api.put(
+            &format!("/api/v1/servers/{server}/maintenance-policy"),
+            json!({"auto_security_updates": true, "auto_security_include_docker": null}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(policy["effective"]["enabled"], true);
+    assert_eq!(policy["effective"]["include_docker"], false);
+    assert_eq!(policy["effective"]["source"], "server");
+
+    // The leader (every minute) queues an automatic run and it runs.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let auto_run = loop {
+        if let Some(r) = runs(&api, &server)
+            .await
+            .into_iter()
+            .find(|r| r["plan"]["automatic"] == true)
+        {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no automatic run was queued"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let id = auto_run["id"].as_str().unwrap().to_owned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let done = loop {
+        let r = expect(
+            &api.get(&format!("/api/v1/servers/{server}/updates/runs/{id}"))
+                .await,
+            200,
+        );
+        if !["scheduled", "queued", "running"].contains(&r["state"].as_str().unwrap()) {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the automatic run did not finish: {r}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["timing"], "window");
+    assert!(done["requested_by"].is_null(), "nobody asked: {done}");
+    let components: Vec<&str> = done["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(components, ["os", "kernel"], "{done}");
+    let os_packages: Vec<&str> = done["items"][0]["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(os_packages, ["curl"], "security packages only");
+    assert_eq!(done["plan"]["reboot_after"], true);
+    assert_eq!(done["plan"]["restarts_docker"], false);
+
+    let after = sim::read_file(&sim_file(dir.path())).unwrap();
+    assert_eq!(after.installed["curl"], "8.14.1-2+deb13u1");
+    assert_eq!(after.installed["linux-image-amd64"], "6.12.48-1");
+    assert_eq!(
+        after.installed["base-files"], "13.8",
+        "not a security update"
+    );
+    assert_eq!(
+        after.installed["docker-ce"], "5:29.0.0-1~debian.13~trixie",
+        "Docker needs its own opt-in"
+    );
+    assert_eq!(after.reboots, 0, "nothing reboots automatically");
+
+    // Audited and announced as automatic.
+    let audit = expect(
+        &api.get(&format!(
+            "/api/v1/instance/audit?action=host_update.auto_request&target_id={server}&limit=10"
+        ))
+        .await,
+        200,
+    );
+    let entries = audit["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{audit}");
+    assert_eq!(entries[0]["metadata"]["security_updates"], 2);
+    let u = expect(
+        &api.get(&format!("/api/v1/servers/{server}/updates")).await,
+        200,
+    );
+    assert_eq!(u["automatic"]["last_run_id"], id.as_str());
+    assert_eq!(u["automatic"]["last_run_state"], "succeeded");
+
+    // Nothing security-related is left: no second run, also after the
+    // next tick.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let autos = runs(&api, &server)
+        .await
+        .into_iter()
+        .filter(|r| r["plan"]["automatic"] == true)
+        .count();
+    assert_eq!(autos, 1);
+
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
+}

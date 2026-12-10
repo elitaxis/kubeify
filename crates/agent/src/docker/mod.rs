@@ -28,6 +28,7 @@ pub mod probe;
 pub mod registry;
 pub mod reload;
 pub mod rollout;
+pub mod vulnscan;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
