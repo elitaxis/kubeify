@@ -15,8 +15,10 @@
   max-height: calc(100dvh - var(--topbar-height) - 2 * var(--space-6));
   overflow-y: auto;
   overscroll-behavior: contain;
-  /* Room for the links' hover fill past the left edge and their focus rings inside the scroll box. */
-  margin: calc(var(--space-1) * -1) calc(var(--space-2) * -1);
+  /* Room for the links' hover fill past the left edge and their focus rings inside the scroll box. No pull-up
+     at the top: the list's own place is its sticky place, so it sits still whether the page or the list is
+     the taller one. */
+  margin: 0 calc(var(--space-2) * -1) calc(var(--space-1) * -1);
   padding: var(--space-1) var(--space-2);
   gap: var(--space-4);
 }
@@ -43,16 +45,6 @@
   list-style: none;
 }
 
-.list[data-step="into"] {
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--color-border);
-}
-
-.list[data-step="up"] {
-  padding-bottom: var(--space-3);
-  border-bottom: 1px solid var(--color-border);
-}
-
 .link {
   display: block;
   padding: 6px var(--space-2);
@@ -72,30 +64,6 @@
   background: var(--color-fill-hover);
   color: var(--color-text);
   font-weight: var(--weight-medium);
-}
-
-/* "Instance ›" into a nested list and "‹ Settings" back out: a link with a chevron at its far end. */
-.link[data-step] {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-1);
-}
-
-.link[data-step="up"] {
-  justify-content: flex-start;
-  color: var(--color-text-3);
-}
-
-.link[data-step="up"]:hover {
-  color: var(--color-text);
-}
-
-.stepIcon {
-  flex: none;
-  width: 0.875rem;
-  height: 0.875rem;
-  color: var(--color-text-3);
 }
 
 .content {
@@ -143,7 +111,8 @@
     margin-top: var(--space-5);
   }
 
-  /* Index pages that show their nav on phones (Account): keep the page title above the nav list. */
+  /* Index pages that list a group on phones (Account, the instance's overview): the page title, then that
+     group alone. */
   .body[data-index] {
     display: flex;
     flex-direction: column;
@@ -165,16 +134,14 @@
     margin-bottom: var(--space-6);
   }
 
+  .body[data-index] .group:not([data-phone-listed]) {
+    display: none;
+  }
+
   .list {
     gap: 0;
     margin: 0;
     border-top: 1px solid var(--color-border);
-  }
-
-  .list[data-step="into"],
-  .list[data-step="up"] {
-    padding: 0;
-    border: 0;
   }
 
   .link {

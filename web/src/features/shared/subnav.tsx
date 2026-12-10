@@ -1,48 +1,28 @@
 "use client"
 
-import { ChevronLeft, ChevronRight } from "lucide-react"
-import type { Route } from "next"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
 import type { ReactNode } from "react"
 import { currentItem, type SubnavGroup } from "@/features/settings/nav"
 import styles from "./subnav.module.css"
 
-// A page body with its section's navigation on the left. On phones the list shows only on the
-// section's index page (unless the index lists the same places itself, `phoneIndexNav={false}`);
-// deeper pages lead back through the breadcrumb.
-export function SubnavBody({
-  label,
-  groups,
-  indexHref,
-  before,
-  after,
-  phoneIndexNav = true,
-  children,
-}: {
-  label: string
-  groups: readonly SubnavGroup[]
-  indexHref: Route
-  // Above and below the groups: a way up to the parent list, a way into a nested one.
-  before?: ReactNode
-  after?: ReactNode
-  phoneIndexNav?: boolean
-  children: ReactNode
-}) {
+// A page body with its section's navigation on the left. On phones the list is hidden: a group shows only on
+// its own index page (`phoneIndex`), alone, and deeper pages lead back through the breadcrumb. Groups without
+// one never show on phones, because their index lists the same places itself (the Settings overview).
+export function SubnavBody({ label, groups, children }: { label: string; groups: readonly SubnavGroup[]; children: ReactNode }) {
   const pathname = usePathname()
   const current = currentItem(
     groups.flatMap((group) => group.items),
     pathname,
   )?.href
-  const index = pathname === indexHref
+  const indexGroup = groups.findIndex((group) => group.phoneIndex === pathname)
   return (
-    <div className={styles.body} data-subnav-shell="" data-index={(index && phoneIndexNav) || undefined}>
+    <div className={styles.body} data-subnav-shell="" data-index={indexGroup >= 0 || undefined}>
       <nav aria-label={label} className={styles.nav}>
-        {before}
         {groups.map((group, position) => {
           const id = `subnav-${label}-${position}`.replace(/\s+/g, "-")
           return (
-            <div key={group.label ?? position} className={styles.group}>
+            <div key={group.label ?? position} className={styles.group} data-phone-listed={position === indexGroup || undefined}>
               {group.label ? (
                 <p className={styles.groupLabel} id={id}>
                   {group.label}
@@ -60,24 +40,8 @@ export function SubnavBody({
             </div>
           )
         })}
-        {after}
       </nav>
       <div className={styles.content}>{children}</div>
     </div>
-  )
-}
-
-// A step between nested lists: "Instance ›" into the instance's settings, "‹ Settings" back out.
-export function SubnavStep({ href, label, direction }: { href: Route; label: string; direction: "into" | "up" }) {
-  return (
-    <ul className={styles.list} data-step={direction}>
-      <li>
-        <Link href={href} className={styles.link} data-step={direction}>
-          {direction === "up" ? <ChevronLeft aria-hidden="true" className={styles.stepIcon} /> : null}
-          <span>{label}</span>
-          {direction === "into" ? <ChevronRight aria-hidden="true" className={styles.stepIcon} /> : null}
-        </Link>
-      </li>
-    </ul>
   )
 }
