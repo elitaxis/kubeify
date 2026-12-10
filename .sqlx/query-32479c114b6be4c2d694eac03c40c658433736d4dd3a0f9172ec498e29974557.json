@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_vuln_announcements AS a (resource_id, scan_key, fingerprint)\n         VALUES ($1, $2, $3)\n         ON CONFLICT (resource_id, scan_key) DO UPDATE\n            SET fingerprint = EXCLUDED.fingerprint, announced_at = now()\n          WHERE a.fingerprint IS DISTINCT FROM EXCLUDED.fingerprint",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32479c114b6be4c2d694eac03c40c658433736d4dd3a0f9172ec498e29974557"
+}
