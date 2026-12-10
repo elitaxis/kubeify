@@ -6,8 +6,10 @@
 //!                         ──commit──▶ kick(server) / kick_all
 //!  deployment succeeded ──▶ kick_after_deploy(server)
 //!  agent (re)connects ──▶ kick(server) on the instance holding its stream
-//!  mesh change, mesh status change, `admin open-bootstrap`,
-//!  `kubeify restore` host adoption (NOTIFY, any instance) ──▶ kick_all
+//!  agent starts/stops announcing `routing_mesh_ingress` ──▶ every server
+//!  mesh change (a mesh address included), mesh status change,
+//!  `admin open-bootstrap`, `kubeify restore` host adoption
+//!  (NOTIFY, any instance) ──▶ kick_all
 //!  `routing` leader (on every kick on any instance via `wake`, after a
 //!                   deployment, at least every 60 s)
 //!                                  ──▶ generated / preview domains, preview

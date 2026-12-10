@@ -856,15 +856,25 @@ pub struct SessionOpen<'a> {
     pub capabilities: &'a [String],
 }
 
+/// What a server row held before [`open_session`] updated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOpened {
+    /// Its status.
+    pub previous: ServerStatus,
+    /// The capabilities its agent announced the time before.
+    pub previous_capabilities: Vec<String>,
+}
+
 /// Records that `instance` now holds the server's stream (status online).
-/// Returns the previous status, or None if the server is removed or
+/// Returns what the row held before, or None if the server is removed or
 /// unknown (the stream must then be refused).
 pub async fn open_session(
     conn: &mut PgConnection,
     s: &SessionOpen<'_>,
-) -> Result<Option<ServerStatus>, DbError> {
-    let Some(previous) = sqlx::query_scalar!(
-        "SELECT status FROM servers WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
+) -> Result<Option<SessionOpened>, DbError> {
+    let Some(row) = sqlx::query!(
+        "SELECT status, agent_capabilities FROM servers
+         WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
         s.server_id as ServerId,
     )
     .fetch_optional(&mut *conn)
@@ -895,7 +905,10 @@ pub async fn open_session(
     )
     .execute(conn)
     .await?;
-    ServerStatus::parse(&previous).map(Some)
+    Ok(Some(SessionOpened {
+        previous: ServerStatus::parse(&row.status)?,
+        previous_capabilities: row.agent_capabilities,
+    }))
 }
 
 /// Servers whose agent announced `capability` when it last connected.

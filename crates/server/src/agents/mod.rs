@@ -169,8 +169,11 @@ pub struct AgentHub(Arc<Inner>);
 pub enum RoutingEvent {
     /// A server's agent (re)connected to this instance.
     Connected(ServerId),
-    /// The mesh changed, a server's mesh status changed, or another process
-    /// asked for a re-sync ([`db::ROUTING_CHANGED`]).
+    /// The mesh changed (a server's mesh address included), a server's
+    /// mesh status changed, an agent started or stopped announcing the
+    /// routing capability (it joins or leaves the other servers'
+    /// forwarding, decision n60), or another process asked for a re-sync
+    /// ([`db::ROUTING_CHANGED`]).
     Changed,
 }
 
