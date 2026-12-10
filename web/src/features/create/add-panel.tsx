@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowLeft, Lock, X } from "lucide-react"
+import { ArrowLeft, Lock, Maximize2, Minimize2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
@@ -48,6 +48,8 @@ export interface AddPanelProps {
   phone: boolean
   setStep: (query: AddQuery) => void
   close: () => void
+  maximized?: boolean
+  onToggleMaximize?: () => void
   switchEnvironment: (slug: string) => void
   setGhost: (draft: GhostDraft | null) => void
   finish: (bound: Bound, outcome: Outcome, options?: { tab?: string; hash?: string }) => void
@@ -219,17 +221,32 @@ export function AddPanel(props: AddPanelProps) {
           in <span translate="no">{shownEnv.name}</span>
           {shownEnv.protected ? <Lock aria-label="protected" className={styles.lock} /> : null}
         </span>
-        <Hint
-          hint={query.step === "list" ? "Close (Esc)" : "Close"}
-          side="bottom"
-          className={`${buttonClass({ variant: "ghost", iconOnly: true })} ${styles.panelClose}`}
-          aria-label="Close"
-          aria-keyshortcuts={query.step === "list" ? "Escape" : undefined}
-          onClick={close}
-          data-add-close=""
-        >
-          <X aria-hidden="true" />
-        </Hint>
+        <div className={styles.panelWindow}>
+          {!phone && props.onToggleMaximize ? (
+            <Hint
+              hint={props.maximized ? "Restore panel size" : "Maximize panel"}
+              side="bottom"
+              className={buttonClass({ variant: "ghost", iconOnly: true })}
+              aria-label={props.maximized ? "Restore panel" : "Maximize panel"}
+              aria-pressed={props.maximized}
+              onClick={props.onToggleMaximize}
+              data-panel-maximize=""
+            >
+              {props.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+            </Hint>
+          ) : null}
+          <Hint
+            hint={query.step === "list" ? "Close (Esc)" : "Close"}
+            side="bottom"
+            className={buttonClass({ variant: "ghost", iconOnly: true })}
+            aria-label="Close"
+            aria-keyshortcuts={query.step === "list" ? "Escape" : undefined}
+            onClick={close}
+            data-add-close=""
+          >
+            <X aria-hidden="true" />
+          </Hint>
+        </div>
       </div>
       {query.step === "list" ? (
         <AddList
