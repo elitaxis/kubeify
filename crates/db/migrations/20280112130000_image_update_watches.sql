@@ -1,4 +1,4 @@
--- Image updates (decision n71): an opt-in, per resource watch of the image
+-- Image updates (decision n68): an opt-in, per resource watch of the image
 -- tags it runs (a single image, or a compose stack's pulled services) for a
 -- new digest, rolled out through the normal deploy pipeline. Expand-only:
 -- a new table; older servers ignore it.

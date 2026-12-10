@@ -1,4 +1,4 @@
-//! Vulnerabilities of deployed images (decisions n81, n82): a resource's
+//! Vulnerabilities of deployed images (decisions n71, n72): a resource's
 //! Security tab, an environment's per-resource counts (canvas badges), a
 //! rescan, and the instance's scanning policy.
 //!

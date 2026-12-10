@@ -547,7 +547,7 @@ function RebootDialog({ server, hasWindow, onClose }: { server: Server; hasWindo
   )
 }
 
-// Pending security updates up front, with what will happen to them (n80): the policy installs them in the next
+// Pending security updates up front, with what will happen to them (n70): the policy installs them in the next
 // window, or they wait for someone. A failed automatic run is never retried for the same packages, so it's named.
 function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpenRun: (id: string) => void }) {
   const auto = updates.automatic

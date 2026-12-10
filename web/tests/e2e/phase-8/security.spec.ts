@@ -5,7 +5,7 @@ import { expect, test, type Page } from "@playwright/test"
 import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
 import { review, settledPage } from "../support/ui"
 
-// Security updates (decisions n80–n82) against the real API, without an agent: a detection report with
+// Security updates (decisions n70–n72) against the real API, without an agent: a detection report with
 // security packages and an image scan are seeded (what an agent would have reported); the policies, the
 // server's own setting, a rescan request and the fix action go through the real API. The scanner itself is
 // covered by `crates/agent/tests/vulnscan.rs` (real Trivy, real Docker).

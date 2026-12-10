@@ -44,7 +44,7 @@ pub async fn run(state: AppState, leadership: Leadership) {
     let mut last_disk: Option<tokio::time::Instant> = None;
     let mut last_auto: Option<tokio::time::Instant> = None;
     loop {
-        // Automatic security updates whose window is open (n80).
+        // Automatic security updates whose window is open (n70).
         if last_auto.is_none_or(|t| t.elapsed() >= TICK) {
             last_auto = Some(tokio::time::Instant::now());
             super::auto::tick(&state, OffsetDateTime::now_utc()).await;

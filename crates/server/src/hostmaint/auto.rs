@@ -1,4 +1,4 @@
-//! Automatic security updates (decision n80).
+//! Automatic security updates (decision n70).
 //!
 //! ```text
 //!  policy    instance-wide, overridden per cluster, then per server (each

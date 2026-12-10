@@ -1,4 +1,4 @@
-//! Image update watches of resources (decision n71;
+//! Image update watches of resources (decision n68;
 //! `20280112130000_image_update_watches.sql`).
 
 use kubeify_core::{DeploymentId, OrgId, ResourceId};

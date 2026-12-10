@@ -1,4 +1,4 @@
-//! Automatic security updates (decision n80) end to end: a real control
+//! Automatic security updates (decision n70) end to end: a real control
 //! plane and an in-process agent whose package manager is simulated (the
 //! agent's `hostmaint-sim` test feature: nothing on this machine is
 //! installed or rebooted). With the server's policy on and its maintenance

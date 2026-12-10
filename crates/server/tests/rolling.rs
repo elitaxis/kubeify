@@ -1,5 +1,5 @@
 //! Rolling updates on every path that replaces a running container
-//! (decisions n70, n71): a real kubeify-server, the real agent library and
+//! (decisions n67, n68): a real kubeify-server, the real agent library and
 //! the local Docker Engine. A one-replica app is redeployed, restarted,
 //! reconfigured, scaled, updated by an image update and rolled back while a
 //! probe loop sends a request every 20 ms through its published port: no

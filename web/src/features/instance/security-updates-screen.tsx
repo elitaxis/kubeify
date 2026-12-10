@@ -21,7 +21,7 @@ const trail = [{ label: "Settings", href: "/settings" as Route }]
 const HOST_POLICY = "/host-maintenance/policy"
 const SCAN_POLICY = "/vulnerability-scanning/policy"
 
-// Security updates for the whole instance (decisions n80–n82): host packages patched automatically in maintenance
+// Security updates for the whole instance (decisions n70–n72): host packages patched automatically in maintenance
 // windows, and vulnerability scans of deployed images. Servers can override the first on their Updates tab.
 export function SecurityUpdatesScreen() {
   return (

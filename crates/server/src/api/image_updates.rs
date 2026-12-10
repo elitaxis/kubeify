@@ -1,4 +1,4 @@
-//! Image updates of a resource (decision n71): the opt-in watch of its
+//! Image updates of a resource (decision n68): the opt-in watch of its
 //! image tags, its last check and a manual check.
 
 use axum::Json;

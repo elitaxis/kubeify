@@ -38,7 +38,7 @@ function sentence(text: string): string {
 }
 
 // The Security tab: what the latest scan of the release's images found, and the one action that picks up fixes
-// (a rebuild against updated base images, or a redeploy that resolves the image's tag again). Decisions n81, n82.
+// (a rebuild against updated base images, or a redeploy that resolves the image's tag again). Decisions n71, n72.
 export function SecurityTab() {
   const { resource } = useResource()
   if (resource.kind === "volume") return <p className={styles.muted}>Volumes have no images to scan.</p>

@@ -1,4 +1,4 @@
--- Security updates (decisions n80-n82): automatic security-only host
+-- Security updates (decisions n70-n72): automatic security-only host
 -- updates inside maintenance windows, and vulnerability scans of deployed
 -- images. Expand-only (new columns with defaults, new tables).
 

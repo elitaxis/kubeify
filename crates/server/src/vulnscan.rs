@@ -1,4 +1,4 @@
-//! Image vulnerability scanning (decisions n81, n82).
+//! Image vulnerability scanning (decisions n71, n72).
 //!
 //! ```text
 //!  request   after a successful deploy (`after_deploy`), on schedule (every

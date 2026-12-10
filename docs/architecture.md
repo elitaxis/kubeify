@@ -669,7 +669,7 @@ config hash and only add or drain the difference.
 Every replacement in Docker mode takes this path — deploy, build, compose
 service, redeploy, rollback, restart, variable changes (they ship with a
 deploy), scale, image updates and system redeploys (database TLS
-renewals); [n70](decisions.md#n70) lists each one. Two kinds of workload
+renewals); [n67](decisions.md#n67) lists each one. Two kinds of workload
 are **stop-first** instead (the old replicas stop after the pull, before
 the new ones start): one-click databases (one server per data volume) and
 host-network apps (their replicas hold the host's ports). Each phase is
@@ -678,7 +678,7 @@ reason, old/new replica counts}}`), which the control plane keeps on the
 deployment's `roll_out` stage (`StageView.rollout`) and the dashboard shows
 live.
 
-**Image updates** ([n71](decisions.md#n71)) are opt-in per resource: the
+**Image updates** ([n68](decisions.md#n68)) are opt-in per resource: the
 maintenance leader queues an `image_update.check` job for each watch that
 is due (interval ± 10 %); the check sends a `HEAD` manifest request for the
 tag the current release was deployed from (through the SSRF guard, with

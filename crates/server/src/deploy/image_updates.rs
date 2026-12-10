@@ -1,4 +1,4 @@
-//! Image updates (decision n71): an opt-in, per resource watch of the image
+//! Image updates (decision n68): an opt-in, per resource watch of the image
 //! tags a resource runs, rolled out through the normal deploy pipeline when
 //! a tag points at a new digest.
 //!

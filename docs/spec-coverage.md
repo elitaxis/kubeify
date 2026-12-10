@@ -218,8 +218,8 @@ They are on the [owner checklist](owner-checklist.md).
 
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
-| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second; databases and host-network apps are stop-first; every other replacement (deploy, redeploy, rollback, restart, scale, compose services, image updates) is health-gated, `rolling.rs` | D11, [n14](decisions.md#n14), [n70](decisions.md#n70) |
-| Automatic image updates (opt-in): new digests of a watched tag roll out through the deploy pipeline | Done | `deploy/image_updates.rs`, `api/image_updates.rs`; `rolling.rs`, phase-3 e2e | [n71](decisions.md#n71) |
+| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second; databases and host-network apps are stop-first; every other replacement (deploy, redeploy, rollback, restart, scale, compose services, image updates) is health-gated, `rolling.rs` | D11, [n14](decisions.md#n14), [n67](decisions.md#n67) |
+| Automatic image updates (opt-in): new digests of a watched tag roll out through the deploy pipeline | Done | `deploy/image_updates.rs`, `api/image_updates.rs`; `rolling.rs`, phase-3 e2e | [n68](decisions.md#n68) |
 | One-click rollback, last N images kept | Done | `api/deployments.rs`; `deploy.rs`, phase-3 e2e | — |
 | History with commit, author, duration, config diff | Done | Deployments tab | — |
 | Manual deploy, redeploy, restart, stop, scale | Done | `deploy/ops` | — |
@@ -299,8 +299,8 @@ They are on the [owner checklist](owner-checklist.md).
 | Drain/migrate, update, verify, uncordon, roll back or alert; never reboot without confirmation | Deviation | Docker mode: an ordered, verified planned outage; kernel updates only stage the package | [n31](decisions.md#n31), [n39](decisions.md#n39); `remote-hostmaint.sh` (apt) |
 | One server at a time across a cluster | Done | per-group concurrency | [n31](decisions.md#n31) |
 | Server health: CPU, memory, disk, Docker disk, prune with a preview | Done | server Overview; prune plan | [n31](decisions.md#n31) |
-| Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; `hostmaint_auto.rs`, phase-8 `security.spec.ts` | [n80](decisions.md#n80) |
-| Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n81](decisions.md#n81), [n82](decisions.md#n82) |
+| Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; `hostmaint_auto.rs`, phase-8 `security.spec.ts` | [n70](decisions.md#n70) |
+| Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n71](decisions.md#n71), [n72](decisions.md#n72) |
 
 ## 10. Guardrails
 

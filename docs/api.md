@@ -1553,7 +1553,7 @@ detections that change nothing are dry runs.
 | `GET/POST /servers/{id}/maintenance-windows` | The server's own windows / add one: `{weekdays: [1..7], start_time: "HH:MM", duration_minutes: 30..1440, timezone}` (IANA). `422` codes: `invalid_weekdays`, `invalid_time`, `out_of_range`, `invalid_timezone`. |
 | `GET/POST /clusters/{id}/maintenance-windows` | The same for a cluster; nodes without own windows use them. |
 | `PUT/DELETE /maintenance-windows/{window}` | Change / remove a window. Runs waiting for a window keep waiting. |
-| `GET/PUT /host-maintenance/policy` | `{concurrency (1..50, default 1: one server at a time per cluster, and for the Docker-mode pool), detect_interval_minutes (15..10080, default 360), disk_low_percent (1..50, default 10), auto_security_updates (default false), auto_security_include_docker (default false)}`; `PUT` takes any subset (omitted fields keep their value). Automatic security updates (n80): security packages only, inside maintenance windows, never a reboot. |
+| `GET/PUT /host-maintenance/policy` | `{concurrency (1..50, default 1: one server at a time per cluster, and for the Docker-mode pool), detect_interval_minutes (15..10080, default 360), disk_low_percent (1..50, default 10), auto_security_updates (default false), auto_security_include_docker (default false)}`; `PUT` takes any subset (omitted fields keep their value). Automatic security updates (n70): security packages only, inside maintenance windows, never a reboot. |
 | `GET/PUT /servers/{id}/maintenance-policy` | The server's own `{auto_security_updates, auto_security_include_docker}` (`null` inherits: server → its cluster → the instance) and, on reads, `effective: {enabled, include_docker, source: server|cluster|instance}`. |
 | `GET/PUT /clusters/{id}/maintenance-policy` | The cluster's own setting, inherited by its nodes without their own (API-only). |
 | `GET /servers/{id}/disk` | `instance:servers` (it asks the agent to measure Docker's data; readers see the stored totals in the server's metrics): `{disk_total_bytes, disk_available_bytes, docker: {images_bytes, containers_bytes, volumes_bytes, build_cache_bytes, reclaimable_bytes}, disk_low_percent, low}`. |
@@ -1576,7 +1576,7 @@ objects).
 ### Image vulnerabilities: routes
 
 Docker-mode images are scanned with a pinned Trivy on the server that runs
-them, after each deploy, on a schedule and on request (n81, n82). Results
+them, after each deploy, on a schedule and on request (n71, n72). Results
 are per image digest; `unavailable` (no database, agent too old, offline
 server, disk) is a soft state that keeps the last results.
 

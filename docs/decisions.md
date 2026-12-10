@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n66`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n72`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -28,16 +28,16 @@ semantics, event names) are not repeated here; they are in the notes.
 | Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
-| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode; `container_name` is a host name on the stack's network, not the containers' name. | [n17](#n17), [n23](#n23), [n70](#n70) |
-| Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n70](#n70) |
+| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode; `container_name` is a host name on the stack's network, not the containers' name. | [n17](#n17), [n23](#n23), [n67](#n67) |
+| Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n67](#n67) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
 | Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
 | Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
-| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only; automatic security updates run only inside maintenance windows and never reboot. | [n31](#n31), [n39](#n39), [n80](#n80) |
-| Image scanning (§9) | Deployed images are scanned with a pinned Trivy on their server (Docker mode only; the control plane's own images are not scanned); results are kept per image digest while a release runs it, 30 days after. | [n81](#n81), [n82](#n82) |
+| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only; automatic security updates run only inside maintenance windows and never reboot. | [n31](#n31), [n39](#n39), [n70](#n70) |
+| Image scanning (§9) | Deployed images are scanned with a pinned Trivy on their server (Docker mode only; the control plane's own images are not scanned); results are kept per image digest while a release runs it, 30 days after. | [n71](#n71), [n72](#n72) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
 | Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49), [n50](#n50) |
@@ -2384,7 +2384,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   warning; the link's name adds "— N items need attention". The dot that
   used to mark Projects while approvals waited is one of these items now.
 
-- <a id="n70"></a>**2026-12-10, spec §5 "Zero-downtime rolling deploys" (every
+- <a id="n67"></a>**2026-12-10, spec §5 "Zero-downtime rolling deploys" (every
   replacement is health-gated; audit of the paths).** Every path that
   replaces or restarts running containers, as of this note:
 
@@ -2397,7 +2397,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   | Variable, file and setting changes | saved only; they ship with the next deploy (a rollout). A database's renewed TLS certificate is written into the running container (`DockerReloadFiles`, no restart) | same |
   | Scale | healthy replicas of the release are kept; the difference starts behind the health gate or drains | replica count |
   | Start / stop | nothing runs to protect / stops everything (intended) | same |
-  | Image updates (n71) | a normal deploy | same |
+  | Image updates (n68) | a normal deploy | same |
   | System redeploys | database TLS delivery is a `Redeploy` (stop-first, a database); certificates of app domains are dynamic edge configuration (n14), nothing restarts; re-sealing secrets changes nothing that runs | — |
   | Host maintenance (Docker/kernel updates, reboots) | a planned outage of that server's workloads (n31; D11 keeps an app on one server) | node drain respects disruption budgets |
   | Agent self-update | containers keep running (the agent is a host binary) | — |
@@ -2430,7 +2430,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   compose service with a published port and `container_name`; zero failed
   requests on each.
 
-- <a id="n71"></a>**2026-12-10, spec §5 (automatic image updates, opt-in per
+- <a id="n68"></a>**2026-12-10, spec §5 (automatic image updates, opt-in per
   resource).** A resource that runs a pulled image by tag (an image
   source, or compose services pulling images) can watch that tag and roll
   out a new digest. (1) *Scope*: the tag the **current release** was
@@ -2473,7 +2473,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   show the watched images with their running and latest digests and the
   last check.
 
-- <a id="n72"></a>**2026-12-10, spec §12 (dashboard): live rollout progress.**
+- <a id="n69"></a>**2026-12-10, spec §12 (dashboard): live rollout progress.**
   The agent reports every rollout phase as structured progress (strategy
   and reason, old replicas and how many still serve, new replicas and how
   many passed the health gate, the compose service); the control plane
@@ -2487,9 +2487,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   is one sentence (rolling, or stop-first with its reason and "expect a
   short interruption"; Kubernetes names blue-green and canary). Settings
   gain an Updates row: the strategy sentence and, for pulled images, image
-  updates (n71).
+  updates (n68).
 
-- <a id="n80"></a>**2026-12-10, spec §9 (host maintenance): automatic security
+- <a id="n70"></a>**2026-12-10, spec §9 (host maintenance): automatic security
   updates.** An opt-in policy installs *security* updates of host packages
   by itself, with the same run machinery as a person's update (baseline,
   per-item verification, rollback, `update.succeeded` / `update.failed`).
@@ -2533,7 +2533,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `hostmaint::auto::pending_security_updates` lists servers with pending
     security updates or a pending reboot (callers check pool read access).
 
-- <a id="n81"></a>**2026-12-10, spec §9 / §10 (dependency updates): image
+- <a id="n71"></a>**2026-12-10, spec §9 / §10 (dependency updates): image
   vulnerability scanner.** Deployed images are scanned with **Trivy**,
   pinned by digest (`kubeify_core::vulnscan::TRIVY_IMAGE`, `ghcr.io`, no
   Docker Hub rate limit), run by the agent on the server that has the image
@@ -2568,7 +2568,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     plane's own images are not scanned yet (left for later: they are
     pinned by the release and updated with Kubeify itself).
 
-- <a id="n82"></a>**2026-12-10, spec §9 / §11 (dependency updates): scan
+- <a id="n72"></a>**2026-12-10, spec §9 / §11 (dependency updates): scan
   results, retention and actions.**
   - **When.** After every successful deploy, redeploy or rollback (in the
     background: the deploy is never delayed or failed by it; an image
