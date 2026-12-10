@@ -17,11 +17,19 @@
 //! - [`traefik`]: pure rendering of Traefik dynamic configuration (JSON,
 //!   which Traefik reads as YAML) with the router priority scheme.
 //! - [`names`]: generated hostnames (wildcard bases, sslip.io-style names).
+//! - [`middleware`]: named, reusable middlewares (forward auth, basic auth,
+//!   allowlists, headers, rate limits, redirects) attached to domains.
+//! - [`forward`]: route from any server — which other servers' names an
+//!   edge forwards over the mesh, and to whom.
 
+pub mod forward;
+pub mod middleware;
 pub mod model;
 pub mod names;
 pub mod traefik;
 
+pub use middleware::{MiddlewareConfig, MiddlewareKind};
 pub use model::{
-    ControlPlaneRouting, DomainConfig, HttpRoute, RateLimit, ServerRouting, WwwRedirect,
+    ControlPlaneRouting, DomainConfig, Forwarding, HttpRoute, MeshIngress, RateLimit,
+    ServerRouting, Upstream, UpstreamScheme, WwwRedirect,
 };
