@@ -160,13 +160,18 @@ pub async fn run(
     // Per-org BuildKit daemons: stop idle ones, drop the least recently
     // used orgs' state beyond the cap (and the shared builder of earlier
     // releases).
-    tokio::spawn(crate::docker::build::builder_sweeper(rt, stop.clone()));
+    tokio::spawn(crate::docker::build::builder_sweeper(
+        rt.clone(),
+        stop.clone(),
+    ));
     // k3s nodes: the HTTP-01 relay for the cluster's Traefik (runs only
     // when `k3s.json` lists the control plane's responders).
     tokio::spawn(crate::acme_relay::run(
         paths.state_dir.clone(),
         stop.clone(),
     ));
+    // The page unknown host names get from the edge (decision n64).
+    tokio::spawn(crate::not_found::run(rt, stop.clone()));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control

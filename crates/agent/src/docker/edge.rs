@@ -1211,6 +1211,9 @@ impl Desired {
                 ROUTING_FILE.to_owned(),
                 render::to_file(&routing).into_bytes(),
             ));
+            if self.layout.http && crate::not_found::available() {
+                out.push(not_found_file(self.layout.mesh().is_some()));
+            }
         }
         out
     }
@@ -1258,6 +1261,34 @@ impl Desired {
         n.retain(|x| !x.is_empty());
         n
     }
+}
+
+/// The catch-all file of an edge serving HTTP (with `mesh` entrypoints or
+/// not): unknown host names get the agent's "no site here" page (decision
+/// n64, [`crate::not_found`]).
+#[must_use]
+pub fn not_found_file(mesh: bool) -> (String, Vec<u8>) {
+    (
+        render::NOT_FOUND_FILE.to_owned(),
+        render::to_file(&render::not_found_routing(render::NOT_FOUND_ADDR, mesh)).into_bytes(),
+    )
+}
+
+/// Puts the catch-all into the running edge when it serves HTTP (the
+/// responder was just bound in its namespace; an edge created by an
+/// earlier agent gets it this way, without being recreated). `Ok(false)`
+/// when there is no such edge.
+pub async fn install_not_found(docker: &Docker) -> Result<bool, RuntimeError> {
+    let _guard = LOCK.lock().await;
+    let Some((label, true, _)) = current_edge(docker).await else {
+        return Ok(false);
+    };
+    let Some(http) = label.split_once(";web=").map(|(_, rest)| rest) else {
+        return Ok(false);
+    };
+    let file = not_found_file(http.contains(";mesh="));
+    upload_files(docker, naming::EDGE_CONTAINER, &[file], true).await?;
+    Ok(true)
 }
 
 async fn current_edge(docker: &Docker) -> Option<(String, bool, String)> {
@@ -1509,6 +1540,8 @@ async fn recreate(
         )
         .await
         .map_err(|e| RuntimeError::docker("edge_failed", "renaming the edge router", &e))?;
+    // A new network namespace: the "no site here" responder binds there.
+    crate::not_found::kick();
     wait_ready(docker).await?;
     // Certificates delivered while the replacement was prepared.
     if let Err(e) = crate::tls_store::install_into_edge(docker, edge_dir).await {
@@ -2551,6 +2584,63 @@ mod tests {
             crate::tls_store::EDGE_TLS_FILE
         );
         assert_eq!(stray_files(&present, &files), ["old-key.yml", "evil.toml"]);
+    }
+
+    #[test]
+    fn the_not_found_file_matches_the_edge_entrypoints() {
+        let (name, body) = not_found_file(false);
+        assert_eq!(name, render::NOT_FOUND_FILE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["http"]["routers"]["kubeify-not-found-tls"]["entryPoints"],
+            json!(["websecure"])
+        );
+        assert_eq!(
+            v["http"]["services"][render::NOT_FOUND]["loadBalancer"]["servers"][0]["url"],
+            "http://127.0.0.1:9181"
+        );
+        // With the mesh entrypoints (an edge whose static arguments have
+        // them), on those too.
+        let (_, body) = not_found_file(true);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["http"]["routers"]["kubeify-not-found-web"]["entryPoints"],
+            json!(["web", render::MESH_WEB])
+        );
+        // Part of the full set: confirmed like any routing object, and not
+        // pruned as a stray file.
+        let files = vec![(ROUTING_FILE.to_owned(), Vec::new()), not_found_file(true)];
+        let expected = expected_objects(&files);
+        let list = json!([
+            {"name": "kubeify-not-found-web@file", "provider": "file",
+             "rule": render::NOT_FOUND_RULE, "service": render::NOT_FOUND},
+            {"name": "kubeify-not-found-tls@file", "provider": "file",
+             "rule": render::NOT_FOUND_RULE, "service": render::NOT_FOUND},
+        ]);
+        assert!(listing_matches(&expected, "http", "routers", &list));
+        let present = format!("{ROUTING_FILE}\n{}\n", render::NOT_FOUND_FILE);
+        assert!(stray_files(&present, &files).is_empty());
+        // The layout label tells `install_not_found` whether the mesh
+        // entrypoints exist.
+        let layout = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            mesh: Some(MeshLayout {
+                address: "10.0.0.1".parse().unwrap(),
+                trusted: Vec::new(),
+            }),
+            ..Layout::default()
+        };
+        assert!(layout.label().contains(";web=") && layout.label().contains(";mesh="));
+        assert!(
+            !Layout {
+                mesh: None,
+                ..layout
+            }
+            .label()
+            .contains(";mesh=")
+        );
     }
 
     fn cp_traefik(dir: &Path) -> CpTraefik {
