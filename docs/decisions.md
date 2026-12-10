@@ -2173,7 +2173,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     mesh interface and never lists 8450/8451 as public.
   - **Kubernetes mode.** Docker edges do not forward to clusters and
     cluster ingresses do not forward to Docker servers: a Kubernetes
-    environment's domains point at the cluster as before.
+    environment's domains point at the cluster as before (and get the
+    per-target DNS check).
   - **DNS hints.** With the feature on, a name is `ok` when it resolves to
     any forwarding server's public address or to what the ingress host
     name resolves to (an unproxied CNAME resolves the same); Cloudflare's

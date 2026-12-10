@@ -740,6 +740,67 @@ async fn trashed_domains_do_not_keep_a_middleware_alive() {
     s.shutdown().await;
 }
 
+/// With route from any server the DNS hint accepts any forwarding
+/// server's address, but not for a Kubernetes-mode resource: Docker edges
+/// do not forward to clusters, so its names are checked against its own
+/// target only.
+#[tokio::test]
+async fn cluster_names_get_the_per_target_dns_check() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    sqlx::query(
+        "INSERT INTO mesh_settings (id, provider, overlay_cidr) VALUES (TRUE, 'wireguard', '10.213.128.0/17')
+         ON CONFLICT (id) DO UPDATE SET provider = 'wireguard', overlay_cidr = '10.213.128.0/17'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let a = add_server(&db, "node-a", "10.213.128.2", true).await;
+    let b = add_server(&db, "node-b", "10.213.128.3", true).await;
+    for (server, address) in [(a, "198.51.99.61"), (b, "198.51.99.62")] {
+        sqlx::query(
+            "INSERT INTO server_routing (server_id, public_address) VALUES ($1, $2)
+             ON CONFLICT (server_id) DO UPDATE SET public_address = $2",
+        )
+        .bind(server.as_uuid())
+        .bind(address)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let docker_app = app(&api, &org, "docker", a).await;
+    let cluster_app = app(&api, &org, "cluster", a).await;
+    // As a Kubernetes-mode resource is stored: no server.
+    sqlx::query("UPDATE resources SET server_id = NULL WHERE id = $1::uuid")
+        .bind(&cluster_app)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let check = |res: &str| {
+        let api = &api;
+        let path = format!("/api/v1/resources/{res}/domains/dns-check");
+        async move {
+            expect(
+                &api.post(&path, json!({"hostname": "app.dns-route-test.example.com"}))
+                    .await,
+                200,
+            )
+        }
+    };
+    let any = check(&docker_app).await;
+    assert_eq!(
+        any["expected"],
+        json!(["198.51.99.61", "198.51.99.62"]),
+        "{any}"
+    );
+    let own = check(&cluster_app).await;
+    assert_eq!(own["expected"], json!([]), "{own}");
+    s.shutdown().await;
+}
+
 /// Decision n63: on an instance with a single organization its wildcard
 /// base may be the apex the panel domain lives under.
 #[tokio::test]

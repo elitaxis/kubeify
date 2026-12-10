@@ -596,17 +596,24 @@ async fn expected_addresses(state: &AppState, server: Option<ServerId>) -> Vec<I
     }
 }
 
-/// A DNS check of `hostname` routed on `server`: with route from any
-/// server (n60) any Kubeify server's public address, or the ingress host
-/// name's addresses, is fine.
+/// A DNS check of `hostname` routed on `server` for a resource of
+/// `environment`: with route from any server (n60) any Kubeify server's
+/// public address, or the ingress host name's addresses, is fine. Not for
+/// a Kubernetes environment: Docker edges do not forward to clusters, so
+/// its names must point at the cluster (the per-target check).
 pub(crate) async fn dns_check(
     state: &AppState,
     hostname: &str,
     server: Option<ServerId>,
+    environment: kubeify_core::EnvironmentId,
 ) -> Result<DnsCheck, ApiError> {
     let own = expected_addresses(state, server).await;
     let settings = db::settings(&state.pool).await?;
-    if !settings.route_from_any_server {
+    let cluster = server.is_none()
+        || crate::k8s::deploy::target(state, environment)
+            .await?
+            .is_some();
+    if !settings.route_from_any_server || cluster {
         return Ok(dns::check(hostname, &own).await);
     }
     let mut any = own.clone();
@@ -632,7 +639,9 @@ pub async fn check_domain_dns(
     ApiPath(domain_id): ApiPath<Uuid>,
 ) -> Result<Json<DnsCheck>, ApiError> {
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
-    Ok(Json(dns_check(&state, &d.hostname, r.server_id).await?))
+    Ok(Json(
+        dns_check(&state, &d.hostname, r.server_id, r.environment_id).await?,
+    ))
 }
 
 /// A host name to check before saving.
@@ -657,7 +666,8 @@ pub async fn check_hostname_dns(
     caller: Caller,
     ApiPath(resource_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<DnsCheckRequest>,
-) -> Result<Json<DnsCheck>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
     let r = load_authorized(
         &state,
         &caller,
@@ -672,7 +682,11 @@ pub async fn check_hostname_dns(
             message,
         }])
     })?;
-    Ok(Json(dns_check(&state, host.as_str(), r.server_id).await?))
+    let check = dns_check(&state, host.as_str(), r.server_id, r.environment_id).await?;
+    // A lookup, not a change (POST only to carry the host name).
+    let mut res = Json(check).into_response();
+    res.extensions_mut().insert(crate::audit::AuditExempt);
+    Ok(res)
 }
 
 // ------------------------------------------------- what a base publishes
