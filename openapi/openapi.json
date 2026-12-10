@@ -12553,7 +12553,7 @@
             }
           },
           "409": {
-            "description": "Still attached to a domain (`middleware_in_use`): detach it first.",
+            "description": "Still attached to a domain outside the trash (`middleware_in_use`): detach it first. Domains in the trash lose it (restored, they come back without it).",
             "content": {
               "application/problem+json": {
                 "schema": {

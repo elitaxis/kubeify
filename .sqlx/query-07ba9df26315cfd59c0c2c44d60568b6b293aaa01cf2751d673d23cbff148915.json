@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id AS domain_id, d.hostname, d.path_prefix,\n                  d.resource_id AS \"resource_id: ResourceId\",\n                  r.server_id AS \"server_id: ServerId\"\n           FROM domain_middlewares dm\n           JOIN domains d ON d.id = dm.domain_id\n           JOIN resources r ON r.id = d.resource_id\n           WHERE dm.middleware_id = $1\n           ORDER BY d.hostname, d.path_prefix",
+  "query": "SELECT d.id AS domain_id, d.hostname, d.path_prefix,\n                  d.resource_id AS \"resource_id: ResourceId\",\n                  r.server_id AS \"server_id: ServerId\"\n           FROM domain_middlewares dm\n           JOIN domains d ON d.id = dm.domain_id\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE dm.middleware_id = $1 AND r.deleted_at IS NULL\n             AND en.deleted_at IS NULL AND p.deleted_at IS NULL\n           ORDER BY d.hostname, d.path_prefix",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       true
     ]
   },
-  "hash": "8a59514d2b1876e8a0762822e2e37fa4fe79c0b3a3fcbad0ed58f9d9515bf3f9"
+  "hash": "07ba9df26315cfd59c0c2c44d60568b6b293aaa01cf2751d673d23cbff148915"
 }

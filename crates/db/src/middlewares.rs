@@ -170,7 +170,8 @@ pub struct Usage {
     pub server_id: Option<ServerId>,
 }
 
-/// The domains using middleware `id`.
+/// The domains using middleware `id`, outside the trash (their resource,
+/// environment and project not deleted).
 pub async fn usage<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Vec<Usage>, DbError> {
     Ok(sqlx::query_as!(
         Usage,
@@ -180,7 +181,10 @@ pub async fn usage<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Vec<Usage>, D
            FROM domain_middlewares dm
            JOIN domains d ON d.id = dm.domain_id
            JOIN resources r ON r.id = d.resource_id
-           WHERE dm.middleware_id = $1
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE dm.middleware_id = $1 AND r.deleted_at IS NULL
+             AND en.deleted_at IS NULL AND p.deleted_at IS NULL
            ORDER BY d.hostname, d.path_prefix"#,
         id,
     )
@@ -188,15 +192,40 @@ pub async fn usage<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Vec<Usage>, D
     .await?)
 }
 
-/// How many domains use each of the org's middlewares.
+/// Detaches middleware `id` from the domains in the trash (resource,
+/// environment or project deleted) and returns their host names. Deleting
+/// a middleware does this: such a domain comes back from the trash without
+/// it.
+pub async fn detach_trashed(conn: &mut PgConnection, id: Uuid) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"DELETE FROM domain_middlewares dm
+           USING domains d, resources r, environments en, projects p
+           WHERE dm.middleware_id = $1 AND d.id = dm.domain_id AND r.id = d.resource_id
+             AND en.id = r.environment_id AND p.id = r.project_id
+             AND (r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL
+                  OR p.deleted_at IS NOT NULL)
+           RETURNING d.hostname"#,
+        id,
+    )
+    .fetch_all(conn)
+    .await?)
+}
+
+/// How many domains outside the trash use each of the org's middlewares.
 pub async fn usage_counts<'e>(
     e: impl PgExecutor<'e>,
     org: OrgId,
 ) -> Result<Vec<(Uuid, i64)>, DbError> {
     Ok(sqlx::query!(
-        r#"SELECT m.id, count(dm.domain_id) AS "n!"
+        r#"SELECT m.id, count(d.id) AS "n!"
            FROM routing_middlewares m
            LEFT JOIN domain_middlewares dm ON dm.middleware_id = m.id
+           LEFT JOIN domains d ON d.id = dm.domain_id
+               AND EXISTS (SELECT 1 FROM resources r
+                           JOIN environments en ON en.id = r.environment_id
+                           JOIN projects p ON p.id = r.project_id
+                           WHERE r.id = d.resource_id AND r.deleted_at IS NULL
+                             AND en.deleted_at IS NULL AND p.deleted_at IS NULL)
            WHERE m.org_id = $1 GROUP BY m.id"#,
         org as OrgId,
     )

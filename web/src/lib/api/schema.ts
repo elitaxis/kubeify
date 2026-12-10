@@ -27491,7 +27491,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Still attached to a domain (`middleware_in_use`): detach it first. */
+            /** @description Still attached to a domain outside the trash (`middleware_in_use`): detach it first. Domains in the trash lose it (restored, they come back without it). */
             409: {
                 headers: {
                     [name: string]: unknown;

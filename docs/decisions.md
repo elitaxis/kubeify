@@ -2208,7 +2208,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   the mesh as HTTP still reaches the service as `https` from the client's
   address (with the switch off it saw `http` and the peer edge). The API's
   `trust_forward_header` is accepted for compatibility and ignored. A
-  middleware still attached cannot be deleted. Agents of earlier releases
+  middleware still attached to a domain outside the trash cannot be
+  deleted; domains in the trash (which cannot be edited there) lose it,
+  so a restored one comes back without it (the deletion's audit entry
+  names them). Agents of earlier releases
   ignore unknown document fields, so a route with named middlewares is
   never sent to them (it is left out, not served without its
   forward-auth). Kubernetes mode renders them as Traefik `Middleware`

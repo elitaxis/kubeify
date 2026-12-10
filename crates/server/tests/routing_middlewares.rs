@@ -619,6 +619,127 @@ async fn rows_their_owner_leaves_out_are_not_forwarded() {
     s.shutdown().await;
 }
 
+/// A middleware used only by domains in the trash can be deleted: they
+/// cannot be edited there, so they lose it (and come back without it).
+/// One used outside the trash still cannot.
+#[tokio::test]
+async fn trashed_domains_do_not_keep_a_middleware_alive() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let server = add_server(&db, "node", "10.213.128.2", true).await;
+    let live = app(&api, &org, "live", server).await;
+    let gone = app(&api, &org, "gone", server).await;
+    let mut domains = Vec::new();
+    for (res, host) in [
+        (&live, "live.trash-test.net"),
+        (&gone, "gone.trash-test.net"),
+    ] {
+        let d = expect(
+            &api.post(
+                &format!("/api/v1/resources/{res}/domains"),
+                json!({"hostname": host}),
+            )
+            .await,
+            201,
+        );
+        domains.push(d["id"].as_str().unwrap().to_owned());
+    }
+    let mw =
+        |name: &str| json!({"name": name, "config": {"type": "headers", "request": {"X-A": "1"}}});
+    let mut ids = Vec::new();
+    for name in ["both", "trash-only"] {
+        let m = expect(
+            &api.post(&format!("/api/v1/orgs/{org}/middlewares"), mw(name))
+                .await,
+            201,
+        );
+        ids.push(m["id"].as_str().unwrap().to_owned());
+    }
+    // `both` on both domains, `trash-only` on the one going to the trash.
+    for (domain, mw_id) in [
+        (&domains[0], &ids[0]),
+        (&domains[1], &ids[0]),
+        (&domains[1], &ids[1]),
+    ] {
+        expect(
+            &api.post(
+                &format!("/api/v1/domains/{domain}/middlewares"),
+                json!({"middleware_id": mw_id}),
+            )
+            .await,
+            200,
+        );
+    }
+    expect(
+        &api.delete(
+            &format!("/api/v1/resources/{gone}"),
+            Some(json!({"confirm": "gone"})),
+        )
+        .await,
+        200,
+    );
+    // Counts and usage leave the trash out.
+    let list = expect(
+        &api.get(&format!("/api/v1/orgs/{org}/middlewares")).await,
+        200,
+    );
+    let count = |name: &str| {
+        list["middlewares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()["domains"]
+            .clone()
+    };
+    assert_eq!(count("both"), 1, "{list}");
+    assert_eq!(count("trash-only"), 0, "{list}");
+    let busy = expect(
+        &api.delete(&format!("/api/v1/middlewares/{}", ids[0]), None)
+            .await,
+        409,
+    );
+    assert!(busy.to_string().contains("live.trash-test.net"), "{busy}");
+    expect(
+        &api.delete(&format!("/api/v1/middlewares/{}", ids[1]), None)
+            .await,
+        204,
+    );
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'middleware.delete' ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        meta["detached_from_trash"],
+        json!(["gone.trash-test.net"]),
+        "{meta}"
+    );
+    // Restored, the domain keeps the middleware that still exists only.
+    expect(
+        &api.post(&format!("/api/v1/resources/{gone}/restore"), json!({}))
+            .await,
+        200,
+    );
+    let attached = expect(
+        &api.get(&format!("/api/v1/domains/{}/middlewares", domains[1]))
+            .await,
+        200,
+    );
+    let names: Vec<&str> = attached
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["both"]);
+    s.shutdown().await;
+}
+
 /// Decision n63: on an instance with a single organization its wildcard
 /// base may be the apex the panel domain lives under.
 #[tokio::test]

@@ -460,7 +460,7 @@ pub async fn update_middleware(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Missing domain:manage at the org.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such middleware (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Still attached to a domain (`middleware_in_use`): detach it first.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Still attached to a domain outside the trash (`middleware_in_use`): detach it first. Domains in the trash lose it (restored, they come back without it).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn delete_middleware(
@@ -486,6 +486,9 @@ pub async fn delete_middleware(
             "middleware_in_use",
         ));
     }
+    // Domains in the trash cannot be edited, so they would keep it
+    // undeletable: detach it from them (they come back without it).
+    let detached = db::detach_trashed(m.conn(), before.id).await?;
     db::delete(m.conn(), before.id).await.map_err(|e| {
         if e.foreign_key_violation().is_some() {
             crate::auth::with_reason(
@@ -496,14 +499,15 @@ pub async fn delete_middleware(
             e.into()
         }
     })?;
-    m.commit(
-        AuditEntry::new(
-            "middleware.delete",
-            AuditTarget::org(before.org_id, "middleware", before.id, &before.name),
-        )
-        .diff(Some(&view(&before, 0)?), None::<&MiddlewareView>),
+    let mut entry = AuditEntry::new(
+        "middleware.delete",
+        AuditTarget::org(before.org_id, "middleware", before.id, &before.name),
     )
-    .await?;
+    .diff(Some(&view(&before, 0)?), None::<&MiddlewareView>);
+    if !detached.is_empty() {
+        entry = entry.metadata(serde_json::json!({"detached_from_trash": detached}));
+    }
+    m.commit(entry).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
