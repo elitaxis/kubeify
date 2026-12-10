@@ -222,7 +222,8 @@ pub async fn set_image_updates(
     Ok(Json(view(&state, &r).await?))
 }
 
-/// Checks the watched tags now (`deploy:create`). With image updates on, a
+/// Checks the watched tags now (`deploy:create`; audited as
+/// `resource.image_updates.check`). With image updates on, a
 /// new digest starts a deployment as a scheduled check would; with them
 /// off, the result only says whether one is available.
 #[utoipa::path(
@@ -259,5 +260,17 @@ pub async fn check_image_updates(
         .await?;
     }
     iu::check(&state, r.id, true).await?;
-    Ok(Json(view(&state, &r).await?))
+    let v = view(&state, &r).await?;
+    // Who asked, and what it found (a deploy it started is audited too).
+    let m = Mutation::begin(&state.pool, &caller).await?;
+    m.commit(
+        AuditEntry::new("resource.image_updates.check", resource_audit(&r)).metadata(
+            serde_json::json!({
+                "result": v.last_result,
+                "deployment_id": v.last_deployment_id,
+            }),
+        ),
+    )
+    .await?;
+    Ok(Json(v))
 }

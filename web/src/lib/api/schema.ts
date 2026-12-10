@@ -4998,7 +4998,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Checks the watched tags now (`deploy:create`). With image updates on, a
+         * Checks the watched tags now (`deploy:create`; audited as
+         *     `resource.image_updates.check`). With image updates on, a
          *     new digest starts a deployment as a scheduled check would; with them
          *     off, the result only says whether one is available.
          */

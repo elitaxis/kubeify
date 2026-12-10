@@ -18250,7 +18250,7 @@
         "tags": [
           "deployments"
         ],
-        "summary": "Checks the watched tags now (`deploy:create`). With image updates on, a\nnew digest starts a deployment as a scheduled check would; with them\noff, the result only says whether one is available.",
+        "summary": "Checks the watched tags now (`deploy:create`; audited as\n`resource.image_updates.check`). With image updates on, a\nnew digest starts a deployment as a scheduled check would; with them\noff, the result only says whether one is available.",
         "operationId": "checkImageUpdates",
         "parameters": [
           {
