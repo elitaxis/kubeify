@@ -512,6 +512,108 @@ async fn every_server_forwards_the_others_names() {
     s.shutdown().await;
 }
 
+/// Forwarding carries exactly the routes their owners serve: a stored row
+/// that fails validation (written before a rule existed) or whose
+/// middleware is broken is left out of its owner's document, and so of
+/// every other server's forwarding, whose documents stay valid.
+#[tokio::test]
+async fn rows_their_owner_leaves_out_are_not_forwarded() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    sqlx::query(
+        "INSERT INTO mesh_settings (id, provider, overlay_cidr) VALUES (TRUE, 'wireguard', '10.213.128.0/17')
+         ON CONFLICT (id) DO UPDATE SET provider = 'wireguard', overlay_cidr = '10.213.128.0/17'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let cp = add_server(&db, "panel", "10.213.128.1", true).await;
+    sqlx::query("UPDATE servers SET is_control_plane = TRUE WHERE id = $1")
+        .bind(cp.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let a = add_server(&db, "node-a", "10.213.128.2", true).await;
+    let b = add_server(&db, "node-b", "10.213.128.3", true).await;
+    let res = app(&api, &org, "shop", a).await;
+    let mut ids = Vec::new();
+    for host in [
+        "good.bad-row.net",
+        "legacy.bad-row.net",
+        "guarded.bad-row.net",
+    ] {
+        let d = expect(
+            &api.post(
+                &format!("/api/v1/resources/{res}/domains"),
+                json!({"hostname": host}),
+            )
+            .await,
+            201,
+        );
+        ids.push(d["id"].as_str().unwrap().to_owned());
+    }
+    // A path prefix from before the trailing-slash rule.
+    sqlx::query("UPDATE domains SET path_prefix = '/api/' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // A middleware whose stored configuration no longer validates.
+    let mw = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/middlewares"),
+            json!({"name": "limit", "config": {"type": "rate_limit", "average": 10, "burst": 20}}),
+        )
+        .await,
+        201,
+    );
+    let mw_id = mw["id"].as_str().unwrap().to_owned();
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{}/middlewares", ids[2]),
+            json!({"middleware_id": mw_id}),
+        )
+        .await,
+        200,
+    );
+    sqlx::query(
+        "UPDATE routing_middlewares SET config = jsonb_set(config, '{average}', '0') WHERE id = $1::uuid",
+    )
+    .bind(&mw_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let names = |d: &kubeify_core::routing::ServerRouting| -> Vec<String> {
+        d.forwarding
+            .tls
+            .iter()
+            .map(|t| t.hostname.clone())
+            .collect()
+    };
+    let da = document(&s, a).await;
+    da.validate().unwrap();
+    let own: Vec<&str> = da.routes.iter().map(|r| r.hostname.as_str()).collect();
+    assert_eq!(own, ["good.bad-row.net"]);
+    for other in [b, cp] {
+        let d = document(&s, other).await;
+        d.validate().unwrap();
+        assert_eq!(names(&d), ["good.bad-row.net"], "{d:?}");
+        assert!(
+            d.forwarding
+                .http
+                .iter()
+                .all(|h| h.hostname == "good.bad-row.net"),
+            "{:?}",
+            d.forwarding.http
+        );
+    }
+    s.shutdown().await;
+}
+
 /// Decision n63: on an instance with a single organization its wildcard
 /// base may be the apex the panel domain lives under.
 #[tokio::test]

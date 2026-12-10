@@ -240,10 +240,11 @@ pub async fn attached<'e>(
 }
 
 /// The full middlewares (configuration and sealed secrets) attached to
-/// domains of live resources on `server`, with the domain and position.
+/// domains of live resources on `server` (`None`: on any server), with the
+/// domain and position.
 pub async fn for_server<'e>(
     e: impl PgExecutor<'e>,
-    server: ServerId,
+    server: Option<ServerId>,
 ) -> Result<Vec<(Uuid, i32, Middleware)>, DbError> {
     let rows = sqlx::query!(
         r#"SELECT dm.domain_id, dm.position,
@@ -253,9 +254,10 @@ pub async fn for_server<'e>(
            JOIN routing_middlewares m ON m.id = dm.middleware_id
            JOIN domains d ON d.id = dm.domain_id
            JOIN resources r ON r.id = d.resource_id
-           WHERE r.server_id = $1 AND r.deleted_at IS NULL
+           WHERE r.server_id IS NOT NULL AND ($1::uuid IS NULL OR r.server_id = $1)
+             AND r.deleted_at IS NULL
            ORDER BY dm.domain_id, dm.position"#,
-        server as ServerId,
+        server as Option<ServerId>,
     )
     .fetch_all(e)
     .await?;

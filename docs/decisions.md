@@ -2150,7 +2150,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     servers' names and paths (no middlewares, headers or secrets of other
     servers), so changing a domain's options only re-pushes its owner; a
     name added, removed or moved re-syncs every server (one debounced pass
-    per burst, pushes only where a document's hash changed). Turning the
+    per burst, pushes only where a document's hash changed). Forwarding
+    carries exactly the routes their owners serve (the same filter: a row
+    failing validation, a broken middleware, a route an old agent cannot
+    serve), so a bad row on one server never makes another server's
+    document invalid. Turning the
     feature on, or a server's mesh address changing, recreates each edge
     once (≈1 s, n14). `kubeify-edge` binds the mesh ports on the mesh
     address (the interface exists before Docker starts,

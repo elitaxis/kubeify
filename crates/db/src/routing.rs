@@ -440,40 +440,21 @@ pub async fn servers_to_sync<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>
     .await?)
 }
 
-/// A routed domain and the server that owns it, for other servers'
-/// forwarding (decision n60): live HTTP domains of resources placed on a
-/// server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoutedEverywhere {
-    /// Owning server.
-    pub server_id: ServerId,
-    /// Org.
-    pub org_id: OrgId,
-    /// Host name.
-    pub hostname: String,
-    /// Path prefix.
-    pub path_prefix: String,
-    /// HTTP → HTTPS.
-    pub https_redirect: bool,
-    /// www redirect.
-    pub www_redirect: String,
-    /// It has an IP allowlist (its own or an attached middleware).
-    pub restricted: bool,
-}
-
-/// Every live HTTP domain with its owning server.
+/// Every live HTTP domain with the server that owns it, for other servers'
+/// forwarding (decision n60): domains of live resources placed on a server
+/// (as [`routed_on_server`] lists them per server).
 pub async fn routed_everywhere<'e>(
     e: impl PgExecutor<'e>,
-) -> Result<Vec<RoutedEverywhere>, DbError> {
-    Ok(sqlx::query_as!(
-        RoutedEverywhere,
-        r#"SELECT r.server_id AS "server_id!: ServerId", d.org_id AS "org_id: OrgId",
-                  d.hostname, d.path_prefix, d.https_redirect, d.www_redirect,
-                  (cardinality(d.ip_allowlist) > 0
-                   OR EXISTS (SELECT 1 FROM domain_middlewares dm
-                              JOIN routing_middlewares m ON m.id = dm.middleware_id
-                              WHERE dm.domain_id = d.id AND m.kind = 'ip_allow_list'))
-                      AS "restricted!"
+) -> Result<Vec<(ServerId, Domain)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT r.server_id AS "server_id!: ServerId",
+           d.id, d.org_id AS "org_id: OrgId", d.project_id AS "project_id: ProjectId",
+           d.environment_id AS "environment_id: EnvironmentId",
+           d.resource_id AS "resource_id: ResourceId", d.component, d.hostname, d.path_prefix,
+           d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,
+           d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,
+           d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,
+           d.created_by AS "created_by: UserId", d.created_at, d.updated_at
            FROM domains d
            JOIN resources r ON r.id = d.resource_id
            JOIN environments en ON en.id = r.environment_id
@@ -483,7 +464,42 @@ pub async fn routed_everywhere<'e>(
            ORDER BY d.hostname, d.path_prefix, d.id"#,
     )
     .fetch_all(e)
-    .await?)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.server_id,
+                Domain {
+                    id: r.id,
+                    org_id: r.org_id,
+                    project_id: r.project_id,
+                    environment_id: r.environment_id,
+                    resource_id: r.resource_id,
+                    component: r.component,
+                    hostname: r.hostname,
+                    path_prefix: r.path_prefix,
+                    strip_prefix: r.strip_prefix,
+                    target_port: r.target_port,
+                    https_redirect: r.https_redirect,
+                    www_redirect: r.www_redirect,
+                    request_headers: r.request_headers,
+                    response_headers: r.response_headers,
+                    ip_allowlist: r.ip_allowlist,
+                    rate_limit_average: r.rate_limit_average,
+                    rate_limit_burst: r.rate_limit_burst,
+                    basic_auth_users: r.basic_auth_users,
+                    basic_auth_sealed: r.basic_auth_sealed,
+                    kind: r.kind,
+                    upstream_scheme: r.upstream_scheme,
+                    upstream_insecure: r.upstream_insecure,
+                    created_by: r.created_by,
+                    created_at: r.created_at,
+                    updated_at: r.updated_at,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Servers that are nodes of a Kubernetes cluster (their own ingress owns

@@ -40,7 +40,7 @@ use kubeify_core::deploy::spec::ResourceSpec;
 use kubeify_core::routing::middleware::MiddlewareConfig;
 use kubeify_core::routing::model::{
     AcmeTarget, Forwarding, MESH_INGRESS_CAPABILITY, MeshIngress, PanelForward, Peer,
-    UpstreamScheme, WwwRedirect, parse_cidr, www_alias,
+    UpstreamScheme, WwwRedirect, parse_cidr,
 };
 use kubeify_core::routing::names::{self, Base};
 use kubeify_core::routing::{
@@ -389,62 +389,31 @@ pub async fn document(
     // Agents of earlier releases ignore named middlewares, backend options
     // and forwarding: a route needing them is left out (never served
     // without its forward-auth), and nothing is forwarded.
-    let capable = kubeify_db::servers::with_capability(&mut *conn, MESH_INGRESS_CAPABILITY)
+    let capable_servers: std::collections::BTreeSet<ServerId> =
+        kubeify_db::servers::with_capability(&mut *conn, MESH_INGRESS_CAPABILITY)
+            .await?
+            .into_iter()
+            .collect();
+    let capable = capable_servers.contains(&server);
+    let rows = db::routed_on_server(&mut *conn, server)
         .await?
-        .contains(&server);
-    let mut attached: std::collections::BTreeMap<Uuid, Vec<String>> =
-        std::collections::BTreeMap::new();
-    let mut middlewares = std::collections::BTreeMap::new();
-    let mut broken = std::collections::BTreeSet::new();
-    for (domain, _, m) in kubeify_db::middlewares::for_server(&mut *conn, server).await? {
-        let key = m.id.to_string();
-        if !middlewares.contains_key(&key) && !broken.contains(&key) {
-            match document_middleware(state, &m).await? {
-                Some(cfg) => {
-                    middlewares.insert(key.clone(), cfg);
-                }
-                None => {
-                    tracing::warn!(middleware = %m.id, "skipping a middleware that fails validation");
-                    broken.insert(key.clone());
-                }
-            }
-        }
-        attached.entry(domain).or_default().push(key);
-    }
-    let mut routes = Vec::new();
+        .into_iter()
+        .map(|d| (server, d))
+        .collect();
+    let attached = kubeify_db::middlewares::for_server(&mut *conn, Some(server)).await?;
+    let served = served_routes(state, rows, attached, &capable_servers).await?;
     let mut edge_hosts = Vec::new();
-    for d in db::routed_on_server(&mut *conn, server).await? {
-        let mut r = http_route(state, &d).await?;
-        r.middlewares = attached.remove(&d.id).unwrap_or_default();
-        if r.middlewares.iter().any(|m| broken.contains(m)) {
-            tracing::warn!(domain = %d.id, "not routing a domain whose middleware is invalid");
-            continue;
-        }
-        if !capable && (!r.middlewares.is_empty() || r.upstream != Upstream::default()) {
-            tracing::warn!(domain = %d.id, server = %server,
-                "not routing a domain with middlewares or an HTTPS backend: the server's agent is too old");
-            continue;
-        }
-        // Rows written before a validation rule existed (or changed behind
-        // the API's back) never reach the agent, which would refuse the
-        // whole document and so every other domain on the server.
-        if let Err(e) = r.validate() {
-            tracing::warn!(domain = %d.id, error = %e, "skipping a domain that fails validation");
-            continue;
-        }
-        for host in
-            std::iter::once(r.hostname.clone()).chain(www_alias(&r.hostname, r.www_redirect))
-        {
+    for (_, d, r) in &served.routes {
+        for host in r.tls_names() {
             edge_hosts.push(RoutedHost {
                 hostname: host,
                 org_id: Some(d.org_id),
                 domain_id: Some(d.id),
             });
         }
-        routes.push(r);
     }
-    // Only the middlewares some route uses travel.
-    middlewares.retain(|k, _| routes.iter().any(|r| r.middlewares.contains(k)));
+    let middlewares = served.middlewares;
+    let routes: Vec<HttpRoute> = served.routes.into_iter().map(|(_, _, r)| r).collect();
     // Public databases' domains: no HTTP route (the edge forwards their
     // public port as TCP), but a TLS name, so the certificates leader
     // orders and renews their certificate (HTTP-01 reaches the challenge
@@ -495,7 +464,7 @@ pub async fn document(
         )
     };
     let (mesh, forwarding) = if capable {
-        forwarding(state, conn, &srv, &settings).await?
+        forwarding(state, conn, &srv, &settings, &capable_servers).await?
     } else {
         (None, Forwarding::default())
     };
@@ -514,6 +483,80 @@ pub async fn document(
     })
 }
 
+/// The routes some servers' edges serve, from their stored domains.
+#[derive(Debug, Default)]
+struct Served {
+    /// `(owner, domain, route)`, in the order of the rows.
+    routes: Vec<(ServerId, db::Domain, HttpRoute)>,
+    /// The named middlewares these routes use, by key.
+    middlewares: std::collections::BTreeMap<String, MiddlewareConfig>,
+}
+
+/// The routes each owner's edge serves (`rows`: live HTTP domains with
+/// their owner; `attached`: their middlewares). A domain is left out when
+/// one of its middlewares fails validation (never served without it), when
+/// it needs named middlewares or HTTPS backends and its owner's agent is
+/// too old (not in `capable`), and when it fails validation itself (rows
+/// written before a rule existed, or behind the API's back): the agent
+/// refuses a whole document over one bad route.
+///
+/// The owner's document ([`document`]) and every other server's forwarding
+/// ([`forwarding`]) both go through this, so no edge forwards a name its
+/// owner does not serve, and no bad row reaches another server's document.
+async fn served_routes(
+    state: &AppState,
+    rows: Vec<(ServerId, db::Domain)>,
+    attached: Vec<(Uuid, i32, kubeify_db::middlewares::Middleware)>,
+    capable: &std::collections::BTreeSet<ServerId>,
+) -> Result<Served, CoreError> {
+    let mut by_domain: std::collections::BTreeMap<Uuid, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut middlewares = std::collections::BTreeMap::new();
+    let mut broken = std::collections::BTreeSet::new();
+    for (domain, _, m) in attached {
+        let key = m.id.to_string();
+        if !middlewares.contains_key(&key) && !broken.contains(&key) {
+            match document_middleware(state, &m).await? {
+                Some(cfg) => {
+                    middlewares.insert(key.clone(), cfg);
+                }
+                None => {
+                    tracing::warn!(middleware = %m.id, "skipping a middleware that fails validation");
+                    broken.insert(key.clone());
+                }
+            }
+        }
+        by_domain.entry(domain).or_default().push(key);
+    }
+    let mut routes = Vec::new();
+    for (owner, d) in rows {
+        let mut r = http_route(state, &d).await?;
+        r.middlewares = by_domain.remove(&d.id).unwrap_or_default();
+        if r.middlewares.iter().any(|m| broken.contains(m)) {
+            tracing::warn!(domain = %d.id, "not routing a domain whose middleware is invalid");
+            continue;
+        }
+        if !capable.contains(&owner)
+            && (!r.middlewares.is_empty() || r.upstream != Upstream::default())
+        {
+            tracing::warn!(domain = %d.id, server = %owner,
+                "not routing a domain with middlewares or an HTTPS backend: the server's agent is too old");
+            continue;
+        }
+        if let Err(e) = r.validate() {
+            tracing::warn!(domain = %d.id, error = %e, "skipping a domain that fails validation");
+            continue;
+        }
+        routes.push((owner, d, r));
+    }
+    // Only the middlewares some route uses travel.
+    middlewares.retain(|k, _| routes.iter().any(|(_, _, r)| r.middlewares.contains(k)));
+    Ok(Served {
+        routes,
+        middlewares,
+    })
+}
+
 /// The mesh entrypoints and forwarding of `srv` (decision n60): nothing
 /// when route from any server is off, there is no mesh, or the server is
 /// not an app server with a mesh address (build servers and Kubernetes
@@ -524,23 +567,39 @@ async fn forwarding(
     conn: &mut PgConnection,
     srv: &kubeify_db::servers::Server,
     settings: &db::RoutingSettings,
+    capable: &std::collections::BTreeSet<ServerId>,
 ) -> Result<(Option<MeshIngress>, Forwarding), CoreError> {
     let ing = ingress(state, conn, settings).await?;
     let Some(address) = ing.peers.get(&srv.id).copied().filter(|_| ing.enabled) else {
         return Ok((None, Forwarding::default()));
     };
     let key = |s: ServerId| s.to_string();
-    let owned: Vec<forward::OwnedRoute> = db::routed_everywhere(&mut *conn)
+    // Exactly the routes their owners serve (`served_routes`): a name its
+    // owner leaves out is not forwarded either, and one bad row on one
+    // server never makes every other server's document invalid.
+    let rows: Vec<(ServerId, db::Domain)> = db::routed_everywhere(&mut *conn)
         .await?
         .into_iter()
-        .filter(|d| srv.dedicated_org_id.is_none_or(|o| o == d.org_id) || d.server_id == srv.id)
-        .map(|d| forward::OwnedRoute {
-            owner: key(d.server_id),
-            hostname: d.hostname,
-            path_prefix: d.path_prefix,
-            https_redirect: d.https_redirect,
-            www_redirect: WwwRedirect::parse(&d.www_redirect),
-            restricted: d.restricted,
+        .filter(|(owner, d)| srv.dedicated_org_id.is_none_or(|o| o == d.org_id) || *owner == srv.id)
+        .collect();
+    let attached = kubeify_db::middlewares::for_server(&mut *conn, None).await?;
+    let served = served_routes(state, rows, attached, capable).await?;
+    let owned: Vec<forward::OwnedRoute> = served
+        .routes
+        .into_iter()
+        .map(|(owner, _, r)| forward::OwnedRoute {
+            owner: key(owner),
+            restricted: !r.ip_allowlist.is_empty()
+                || r.middlewares.iter().any(|m| {
+                    matches!(
+                        served.middlewares.get(m),
+                        Some(MiddlewareConfig::IpAllowList { .. })
+                    )
+                }),
+            hostname: r.hostname,
+            path_prefix: r.path_prefix,
+            https_redirect: r.https_redirect,
+            www_redirect: r.www_redirect,
         })
         .collect();
     let reachable: std::collections::BTreeSet<String> = ing.peers.keys().map(|s| key(*s)).collect();

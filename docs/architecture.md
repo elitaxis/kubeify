@@ -1572,7 +1572,11 @@ passes them to the installer's Traefik). Peer transports dial for 3 s
 never listen on the mesh entrypoints, so nothing loops. The control plane
 computes the plan when it builds each document (`routing::forwarding`:
 `db::routed_everywhere`, eligible servers with the agent capability
-`routing_mesh_ingress` and a mesh address from `servers.mesh`); a domain
+`routing_mesh_ingress` and a mesh address from `servers.mesh`). Forwarding
+lists exactly the routes their owners serve: both go through
+`routing::served_routes`, which leaves out a row that fails validation, a
+route whose middleware is broken and one an old agent cannot serve, so one
+bad row never invalidates another server's document. A domain
 written, removed or moved re-syncs every server once per burst
 (`routing::peers_changed`), and a server whose document hash did not change
 gets no push.
