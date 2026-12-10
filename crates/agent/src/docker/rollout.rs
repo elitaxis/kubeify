@@ -622,6 +622,29 @@ async fn create_and_start(
         })
 }
 
+/// What a rollout does after setting up the probe helper.
+#[derive(Debug)]
+enum ProbeSetup {
+    /// The helper runs: probes as configured.
+    Ready,
+    /// An explicit HTTP or TCP health check cannot run without it.
+    Fatal(RuntimeError),
+    /// Only the implicit readiness wait needed it: gate on the container
+    /// running instead (the warning goes to the deploy log).
+    LivenessOnly(String),
+}
+
+fn probe_setup_outcome(explicit: bool, setup: Result<(), RuntimeError>) -> ProbeSetup {
+    match setup {
+        Ok(()) => ProbeSetup::Ready,
+        Err(e) if explicit => ProbeSetup::Fatal(e),
+        Err(e) => ProbeSetup::LivenessOnly(format!(
+            "[health] warning: the probe helper could not start ({}); without a health check the new replicas are gated on running only (set a health check to gate on readiness)",
+            e.message
+        )),
+    }
+}
+
 async fn discard(docker: &Docker, rt: &Runtime, names: &[String], grace: u32) {
     for n in names {
         if let Err(e) = super::stop_and_remove(docker, n, grace).await {
@@ -879,19 +902,25 @@ pub async fn rollout(
     let gen_id = generation();
     let first_index = keep.iter().map(|c| c.replica + 1).max().unwrap_or(0);
     let mut new_names = Vec::new();
-    let implicit = super::probe::implicit_check(w);
-    let probes_from_helper = w
+    let mut implicit = super::probe::implicit_check(w);
+    let explicit_probe = w
         .health_check
         .as_ref()
-        .is_some_and(|h| h.kind == "http" || h.kind == "tcp")
-        || implicit.is_some();
-    if needed > 0
-        && !w.host_network
-        && probes_from_helper
-        && let Err(e) =
-            super::probe::ensure_probe(&docker, &edge_settings.probe_image, &w.network).await
-    {
-        return Err(fail(e, old_running, stages));
+        .is_some_and(|h| h.kind == "http" || h.kind == "tcp");
+    if needed > 0 && !w.host_network && (explicit_probe || implicit.is_some()) {
+        let setup =
+            super::probe::ensure_probe(&docker, &edge_settings.probe_image, &w.network).await;
+        match probe_setup_outcome(explicit_probe, setup) {
+            ProbeSetup::Ready => {}
+            ProbeSetup::Fatal(e) => return Err(fail(e, old_running, stages)),
+            // The implicit readiness wait is optional (Sol R2 #7): without
+            // the helper the replicas are gated on running, like a
+            // workload without a port.
+            ProbeSetup::LivenessOnly(warning) => {
+                report.log(pb::log_chunk::Stream::System, &warning);
+                implicit = None;
+            }
+        }
     }
     if progress.strategy != Strategy::Rolling && needed > 0 && !old.is_empty() {
         // One host-network replica: the old one has to go first (it holds
@@ -1500,5 +1529,33 @@ mod tests {
         .unwrap_err();
         assert!(serving);
         assert!(e.message.contains("may still be serving"), "{}", e.message);
+    }
+
+    /// Sol R2 #7: an app with a port and no health check still deploys
+    /// when the probe helper cannot start (its image cannot be pulled):
+    /// gated on running, with a warning in the deploy log. An explicit
+    /// HTTP or TCP check cannot run without the helper: the rollout fails.
+    #[test]
+    fn a_failed_probe_helper_only_fails_explicit_checks() {
+        let err = || RuntimeError::new("pull_failed", "registry unreachable");
+        assert!(matches!(
+            probe_setup_outcome(false, Ok(())),
+            ProbeSetup::Ready
+        ));
+        assert!(matches!(
+            probe_setup_outcome(true, Ok(())),
+            ProbeSetup::Ready
+        ));
+        match probe_setup_outcome(true, Err(err())) {
+            ProbeSetup::Fatal(e) => assert_eq!(e.code, "pull_failed"),
+            other => panic!("{other:?}"),
+        }
+        match probe_setup_outcome(false, Err(err())) {
+            ProbeSetup::LivenessOnly(w) => {
+                assert!(w.starts_with("[health] warning:"), "{w}");
+                assert!(w.contains("registry unreachable"), "{w}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
