@@ -322,8 +322,50 @@ fn report(image: &str, status: &str, error: impl Into<String>) -> pb::ImageScanR
         image: image.to_owned(),
         status: status.to_owned(),
         error: error.into(),
-        summary_json: String::new(),
+        ..pb::ImageScanReport::default()
     }
+}
+
+/// The platform the images must be: the one the server asked for, else
+/// this server's own.
+fn expected_platform(cmd: &pb::ImageScan) -> Option<String> {
+    if cmd.platform.is_empty() {
+        vulnscan::docker_platform(std::env::consts::ARCH).map(str::to_owned)
+    } else {
+        Some(cmd.platform.clone())
+    }
+}
+
+/// Why the local image is not the one the server keys the results by (its
+/// platform, or a reference that does not name it), if it is not.
+fn local_mismatch(
+    image: &str,
+    expected: Option<&str>,
+    inspect: &bollard::models::ImageInspect,
+) -> Option<String> {
+    let os = inspect.os.as_deref().unwrap_or_default();
+    let arch = inspect.architecture.as_deref().unwrap_or_default();
+    if let Some(p) = expected
+        && !vulnscan::platform_matches(p, os, arch)
+    {
+        return Some(format!(
+            "the image on this server is for {os}/{arch}, not {p}; it is not scanned"
+        ));
+    }
+    // A pinned reference must be among the image's repository digests.
+    if let Ok(r) = kubeify_core::validate::ImageRef::parse(image)
+        && let Some(d) = r.digest()
+        && !inspect
+            .repo_digests
+            .iter()
+            .flatten()
+            .any(|x| x.ends_with(&format!("@{d}")))
+    {
+        return Some(format!(
+            "the image on this server is not {d} (its repository digests differ)"
+        ));
+    }
+    None
 }
 
 /// Scans `cmd.images`.
@@ -480,7 +522,21 @@ async fn scan_one(
             );
         }
     };
-    let Some(id) = inspect.id.filter(|i| i.starts_with("sha256:")) else {
+    if let Some(why) = local_mismatch(image, expected_platform(cmd).as_deref(), &inspect) {
+        return report(image, "failed", why);
+    }
+    let platform = format!(
+        "{}/{}{}",
+        inspect.os.as_deref().unwrap_or_default(),
+        inspect.architecture.as_deref().unwrap_or_default(),
+        inspect
+            .variant
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("/{v}"))
+            .unwrap_or_default()
+    );
+    let Some(id) = inspect.id.clone().filter(|i| i.starts_with("sha256:")) else {
         return report(image, "failed", "the Engine reported no image ID");
     };
     let size = u64::try_from(inspect.size.unwrap_or(0)).unwrap_or(0);
@@ -590,6 +646,8 @@ async fn scan_one(
             status: "ok".into(),
             error: String::new(),
             summary_json,
+            image_id: id,
+            platform,
         },
         Err(e) if e.code == "scan_unavailable" => report(image, "unavailable", e.message),
         Err(e) => report(image, "failed", e.message),

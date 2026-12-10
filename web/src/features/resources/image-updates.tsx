@@ -36,6 +36,7 @@ const resultTone: Record<string, Tone> = {
   up_to_date: "success",
   update_found: "progress",
   waiting: "pending",
+  skipped: "idle",
   not_eligible: "idle",
   error: "danger",
 }
@@ -44,6 +45,7 @@ const resultLabel: Record<string, string> = {
   up_to_date: "Up to date",
   update_found: "New digest found",
   waiting: "Waiting to roll out",
+  skipped: "Skipped",
   not_eligible: "Nothing to watch",
   error: "Check failed",
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT image_digest, image_ref, server_id, state, requested_at, scanned_at, error,\n                scanner_version, db_updated_at, critical, high, fixable_critical, fixable_high,\n                summary, announced\n         FROM image_vuln_scans WHERE image_digest = ANY($1)",
+  "query": "SELECT image_digest, arch, image_ref, server_id, state, requested_at, scanned_at,\n                image_id, platform, error, scanner_version, db_updated_at, critical, high,\n                fixable_critical, fixable_high, summary, announced\n         FROM image_vuln_scans WHERE arch = $1 AND image_digest = ANY($2)",
   "describe": {
     "columns": [
       {
@@ -16,6 +16,17 @@
       },
       {
         "ordinal": 1,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "image_ref",
         "type_info": "Text",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "server_id",
         "type_info": "Uuid",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "requested_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "scanned_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,29 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
+        "name": "image_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "image_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "platform",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "platform"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
         "name": "error",
         "type_info": "Text",
         "origin": {
@@ -81,7 +114,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 10,
         "name": "scanner_version",
         "type_info": "Text",
         "origin": {
@@ -92,7 +125,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 11,
         "name": "db_updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +136,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 12,
         "name": "critical",
         "type_info": "Int4",
         "origin": {
@@ -114,7 +147,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 13,
         "name": "high",
         "type_info": "Int4",
         "origin": {
@@ -125,7 +158,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 14,
         "name": "fixable_critical",
         "type_info": "Int4",
         "origin": {
@@ -136,7 +169,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 15,
         "name": "fixable_high",
         "type_info": "Int4",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "summary",
         "type_info": "Jsonb",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "announced",
         "type_info": "Text",
         "origin": {
@@ -171,14 +204,18 @@
     ],
     "parameters": {
       "Left": [
+        "Text",
         "TextArray"
       ]
     },
     "nullable": [
       false,
       false,
+      false,
       true,
       false,
+      true,
+      true,
       true,
       true,
       true,
@@ -192,5 +229,5 @@
       true
     ]
   },
-  "hash": "dc44fc6db257d9ee37eade8c5c023f63b15ec921fa6fe09ba9efde08d5f2dc86"
+  "hash": "6fc9145948af9b9f971222cdda61428a6cd67d7a8b33ce0bb6942a118f3299ff"
 }

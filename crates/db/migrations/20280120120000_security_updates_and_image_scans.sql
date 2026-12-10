@@ -43,11 +43,15 @@ CREATE TABLE vuln_scan_policy (
 );
 INSERT INTO vuln_scan_policy (id) VALUES (1);
 
--- The latest scan of an image, by digest (`sha256:…`). One row per
--- digest: a rescan replaces it; digests no deployment references any more
--- are deleted.
+-- The latest scan of an image, per digest and platform: an index
+-- (multi-platform) digest names a different image on an amd64 and on an
+-- arm64 server, so results are kept per CPU architecture of the servers
+-- that run it (`servers.arch`). A rescan replaces the row; images no
+-- deployment references any more are deleted.
 CREATE TABLE image_vuln_scans (
-    image_digest     TEXT PRIMARY KEY CHECK (image_digest ~ '^sha256:[0-9a-f]{64}$'),
+    image_digest     TEXT NOT NULL CHECK (image_digest ~ '^sha256:[0-9a-f]{64}$'),
+    -- `servers.arch` of the servers that run it ('' = not reported).
+    arch             TEXT NOT NULL DEFAULT '',
     -- The pinned reference scanned (`repo@sha256:…`).
     image_ref        TEXT NOT NULL,
     -- The server that has it (where the next scan runs).
@@ -56,7 +60,15 @@ CREATE TABLE image_vuln_scans (
                          CHECK (state IN ('pending', 'ok', 'unavailable', 'failed')),
     -- A scan is wanted (after a deploy, on schedule, on request).
     requested_at     TIMESTAMPTZ,
+    -- The batch (one agent command) a wanted scan was claimed for: kept
+    -- until its outcome is stored, so a new leader resumes the same
+    -- command instead of starting another.
+    batch_id         UUID,
     scanned_at       TIMESTAMPTZ,
+    -- What the agent actually scanned: the local image ID (platform
+    -- specific) and its platform (`linux/arm64`).
+    image_id         TEXT,
+    platform         TEXT,
     error            TEXT,
     scanner_version  TEXT,
     db_updated_at    TIMESTAMPTZ,
@@ -68,7 +80,16 @@ CREATE TABLE image_vuln_scans (
     summary          JSONB NOT NULL DEFAULT '{}'::jsonb,
     -- Fixable critical/high IDs last announced (`vulnerability.found`).
     announced        TEXT,
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (image_digest, arch)
 );
 CREATE INDEX image_vuln_scans_requested ON image_vuln_scans (server_id, requested_at)
     WHERE requested_at IS NOT NULL;
+
+-- The attention list and the environment's vulnerability list read the
+-- current releases of one org.
+CREATE INDEX IF NOT EXISTS resources_org_live_idx ON resources (org_id)
+    WHERE deleted_at IS NULL;
+-- ...and its approvers' pending deployment requests.
+CREATE INDEX IF NOT EXISTS deployment_requests_org_pending_idx
+    ON deployment_requests (org_id, created_at DESC) WHERE state = 'pending';

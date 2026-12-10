@@ -34260,7 +34260,7 @@
               "string",
               "null"
             ],
-            "description": "`up_to_date`, `update_found`, `waiting`, `not_eligible` or `error`."
+            "description": "`up_to_date`, `update_found`, `waiting`, `skipped` (its deployment\ndid not run: the configuration changed after the check),\n`not_eligible` or `error`."
           },
           "next_check_at": {
             "type": [

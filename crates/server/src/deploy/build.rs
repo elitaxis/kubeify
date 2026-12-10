@@ -1143,8 +1143,45 @@ pub async fn run(
             "services": services,
             "volumes": stack.volumes,
         });
+        // An image update pulls the digests it checked, as long as the
+        // stack (as the settings define it now) and the current release
+        // still pull the checked services and tags.
+        let pins = super::image_updates::pins_of(&config);
+        if let Some(pins) = &pins {
+            let pulled: Vec<(Option<String>, String)> = stack
+                .services
+                .iter()
+                .filter(|s| s.build.is_none())
+                .filter_map(|s| {
+                    let i = s.image.clone()?;
+                    (!ImageRef::parse(&i).is_ok_and(|r| r.is_pinned()))
+                        .then(|| (Some(s.name.clone()), i))
+                })
+                .collect();
+            let checked = match super::image_updates::check_pulled(pins, &pulled) {
+                Ok(()) => super::image_updates::check_current(state, resource, pins).await?,
+                Err(m) => Err(m),
+            };
+            // Ended as skipped; the deploy job records it on the watch.
+            if let Err(m) = checked {
+                return Ok(Err(End::cancelled(
+                    super::image_updates::CONFIGURATION_CHANGED,
+                    m,
+                )));
+            }
+        }
         // Pulled services are pinned on the app server before any rollout.
-        pin_compose_images(state, hub, resource, d, &mut config, stages, ctx).await?
+        pin_compose_images(
+            state,
+            hub,
+            resource,
+            d,
+            &mut config,
+            pins.as_deref(),
+            stages,
+            ctx,
+        )
+        .await?
     } else {
         match pinned_by_component.get("") {
             Some(p) => Ok(p.clone()),
@@ -1185,14 +1222,17 @@ pub async fn run(
     Ok(Ok(()))
 }
 
-/// Pins the pulled images of a compose stack on the app server. Returns
-/// the first service's image (the deployment's `image_digest`).
+/// Pins the pulled images of a compose stack on the app server (an image
+/// update's services by the digests it checked, `pins`). Returns the first
+/// service's image (the deployment's `image_digest`).
+#[allow(clippy::too_many_arguments)]
 async fn pin_compose_images(
     state: &AppState,
     hub: &AgentHub,
     resource: &Resource,
     d: &Deployment,
     config: &mut Value,
+    pins: Option<&[super::image_updates::ImagePin]>,
     stages: &mut Value,
     ctx: &JobContext,
 ) -> Result<Result<String, (String, String)>, JobError> {
@@ -1249,10 +1289,24 @@ async fn pin_compose_images(
             }
             Err(e) => return Err(JobError::retryable(e.to_string())),
         };
-        let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
-            image: image.clone(),
-            auth,
-        }));
+        let pin = pins
+            .into_iter()
+            .flatten()
+            .find(|p| p.service.as_deref() == Some(name.as_str()));
+        let pull = match pin {
+            Some(p) => match super::image_updates::pinned_reference(p) {
+                Some(r) => r,
+                None => {
+                    return Ok(Err((
+                        "compose_invalid".to_owned(),
+                        format!("service {name}: the checked image reference is not valid"),
+                    )));
+                }
+            },
+            None => image.clone(),
+        };
+        let cmd =
+            AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage { image: pull, auth }));
         let rec = hub
             .dispatch(
                 d.server_id,
@@ -1268,6 +1322,17 @@ async fn pin_compose_images(
         let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Rollout).await?;
         match (&out.state, &out.output) {
             (CommandState::Succeeded, Some(CommandOutput::DockerPulledImage(p))) => {
+                if let Some(want) = pin
+                    && !p.pinned.ends_with(&format!("@{}", want.digest))
+                {
+                    return Ok(Err((
+                        "image_digest_mismatch".to_owned(),
+                        format!(
+                            "service {name}: the server pulled {}, not the checked digest {}",
+                            p.pinned, want.digest
+                        ),
+                    )));
+                }
                 svc["image"] = Value::String(p.pinned.clone());
             }
             _ => return Ok(Err(failure(&out))),

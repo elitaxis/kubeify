@@ -27,6 +27,32 @@ pub const CAPABILITY: &str = "image_scan";
 /// Findings kept per image (most severe first).
 pub const TOP_FINDINGS: usize = 50;
 
+/// The Docker platform (`linux/amd64`) of a server reporting `arch` (the
+/// agent's `std::env::consts::ARCH`, stored as `servers.arch`): the image a
+/// multi-platform digest resolves to there. `None` for an unknown one.
+#[must_use]
+pub fn docker_platform(arch: &str) -> Option<&'static str> {
+    Some(match arch {
+        "x86_64" | "amd64" => "linux/amd64",
+        "aarch64" | "arm64" => "linux/arm64",
+        "arm" => "linux/arm",
+        "x86" | "i386" | "i686" => "linux/386",
+        "riscv64" => "linux/riscv64",
+        "s390x" => "linux/s390x",
+        "powerpc64" | "ppc64le" => "linux/ppc64le",
+        _ => return None,
+    })
+}
+
+/// Whether an image's `os`/`architecture` (as the Engine reports them) is
+/// `platform` (`linux/arm64`; a variant in either is ignored).
+#[must_use]
+pub fn platform_matches(platform: &str, os: &str, architecture: &str) -> bool {
+    let mut p = platform.split('/');
+    let (want_os, want_arch) = (p.next().unwrap_or_default(), p.next().unwrap_or_default());
+    want_os == os && want_arch == architecture
+}
+
 /// A vulnerability's severity (Trivy's scale).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -406,6 +432,17 @@ pub fn needs_java_db(stderr: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn platforms_of_servers() {
+        assert_eq!(docker_platform("x86_64"), Some("linux/amd64"));
+        assert_eq!(docker_platform("aarch64"), Some("linux/arm64"));
+        assert_eq!(docker_platform(""), None);
+        assert!(platform_matches("linux/arm64", "linux", "arm64"));
+        assert!(!platform_matches("linux/arm64", "linux", "amd64"));
+        assert!(!platform_matches("linux/amd64", "windows", "amd64"));
+    }
+
     use super::*;
 
     const FIXTURE: &[u8] = include_bytes!("../testdata/trivy/python-slim-and-jar.json");

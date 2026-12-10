@@ -2314,6 +2314,10 @@ message ImageScan {
   uint32 cpu_millis = 5;
   // Scanner memory limit in MiB (0 = 2048).
   uint32 memory_mib = 6;
+  // The platform the images must be (`linux/arm64`): the one the server
+  // keys the results by. An image of another platform is not scanned
+  // (`failed`). Empty = this server's own platform.
+  string platform = 7;
 }
 
 message ImageScanResult {
@@ -2337,4 +2341,8 @@ message ImageScanReport {
   string error = 3;
   // `kubeify_core::vulnscan::Summary` as JSON (`ok` only).
   string summary_json = 4;
+  // What was scanned (`ok` only): the local image ID and its platform
+  // (`linux/arm64`).
+  string image_id = 5;
+  string platform = 6;
 }

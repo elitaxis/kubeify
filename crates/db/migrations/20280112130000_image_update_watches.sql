@@ -1,7 +1,7 @@
 -- Image updates (decision n68): an opt-in, per resource watch of the image
 -- tags it runs (a single image, or a compose stack's pulled services) for a
 -- new digest, rolled out through the normal deploy pipeline. Expand-only:
--- a new table; older servers ignore it.
+-- a new table and a new column with a default; older servers ignore them.
 CREATE TABLE image_update_watches (
     resource_id        UUID        PRIMARY KEY REFERENCES resources (id) ON DELETE CASCADE,
     org_id             UUID        NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
@@ -13,9 +13,11 @@ CREATE TABLE image_update_watches (
     last_checked_at    TIMESTAMPTZ,
     -- `up_to_date`, `update_found` (a deployment or request was started),
     -- `waiting` (found, but it could not start yet: freeze window, another
-    -- deployment in flight), `not_eligible` or `error`.
+    -- deployment in flight), `skipped` (its deployment did not run: the
+    -- configuration changed after the check), `not_eligible` or `error`.
     last_result        TEXT
-        CHECK (last_result IN ('up_to_date', 'update_found', 'waiting', 'not_eligible', 'error')),
+        CHECK (last_result IN ('up_to_date', 'update_found', 'waiting', 'skipped',
+                               'not_eligible', 'error')),
     last_message       TEXT        CHECK (length(last_message) <= 2000),
     -- What the registry answered at the last check:
     -- [{"service": null|"name", "image": "nginx:1.29", "digest": "sha256:…"}].
@@ -28,3 +30,9 @@ CREATE TABLE image_update_watches (
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX image_update_watches_due ON image_update_watches (next_check_at) WHERE enabled;
+
+-- A deployment request that must not start a stopped resource (an image
+-- update's): checked again against the locked resource when it is
+-- dispatched after approval.
+ALTER TABLE deployment_requests
+    ADD COLUMN only_if_running BOOLEAN NOT NULL DEFAULT false;

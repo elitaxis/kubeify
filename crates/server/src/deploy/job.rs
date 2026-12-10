@@ -657,7 +657,15 @@ impl DeployHandler {
                 super::build::run(state, hub, &resource, &mut d, &mut stages, ctx).await?
             {
                 let cancelled = end.state == DeploymentState::Cancelled;
+                let skipped = (end.code.as_deref()
+                    == Some(super::image_updates::CONFIGURATION_CHANGED))
+                .then(|| end.message.clone().unwrap_or_default());
                 finish(state, &d, &mut stages, end).await?;
+                // An image update skipped: recorded on its watch once the
+                // deployment ended (see `image_updates::check`).
+                if let Some(m) = skipped {
+                    super::image_updates::skipped(state, resource.id, &m).await;
+                }
                 return if cancelled {
                     Err(JobError::Cancelled)
                 } else {
@@ -689,6 +697,35 @@ impl DeployHandler {
                 .image
                 .clone()
                 .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
+            // An image update pulls the digest it checked, as long as the
+            // resource still runs (and is set to) the checked tag.
+            let pin = match super::image_updates::pins_of(&d.config) {
+                Some(pins) if trigger == Trigger::Deploy => {
+                    let checked =
+                        match super::image_updates::check_pulled(&pins, &[(None, image.clone())]) {
+                            Ok(()) => {
+                                super::image_updates::check_current(state, &resource, &pins).await?
+                            }
+                            Err(m) => Err(m),
+                        };
+                    if let Err(m) = checked {
+                        let end =
+                            End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
+                        let done = finish(state, &d, &mut stages, end).await;
+                        // After the deployment ended (see `image_updates::check`).
+                        super::image_updates::skipped(state, resource.id, &m).await;
+                        return done;
+                    }
+                    pins.into_iter().find(|p| p.service.is_none())
+                }
+                _ => None,
+            };
+            let pull = match &pin {
+                Some(p) => super::image_updates::pinned_reference(p).ok_or_else(|| {
+                    JobError::permanent("the checked image reference is not valid")
+                })?,
+                None => image.clone(),
+            };
             let auth = own_auth(image.clone()).await?;
             set_stage(
                 &mut stages,
@@ -699,7 +736,7 @@ impl DeployHandler {
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
             let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
-                image: image.clone(),
+                image: pull.clone(),
                 auth,
             }));
             let rec = hub
@@ -727,6 +764,21 @@ impl DeployHandler {
                     return finish(state, &d, &mut stages, end).await;
                 }
             };
+            if let Some(p) = &pin
+                && !pinned.ends_with(&format!("@{}", p.digest))
+            {
+                let m = format!(
+                    "the server pulled {pinned}, not the checked digest {}",
+                    p.digest
+                );
+                return finish(
+                    state,
+                    &d,
+                    &mut stages,
+                    End::failed("image_digest_mismatch", m, true),
+                )
+                .await;
+            }
             let mut config = d.config.clone();
             config["image_digest"] = Value::String(pinned.clone());
             let hash = snapshot::hash_config(&config);

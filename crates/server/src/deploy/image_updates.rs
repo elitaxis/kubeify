@@ -10,20 +10,32 @@
 //!              │              never digests, built images or databases
 //!              ├─ HEAD /v2/<repo>/manifests/<tag>   (registry credentials;
 //!              │              bearer/basic challenge; 429 → Retry-After)
-//!              └─ new digest → ops::start(Deploy, origin image_update)
+//!              └─ new digest → ops::start(Deploy, origin image_update,
+//!                   the checked digests pinned in the snapshot)
 //!                   freeze windows, allowed sources, policies, quotas,
 //!                   approvals, health gate and automatic rollback apply
+//!  execution  (deploy job, also after an approval delay)
+//!              ├─ the watched services and tags still what the current
+//!              │   release runs and what the snapshot pulls? else skipped
+//!              │   (`configuration_changed`; the watch shows `skipped`)
+//!              └─ pulls `repo:tag@sha256:<checked>`: exactly what was checked
 //! ```
 //!
 //! - Only the tag the current release was deployed from is watched: an
 //!   image changed in the settings but not deployed yet is never shipped by
 //!   an image update.
+//! - The deployment pulls the digests the check found (pinned in its
+//!   snapshot as `image_update.pins`), never what the tag points at later.
 //! - A digest set is deployed once: when its deployment fails, the next
 //!   new digest starts another (no retry loop against a broken image).
 //! - Registry requests go through the notification channels' SSRF guard
 //!   (no loopback, link-local, metadata or Kubeify's own networks unless
 //!   allowed) and never follow redirects. `HEAD` manifest requests do not
 //!   count against Docker Hub's pull limit.
+//! - Credentials only go to the registry's own origin (scheme, host and
+//!   port). A bearer token realm on another origin receives them only when
+//!   it is the known token service of that registry ([`TOKEN_SERVICES`]);
+//!   any other realm is asked for an anonymous token.
 
 use std::time::Duration;
 
@@ -124,6 +136,136 @@ pub struct Watched {
     pub image: String,
     /// The digest the current release runs (`sha256:…`).
     pub current_digest: Option<String>,
+}
+
+/// A digest an image update checked: its deployment pulls exactly this
+/// (kept in the snapshot as `image_update.pins`, also while it waits for
+/// approval).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePin {
+    /// Compose stacks: the service.
+    pub service: Option<String>,
+    /// The reference as configured (a tag).
+    pub image: String,
+    /// The digest the check found (`sha256:…`).
+    pub digest: String,
+}
+
+/// The snapshot key the pins are kept under.
+pub const PINS_KEY: &str = "image_update";
+
+/// Puts `pins` into a snapshot.
+pub fn set_pins(config: &mut Value, pins: &[ImagePin]) {
+    config[PINS_KEY] = json!({ "pins": pins });
+}
+
+/// The pins of an image update's snapshot (`None`: not an image update).
+#[must_use]
+pub fn pins_of(config: &Value) -> Option<Vec<ImagePin>> {
+    serde_json::from_value(config.get(PINS_KEY)?.get("pins")?.clone()).ok()
+}
+
+/// `repo:tag@sha256:…`: the tag as configured, pulled by the checked
+/// digest.
+#[must_use]
+pub fn pinned_reference(pin: &ImagePin) -> Option<String> {
+    let d = kubeify_core::validate::image::Digest::parse(&pin.digest).ok()?;
+    Some(ImageRef::parse(&pin.image).ok()?.with_digest(d).to_string())
+}
+
+/// The code a skipped image update ends with.
+pub const CONFIGURATION_CHANGED: &str = "configuration_changed";
+
+fn pin_set(pins: &[ImagePin]) -> std::collections::BTreeSet<(Option<String>, String)> {
+    pins.iter()
+        .map(|p| (p.service.clone(), p.image.clone()))
+        .collect()
+}
+
+fn describe(set: &std::collections::BTreeSet<(Option<String>, String)>) -> String {
+    if set.is_empty() {
+        return "nothing".into();
+    }
+    set.iter()
+        .map(|(s, i)| {
+            s.as_ref()
+                .map_or_else(|| i.clone(), |s| format!("{s}: {i}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether the images a deployment would pull by tag (`(service, image)`)
+/// are exactly the ones the image update checked; else why not.
+///
+/// # Errors
+///
+/// The message to end the deployment with (`skipped: …`).
+pub fn check_pulled(pins: &[ImagePin], pulled: &[(Option<String>, String)]) -> Result<(), String> {
+    let want = pin_set(pins);
+    let got: std::collections::BTreeSet<_> = pulled.iter().cloned().collect();
+    if want == got {
+        Ok(())
+    } else {
+        Err(format!(
+            "skipped: the configuration changed since the image update was checked (it checked {}; the resource's settings now pull {}); deploy it to roll out the change",
+            describe(&want),
+            describe(&got)
+        ))
+    }
+}
+
+/// Whether the resource's current release still runs the tags the image
+/// update checked (no deploy or settings change of its images happened
+/// since); else why not.
+///
+/// # Errors
+///
+/// Database errors; `Ok(Err(message))` when it changed.
+pub async fn check_current(
+    state: &AppState,
+    r: &Resource,
+    pins: &[ImagePin],
+) -> Result<Result<(), String>, DbError> {
+    let watched = match watched(state, r).await? {
+        Ok(w) => w,
+        Err(why) => {
+            return Ok(Err(format!(
+                "skipped: the configuration changed since the image update was checked ({why})"
+            )));
+        }
+    };
+    let now: std::collections::BTreeSet<_> =
+        watched.into_iter().map(|w| (w.service, w.image)).collect();
+    let want = pin_set(pins);
+    Ok(if now == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "skipped: the configuration changed since the image update was checked (it checked {}; the current release runs {})",
+            describe(&want),
+            describe(&now)
+        ))
+    })
+}
+
+/// Records on the watch that its deployment did not run (`skipped`).
+pub async fn skipped(state: &AppState, id: ResourceId, message: &str) {
+    let r = watches::record(
+        &state.pool,
+        id,
+        &CheckResult {
+            result: "skipped",
+            message: Some(message),
+            latest: None,
+            triggered: None,
+            deployment: None,
+        },
+    )
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
+    }
 }
 
 fn digest_of(pinned: &str) -> Option<String> {
@@ -275,19 +417,55 @@ fn scheme_for(host: &str) -> &'static str {
     }
 }
 
-/// Whether a token realm may receive the registry credentials: the same
-/// host, or the same registrable domain (`auth.docker.io` for
-/// `registry-1.docker.io`, `ghcr.io` for `ghcr.io`).
+/// Registries whose token service is on another origin: (registry host,
+/// token service host). Their realms receive the registry's credentials
+/// over HTTPS on the default port. Docker Hub's registry hosts use
+/// `auth.docker.io`; GitLab's registry uses `gitlab.com`. GHCR, Quay,
+/// GCR/Artifact Registry, ACR and public ECR serve their token endpoint on
+/// the registry host itself (the same origin).
+pub const TOKEN_SERVICES: &[(&str, &str)] = &[
+    ("registry-1.docker.io", "auth.docker.io"),
+    ("index.docker.io", "auth.docker.io"),
+    ("registry.gitlab.com", "gitlab.com"),
+];
+
+/// Scheme, host and port of a URL (the default port when none is given).
+fn origin(u: &Url) -> Option<(String, String, u16)> {
+    Some((
+        u.scheme().to_owned(),
+        u.host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase(),
+        u.port_or_known_default()?,
+    ))
+}
+
+/// Whether a token realm may receive the registry credentials: the
+/// registry's exact origin (scheme, host and port), or the known token
+/// service of the registry ([`TOKEN_SERVICES`], HTTPS on port 443).
 fn realm_trusted(realm: &Url, registry_host: &str) -> bool {
-    let Some(realm_host) = realm.host_str() else {
+    let scheme = scheme_for(registry_host);
+    let Some(registry) = Url::parse(&format!("{scheme}://{registry_host}/"))
+        .ok()
+        .as_ref()
+        .and_then(origin)
+    else {
         return false;
     };
-    let reg = registry_host.split(':').next().unwrap_or(registry_host);
-    let site = |h: &str| -> String {
-        let labels: Vec<&str> = h.split('.').collect();
-        labels[labels.len().saturating_sub(2)..].join(".")
+    let Some(realm) = origin(realm) else {
+        return false;
     };
-    realm_host == reg || (realm_host.contains('.') && site(realm_host) == site(reg))
+    if realm == registry {
+        return true;
+    }
+    realm.0 == "https"
+        && realm.2 == 443
+        && registry.0 == "https"
+        && registry.2 == 443
+        && TOKEN_SERVICES
+            .iter()
+            .any(|(reg, svc)| *reg == registry.1 && *svc == realm.1)
 }
 
 /// Parses a `WWW-Authenticate` challenge: the scheme and its parameters.
@@ -480,7 +658,11 @@ async fn token(
         );
     }
     let mut headers = vec![("user-agent", ua.to_owned())];
-    if let Some(b) = basic.filter(|_| realm_trusted(&realm, registry_host)) {
+    // Credentials only go to the registry's origin or its known token
+    // service; another realm is asked for an anonymous token.
+    let trusted = realm_trusted(&realm, registry_host);
+    let withheld = basic.is_some() && !trusted;
+    if let Some(b) = basic.filter(|_| trusted) {
         headers.push(("authorization", b.to_owned()));
     }
     let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
@@ -490,6 +672,12 @@ async fn token(
             message: "the registry's token service is rate limiting requests".into(),
             retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
         });
+    }
+    if withheld && matches!(status, 401 | 403) {
+        return Err(RegistryError::new(format!(
+            "the registry's token service ({}) is not on the registry's own address, so Kubeify does not send it the registry credentials, and it refused an anonymous token",
+            realm.host_str().unwrap_or_default()
+        )));
     }
     if !(200..300).contains(&status) {
         return Err(RegistryError::new(if matches!(status, 401 | 403) {
@@ -562,6 +750,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         }
     };
     let mut latest = Vec::new();
+    let mut pins: Vec<ImagePin> = Vec::new();
     let mut changed: Vec<(&Watched, String)> = Vec::new();
     for w in &list {
         let what = w
@@ -597,6 +786,11 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             }
         };
         latest.push(json!({"service": w.service, "image": w.image, "digest": digest}));
+        pins.push(ImagePin {
+            service: w.service.clone(),
+            image: w.image.clone(),
+            digest: digest.clone(),
+        });
         if w.current_digest.as_deref() != Some(digest.as_str()) {
             changed.push((w, digest));
         }
@@ -682,7 +876,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let started = start(state, &r, origin, &fingerprint, &summary).await?;
+    let started = start(state, &r, origin, pins, &fingerprint, &summary).await?;
     let awaiting = matches!(started, Started::Request(_));
     match started {
         Started::Deploy(d) | Started::Request(d) => {
@@ -694,6 +888,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                     crate::deploy::ops::resource_audit(&r),
                 )
                 .metadata(json!({
+                    // `to` is what the deployment pulls (pinned).
                     "images": changed.iter().map(|(w, d)| json!({
                         "service": w.service, "image": w.image,
                         "from": w.current_digest, "to": d,
@@ -721,6 +916,14 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                 },
             )
             .await?;
+            // A deployment skipped before this was recorded (its job records
+            // `skipped` after ending it): keep that the latest result.
+            if let Some(dep) = d.0
+                && let Some(x) = db::get_deployment(&state.pool, dep).await?
+                && x.error_code.as_deref() == Some(CONFIGURATION_CHANGED)
+            {
+                skipped(state, id, x.error_message.as_deref().unwrap_or_default()).await;
+            }
         }
         Started::Waiting(why) => {
             watches::record(
@@ -728,6 +931,20 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                 id,
                 &CheckResult {
                     result: "waiting",
+                    message: Some(&format!("{summary}: {why}")),
+                    latest: Some(&latest),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+        }
+        Started::Skipped(why) => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "skipped",
                     message: Some(&format!("{summary}: {why}")),
                     latest: Some(&latest),
                     triggered: None,
@@ -789,12 +1006,15 @@ enum Started {
     Waiting(String),
     /// Refused by the deploy controls (policy, allowed sources, quotas).
     Refused(String),
+    /// The saved settings no longer run the checked tags.
+    Skipped(String),
 }
 
 async fn start(
     state: &AppState,
     r: &Resource,
     origin: DeployOrigin,
+    pins: Vec<ImagePin>,
     fingerprint: &str,
     summary: &str,
 ) -> Result<Started, ApiError> {
@@ -813,6 +1033,7 @@ async fn start(
         idempotency_key: Some(format!("image-update:{key}")),
         reason: Some(format!("image update: {summary}")),
         only_if_running: true,
+        image_pins: pins,
         ..Request::new(Trigger::Deploy)
     };
     match crate::deploy::ops::start(state, &caller, r, &project, &env, req).await {
@@ -823,7 +1044,9 @@ async fn start(
         Err(e) => {
             let reason = e.reason();
             let message = problem_text(&e);
-            if reason == Some("frozen") || e.status() == http::StatusCode::CONFLICT {
+            if reason == Some(CONFIGURATION_CHANGED) {
+                Ok(Started::Skipped(message))
+            } else if reason == Some("frozen") || e.status() == http::StatusCode::CONFLICT {
                 Ok(Started::Waiting(message))
             } else if e.status().is_server_error() {
                 Err(e)
@@ -878,19 +1101,76 @@ mod tests {
     }
 
     #[test]
-    fn credentials_only_go_to_the_registry_site() {
+    fn credentials_only_go_to_the_registry_origin() {
         let u = |s: &str| Url::parse(s).unwrap();
+        // Docker Hub's and GitLab's known token services.
         assert!(realm_trusted(
             &u("https://auth.docker.io/token"),
             "registry-1.docker.io"
         ));
+        assert!(realm_trusted(
+            &u("https://auth.docker.io/token"),
+            "index.docker.io"
+        ));
+        assert!(realm_trusted(
+            &u("https://gitlab.com/jwt/auth"),
+            "registry.gitlab.com"
+        ));
+        // The same origin.
         assert!(realm_trusted(&u("https://ghcr.io/token"), "ghcr.io"));
+        assert!(realm_trusted(&u("https://quay.io/v2/auth"), "quay.io"));
         assert!(realm_trusted(
             &u("https://reg.example.com:5000/t"),
             "reg.example.com:5000"
         ));
+        assert!(realm_trusted(
+            &u("http://127.0.0.1:5000/token"),
+            "127.0.0.1:5000"
+        ));
+        // Another host.
         assert!(!realm_trusted(&u("https://evil.io/token"), "ghcr.io"));
         assert!(!realm_trusted(&u("https://ghcr.io.evil.io/t"), "ghcr.io"));
+        // A shared public suffix is no common owner.
+        assert!(!realm_trusted(
+            &u("https://auth.other.co.uk/token"),
+            "registry.example.co.uk"
+        ));
+        assert!(!realm_trusted(
+            &u("https://evil.co.uk/token"),
+            "registry.example.co.uk"
+        ));
+        // Same registrable domain, other host: not without an entry.
+        assert!(!realm_trusted(
+            &u("https://auth.example.com/token"),
+            "registry.example.com"
+        ));
+        // Another port or scheme on the registry host.
+        assert!(!realm_trusted(
+            &u("https://reg.example.com:8443/t"),
+            "reg.example.com:5000"
+        ));
+        assert!(!realm_trusted(
+            &u("https://reg.example.com/t"),
+            "reg.example.com:5000"
+        ));
+        assert!(!realm_trusted(
+            &u("https://reg.example.com:5000/t"),
+            "reg.example.com"
+        ));
+        assert!(!realm_trusted(&u("http://ghcr.io/token"), "ghcr.io"));
+        // The known token service only for its registry, on HTTPS:443.
+        assert!(!realm_trusted(
+            &u("https://auth.docker.io/token"),
+            "ghcr.io"
+        ));
+        assert!(!realm_trusted(
+            &u("https://auth.docker.io:8443/token"),
+            "registry-1.docker.io"
+        ));
+        assert!(!realm_trusted(
+            &u("http://auth.docker.io/token"),
+            "registry-1.docker.io"
+        ));
     }
 
     #[test]
@@ -903,6 +1183,45 @@ mod tests {
         assert_eq!(
             api_host(&ImageRef::parse("nginx:1").unwrap()),
             "registry-1.docker.io"
+        );
+    }
+
+    #[test]
+    fn pins_are_kept_in_the_snapshot_and_compared_by_service_and_tag() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let pin = |s: Option<&str>, i: &str| ImagePin {
+            service: s.map(str::to_owned),
+            image: i.to_owned(),
+            digest: d.clone(),
+        };
+        let pins = vec![pin(Some("web"), "nginx:1.29"), pin(Some("db"), "redis:7")];
+        let mut config = json!({"spec": {}});
+        assert_eq!(pins_of(&config), None);
+        set_pins(&mut config, &pins);
+        assert_eq!(pins_of(&config).as_deref(), Some(&pins[..]));
+        assert_eq!(
+            pinned_reference(&pins[0]).as_deref(),
+            Some(format!("docker.io/library/nginx:1.29@{d}").as_str())
+        );
+        let pulled = |v: &[(&str, &str)]| -> Vec<(Option<String>, String)> {
+            v.iter()
+                .map(|(s, i)| (Some((*s).to_owned()), (*i).to_owned()))
+                .collect()
+        };
+        assert!(check_pulled(&pins, &pulled(&[("db", "redis:7"), ("web", "nginx:1.29")])).is_ok());
+        // A saved, undeployed image change of a watched service.
+        let e =
+            check_pulled(&pins, &pulled(&[("db", "redis:7"), ("web", "nginx:1.30")])).unwrap_err();
+        assert!(e.starts_with("skipped: the configuration changed"), "{e}");
+        assert!(e.contains("web: nginx:1.30"), "{e}");
+        // A service added or removed.
+        assert!(check_pulled(&pins, &pulled(&[("web", "nginx:1.29")])).is_err());
+        assert!(
+            check_pulled(
+                &pins,
+                &pulled(&[("db", "redis:7"), ("web", "nginx:1.29"), ("x", "busybox:1")])
+            )
+            .is_err()
         );
     }
 

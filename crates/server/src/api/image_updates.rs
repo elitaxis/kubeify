@@ -54,7 +54,9 @@ pub struct ImageUpdatesView {
     /// The next check (while enabled).
     #[serde(with = "time::serde::rfc3339::option")]
     pub next_check_at: Option<OffsetDateTime>,
-    /// `up_to_date`, `update_found`, `waiting`, `not_eligible` or `error`.
+    /// `up_to_date`, `update_found`, `waiting`, `skipped` (its deployment
+    /// did not run: the configuration changed after the check),
+    /// `not_eligible` or `error`.
     pub last_result: Option<String>,
     /// What the last check found or why it failed.
     pub last_message: Option<String>,

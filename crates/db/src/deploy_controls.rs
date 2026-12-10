@@ -642,6 +642,9 @@ pub struct DeploymentRequest {
     pub error_message: Option<String>,
     /// A database exposure change applied when the request is dispatched.
     pub pending_exposure: Option<Value>,
+    /// Not dispatched when the resource is stopped by then (an image
+    /// update's request).
+    pub only_if_running: bool,
 }
 
 impl DeploymentRequest {
@@ -709,6 +712,8 @@ pub struct NewDeploymentRequest<'a> {
     pub ttl_seconds: i32,
     /// Database exposure applied at dispatch.
     pub pending_exposure: Option<&'a Value>,
+    /// Not dispatched when the resource is stopped by then.
+    pub only_if_running: bool,
 }
 
 /// Inserts a request with the next number (call with the resource locked).
@@ -721,11 +726,12 @@ pub async fn insert_request(
                number, trigger, required_approvals, approver_role_id, origin, rollback_to,
                release_id, source_deployment_id, image, image_digest, config, config_hash,
                secrets_ciphertext, replicas, base_deployment_id, diff, override_freeze, reason,
-               idempotency_key, requested_by, requested_label, expires_at, pending_exposure)
+               idempotency_key, requested_by, requested_label, expires_at, pending_exposure,
+               only_if_running)
            VALUES ($1, $2, $3, $4, $5,
                (SELECT COALESCE(MAX(number), 0) + 1 FROM deployment_requests WHERE resource_id = $5),
                $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-               $23, $24, $25, now() + make_interval(secs => $26), $27)"#,
+               $23, $24, $25, now() + make_interval(secs => $26), $27, $28)"#,
         r.id,
         r.org_id as OrgId,
         r.project_id as ProjectId,
@@ -753,6 +759,7 @@ pub async fn insert_request(
         r.requested_label,
         f64::from(r.ttl_seconds),
         r.pending_exposure,
+        r.only_if_running,
     )
     .execute(conn)
     .await?;
@@ -776,7 +783,7 @@ pub async fn get_request<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running
            FROM deployment_requests WHERE id = $1"#,
         id,
     )
@@ -871,7 +878,7 @@ pub async fn list_requests<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running
            FROM deployment_requests
            WHERE org_id = $1
              AND ($2::uuid IS NULL OR project_id = $2)
@@ -886,6 +893,60 @@ pub async fn list_requests<'e>(
         f.resource_id as Option<ResourceId>,
         &f.states,
         f.limit,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// A pending request someone may still decide (see [`awaiting_decision`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undecided {
+    /// The request.
+    pub id: Uuid,
+    /// Its environment's project.
+    pub project_id: ProjectId,
+    /// Its environment.
+    pub environment_id: EnvironmentId,
+    /// Its resource.
+    pub resource_id: ResourceId,
+    /// The resource's project (its `resource:read` target).
+    pub resource_project_id: ProjectId,
+    /// The resource's environment.
+    pub resource_environment_id: EnvironmentId,
+    /// Approver role the environment requires.
+    pub approver_role_id: Option<Uuid>,
+    /// Requester.
+    pub requested_by: Option<UserId>,
+}
+
+/// Pending requests of `org` that `user` neither made nor decided yet,
+/// newest first, at most `limit`: the candidates of an approver's "waiting
+/// for you" count (one query; the caller applies the permission checks).
+pub async fn awaiting_decision<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+    user: UserId,
+    limit: i64,
+) -> Result<Vec<Undecided>, DbError> {
+    Ok(sqlx::query_as!(
+        Undecided,
+        r#"SELECT dr.id, dr.project_id AS "project_id: ProjectId",
+                  dr.environment_id AS "environment_id: EnvironmentId",
+                  dr.resource_id AS "resource_id: ResourceId",
+                  r.project_id AS "resource_project_id: ProjectId",
+                  r.environment_id AS "resource_environment_id: EnvironmentId",
+                  dr.approver_role_id, dr.requested_by AS "requested_by: UserId"
+           FROM deployment_requests dr
+           JOIN resources r ON r.id = dr.resource_id
+           WHERE dr.org_id = $1 AND dr.state = 'pending'
+             AND dr.requested_by IS DISTINCT FROM $2
+             AND NOT EXISTS (SELECT 1 FROM deployment_approvals a
+                             WHERE a.request_id = dr.id AND a.user_id = $2)
+           ORDER BY dr.created_at DESC, dr.id DESC
+           LIMIT $3"#,
+        org as OrgId,
+        user as UserId,
+        limit,
     )
     .fetch_all(e)
     .await?)

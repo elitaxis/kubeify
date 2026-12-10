@@ -609,6 +609,101 @@ async fn every_replacement_keeps_a_healthy_replica() {
     .await
     .unwrap();
     assert_eq!(audit, 1);
+    // It pulled exactly the digest the check found (pinned in its
+    // snapshot); the audit names the digest that was deployed.
+    let (pinned, audited): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT config->'image_update'->'pins'->0->>'digest'
+                 FROM deployments WHERE id = $1::uuid),
+                (SELECT metadata->'images'->0->>'to' FROM audit_log
+                 WHERE action = 'resource.image_update' AND target_id = $2)",
+    )
+    .bind(&upd_id)
+    .bind(&rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pinned.as_deref(), Some(latest.as_str()));
+    assert_eq!(audited.as_deref(), Some(latest.as_str()));
+
+    // A compose stack watching the tag, whose saved (undeployed) settings
+    // now pull another tag: the new digest of the deployed tag never ships
+    // the undeployed change; the update is skipped.
+    let watched = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({
+                "name": "Watched", "slug": format!("watched{suffix}"), "kind": "app",
+                "placement": {"server_id": server_id},
+                "spec": {"source": {"type": "compose",
+                                    "inline": format!("services:\n  web:\n    image: {tagged}\n")}}
+            }),
+        )
+        .await,
+        201,
+    );
+    let wid = watched["id"].as_str().unwrap().to_owned();
+    let wd = expect(
+        &api.post(&format!("/api/v1/resources/{wid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let wd_id = deployment_id(&wd);
+    let wd = wait_deployment(&api, &wd_id).await;
+    assert_eq!(
+        wd["state"],
+        "succeeded",
+        "{wd}\n{}",
+        logs(&api, &wd_id).await
+    );
+    expect(
+        &api.put(
+            &format!("/api/v1/resources/{wid}/image-updates"),
+            json!({"enabled": true, "interval_minutes": 60}),
+        )
+        .await,
+        200,
+    );
+    let mut spec = watched["spec"].clone();
+    spec["source"]["inline"] = json!(format!(
+        "services:\n  web:\n    image: localhost:{reg_port}/team/web:canary\n"
+    ));
+    expect(
+        &api.patch(&format!("/api/v1/resources/{wid}"), json!({"spec": spec}))
+            .await,
+        200,
+    );
+    push(NGINX_OLD);
+    let checked = expect(
+        &api.post(
+            &format!("/api/v1/resources/{wid}/image-updates/check"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(checked["last_result"], "update_found", "{checked}");
+    let skipped_id = checked["last_deployment_id"].as_str().unwrap().to_owned();
+    let sk = wait_deployment(&api, &skipped_id).await;
+    assert_eq!(sk["state"], "cancelled", "{sk}");
+    assert_eq!(sk["error_code"], "configuration_changed", "{sk}");
+    let iu = expect(
+        &api.get(&format!("/api/v1/resources/{wid}/image-updates"))
+            .await,
+        200,
+    );
+    assert_eq!(iu["last_result"], "skipped", "{iu}");
+    assert!(
+        iu["last_message"]
+            .as_str()
+            .unwrap()
+            .starts_with("skipped: the configuration changed"),
+        "{iu}"
+    );
+    // The stack still runs the release it had.
+    assert_eq!(
+        expect(&api.get(&format!("/api/v1/resources/{wid}")).await, 200)["current_deployment_id"],
+        wd_id.as_str()
+    );
 
     // Roll back to the first release.
     op(

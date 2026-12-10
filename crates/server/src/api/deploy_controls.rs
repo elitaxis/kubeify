@@ -1551,17 +1551,34 @@ pub(crate) async fn request_views(
     for a in dc::approvals_of(&state.pool, &ids).await? {
         decisions.entry(a.request_id).or_default().push(a);
     }
-    let mut resources: BTreeMap<ResourceId, Option<ddb::Resource>> = BTreeMap::new();
-    let mut envs: BTreeMap<EnvironmentId, Option<Environment>> = BTreeMap::new();
+    // The requests' resources and environments, in one query each.
+    let resource_ids: Vec<ResourceId> = rows
+        .iter()
+        .map(|r| r.resource_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let env_ids: Vec<EnvironmentId> = rows
+        .iter()
+        .map(|r| r.environment_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let resources: BTreeMap<ResourceId, ddb::Resource> =
+        ddb::get_resources(&state.pool, &resource_ids)
+            .await?
+            .into_iter()
+            .map(|x| (x.id, x))
+            .collect();
+    let envs: BTreeMap<EnvironmentId, Environment> =
+        tenancy::get_environments(&state.pool, &env_ids)
+            .await?
+            .into_iter()
+            .map(|x| (x.id, x))
+            .collect();
     let mut items = Vec::new();
     for r in &rows {
-        if let std::collections::btree_map::Entry::Vacant(e) = resources.entry(r.resource_id) {
-            e.insert(ddb::get_resource(&state.pool, r.resource_id).await?);
-        }
-        if let std::collections::btree_map::Entry::Vacant(e) = envs.entry(r.environment_id) {
-            e.insert(tenancy::get_environment(&state.pool, r.environment_id).await?);
-        }
-        let res = resources.get(&r.resource_id).and_then(Option::as_ref);
+        let res = resources.get(&r.resource_id);
         let visible = res.is_some_and(|x| {
             authz::authorize(
                 &caller.actor,
@@ -1573,7 +1590,7 @@ pub(crate) async fn request_views(
         if !visible {
             continue;
         }
-        let env = envs.get(&r.environment_id).and_then(Option::as_ref);
+        let env = envs.get(&r.environment_id);
         let v = build_view(
             caller,
             r,

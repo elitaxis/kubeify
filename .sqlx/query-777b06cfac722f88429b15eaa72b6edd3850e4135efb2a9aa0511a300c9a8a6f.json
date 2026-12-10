@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n                  environment_id AS \"environment_id: EnvironmentId\", resource_id AS \"resource_id: ResourceId\",\n                  number, trigger, state, required_approvals, approver_role_id, origin,\n                  rollback_to AS \"rollback_to: DeploymentId\", release_id AS \"release_id: DeploymentId\",\n                  source_deployment_id AS \"source_deployment_id: DeploymentId\", image, image_digest,\n                  config, config_hash, NULL::bytea AS \"secrets_ciphertext?\", replicas,\n                  base_deployment_id AS \"base_deployment_id: DeploymentId\", diff, override_freeze,\n                  reason, idempotency_key, requested_by AS \"requested_by: UserId\", requested_label,\n                  created_at, expires_at, decided_at, decided_by AS \"decided_by: UserId\",\n                  decided_label, decision_reason, deployment_id AS \"deployment_id: DeploymentId\",\n                  superseded_by, error_code, error_message, pending_exposure\n           FROM deployment_requests\n           WHERE org_id = $1\n             AND ($2::uuid IS NULL OR project_id = $2)\n             AND ($3::uuid IS NULL OR environment_id = $3)\n             AND ($4::uuid IS NULL OR resource_id = $4)\n             AND (cardinality($5::text[]) = 0 OR state = ANY($5))\n           ORDER BY created_at DESC, id DESC\n           LIMIT $6",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n                  environment_id AS \"environment_id: EnvironmentId\", resource_id AS \"resource_id: ResourceId\",\n                  number, trigger, state, required_approvals, approver_role_id, origin,\n                  rollback_to AS \"rollback_to: DeploymentId\", release_id AS \"release_id: DeploymentId\",\n                  source_deployment_id AS \"source_deployment_id: DeploymentId\", image, image_digest,\n                  config, config_hash, NULL::bytea AS \"secrets_ciphertext?\", replicas,\n                  base_deployment_id AS \"base_deployment_id: DeploymentId\", diff, override_freeze,\n                  reason, idempotency_key, requested_by AS \"requested_by: UserId\", requested_label,\n                  created_at, expires_at, decided_at, decided_by AS \"decided_by: UserId\",\n                  decided_label, decision_reason, deployment_id AS \"deployment_id: DeploymentId\",\n                  superseded_by, error_code, error_message, pending_exposure, only_if_running\n           FROM deployment_requests\n           WHERE org_id = $1\n             AND ($2::uuid IS NULL OR project_id = $2)\n             AND ($3::uuid IS NULL OR environment_id = $3)\n             AND ($4::uuid IS NULL OR resource_id = $4)\n             AND (cardinality($5::text[]) = 0 OR state = ANY($5))\n           ORDER BY created_at DESC, id DESC\n           LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -415,6 +415,17 @@
             "name": "pending_exposure"
           }
         }
+      },
+      {
+        "ordinal": 38,
+        "name": "only_if_running",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "only_if_running"
+          }
+        }
       }
     ],
     "parameters": {
@@ -465,8 +476,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "cdda572d931d978463bd9da90e6111e46445c2c598548221293cff8194b2beeb"
+  "hash": "777b06cfac722f88429b15eaa72b6edd3850e4135efb2a9aa0511a300c9a8a6f"
 }
