@@ -477,6 +477,7 @@ Without the installer, set the server settings yourself
 | `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), the HTTP-01 challenge route for other servers' edges and clusters, and the managed registry's token endpoint for k3s nodes (`/registry/token`), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
+| `8450/tcp`, `8451/tcp` on the mesh address only | `kubeify-edge` mesh entrypoints (`meshweb`, `meshsecure`) | Route from any server (n60): other servers' edges forward the domains this server runs here (plain HTTP to 8450, TLS passed through with PROXY protocol to 8451). Bound to the mesh address, trusted only from the mesh's ranges; the host firewall accepts the mesh interface and never lists them as public. Nothing to open in cloud firewalls. |
 | `8449/tcp` on the mesh address only | `kubeify-agent` mesh backup store (servers used as a mesh backup destination) | Other agents write backups here over the mesh (TLS 1.3, mutual node certificates, a token per destination). Port `backup_settings.mesh_store_port`; it may never equal the managed registry's port. Nothing to open in cloud firewalls. |
 
 Every server's `kubeify-edge` serves app domains on 80 and 443 (on a
@@ -682,15 +683,70 @@ through to the installer's Traefik, so the panel domain still works on 443.
 Re-run `kubeify install` (repair) on hosts installed before this release so
 the installer's Traefik keeps the panel's client addresses in that setup.
 
-**DNS.** For each domain create an `A` (and `AAAA`) record pointing at the
-public address of the server the app runs on (or a `CNAME` to a name that
-does). A wildcard base for generated names needs `*.apps.example.com` →
+**DNS.** With *route from any server* (on by default once the private
+mesh is up), every server's edge answers every domain: a request that
+reaches a server not running the app is passed over the mesh to the one
+that does (TLS untouched, certificates stay on the app's server). So point
+each domain at **any** Kubeify server, or, simpler, at one **ingress host
+name** (next paragraph). With the setting off, create an `A` (and `AAAA`)
+record pointing at the public address of the server the app runs on (or a
+`CNAME` to a name that does). A wildcard base for generated names needs `*.apps.example.com` →
 your servers. The Domains tab checks DNS and shows a hint ("points here",
 "points elsewhere", "not resolving"); it never blocks saving. Behind NAT,
 set the server's public address in *Server → Settings → Domains and edge
 router* so the hints (and sslip.io-style names) use it. Certificates are
 issued automatically once the name resolves (HTTP-01 on port 80; wildcards
 need a DNS provider) — see "TLS certificates".
+
+**One ingress name for everything** (n60). Example: the panel at
+`cloud.example.com`, apps on one or more node servers, everything served
+through `prod.example.com`:
+
+1. DNS: `prod.example.com` → `A`/`AAAA` records of one or more Kubeify
+   servers (the control-plane host and/or nodes; more records spread the
+   load and survive one server being down). Then `*.example.com` and each
+   app domain → `CNAME prod.example.com`. Cloudflare's proxy (orange cloud)
+   is fine: Cloudflare connects with the app's name as SNI, which is all
+   the edges need; keep Cloudflare's SSL mode at *Full (strict)* once the
+   certificates are issued.
+2. *Settings → Instance → Domains → Ingress*: keep *Route from any server*
+   on and set *Ingress host name* to `prod.example.com`. Domain dialogs then
+   say "CNAME to prod.example.com", and the DNS check accepts names that
+   resolve like it (or to any Kubeify server).
+3. Certificates need nothing more: HTTP-01 challenges are answered by every
+   edge for every name (the control plane holds the tokens), so it does not
+   matter which server the CA (or Cloudflare) reaches.
+4. The panel domain may also land on a node (through `*.example.com`): node
+   edges pass it on to the control plane.
+
+Ports: nothing new to open publicly (80 and 443 on every server, as
+before); the forwarding uses 8450/8451 on the mesh only. Requirements and
+limits: the private mesh (WireGuard or Tailscale) and agents of this
+release on every server (older agents keep per-server routing, and their
+routes with middlewares or HTTPS backends are not served until updated:
+update the agents first); build servers and Kubernetes nodes do not
+forward; a server dedicated to an organization forwards only its names;
+Kubernetes environments' domains point at their cluster as before.
+Turning the setting on recreates each edge once (about a second). If the
+app's server is unreachable, plain HTTP answers 502/504 within 3 seconds
+and HTTPS connections are closed.
+
+**Generated names under your apex.** On an instance with one organization,
+the organization's wildcard base (*Settings → Domains and certificates →
+Generated domains*) may be the apex itself, `example.com`, even with the
+panel at `cloud.example.com`: generated names skip the panel's name and the
+organization can still add custom names like `app.example.com` (n63).
+
+**Middlewares** (n61). *Settings → Domains and certificates →
+Middlewares* defines reusable steps (forward auth, basic auth, IP
+allowlists, headers, rate limits, redirects); a domain's dialog attaches
+them in order. A forward-auth service such as TinyAuth must be reachable
+at a public `https://` name (e.g.
+`https://auth.example.com/api/auth/traefik`), not an internal container
+name: the edge runs next to every app on its server. A domain whose app
+serves only HTTPS (a self-signed one, e.g. Warpgate's web UI) sets
+*Backend protocol* to HTTPS and, for a self-signed certificate, *Skip the
+backend's certificate check* (Docker mode only) (n62).
 
 **Panel domain** (D8). After install the dashboard is on the bootstrap port
 (`https://<host>:8443`, self-signed certificate). To serve it under your own

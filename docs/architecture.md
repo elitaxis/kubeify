@@ -1395,8 +1395,9 @@ upgrade the agent finds them by label once.
 Per domain `d`: routers `d-<id>-tls` (`websecure`, `tls: {}`) and
 `d-<id>-web` (`web`: the shared `kubeify-https-redirect`, or the same chain
 as HTTPS when the redirect is off), alias routers for the www name, and the
-middleware chain **IP allowlist → rate limit → basic auth → strip prefix →
-headers** (denied clients spend no rate budget and cannot guess passwords).
+middleware chain **IP allowlist → rate limit → basic auth → named
+middlewares (n61) → strip prefix → headers** (denied clients spend no rate
+budget and cannot guess passwords).
 A domain with an IP allowlist gets its routers' rule extended with
 `&& !ClientIP(<local ranges>)` and a twin router `d-<id>-tls-local` (and
 `-web-local` without the redirect) with `&& ClientIP(<local ranges>)`, the
@@ -1547,6 +1548,46 @@ the certificates leader on every confirmation). The wait is bounded: a name
 routed more than 5 minutes ago (`ROUTE_SETTLE`) is ordered regardless. The edge's default
 network is Docker's `bridge`, not a workload network, so the host firewall's
 workload→mesh drop does not apply to it.
+
+**Route from any server** (n60, `kubeify_core::routing::forward`). With
+the instance setting on (default) and a mesh, every app server's edge
+(build servers and Kubernetes nodes excluded) gets two more entrypoints,
+published on its mesh address only: `meshweb` (8450, trusts
+`X-Forwarded-*` from the mesh ranges) and `meshsecure` (8451, trusts PROXY
+v2 from the mesh ranges). Its local routers listen there too (`d-<id>-tls`
+on `websecure` + `meshsecure`, `d-<id>-mesh` on `meshweb` with the
+`X-Forwarded-For`-reading variants of allowlists and rate limits, never a
+redirect). The document's `forwarding` section lists, per other server
+(`peers`: key and mesh address), the TLS names to pass through
+(`x-<hash>` TCP routers on `websecure`, `HostSNI`/`HostSNIRegexp`,
+priorities 300 panel > 200 exact > 100 wildcard, wildcards excluding names
+this edge terminates, `!ClientIP(<own containers>)` for allowlisted
+names), the port 80 routes (`f-<hash>-web`: the HTTPS redirect answered
+locally, else HTTP to the owner's `meshweb`), relays (a host split across
+servers by path: the primary terminates and sends the other owners' paths
+to their `meshweb`) and, off control-plane hosts, the panel names (to the
+control-plane hosts' `meshsecure`, where `kubeify-control-plane-tls`
+passes them to the installer's Traefik). Peer transports dial for 3 s
+(`kubeify-mesh-tcp` with PROXY v2, `kubeify-mesh-http`). Forwarding routers
+never listen on the mesh entrypoints, so nothing loops. The control plane
+computes the plan when it builds each document (`routing::forwarding`:
+`db::routed_everywhere`, eligible servers with the agent capability
+`routing_mesh_ingress` and a mesh address from `servers.mesh`); a domain
+written, removed or moved re-syncs every server once per burst
+(`routing::peers_changed`), and a server whose document hash did not change
+gets no push.
+
+**Named middlewares and backends** (n61, n62). An org's
+`routing_middlewares` (typed `MiddlewareConfig`; basic auth sealed under
+`routing.middleware.basic_auth`) are attached in order through
+`domain_middlewares`. The document carries the configurations a server's
+routes use (`middlewares`, basic auth decrypted to `user:hash` lines) and
+each route lists their keys; the edge renders them once as `m-<id>` (and
+`m-<id>-mesh` for address-based ones). Chain: allowlist → rate limit →
+basic auth → named middlewares → strip prefix → headers. A route's
+`upstream` (`http`/`https`, skip-verify) selects its service (`h-`, `hs-`,
+`hk-` + the shared `kubeify-upstream-insecure` transport). Agents without
+`routing_mesh_ingress` never get routes that use either (left out, logged).
 
 **Firewall.** The agent adds the edge's published host ports (raw ports and
 `web`/`websecure` once routed) to the public TCP/UDP set, like Phase 3

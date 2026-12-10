@@ -2354,6 +2354,40 @@ What changes in exposure:
   connections come from), so the panel still sees real client addresses for
   sign-in rate limits; on an older install the edge sends no PROXY header
   (panel clients then share the edge's address until `kubeify repair`).
+- **Route from any server (n60).** Every app server's edge also listens on
+  `meshweb` (8450) and `meshsecure` (8451), published on its mesh address
+  only (the host firewall never lists them as public). `meshsecure` trusts
+  PROXY v2 and `meshweb` trusts `X-Forwarded-*` only from the mesh's ranges
+  (the WireGuard overlay CIDR or the configured Tailscale prefixes); the
+  public entrypoints trust neither, so a client's own `X-Forwarded-For` is
+  dropped and an allowlist on the owning edge sees the real client either
+  way (`route_from_any_server.rs` checks both paths and the spoof against
+  real Traefik). Other servers' TLS is passed through, never terminated:
+  no certificate or key leaves the server that owns the name, and a
+  forwarding edge sees only SNI and encrypted bytes. Plain HTTP that a
+  domain serves without the HTTPS redirect does cross the receiving server
+  (inside the mesh tunnel between the two). Each document lists the other
+  servers' host names and paths only (no middlewares, headers or secrets);
+  a server dedicated to an org forwards only that org's names. The mesh
+  entrypoints carry only the server's own routes, so a forwarding loop
+  cannot form. Since a tailnet may hold other devices, with Tailscale the
+  trust extends to the configured tailnet prefixes; keep Kubeify's tailnet
+  ACLs tight. Agents that do not announce the capability get none of it.
+- **Named middlewares (n61) and HTTPS backends (n62).** Typed fields only,
+  validated in the API and again by the agent; no raw Traefik options and no
+  template characters reach a file. A forward-auth address must be an
+  `https://` URL with a public host name or public IP address: the edge is
+  attached to every environment network and to the control plane's
+  network, so an internal name or a private, loopback, link-local or CGNAT
+  address would let one org's middleware query (and copy response headers
+  from) another org's containers; with certificate verification a public
+  name that resolves to an internal address fails the TLS handshake.
+  Basic-auth middlewares are hashed and sealed like domain basic auth
+  (`routing.middleware.basic_auth`, bound to the middleware ID). Routes
+  using middlewares are never sent to agents of earlier releases (which
+  would ignore them). Skipping an HTTPS backend's certificate check is a
+  per-domain choice that only affects the hop from the edge to that
+  container.
 - **The agents' endpoints keep precedence on 443.** The passthrough to the
   edge is the lowest-priority TCP router and explicitly excludes
   `*.kubeify.internal`, the panel domain and the public base URL's host;
