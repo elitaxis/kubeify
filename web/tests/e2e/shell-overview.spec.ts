@@ -169,6 +169,47 @@ test.describe("overview", () => {
   })
 })
 
+// Security findings (n73): each has a sentence, a page and a tab that carries the dot.
+test("security findings link to the resource's Security and Settings tabs and the server's Updates tab", async ({ page }) => {
+  const resource = { project: { id: sampleIds.project, name: "larchwood" }, environment: { id: sampleIds.env.production, name: "production" } }
+  await installSampleApi(page, {
+    attention: [
+      { kind: "image_vulnerabilities", severity: "problem", section: "projects", instance: false, subject: { id: sampleIds.res.api, name: "api" }, ...resource, count: 3, detail: "critical" },
+      { kind: "image_update_failed", severity: "warning", section: "projects", instance: false, subject: { id: sampleIds.res.api, name: "api" }, ...resource, at: new Date(Date.now() - 600_000).toISOString() },
+      { kind: "auto_security_update_failed", severity: "problem", section: "servers", instance: true, subject: { id: sampleIds.servers.fra1, name: "fra-1" }, detail: "update", at: new Date(Date.now() - 3_600_000).toISOString() },
+    ],
+  })
+  await page.goto("/overview")
+  await hydrated(page)
+  const list = page.locator("[data-attention-list]")
+  await expect(list.getByRole("link")).toHaveCount(3)
+  const vulnerable = list.getByRole("link", { name: /3 fixable vulnerabilities in api/ })
+  await expect(vulnerable).toHaveAttribute("href", `/resources/${sampleIds.res.api}/security`)
+  await expect(vulnerable).toHaveAttribute("data-tone", "danger")
+  await expect(vulnerable).toContainText("larchwood · production, worst is critical")
+  await expect(list.getByRole("link", { name: /Image updates of api failed/ })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/settings`)
+  const automatic = list.getByRole("link", { name: /The automatic security update of fra-1 failed/ })
+  await expect(automatic).toHaveAttribute("href", `/servers/${sampleIds.servers.fra1}/updates`)
+  // Also among the host updates, not "nothing pending".
+  const maintenance = page.getByRole("list", { name: "Updates and certificates" })
+  await expect(maintenance).toContainText("The automatic security update of fra-1 failed")
+  await expect(maintenance).not.toContainText("No security updates or reboots pending")
+  await expect(mainNav(page).getByRole("link", { name: "Projects — 2 items need attention" })).toBeVisible()
+
+  await page.goto(`/resources/${sampleIds.res.api}/security`)
+  await hydrated(page)
+  const tabs = page.getByRole("tablist", { name: "api" })
+  await expect(tabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Settings/ })).toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Logs/ })).not.toHaveAccessibleName(/needs attention/)
+
+  await page.goto(`/servers/${sampleIds.servers.fra1}/updates`)
+  await hydrated(page)
+  const serverTabs = page.getByRole("tablist", { name: "fra-1" })
+  await expect(serverTabs.getByRole("tab", { name: /^Updates/ })).toHaveAccessibleName(/needs attention/)
+  await expect(serverTabs.getByRole("tab", { name: /^Overview/ })).not.toHaveAccessibleName(/needs attention/)
+})
+
 // The real API, as the signed-in owner of a fresh install (an instance admin without a mail provider).
 test("the live overview shows the real attention list", async ({ page }) => {
   await page.goto("/overview")

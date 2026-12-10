@@ -144,7 +144,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
   const fresh = projects !== undefined && projects.length === 0 && (servers === null || (servers !== undefined && servers.length === 0))
   const ofKind = (...kinds: string[]) => attention.filter((entry) => kinds.includes(entry.kind ?? ""))
   const release = ofKind("kubeify_update")[0]
-  const hostUpdates = ofKind("security_updates", "reboot_required", "host_update_failed")
+  const hostUpdates = ofKind("security_updates", "reboot_required", "host_update_failed", "auto_security_update_failed")
   const certificates = ofKind("certificate_expired", "certificate_failed", "certificate_expiring", "certificate_renewal_failing")
   const backupProblems = attention.filter((entry) => entry.section === "/backups")
   const failedDeploys = ofKind("resource_failed", "deploy_failed").length
