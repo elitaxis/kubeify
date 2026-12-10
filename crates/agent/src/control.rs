@@ -626,6 +626,9 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),
         // `ImageScan` (vulnerability scans of local images).
         kubeify_core::vulnscan::CAPABILITY.to_owned(),
+        // `HostUpdateApply` honours the runtime refusal and drain and the
+        // write deadline, and commits exactly the resolved transaction.
+        kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY.to_owned(),
     ];
     caps.extend(mesh.capabilities());
     caps

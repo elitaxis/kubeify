@@ -397,6 +397,15 @@ async fn host_maintenance_end_to_end() {
     .await
     .unwrap();
     assert_eq!(reported, [true]);
+    // Sol R2 #1: a person's run is a guarded job too.
+    let kind: String = sqlx::query_scalar(
+        "SELECT j.kind FROM jobs j JOIN host_update_runs r ON r.job_id = j.id WHERE r.id = $1::uuid",
+    )
+    .bind(run["id"].as_str().unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "host_update.guarded");
     assert_eq!(audit_actions(&api, "update.succeeded", &server).await, 1);
     assert_eq!(audit_actions(&api, "host_update.request", &server).await, 1);
 

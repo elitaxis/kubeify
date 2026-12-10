@@ -8,6 +8,11 @@
 //! steps. Cancellation takes effect between steps; a package operation
 //! that started always finishes (the agent never interrupts dpkg/rpm).
 //!
+//! Runs started by this release are `host_update.guarded` jobs: a kind an
+//! older control plane does not claim during a rolling upgrade (its worker
+//! would send the apply without the runtime refusal).
+//! `host_update.run` jobs an older leader queued are still run.
+//!
 //! Verification compares against a **baseline** taken before the first
 //! step: a workload that was healthy must be healthy again, Docker must
 //! answer if it did, the edge must serve if it did, and the agent must be
@@ -48,7 +53,21 @@ impl Job for HostUpdateJob {
     const MAX_ATTEMPTS: u32 = 8;
 }
 
-/// Handler of [`HostUpdateJob`].
+/// Runs one host update run (queued by this release: a kind older control
+/// planes do not claim, Sol R2 #1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardedHostUpdateJob {
+    /// The run.
+    pub run_id: Uuid,
+}
+
+impl Job for GuardedHostUpdateJob {
+    const KIND: &'static str = "host_update.guarded";
+    const MAX_ATTEMPTS: u32 = 8;
+}
+
+/// Handler of [`HostUpdateJob`] (queued by an older leader) and
+/// [`GuardedHostUpdateJob`]: the same run.
 #[derive(Debug, Clone)]
 pub struct HostUpdateHandler {
     /// Server state.
@@ -250,7 +269,25 @@ impl JobHandler for HostUpdateHandler {
     type Job = HostUpdateJob;
 
     async fn handle(&self, job: HostUpdateJob, ctx: JobContext) -> Result<(), JobError> {
-        let Some(run) = db::run(&self.state.pool, job.run_id).await? else {
+        self.run(job.run_id, ctx).await
+    }
+}
+
+/// Handler of [`GuardedHostUpdateJob`].
+#[derive(Debug, Clone)]
+pub struct GuardedHostUpdateHandler(pub HostUpdateHandler);
+
+impl JobHandler for GuardedHostUpdateHandler {
+    type Job = GuardedHostUpdateJob;
+
+    async fn handle(&self, job: GuardedHostUpdateJob, ctx: JobContext) -> Result<(), JobError> {
+        self.0.run(job.run_id, ctx).await
+    }
+}
+
+impl HostUpdateHandler {
+    async fn run(&self, run_id: Uuid, ctx: JobContext) -> Result<(), JobError> {
+        let Some(run) = db::run(&self.state.pool, run_id).await? else {
             return Ok(());
         };
         if run.state != "running" {

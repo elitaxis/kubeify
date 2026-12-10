@@ -553,6 +553,8 @@ function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpen
   const auto = updates.automatic
   const failed = auto.last_run_id && (auto.last_run_state === "failed" || auto.last_run_state === "rolled_back")
   const n = updates.security_updates
+  // An agent older than guarded updates never updates automatically (it would drop the safeguards).
+  const outdated = auto.enabled && !auto.agent_supported
   const nextWindow = updates.windows.map((w) => w.next_start).filter((t): t is string => Boolean(t)).sort()[0]
   return (
     <>
@@ -569,13 +571,20 @@ function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpen
           {auto.last_run_state === "rolled_back" ? "It was rolled back." : "It failed."} The same packages aren’t tried again automatically; update them by hand once the cause is fixed.
         </Notice>
       ) : null}
+      {outdated && n === 0 ? (
+        <Notice title="Automatic security updates are paused">
+          This server’s agent is older than the control plane. Update the agent to enable automatic security updates.
+        </Notice>
+      ) : null}
       {n > 0 ? (
         <Notice tone="warning" title={`${plural(n, "security update", "security updates")} pending`}>
-          {auto.enabled
-            ? auto.has_window
-              ? `They install automatically in the next maintenance window${nextWindow ? `, ${formatDateTime(nextWindow)}` : ""}. Nothing reboots on its own.`
-              : "Automatic security updates are on, but this server has no maintenance window, so they wait for you. Add a window below or update now."
-            : "Update now, or turn on automatic security updates below to install them in the maintenance window."}
+          {outdated
+            ? "They wait for you: this server’s agent is older than the control plane. Update the agent to enable automatic security updates, or update now."
+            : auto.enabled
+              ? auto.has_window
+                ? `They install automatically in the next maintenance window${nextWindow ? `, ${formatDateTime(nextWindow)}` : ""}. Nothing reboots on its own.`
+                : "Automatic security updates are on, but this server has no maintenance window, so they wait for you. Add a window below or update now."
+              : "Update now, or turn on automatic security updates below to install them in the maintenance window."}
         </Notice>
       ) : null}
     </>

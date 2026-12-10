@@ -227,7 +227,7 @@ certificate renewals, mail and notifications behind them.
 | `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
-| `maintenance` | `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
+| `maintenance` | `host_update.guarded`, `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
 | `general` | any kind no class lists (none today; a unit test keeps the table complete) | `jobs.concurrency` (4) | — |
 
 - **Fairness keys.** Enqueuers of tenant work set `jobs.fairness_key`
@@ -2924,7 +2924,7 @@ mechanics to that process.
                   ──▶ host_update_scans → Updates list (+ k3s catalogue,
                       pinned edge image, newest Kubeify release)
                       changed → update.available
- HostUpdateApply  ◀── job host_update.run (one item at a time)
+ HostUpdateApply  ◀── job host_update.guarded (one item at a time)
    save installed versions (apt-get download / dnf download)
    drain: stop replicas, apps first, databases last
    install named packages only (--only-upgrade, --force-confold)
@@ -2986,7 +2986,8 @@ and a capped log. At most one unfinished run per server (unique index).
   computed with `jiff`: a start in a skipped DST hour moves to the next
   valid instant, a start in a repeated hour uses the first one, lengths are
   elapsed time (`crates/server/src/hostmaint/window.rs`).
-- **Execution** (job `host_update.run`, retried up to 8 times): steps are
+- **Execution** (job `host_update.guarded`, retried up to 8 times; older
+  leaders queue `host_update.run`, which runs the same way; n70): steps are
   persisted and agent commands carry idempotency keys derived from the run
   and step, so a job interrupted by a control-plane restart — a Docker
   update or reboot of the control-plane host restarts Kubeify itself —

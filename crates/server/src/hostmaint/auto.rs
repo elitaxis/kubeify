@@ -23,10 +23,14 @@
 //! A queued run is checked again when it is dispatched and once more by the
 //! worker right before its first host change ([`revalidate`]): if the
 //! policy was turned off, Docker was taken out of it, a package is no
-//! longer a security update or the window closed, the run is cancelled
-//! with the reason ([`invalidate`], audited as `host_update.invalidated`)
-//! instead of going ahead. A run that started changing the host is never
-//! interrupted (n31 (6)).
+//! longer a security update, the window closed or the agent cannot run a
+//! guarded update, the run is cancelled with the reason ([`invalidate`],
+//! audited as `host_update.invalidated`) instead of going ahead. A run that
+//! started changing the host is never interrupted (n31 (6)).
+//!
+//! Only servers whose agent advertises
+//! [`kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY`] update
+//! automatically: an older agent would ignore the refusal.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -171,6 +175,24 @@ pub fn pending_security(report: &ScanReport) -> u32 {
     u32::try_from(report.packages.iter().filter(|p| p.security).count()).unwrap_or(u32::MAX)
 }
 
+/// Servers whose agent runs guarded updates
+/// ([`kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY`]: it honours the
+/// runtime refusal, the runtime drain and the write deadline).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn guarded_agents(state: &AppState) -> Result<HashSet<Uuid>, kubeify_core::Error> {
+    Ok(kubeify_db::servers::with_capability(
+        &state.pool,
+        kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY,
+    )
+    .await?
+    .into_iter()
+    .map(|s| s.as_uuid())
+    .collect())
+}
+
 fn in_flight() -> &'static Mutex<HashSet<Uuid>> {
     static S: std::sync::OnceLock<Mutex<HashSet<Uuid>>> = std::sync::OnceLock::new();
     S.get_or_init(Mutex::default)
@@ -206,7 +228,15 @@ pub async fn tick(state: &AppState, now: OffsetDateTime) {
     let Ok(scans) = db::all_scans(&state.pool).await else {
         return;
     };
+    // An older agent would drop the safeguards: its server waits (the
+    // Updates tab says to update the agent).
+    let Ok(guarded) = guarded_agents(state).await else {
+        return;
+    };
     for (server, report) in scans {
+        if !guarded.contains(&server) {
+            continue;
+        }
         let report: ScanReport = serde_json::from_value(report).unwrap_or_default();
         if report.packages.is_empty() {
             continue;
@@ -430,8 +460,9 @@ pub fn is_automatic(run: &db::Run) -> bool {
 
 /// A waiting run (or one about to change the host) that must not go ahead:
 /// `(code, reason)`. Window runs need their window open now (an automatic
-/// run: the very window it was planned for); automatic runs need the
-/// policy that applies now to still select every item and package.
+/// run: the very window it was planned for); automatic runs need an agent
+/// that runs guarded updates and the policy that applies now to still
+/// select every item and package.
 ///
 /// # Errors
 ///
@@ -462,6 +493,12 @@ pub async fn revalidate(
         }
     }
     if automatic {
+        if !guarded_agents(state).await?.contains(&run.server_id) {
+            return Ok(Some((
+                "agent_outdated",
+                "the server's agent is too old for automatic security updates (update the agent); the automatic run was cancelled before changing anything".into(),
+            )));
+        }
         let e = effective_for(state, run.server_id, m.cluster_id).await?;
         let items: Vec<RunItem> = serde_json::from_value(run.items.clone()).unwrap_or_default();
         let report: ScanReport = db::scan(&state.pool, run.server_id)

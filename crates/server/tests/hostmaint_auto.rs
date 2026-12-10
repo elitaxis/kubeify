@@ -300,6 +300,17 @@ async fn security_updates_install_themselves_in_the_window() {
     );
     assert_eq!(u["automatic"]["last_run_id"], id.as_str());
     assert_eq!(u["automatic"]["last_run_state"], "succeeded");
+    assert_eq!(u["automatic"]["agent_supported"], true, "{u}");
+
+    // Sol R2 #1: a job kind older control planes do not claim.
+    let kind: String = sqlx::query_scalar(
+        "SELECT j.kind FROM jobs j JOIN host_update_runs r ON r.job_id = j.id WHERE r.id = $1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "host_update.guarded");
 
     // Nothing security-related is left: no second run, also after the
     // next tick.
@@ -359,6 +370,42 @@ async fn security_updates_install_themselves_in_the_window() {
     assert!(
         entries.iter().all(|e| e["metadata"]["automatic"] == true),
         "{audit}"
+    );
+
+    // Sol R2 #1: an agent without guarded updates gets no automatic run
+    // (the Updates tab says to update it), a queued one is cancelled, and a
+    // person's plan says what the older agent does not do.
+    sqlx::query(
+        "UPDATE servers SET agent_capabilities = array_remove(agent_capabilities, 'host_update_guarded')
+         WHERE id = $1::uuid",
+    )
+    .bind(&server)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let u = expect(
+        &api.get(&format!("/api/v1/servers/{server}/updates")).await,
+        200,
+    );
+    assert_eq!(u["automatic"]["agent_supported"], false, "{u}");
+    let id4 = queue_automatic_run(&db, &server, "os", "curl", window_from).await;
+    let r = wait_cancelled(&api, &server, &id4).await;
+    assert_eq!(r["error_code"], "agent_outdated", "{r}");
+    let plan = expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/updates/plan"),
+            json!({"items": ["os"]}),
+        )
+        .await,
+        200,
+    );
+    assert!(
+        plan["plan"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("Update the agent first")),
+        "{plan}"
     );
 
     stop.cancel();

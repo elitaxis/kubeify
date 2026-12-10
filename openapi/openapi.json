@@ -25762,9 +25762,14 @@
           {
             "type": "object",
             "required": [
-              "has_window"
+              "has_window",
+              "agent_supported"
             ],
             "properties": {
+              "agent_supported": {
+                "type": "boolean",
+                "description": "The server's agent runs guarded updates (capability\n`host_update_guarded`). Without it automatic security updates do\nnot start on this server: update the agent."
+              },
               "has_window": {
                 "type": "boolean",
                 "description": "A maintenance window applies (automatic runs only start in one)."

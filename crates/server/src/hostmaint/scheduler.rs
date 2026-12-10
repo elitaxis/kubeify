@@ -12,7 +12,7 @@ use kubeify_db::queue::{EnqueueOptions, JobQueue};
 use serde_json::json;
 use time::OffsetDateTime;
 
-use super::run::HostUpdateJob;
+use super::run::GuardedHostUpdateJob;
 use super::{effective_windows, events, membership, scan, weekly, window};
 use crate::state::AppState;
 
@@ -141,7 +141,10 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
     Ok(())
 }
 
-/// Queues the job of a run and marks it running (atomically).
+/// Queues the job of a run and marks it running (atomically). The job is
+/// `host_update.guarded`, a kind control planes before the guarded updates
+/// never claim (they would send the agent commands without the runtime
+/// refusal; Sol R2 #1).
 async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_core::Error> {
     let queue = JobQueue::new(state.pool.clone());
     let mut tx = state
@@ -152,7 +155,7 @@ async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_co
     let job = queue
         .enqueue_in(
             &mut tx,
-            &HostUpdateJob { run_id: run },
+            &GuardedHostUpdateJob { run_id: run },
             EnqueueOptions::new().idempotency_key(format!("host_update:{run}")),
         )
         .await?;

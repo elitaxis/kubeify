@@ -2560,8 +2560,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     package must still be listed as a security update by the latest
     detection, and the window it was planned for must still be open (a
     person's window run: some window open). Otherwise it is cancelled with
-    the reason (`policy_changed` / `window_closed`, shown on the server's
-    Updates tab, audited `host_update.invalidated`) and its package set may
+    the reason (`agent_outdated` / `policy_changed` / `window_closed`,
+    shown on the server's Updates tab, audited `host_update.invalidated`) and its package set may
     be tried again in a later window. A run that started changing the host
     is never interrupted (n31 (6)).
   - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
@@ -2574,6 +2574,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (`runtime_change_refused`); with the opt-in, and for a person's run,
     the server's workloads drain around it like a Docker item and the
     runtime packages are saved and restored with the rest on failure.
+  - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
+    agent support, advertised as the capability `host_update_guarded`; an
+    older agent ignores the runtime refusal and drain fields. Automatic
+    runs start only on servers whose agent has it (the Updates tab says "update the agent
+    to enable automatic security updates"; a queued run for an agent that
+    lost it is cancelled `agent_outdated`); a person's plan on such a
+    server says what the older agent does not do. Runs are queued as
+    `host_update.guarded` jobs, a kind older control planes do not claim
+    (workers claim only kinds they have handlers for), so during a rolling
+    upgrade an older worker never sends a guarded run's apply without the
+    refusal; `host_update.run` jobs an older leader queued are
+    still run by the new worker. Residual: while an older instance holds
+    the host-maintenance leadership it starts waiting runs as
+    `host_update.run` jobs, which an older worker may claim (an older
+    instance leads only while no upgraded instance holds the lease, and
+    automatic runs are only created by upgraded leaders).
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does
