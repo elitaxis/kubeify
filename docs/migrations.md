@@ -201,7 +201,11 @@ release N-1 never reads a value it doesn't understand.
 **New job kinds**: a job kind is part of the schema contract. Old workers
 ignore kinds they have no handler for (they only claim registered kinds), so
 enqueue a new kind only once every running release can handle it, or accept
-that it waits until they are replaced.
+that it waits until they are replaced. Conversely, a new kind keeps work away from
+older workers that would do it wrongly: guarded host updates
+(`host_update.guarded`) and image update deployments (`deploy.image_update`,
+whose pinned digests a `deploy.run` worker of the previous release ignores)
+wait for a worker of the release that queued them.
 
 ### Forbidden in a single release
 

@@ -2496,18 +2496,31 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `image_update.{base,pins}` (also through a deployment request's
   approval), and the deployment pulls `repo:tag@sha256:<checked>`, never
   what the tag points at by then; the audited `to` digest is the deployed
-  digest. At start and again when the deploy job runs, the release it was
-  made from must still be the current one and still run the checked tags
-  (a single image's settings still name that tag); otherwise the
-  deployment ends `cancelled` with `configuration_changed`, the release
-  keeps running, and the watch shows **skipped** ("skipped: the running
-  release changed …"; a deployment request approved against another
-  release goes `stale`, `base_changed`). An
+  digest. Its job is `deploy.image_update` (Sol review R3 B1), a kind
+  control planes before image updates do not claim: their `deploy.run`
+  worker knows nothing of the pins and would pull the tag (or rebuild a
+  stack) during a rolling upgrade; deployments started when a request is
+  approved use it too. It runs the **replicas running now** (Sol review R3
+  B3): those of the resource's latest successful deployment that ran
+  containers (the release, or a completed scale, restart or start of it),
+  never a count saved but not deployed. At start, when an approved request
+  is dispatched and again when the deploy job runs, one check applies (Sol
+  review R3 F1): the release it was made from must still be **the**
+  current release (a redeploy of the same snapshot is another release) and
+  still run the checked tags (a single image's settings still name that
+  tag). Otherwise the deployment ends `cancelled` with
+  `configuration_changed` (a request goes `stale` with that code), the
+  release keeps running, the watch shows **skipped**, and the digest set
+  is released: the watch forgets it was started and the skipped request's
+  or deployment's idempotency key is freed, so the next check starts it
+  again against the release running then. An
   image update's deployment request keeps `only_if_running`: dispatched
   after approval onto a resource stopped meanwhile, it is not started; the
   request goes `stale` (`resource_stopped`, audited
-  `deployment_request.stale`). A digest set is started once: when its deploy fails, the
-  next new digest starts another (no retry loop against a broken image).
+  `deployment_request.stale`; the digest set is released too). A digest
+  set is started once: when its deploy fails, the next new digest starts
+  another (no retry loop against a broken image); one that never ran
+  (skipped) can start again.
   The deployments list shows it as "Image update"; `resource.image_update`
   (images, old and new digests, the deployment) and `resource.image_updates`
   (settings) are audited, and the deploy notifications name it "image
@@ -2687,13 +2700,26 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (`GET /images/{id}/get?platform=…`, Engine API 1.48+; the archive must
     hold one image) and keys the results by that **platform manifest
     digest**; on the **classic store** the local image is one platform, is
-    exported by ID and keyed by its **image ID** (config digest). An Engine
-    that names an index but lists no platform images is `unavailable`
-    (needs Engine API 1.48). The command names the server's platform
+    exported by ID and keyed by its **image ID** (config digest). Which
+    store and API the Engine has is **read, not inferred** from fields an
+    inspection lacks (Sol review R3 F5: below API 1.48 both `Descriptor`
+    and `Manifests` are missing, also on the containerd store): before the
+    first image the agent reads `/version` (`ApiVersion`) and `/info`
+    (`DriverStatus` driver type `io.containerd.snapshotter.*` = containerd
+    store). The containerd store below API 1.48 is `unavailable` ("update
+    Docker"); with 1.48+ an image listing no available platform image is
+    `failed`. The command names the server's platform
     (`linux/arm64`); an image of another platform is `failed`. Requests
     are per image digest and server (`image_scan_targets`, which point at
     the results, `image_vuln_scans` by `scan_key`); a resource shows what
     its server's latest scan of each image found.
+  - **Engine reads are bounded** (Sol review R3 F3): JSON answers at most
+    8 MiB, error messages cut at 64 KiB, every part of an answer within
+    60 s, all of it stopped on cancellation. An image export writes at
+    most twice the image's size plus 1 GiB (or the command's
+    `export_max_bytes`) and stops when Docker sends nothing for 60 s; the
+    partial archive is removed. Docker not answering (or not in time) is
+    `unavailable`, not a failed image.
   - **Limits.** One scan at a time per server (the agent's lock and the
     control plane's per-server queue), at most four images per command,
     1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
@@ -2742,8 +2768,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     references it (the same digest can
     be pulled through another org's private repository name; Sol review R1
     #5), when a scan finds
-    fixable critical or high vulnerabilities that were not announced for
-    that image (a fingerprint of the fixable critical/high IDs), with a
+    fixable critical or high vulnerabilities that were not announced **to
+    that resource** for that platform image (a fingerprint of the fixable
+    critical/high IDs per resource and platform image,
+    `image_vuln_announcements`, claimed in the transaction that records and
+    notifies; Sol review R3 F2: a fingerprint shared by every server kept
+    the resources of a server that ran the image later from ever hearing of
+    it; a scan without such findings resets them), with a
     system audit entry. Medium and lower are shown, not announced.
   - **Indicators.** The canvas tile (and the phone list) shows "N fixable
     vulnerabilities" with the worst severity when the release's images have
