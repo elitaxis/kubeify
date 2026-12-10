@@ -58,6 +58,7 @@ fn command(images: &[&str], db_max_age_seconds: u32) -> pb::ImageScan {
         cpu_millis: 2000,
         memory_mib: 2048,
         platform: String::new(),
+        export_max_bytes: 0,
     }
 }
 

@@ -392,6 +392,8 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
             cpu_millis: 1000,
             memory_mib: 2048,
             platform: platform.to_owned(),
+            // Twice the image's size plus 1 GiB (the agent's default).
+            export_max_bytes: 0,
         }));
         // The batch's ID: a new leader resuming the same batch gets the
         // command (and result) of the first; another batch never does.
