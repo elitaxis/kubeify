@@ -20,7 +20,6 @@ test("a forward-auth draft round-trips through its typed configuration", () => {
   assert.deepEqual(config, {
     type: "forward_auth",
     address: "https://auth.example.com/api/auth/traefik",
-    trust_forward_header: true,
     auth_response_headers: ["Remote-User", "Remote-Email"],
     auth_request_headers: [],
   })

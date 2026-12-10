@@ -35782,7 +35782,7 @@
               },
               "trust_forward_header": {
                 "type": "boolean",
-                "description": "Pass the client's `X-Forwarded-*` headers on to the\nauthentication service."
+                "description": "Ignored; kept so existing clients and stored configurations\nstill parse. The edge always passes on the `X-Forwarded-*`\nheaders it set itself (the public entrypoints drop a client's\nown, the mesh entrypoints accept them from peer servers only),\nso the service sees the client's address, scheme and URL however\nthe request reached the owning edge (decision n61). Stored as\n`true`."
               },
               "type": {
                 "type": "string",

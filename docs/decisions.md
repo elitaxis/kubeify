@@ -2182,8 +2182,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
 - <a id="n61"></a>**2026-12-10, spec §6 (routing): named middlewares.** An org
   defines reusable middlewares and attaches an ordered list of them to any
   domain (app or compose service). Typed only: forward auth (address,
-  trust forwarded headers, response and request header lists), basic auth
-  (bcrypt hashes sealed with the org key, never returned), IP allowlist,
+  response and request header lists), basic auth (bcrypt hashes sealed
+  with the org key, never returned), IP allowlist,
   custom headers, rate limit and regex redirect; every field is validated
   in the API and again when the agent checks the document, and Traefik's
   options are built from those fields alone (no raw configuration).
@@ -2201,7 +2201,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   or private address would let one org's middleware query another org's
   containers (and copy their response headers); with HTTPS and certificate
   verification, a public name pointed at an internal address fails the
-  handshake. A TinyAuth therefore goes through its public name. A
+  handshake. A TinyAuth therefore goes through its public name. **A
+  forward-auth always receives the `X-Forwarded-*` headers the edge set**
+  (`trustForwardHeader`): the public entrypoints drop a client's own and
+  `meshweb` accepts them from peer servers only, so a path relayed over
+  the mesh as HTTP still reaches the service as `https` from the client's
+  address (with the switch off it saw `http` and the peer edge). The API's
+  `trust_forward_header` is accepted for compatibility and ignored. A
   middleware still attached cannot be deleted. Agents of earlier releases
   ignore unknown document fields, so a route with named middlewares is
   never sent to them (it is left out, not served without its

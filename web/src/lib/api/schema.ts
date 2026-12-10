@@ -12233,8 +12233,13 @@ export interface components {
              */
             auth_response_headers?: string[];
             /**
-             * @description Pass the client's `X-Forwarded-*` headers on to the
-             *     authentication service.
+             * @description Ignored; kept so existing clients and stored configurations
+             *     still parse. The edge always passes on the `X-Forwarded-*`
+             *     headers it set itself (the public entrypoints drop a client's
+             *     own, the mesh entrypoints accept them from peer servers only),
+             *     so the service sees the client's address, scheme and URL however
+             *     the request reached the owning edge (decision n61). Stored as
+             *     `true`.
              */
             trust_forward_header?: boolean;
             /** @enum {string} */

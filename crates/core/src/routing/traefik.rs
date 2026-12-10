@@ -168,11 +168,16 @@ pub fn render_named(cfg: &MiddlewareConfig, mesh: Option<&[String]>) -> Value {
     match cfg {
         MiddlewareConfig::ForwardAuth {
             address,
-            trust_forward_header,
             auth_response_headers,
             auth_request_headers,
+            ..
         } => {
-            let mut fa = json!({"address": address, "trustForwardHeader": trust_forward_header});
+            // Always: the `X-Forwarded-*` headers reaching a router were set
+            // by this edge (public entrypoints drop the client's own) or by
+            // a peer edge (`meshweb` trusts the mesh peers only). Without
+            // it, a request relayed as HTTP over the mesh would reach the
+            // service as `http` from the peer's address (decision n61).
+            let mut fa = json!({"address": address, "trustForwardHeader": true});
             if !auth_response_headers.is_empty() {
                 fa["authResponseHeaders"] = json!(auth_response_headers);
             }
@@ -1692,6 +1697,19 @@ mod tests {
                 "d-d-strip",
                 "d-d-hdr"
             ])
+        );
+        // The stored switch is ignored (an old row with it off).
+        assert_eq!(
+            render_named(
+                &MiddlewareConfig::ForwardAuth {
+                    address: "https://auth.example.com/".into(),
+                    trust_forward_header: false,
+                    auth_response_headers: Vec::new(),
+                    auth_request_headers: Vec::new(),
+                },
+                None,
+            )["forwardAuth"]["trustForwardHeader"],
+            true
         );
         let mw = &c["http"]["middlewares"];
         assert_eq!(

@@ -22,7 +22,6 @@ export interface MiddlewareDraft {
   description: string
   kind: MiddlewareKind
   address: string
-  trustForwardHeader: boolean
   responseHeaders: string
   requestHeaders: string
   sourceRange: string
@@ -41,7 +40,6 @@ export function emptyDraft(kind: MiddlewareKind = "forward_auth"): MiddlewareDra
     description: "",
     kind,
     address: "",
-    trustForwardHeader: true,
     responseHeaders: "Remote-User\nRemote-Email\nRemote-Groups",
     requestHeaders: "",
     sourceRange: "",
@@ -90,7 +88,6 @@ export function draftFrom(name: string, description: string, config: MiddlewareC
       return {
         ...d,
         address: config.address,
-        trustForwardHeader: config.trust_forward_header ?? false,
         responseHeaders: (config.auth_response_headers ?? []).join("\n"),
         requestHeaders: (config.auth_request_headers ?? []).join("\n"),
       }
@@ -114,7 +111,6 @@ export function configFrom(d: MiddlewareDraft): MiddlewareConfig {
       return {
         type: "forward_auth",
         address: d.address.trim(),
-        trust_forward_header: d.trustForwardHeader,
         auth_response_headers: parseList(d.responseHeaders),
         auth_request_headers: parseList(d.requestHeaders),
       }

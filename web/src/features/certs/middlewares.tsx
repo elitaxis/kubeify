@@ -203,7 +203,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           <FormField
             label="Address"
             error={err("address")}
-            description="The service’s Traefik endpoint, over HTTPS at a public name, e.g. https://auth.example.com/api/auth/traefik for TinyAuth. Internal names aren’t allowed: the edge runs next to other apps."
+            description="The service’s Traefik endpoint, over HTTPS at a public name, e.g. https://auth.example.com/api/auth/traefik for TinyAuth. Internal names aren’t allowed: the edge runs next to other apps. The service gets the original URL and client address in X-Forwarded-* headers."
           >
             <TextInput mono value={d.address} onValueChange={(address: string) => set({ address })} spellCheck={false} placeholder="https://auth.example.com/api/auth/traefik" />
           </FormField>
@@ -213,12 +213,6 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           <FormField label="Headers sent to the service (optional)" error={err("auth_request_headers")} description="Empty sends all of them.">
             <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.requestHeaders} onChange={(e) => set({ requestHeaders: e.target.value })} spellCheck={false} />
           </FormField>
-          <SwitchField
-            label="Trust forwarded headers"
-            description="Pass the client’s X-Forwarded-* headers on (TinyAuth needs them to know the original URL)."
-            checked={d.trustForwardHeader}
-            onCheckedChange={(trustForwardHeader: boolean) => set({ trustForwardHeader })}
-          />
         </>
       ) : null}
       {d.kind === "basic_auth" ? (

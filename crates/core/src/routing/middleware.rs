@@ -99,8 +99,13 @@ pub enum MiddlewareConfig {
         /// The authentication endpoint: an `https://` URL with a public
         /// host name (see [`valid_forward_auth_address`]).
         address: String,
-        /// Pass the client's `X-Forwarded-*` headers on to the
-        /// authentication service.
+        /// Ignored; kept so existing clients and stored configurations
+        /// still parse. The edge always passes on the `X-Forwarded-*`
+        /// headers it set itself (the public entrypoints drop a client's
+        /// own, the mesh entrypoints accept them from peer servers only),
+        /// so the service sees the client's address, scheme and URL however
+        /// the request reached the owning edge (decision n61). Stored as
+        /// `true`.
         #[serde(default)]
         trust_forward_header: bool,
         /// Headers copied from the authentication answer into the request
@@ -355,11 +360,12 @@ impl MiddlewareConfig {
         match self {
             Self::ForwardAuth {
                 address,
+                trust_forward_header,
                 auth_response_headers,
                 auth_request_headers,
-                ..
             } => {
                 *address = address.trim().to_owned();
+                *trust_forward_header = true;
                 if !valid_forward_auth_address(address) {
                     p.push(
                         "address",
@@ -612,6 +618,21 @@ mod tests {
         };
         assert_eq!(address, "https://auth.example.com/api/auth/traefik");
         assert_eq!(auth_response_headers, &["Remote-Email", "Remote-User"]);
+        // The forwarded-headers switch is ignored: always on.
+        let mut off = MiddlewareConfig::ForwardAuth {
+            address: "https://auth.example.com/".into(),
+            trust_forward_header: false,
+            auth_response_headers: Vec::new(),
+            auth_request_headers: Vec::new(),
+        };
+        assert!(off.normalize().is_empty());
+        assert!(matches!(
+            off,
+            MiddlewareConfig::ForwardAuth {
+                trust_forward_header: true,
+                ..
+            }
+        ));
         let mut bad = MiddlewareConfig::ForwardAuth {
             address: "http://tinyauth:3000".into(),
             trust_forward_header: false,
