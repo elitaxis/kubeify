@@ -1,5 +1,6 @@
 import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
+import type { AttentionEntry } from "./attention"
 
 export interface WorkspaceProject {
   // Stable identity (names can repeat across renames); falls back to `href`.
@@ -30,6 +31,8 @@ export interface Workspace {
   // Deployment requests the person can decide now; listed under Projects while any wait.
   approvals?: { count: number; href: Route }
   account: { name: string; email: string; initials: string }
+  // Things to look at, marked in the sidebar and sub-navigation (see attention.ts).
+  attention?: readonly AttentionEntry[]
   // The Kubeify server's version, shown at the foot of the account menu.
   version?: string
   // Turns the account into a menu (Account, Sign out).

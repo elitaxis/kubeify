@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { Status, type StatusTone } from "@/components/ui/status"
+import { Status, StatusDot, type StatusTone } from "@/components/ui/status"
 import { API_BASE } from "@/lib/api"
 
 type Health = "checking" | "ok" | "unreachable"
@@ -29,7 +29,10 @@ async function probe(signal: AbortSignal): Promise<Health> {
   }
 }
 
-export function ApiStatus({ className }: { className?: string }) {
+// `quiet` (the sidebar): says nothing while the API answers, and "API unreachable" when it stops (the dot alone on
+// the rail, the words kept for screen readers in `textClassName`). The live region is always there, so the change
+// is announced.
+export function ApiStatus({ className, quiet = false, textClassName }: { className?: string; quiet?: boolean; textClassName?: string }) {
   const [health, setHealth] = useState<Health>("checking")
 
   useEffect(() => {
@@ -59,5 +62,17 @@ export function ApiStatus({ className }: { className?: string }) {
   }, [])
 
   const { tone, label } = view[health]
+  if (quiet) {
+    return (
+      <div role="status" className={className} data-api-health={health}>
+        {health === "unreachable" ? (
+          <>
+            <StatusDot tone={tone} />
+            <span className={textClassName}>{label}</span>
+          </>
+        ) : null}
+      </div>
+    )
+  }
   return <Status tone={tone} label={label} live className={className} />
 }

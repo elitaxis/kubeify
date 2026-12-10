@@ -1,0 +1,173 @@
+.page {
+  min-width: 0;
+}
+
+/* Spaced, not boxed (the same rhythm as stacked sections). */
+.page > * + * {
+  margin-top: var(--space-7);
+}
+
+/* The numbers: one row, hairlines between, the figure leads and its words follow. */
+.figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.figure {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-4) var(--space-4) var(--space-4) 0;
+  color: var(--color-text);
+}
+
+.figure + .figure {
+  padding-left: var(--space-4);
+  border-left: 1px solid var(--color-border);
+}
+
+a.figure {
+  transition: background-color var(--duration-fast) ease;
+}
+
+a.figure:hover .figureLabel {
+  color: var(--color-text);
+}
+
+.figureValue {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 1.75rem;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 2.25rem;
+}
+
+.figureDot {
+  order: 1;
+}
+
+.figureLabel {
+  color: var(--color-text-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  transition: color var(--duration-fast) ease;
+}
+
+/* Rows divided by hairlines: a dot, the sentence and its quieter rest, the time at the end. */
+.list {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--color-border);
+  list-style: none;
+}
+
+.list > li {
+  border-bottom: 1px solid var(--color-border);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 0.75rem minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: var(--space-3);
+  min-height: 2.75rem;
+  padding: var(--space-3) 0;
+  color: var(--color-text);
+}
+
+a.row {
+  transition: background-color var(--duration-fast) ease;
+}
+
+a.row:hover {
+  background: var(--color-fill-hover);
+}
+
+a.row:focus-visible {
+  outline-offset: -2px;
+}
+
+.rowDot {
+  align-self: center;
+  justify-self: center;
+}
+
+.rowText {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-2);
+  min-width: 0;
+}
+
+.rowTitle {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rowDetail {
+  color: var(--color-text-2);
+}
+
+.rowTime {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.quiet {
+  color: var(--color-text-2);
+}
+
+/* Recent deploys beside backups on wide screens. */
+.columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--space-8);
+  row-gap: var(--space-7);
+  align-items: start;
+}
+
+/* Sections inside the columns are spaced by the grid, not by the stacked-section margin. */
+.columns.columns > :nth-child(n + 2) {
+  margin-top: 0;
+}
+
+@media (max-width: 75rem) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 56.25rem) {
+  .figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .figure,
+  .figure + .figure {
+    padding: var(--space-3) var(--space-3) var(--space-3) 0;
+    border-left: 0;
+  }
+
+  .figure:nth-child(even) {
+    padding-left: var(--space-3);
+    border-left: 1px solid var(--color-border);
+  }
+
+  .figure:nth-child(n + 3) {
+    border-top: 1px solid var(--color-border);
+  }
+
+  .figureValue {
+    font-size: var(--text-lg);
+    line-height: var(--leading-lg);
+  }
+}

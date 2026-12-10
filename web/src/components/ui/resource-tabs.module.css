@@ -45,6 +45,11 @@
   font-weight: var(--weight-regular);
 }
 
+/* Something on this tab needs attention (the sidebar's dot). */
+.attention {
+  align-self: center;
+}
+
 .indicator {
   position: absolute;
   bottom: 0;

@@ -23,7 +23,7 @@ export function ShortcutKeysSwitch() {
   return (
     <SwitchField
       label="Single-key shortcuts"
-      description="A, V, N and G then P, S, B or comma. Cmd/Ctrl+K works either way."
+      description="A, V, N, [ and G then O, P, S, B or comma. Cmd/Ctrl+K works either way."
       checked={hydrated ? on : true}
       onCheckedChange={(checked: boolean) => singleKeyShortcuts.set(checked ? "on" : "off")}
     />

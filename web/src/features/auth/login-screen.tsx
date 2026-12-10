@@ -14,13 +14,13 @@ import { errorMessage, reasonMessage } from "@/lib/api/messages"
 import type { PasskeyOptions, SignInOptions, SignInResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useLocationParams } from "@/lib/location"
-import { safeReturnTo, useSession } from "@/lib/session"
+import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
 export function mfaRoute(response: { mfa_token: string; methods: string[] }, returnTo: string): Route {
-  const query = returnTo && returnTo !== "/projects" ? `?return_to=${encodeURIComponent(returnTo)}` : ""
+  const query = returnTo && returnTo !== DEFAULT_ROUTE ? `?return_to=${encodeURIComponent(returnTo)}` : ""
   const fragment = new URLSearchParams({ mfa_token: response.mfa_token, methods: response.methods.join(",") })
   return `/login/mfa${query}#${fragment.toString()}` as Route
 }
