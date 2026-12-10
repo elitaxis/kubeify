@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n63`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n64`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -41,6 +41,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49), [n50](#n50) |
 | Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
 | UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
+| Information architecture (§12) | The sidebar has a fifth top-level item, **Overview** (the landing page: the org at a glance and what needs attention), above Projects, Servers, Backups and Settings; the sidebar is labeled by default and collapses to an icon rail. | [n64](#n64) |
 | Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
 | Secrets (§5) | The external KMS for the master key is Vault/OpenBao Transit only, and it wraps the master key, which each instance holds unwrapped in memory. | [n44](#n44) |
 | Long operations (§10) | Each operation has its own cancel (deployments, backups, restores, cron runs, cluster operations, update runs); the generic job cancel and job event stream are development-only. `GET /jobs/{id}` serves only jobs that belong to an object the caller may read. | [n47](#n47) |
@@ -2249,3 +2250,42 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `cloud.example.com` and custom names like `app.example.com`. With several
   organizations the earlier rules stay.
 
+- <a id="n64"></a>**2026-12-10, spec §12 (information architecture):
+  Overview, a collapsible sidebar and attention dots.** Asked for by the
+  owner. (1) *Overview* is a fifth top-level section, above the spec's
+  four, and the landing page: `/` redirects there, as do sign-in (the
+  default return target), the mark, the org crumb, deleting an org and the
+  not-found page; its chord is `G` then `O`. It summarizes on purpose (the
+  spec's "no repeated information" is about panels that compete, not a
+  home page): counts with health, what needs attention, projects worst
+  first, recent deploys (from the projects' own activity feeds, there is no
+  org-wide one), backups, servers with usage (only with pool read), and
+  updates and certificates; every row links to the page that owns it.
+  (2) *The sidebar* is labeled by default (the 01-mono layout: icon and
+  name in rows, the org's name, the account's name and address) and
+  collapses to the 56px icon rail of variation A, with tooltips naming each
+  item and its chord. The choice is per browser (`data-sidebar` on
+  `<html>`, set by the boot script before first paint, like the theme),
+  toggled by a button at its foot, `[` (a single-key shortcut, so it
+  follows the switch for those) and the palette. Phones keep the tab bar
+  (now five tabs). The API status in the sidebar says nothing while the
+  API answers and "API unreachable" (the dot alone on the rail) when it
+  stops. (3) *Attention*: `GET /orgs/{id}/attention` lists what needs a
+  look — failed/degraded resources and failed latest deploys, deployment
+  requests the caller can decide, offline servers, unhealthy clusters,
+  security updates, pending reboots and failed host update runs, failed or
+  partial latest backups, Kubeify's own backup failing, no mail provider,
+  expired/failed/expiring/not-renewing certificates and a newer Kubeify
+  release — each filtered by the permission of the page that shows it
+  (resource:read / backup:read per resource, the approval rules, pool read,
+  `org:read`, `instance:mail`, `instance:settings`, `instance:update`).
+  Database reads only (no agent round trips), polled every minute by the
+  dashboard. Not included, because the data doesn't exist or isn't cheap:
+  missed backup slots (only audit events; the Backups page shows them),
+  ordinary package updates (always present on a Debian host; the server's
+  Updates tab lists them), destinations failing their connection test,
+  notification channel failures. The sidebar section, the sub-navigation
+  item (Settings' lists, Instance ›) and the tab (Backups, a server, a
+  resource) that lead to an item carry a dot: red for a problem, amber for a
+  warning; the link's name adds "— N items need attention". The dot that
+  used to mark Projects while approvals waited is one of these items now.
