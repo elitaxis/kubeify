@@ -10,7 +10,9 @@
 //!           workload-affecting items) → host_update_runs (queued |
 //!           scheduled for the maintenance window)
 //!           leader: window open? group below concurrency? → job
-//!           job `host_update.run`: item by item, each verified (agent back,
+//!           job `host_update.guarded` (older leaders: `host_update.run`):
+//!           item by item, checked again before the host first changes,
+//!           each verified (agent back,
 //!           Docker answers, drained workloads healthy, edge serving);
 //!           failure → roll back (packages: previous versions; k3s: the
 //!           cluster operation restores the old binary) + `update.failed`
@@ -64,10 +66,13 @@ pub fn register(
     state: &AppState,
     metrics: &Arc<Metrics>,
 ) -> Result<(), DbError> {
+    let handler = run::HostUpdateHandler {
+        state: state.clone(),
+    };
+    // Runs queued by an older leader during a rolling upgrade.
+    registry.register(Instrumented::new(handler.clone(), metrics.clone()))?;
     registry.register(Instrumented::new(
-        run::HostUpdateHandler {
-            state: state.clone(),
-        },
+        run::GuardedHostUpdateHandler(handler),
         metrics.clone(),
     ))?;
     Ok(())

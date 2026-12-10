@@ -7236,6 +7236,12 @@ export interface components {
         };
         /** @description Automatic security updates on a server. */
         AutomaticSecurityUpdates: components["schemas"]["EffectiveAutoSecurity"] & {
+            /**
+             * @description The server's agent runs guarded updates (capability
+             *     `host_update_guarded`). Without it automatic security updates do
+             *     not start on this server: update the agent.
+             */
+            agent_supported: boolean;
             /** @description A maintenance window applies (automatic runs only start in one). */
             has_window: boolean;
             /**

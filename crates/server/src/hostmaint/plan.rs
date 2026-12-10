@@ -335,6 +335,22 @@ pub async fn build(
                 .into(),
         );
     }
+    // An agent before guarded updates (Sol R2 #1) installs what the package
+    // manager resolves at that moment: it neither stops workloads for a
+    // runtime pulled in as a dependency nor stops at the window's end.
+    let packages = items
+        .iter()
+        .any(|i| !matches!(i.component.as_str(), "k3s" | "traefik") && !i.packages.is_empty());
+    if packages
+        && !super::auto::guarded_agents(state)
+            .await?
+            .contains(&server.id.as_uuid())
+    {
+        plan.notes.push(
+            "This server's agent is older than the control plane: it does not check what the update pulls in (a Docker Engine or container runtime update would not stop workloads first) and does not stop at the end of a maintenance window. Update the agent first."
+                .into(),
+        );
+    }
     plan.confirm_required = plan.restarts_docker || plan.cluster_upgrade.is_some();
     Ok((items, plan))
 }

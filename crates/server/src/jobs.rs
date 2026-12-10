@@ -223,6 +223,7 @@ pub const CLASSES: &[BuiltinClass] = &[
         name: "maintenance",
         kinds: &[
             "host_update.run",
+            "host_update.guarded",
             "self_update.run",
             "cluster.operation",
             "registry.gc",
@@ -279,6 +280,7 @@ mod tests {
             crate::github::webhook::WebhookJob::KIND,
             crate::github::trigger::DeployLaterJob::KIND,
             crate::hostmaint::run::HostUpdateJob::KIND,
+            crate::hostmaint::run::GuardedHostUpdateJob::KIND,
             crate::selfupdate::run::SelfUpdateJob::KIND,
             crate::selfbackup::SelfBackupJob::KIND,
             crate::clusters::OperationJob::KIND,

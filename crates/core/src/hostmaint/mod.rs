@@ -15,6 +15,13 @@ pub mod version;
 
 pub use packages::Component;
 
+/// Agent capability: a `HostUpdateApply` is guarded. The agent honours
+/// `refuse_runtime_changes`, `runtime_drain_resource_ids` and
+/// `write_deadline`, installs exactly the transaction it resolved and
+/// checks afterwards that no Docker Engine or container runtime package
+/// changed unless allowed. Automatic security updates need it (n70).
+pub const GUARDED_APPLY_CAPABILITY: &str = "host_update_guarded";
+
 /// The distro family of a server (from os-release `ID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Distro {

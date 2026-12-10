@@ -243,6 +243,10 @@ pub struct AutomaticView {
     pub effective: hostmaint::auto::Effective,
     /// A maintenance window applies (automatic runs only start in one).
     pub has_window: bool,
+    /// The server's agent runs guarded updates (capability
+    /// `host_update_guarded`). Without it automatic security updates do
+    /// not start on this server: update the agent.
+    pub agent_supported: bool,
     /// The last automatic run.
     pub last_run_id: Option<Uuid>,
     /// Its state.
@@ -273,6 +277,9 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
     };
     let security_updates = items.iter().map(|i| i.security_updates).sum();
     let effective = hostmaint::auto::effective_for(state, s.id.as_uuid(), m.cluster_id).await?;
+    let agent_supported = hostmaint::auto::guarded_agents(state)
+        .await?
+        .contains(&s.id.as_uuid());
     Ok(UpdatesView {
         server_id: s.id.as_uuid(),
         scanned_at: scan_row.as_ref().map(|r| r.scanned_at),
@@ -292,6 +299,7 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
         automatic: AutomaticView {
             effective,
             has_window: !ws.is_empty(),
+            agent_supported,
             last_run_id: last_auto.as_ref().map(|r| r.id),
             last_run_state: last_auto.map(|r| r.state),
         },

@@ -2041,9 +2041,16 @@ message HostUpdateApply {
   bool refuse_runtime_changes = 7;
   // With no `drain_resource_ids`: drain these (same order and meaning) when
   // the resolved transaction changes a Docker Engine or container runtime
-  // package, and verify Docker afterwards. Empty: the transaction is not
-  // checked.
+  // package, and verify Docker afterwards. (Agents with the
+  // `host_update_guarded` capability resolve every forward apply, install
+  // exactly that transaction and fail it when a runtime package changed
+  // that was not allowed.)
   repeated string runtime_drain_resource_ids = 8;
+  // The agent does not begin its first write (drain or package change)
+  // after this time: it answers `window_closed` and leaves the host as it
+  // was. Unset: no deadline (a run outside a maintenance window, or one
+  // that already changed the host).
+  google.protobuf.Timestamp write_deadline = 9;
 }
 
 message PackageChange {

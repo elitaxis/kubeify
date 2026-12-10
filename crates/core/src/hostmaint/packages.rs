@@ -422,9 +422,54 @@ where
         .collect()
 }
 
+/// Every Docker Engine / container runtime package name Kubeify knows
+/// (what [`classify`] puts in the Docker and containerd items, by name;
+/// `moby-*` and `docker-ce*` beyond these are matched by prefix). The agent
+/// reads their installed versions before and after a package transaction
+/// to catch a runtime change the checked transaction did not include.
+pub const KNOWN_RUNTIME_PACKAGES: [&str; 22] = [
+    "docker-ce",
+    "docker-ce-cli",
+    "docker-ce-rootless-extras",
+    "docker-buildx-plugin",
+    "docker-compose-plugin",
+    "docker.io",
+    "docker-cli",
+    "docker-buildx",
+    "docker",
+    "docker-engine",
+    "containerd",
+    "containerd.io",
+    "runc",
+    "docker-runc",
+    "moby-engine",
+    "moby-cli",
+    "moby-buildx",
+    "moby-compose",
+    "moby-containerd",
+    "moby-runc",
+    "moby-tini",
+    "moby-filesystem",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_runtime_packages_are_runtime() {
+        assert_eq!(
+            runtime_packages(KNOWN_RUNTIME_PACKAGES).len(),
+            KNOWN_RUNTIME_PACKAGES.len()
+        );
+        for n in DOCKER_PACKAGES
+            .iter()
+            .chain(DISTRO_DOCKER_PACKAGES.iter())
+            .chain(RUNTIME_PACKAGES.iter())
+        {
+            assert!(KNOWN_RUNTIME_PACKAGES.contains(n), "{n} is not listed");
+        }
+    }
 
     const APT: &str = "WARNING: apt does not have a stable CLI interface. Use with caution in scripts.
 

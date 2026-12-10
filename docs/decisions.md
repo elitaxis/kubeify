@@ -2423,8 +2423,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   apps (their replicas hold the host's ports, so a second copy cannot
   start); it now has its own `stop_old` phase, and the dashboard says why
   and that a short interruption is expected. Every old replica must be
-  confirmed stopped (Docker reports it gone or not running) before a new
-  one starts: when a stop fails and the old process lives on, or Docker
+  confirmed stopped (Docker reports it gone, or its inspect says
+  `Running: false` and neither restarting nor paused; an inspect without
+  `State` or `Running` counts as unknown, Sol R2) before a new one starts: when a stop fails and the old process lives on, or Docker
   cannot tell, the rollout fails with `stop_old_failed`, starts nothing
   and keeps the previous release, saying it is (or may be) still serving
   (Sol R1 #4). (3) Compose `container_name`
@@ -2563,27 +2564,73 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name a person gives. Because Docker's own repository does not mark
     security releases, an included Docker/containerd item is updated in
     full. k3s, Traefik and the agent are never part of it.
-  - **Checked again before it runs** (Sol R1 #1). A queued automatic run is
-    checked when the leader dispatches it and once more by the worker right
-    before its first host change: the policy that applies now must still
-    be on, still include Docker for a Docker/containerd item, every other
-    package must still be listed as a security update by the latest
-    detection, and the window it was planned for must still be open (a
-    person's window run: some window open). Otherwise it is cancelled with
-    the reason (`policy_changed` / `window_closed`, shown on the server's
-    Updates tab, audited `host_update.invalidated`) and its package set may
-    be tried again in a later window. A run that started changing the host
-    is never interrupted (n31 (6)).
-  - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
-    the distributions' (`docker.io`, `docker-cli`, `docker-buildx`,
-    `moby-*`) and the runtime under them (`containerd`, `containerd.io`,
-    `runc`) are the Docker/containerd items, never OS packages. Because a
-    quiet update can still pull one of them in as a dependency, the agent
-    resolves the package transaction first (`apt-get -s`, `dnf --assumeno`):
-    an automatic run without the Docker opt-in refuses it before any change
-    (`runtime_change_refused`); with the opt-in, and for a person's run,
-    the server's workloads drain around it like a Docker item and the
-    runtime packages are saved and restored with the rest on failure.
+  - **Checked again before it runs** (Sol R1 #1, R2 #2). A queued
+    automatic run is checked when the leader dispatches it and again by the
+    worker right before each item while the host is still unchanged: the
+    agent must run guarded updates (below), the policy that applies now
+    must still be on, still include Docker for a Docker/containerd item,
+    every other package must still be listed as a security update by the
+    latest detection, and the window it was planned for must still be open
+    (a person's window run: some window open). Otherwise it is cancelled
+    with the reason (`agent_outdated` / `policy_changed` / `window_closed`,
+    shown on the server's Updates tab, audited `host_update.invalidated`)
+    and its package set may be tried again in a later window. What that
+    last check decided goes into the agent command, never an earlier
+    capture: refuse a runtime change (automatic without Docker) and a
+    **write deadline**, the open window's end (none for a person's run
+    started outside a window). The agent begins no write (drain or package
+    change) past the deadline: it answers `window_closed` and the run is
+    cancelled the same way, the host untouched (resolving the transaction
+    and saving rollback packages can take minutes after delivery). The run
+    log names both. A step marked running is not a change that began: each
+    package step records whether its command started writing (`wrote`,
+    from the command's `write_started_at`); a step resumed after an
+    interruption re-attaches to a command that wrote, and stops one still
+    pending or running without a write (cancel, wait for its answer) so it
+    is checked again and sent as a new command. A run that started
+    changing the host is never interrupted (n31 (6)); later items carry no
+    deadline. Agent and control-plane clocks are assumed to be in sync
+    (NTP); the deadline is a wall-clock time.
+  - **The Engine in any packaging** (Sol R1 #2, R2 #3). Docker's own
+    packages, the distributions' (`docker.io`, `docker-cli`,
+    `docker-buildx`, `moby-*`) and the runtime under them (`containerd`,
+    `containerd.io`, `runc`) are the Docker/containerd items, never OS
+    packages. Because a quiet update can still pull one of them in as a
+    dependency, the agent resolves every forward update first (`apt-get
+    -s`, `dnf --assumeno`, under `LC_ALL=C`): an automatic run without the
+    Docker opt-in refuses it before any change (`runtime_change_refused`);
+    with the opt-in, and for a person's run, the server's workloads drain
+    around it like a Docker item and the runtime packages are saved and
+    restored with the rest on failure. Reading the transaction fails
+    closed: apt's rows must add up to its summary line, dnf sections and
+    rows must be ones Kubeify knows (dnf 4's `replacing NAME.ARCH` rows
+    lose the architecture suffix; fixtures of apt, dnf 4 and dnf 5 are
+    tested), anything else is `transaction_unresolved` with nothing
+    changed. The install then commits exactly that transaction: every
+    package pinned (apt `NAME=VERSION`, dnf `NAME-EVR.ARCH`), recommends
+    and weak dependencies off, apt with `--no-remove` unless the resolution
+    removed something and never `--allow-change-held-packages`; new
+    dependencies are marked automatic again. Because the repository can
+    still change between resolving and installing, the agent compares the
+    runtime packages' installed versions before and after: one that
+    changed without being allowed (any, for a refused run) fails the update
+    (`runtime_changed`) and is restored with the rest.
+  - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
+    agent support, advertised as the capability `host_update_guarded`; an
+    older agent ignores the new command fields. Automatic runs start only
+    on servers whose agent has it (the Updates tab says "update the agent
+    to enable automatic security updates"; a queued run for an agent that
+    lost it is cancelled `agent_outdated`); a person's plan on such a
+    server says what the older agent does not do. Runs are queued as
+    `host_update.guarded` jobs, a kind older control planes do not claim
+    (workers claim only kinds they have handlers for), so during a rolling
+    upgrade an older worker never sends a guarded run's apply without the
+    refusal and deadline; `host_update.run` jobs an older leader queued are
+    still run by the new worker. Residual: while an older instance holds
+    the host-maintenance leadership it starts waiting runs as
+    `host_update.run` jobs, which an older worker may claim (an older
+    instance leads only while no upgraded instance holds the lease, and
+    automatic runs are only created by upgraded leaders).
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does

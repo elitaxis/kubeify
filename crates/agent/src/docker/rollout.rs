@@ -1210,16 +1210,25 @@ async fn liveness(docker: &Docker, name: &str) -> Liveness {
         )
         .await
     {
-        Ok(c) => {
-            let s = c.state.unwrap_or_default();
-            if s.running == Some(true) || s.restarting == Some(true) || s.paused == Some(true) {
-                Liveness::Running
-            } else {
-                Liveness::Stopped
-            }
-        }
+        Ok(c) => liveness_of(c.state.as_ref()),
         Err(e) if super::docker_status(&e) == Some(404) => Liveness::Gone,
         Err(e) => Liveness::Unknown(e.to_string()),
+    }
+}
+
+/// The liveness an inspect's `State` shows. Only an explicit
+/// `Running: false` (and not restarting or paused) counts as stopped; a
+/// missing `State` or `Running` is indeterminate (Sol R2, R1 #4).
+fn liveness_of(s: Option<&bollard::models::ContainerState>) -> Liveness {
+    let Some(s) = s else {
+        return Liveness::Unknown("Docker reported no state for the container".into());
+    };
+    if s.running == Some(true) || s.restarting == Some(true) || s.paused == Some(true) {
+        return Liveness::Running;
+    }
+    match s.running {
+        Some(false) => Liveness::Stopped,
+        _ => Liveness::Unknown("Docker did not say whether the container runs".into()),
     }
 }
 
@@ -1557,5 +1566,53 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Sol R2 (R1 #4 tightened): only an explicit `Running: false` is a
+    /// stopped container; an inspect without `State` or `Running` is
+    /// indeterminate, so the stop-first replacement does not go ahead.
+    #[test]
+    fn absent_inspect_state_is_indeterminate() {
+        use bollard::models::ContainerState;
+        assert!(matches!(liveness_of(None), Liveness::Unknown(_)));
+        assert!(matches!(
+            liveness_of(Some(&ContainerState::default())),
+            Liveness::Unknown(_)
+        ));
+        let st = |running: Option<bool>, restarting: Option<bool>, paused: Option<bool>| {
+            ContainerState {
+                running,
+                restarting,
+                paused,
+                ..ContainerState::default()
+            }
+        };
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), None, None))),
+            Liveness::Stopped
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), Some(false), Some(false)))),
+            Liveness::Stopped
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(true), None, None))),
+            Liveness::Running
+        );
+        assert_eq!(
+            liveness_of(Some(&st(None, Some(true), None))),
+            Liveness::Running
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), None, Some(true)))),
+            Liveness::Running
+        );
+        assert!(matches!(
+            liveness_of(Some(&st(None, Some(false), Some(false)))),
+            Liveness::Unknown(_)
+        ));
+        // Indeterminate stops block the replacement.
+        let state = liveness_of(None);
+        assert!(stop_first_verdict(&[stop("db-1", None, state)]).is_err());
     }
 }

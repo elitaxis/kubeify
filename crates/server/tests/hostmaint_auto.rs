@@ -300,6 +300,42 @@ async fn security_updates_install_themselves_in_the_window() {
     );
     assert_eq!(u["automatic"]["last_run_id"], id.as_str());
     assert_eq!(u["automatic"]["last_run_state"], "succeeded");
+    assert_eq!(u["automatic"]["agent_supported"], true, "{u}");
+
+    // Sol R2 #1: a job kind older control planes do not claim.
+    let kind: String = sqlx::query_scalar(
+        "SELECT j.kind FROM jobs j JOIN host_update_runs r ON r.job_id = j.id WHERE r.id = $1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "host_update.guarded");
+    // Sol R2 #2: the command carries the last check's decision: refuse a
+    // runtime change (Docker not included), no first write after the
+    // window's end.
+    let window_end = time::OffsetDateTime::parse(
+        done["window_end"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let log = done["log"].as_str().unwrap();
+    let begins = format!(
+        "begins no change after {}",
+        window_end
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    );
+    assert!(log.contains(&begins), "{begins}: {log}");
+    assert!(log.contains("container runtime is refused"), "{log}");
+    let steps = done["steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .filter(|s| s["key"] != "baseline")
+            .all(|s| s["data"]["wrote"] == true),
+        "{done}"
+    );
 
     // Nothing security-related is left: no second run, also after the
     // next tick.
@@ -359,6 +395,92 @@ async fn security_updates_install_themselves_in_the_window() {
     assert!(
         entries.iter().all(|e| e["metadata"]["automatic"] == true),
         "{audit}"
+    );
+
+    // Sol R2 #2: a step marked running whose command was never sent (the
+    // worker stopped in between) is not taken as a change that began: the
+    // resumed run is checked again, and its window is over.
+    let calls_before = sim::read_file(&sim_file(dir.path())).unwrap().calls.len();
+    let id3 = queue_automatic_run(&db, &server, "os", "curl", last_week).await;
+    sqlx::query(
+        "UPDATE host_update_runs SET state = 'running', started_at = now(),
+                steps = jsonb_set(steps, '{1,state}', '\"running\"')
+         WHERE id = $1::uuid",
+    )
+    .bind(&id3)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_db::queue::JobQueue::new(db.pool.clone())
+        .enqueue(
+            &kubeify_server::hostmaint::run::GuardedHostUpdateJob {
+                run_id: id3.parse().unwrap(),
+            },
+            kubeify_db::queue::EnqueueOptions::new(),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let r = loop {
+        let r = expect(
+            &api.get(&format!("/api/v1/servers/{server}/updates/runs/{id3}"))
+                .await,
+            200,
+        );
+        if r["state"] != "running" {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the resumed run did not end: {r}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(r["state"], "cancelled", "{r}");
+    assert_eq!(r["error_code"], "window_closed", "{r}");
+    let after = sim::read_file(&sim_file(dir.path())).unwrap();
+    assert!(
+        after.calls[calls_before..]
+            .iter()
+            .all(|c| !c.contains(" install ")),
+        "nothing was resolved or installed: {:?}",
+        &after.calls[calls_before..]
+    );
+
+    // Sol R2 #1: an agent without guarded updates gets no automatic run
+    // (the Updates tab says to update it), a queued one is cancelled, and a
+    // person's plan says what the older agent does not do.
+    sqlx::query(
+        "UPDATE servers SET agent_capabilities = array_remove(agent_capabilities, 'host_update_guarded')
+         WHERE id = $1::uuid",
+    )
+    .bind(&server)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let u = expect(
+        &api.get(&format!("/api/v1/servers/{server}/updates")).await,
+        200,
+    );
+    assert_eq!(u["automatic"]["agent_supported"], false, "{u}");
+    let id4 = queue_automatic_run(&db, &server, "os", "curl", window_from).await;
+    let r = wait_cancelled(&api, &server, &id4).await;
+    assert_eq!(r["error_code"], "agent_outdated", "{r}");
+    let plan = expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/updates/plan"),
+            json!({"items": ["os"]}),
+        )
+        .await,
+        200,
+    );
+    assert!(
+        plan["plan"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("Update the agent first")),
+        "{plan}"
     );
 
     stop.cancel();
