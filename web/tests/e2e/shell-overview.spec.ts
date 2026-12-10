@@ -202,12 +202,10 @@ test("security findings link to the resource's Security and Settings tabs and th
   await expect(tabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
   await expect(tabs.getByRole("tab", { name: /^Settings/ })).toHaveAccessibleName(/needs attention/)
   await expect(tabs.getByRole("tab", { name: /^Logs/ })).not.toHaveAccessibleName(/needs attention/)
-
-  await page.goto(`/servers/${sampleIds.servers.fra1}/updates`)
-  await hydrated(page)
-  const serverTabs = page.getByRole("tablist", { name: "fra-1" })
-  await expect(serverTabs.getByRole("tab", { name: /^Updates/ })).toHaveAccessibleName(/needs attention/)
-  await expect(serverTabs.getByRole("tab", { name: /^Overview/ })).not.toHaveAccessibleName(/needs attention/)
+  // The server's Updates tab dot is covered against the real API (phase-8 `security.spec.ts`); the sample has no
+  // server pages.
+  await expect(mainNav(page).getByRole("link", { name: "Servers — 1 item needs attention" })).toBeVisible()
+  await expect(mainNav(page).getByRole("link", { name: /^Servers/ }).locator("[data-attention-dot]:visible")).toHaveAttribute("data-tone", "danger")
 })
 
 // The real API, as the signed-in owner of a fresh install (an instance admin without a mail provider).
