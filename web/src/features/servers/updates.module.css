@@ -39,6 +39,14 @@
   color: var(--color-text-2);
 }
 
+/* A link-styled button: no browser button chrome (dark mode's default background fails contrast). */
+.textButton {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
 .error {
   margin: 0;
   color: var(--color-bad-text);
