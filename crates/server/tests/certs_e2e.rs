@@ -627,6 +627,30 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
         let url = format!("/api/v1/orgs/{org}/certificates/status?hostnames={names}");
         async move { expect(&api.get(&url).await, 200) }
     };
+    // The agent's first session announces the routing capability, which
+    // re-syncs every server's routing (decision n60). That re-sync builds
+    // this server's document from its (empty) domains and would replace the
+    // stand-in names below, so let routing settle first.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last = -1_i64;
+    loop {
+        let rev: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT revision FROM server_routing WHERE server_id = $1), 0)",
+        )
+        .bind(server)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if rev > 0 && rev == last {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settle_deadline,
+            "timed out waiting for routing to settle"
+        );
+        last = rev;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
     let rev = route(vec!["app.kp5c.example"]).await;
     // Not confirmed yet: the certificate is created but no order goes to
     // the CA (it would fail validation and back off for 10 minutes).
