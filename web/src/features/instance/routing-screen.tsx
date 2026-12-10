@@ -53,6 +53,7 @@ function RoutingSettingsPanel() {
         data={settings.data}
         onPending={() => settings.reload()}
       />
+      <Ingress key={`ingress-${settings.data.ingress_hostname ?? ""}-${settings.data.route_from_any_server}`} data={settings.data} />
       <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
     </div>
   )
@@ -230,6 +231,61 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           )}
         </div>
       ) : null}
+    </Section>
+  )
+}
+
+// Route from any server (decision n60): every server's edge answers every domain and forwards it over the mesh to
+// the server running the app, so DNS can point at any of them — typically one ingress name every domain CNAMEs to.
+function Ingress({ data }: { data: RoutingSettings }) {
+  const [anyServer, setAnyServer] = useState(data.route_from_any_server)
+  const [ingress, setIngress] = useState(data.ingress_hostname ?? "")
+  const [error, setError] = useState<string | undefined>()
+  const next = ingress.trim().toLowerCase()
+  const changed = anyServer !== data.route_from_any_server || next !== (data.ingress_hostname ?? "")
+  return (
+    <Section
+      id="ingress"
+      title="Ingress"
+      layout="aside"
+      description="Where DNS points. With routing from any server, a request for any domain can reach any Kubeify server: it is passed over the private mesh to the server that runs the app."
+    >
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setError(undefined)
+          try {
+            await save({ route_from_any_server: anyServer, ingress_hostname: ingress.trim() })
+            notify.success("Saved ingress settings", { description: "Every server’s edge router is updated within seconds." })
+            await invalidate(KEY)
+          } catch (caught) {
+            const byField = fieldErrors(caught)
+            setError(byField.ingress_hostname)
+            if (!byField.ingress_hostname) notify.error("Couldn’t save", { description: errorMessage(caught) })
+          }
+        }}
+      >
+        <SwitchField
+          label="Route from any server"
+          description="Every server answers every domain and forwards it to the app’s server over the mesh (TLS passes through untouched; certificates stay on the app’s server). Needs the private mesh. Off: a domain works only on its own server’s address."
+          checked={anyServer}
+          onCheckedChange={(checked: boolean) => setAnyServer(checked)}
+        />
+        <FormField
+          label="Ingress host name"
+          error={error}
+          description="A name whose A/AAAA records list one or more of your servers, e.g. prod.example.com. Domain setup then says to CNAME to it, and DNS checks accept it. Kubeify doesn’t manage its records."
+        >
+          <TextInput mono value={ingress} onValueChange={(value: string) => setIngress(value)} spellCheck={false} autoCapitalize="off" placeholder="prod.example.com" name="ingress-hostname" />
+        </FormField>
+        {next && !anyServer ? <Notice title="Only the servers it points at serve everything">With routing from any server off, a domain works only where its own server is.</Notice> : null}
+        <div className={styles.actions}>
+          <Button type="submit" variant="primary" disabled={!changed}>
+            Save ingress
+          </Button>
+        </div>
+      </form>
     </Section>
   )
 }

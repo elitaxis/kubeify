@@ -1506,6 +1506,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domains/{domain_id}/middlewares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listDomainMiddlewares"];
+        put: operations["setDomainMiddlewares"];
+        post: operations["attachDomainMiddleware"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domains/{domain_id}/middlewares/{middleware_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["detachDomainMiddleware"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/environments/{environment_id}": {
         parameters: {
             query?: never;
@@ -3624,6 +3656,22 @@ export interface paths {
         patch: operations["updateMeshSettings"];
         trace?: never;
     };
+    "/api/v1/middlewares/{middleware_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getMiddleware"];
+        put: operations["updateMiddleware"];
+        post?: never;
+        delete: operations["deleteMiddleware"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notification-channels/{id}": {
         parameters: {
             query?: never;
@@ -4125,6 +4173,22 @@ export interface paths {
          *     By email, the answer is the same whether or not an account exists.
          */
         post: operations["addMember"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/middlewares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listMiddlewares"];
+        put?: never;
+        post: operations["createMiddleware"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6779,10 +6843,35 @@ export interface components {
              */
             group_ids: string[];
         };
+        /** @description Attach one middleware. */
+        AttachRequest: {
+            /**
+             * Format: uuid
+             * @description The org's middleware.
+             */
+            middleware_id: string;
+            /** @description Where it runs in the domain's list (0 first; default last). */
+            position?: number | null;
+        };
         /** @description Attached groups. */
         AttachedGroups: {
             /** @description In order. */
             items: components["schemas"]["VariableGroup"][];
+        };
+        /** @description A named middleware attached to a domain. */
+        AttachedMiddleware: {
+            /**
+             * Format: uuid
+             * @description Middleware ID.
+             */
+            id: string;
+            /**
+             * @description Its kind (`forward_auth`, `basic_auth`, `ip_allow_list`, `headers`,
+             *     `rate_limit`, `redirect_regex`).
+             */
+            kind: string;
+            /** @description Its name. */
+            name: string;
         };
         /** @description Who performed an audited action. */
         AuditActorView: {
@@ -9548,6 +9637,16 @@ export interface components {
              *     first port).
              */
             target_port?: number | null;
+            /**
+             * @description With `https`: accept the backend's certificate without verifying it
+             *     (self-signed). The connection is still encrypted.
+             */
+            upstream_insecure_skip_verify?: boolean;
+            /**
+             * @description Protocol to the backend (`http` default, `https` for backends that
+             *     only speak TLS).
+             */
+            upstream_scheme?: components["schemas"]["UpstreamScheme"];
             /** @description www ↔ apex redirect. */
             www_redirect?: components["schemas"]["WwwRedirect"];
         };
@@ -9578,16 +9677,39 @@ export interface components {
              */
             generated_unavailable?: string | null;
             /**
+             * @description The instance's ingress host name: point domains at it with a CNAME
+             *     (null: not set).
+             */
+            ingress_hostname?: string | null;
+            /**
              * @description Container ports a domain can target (empty for compose stacks:
              *     any port of the chosen service).
              */
             ports: number[];
+            /**
+             * @description Every server's edge answers every domain (decision n60): DNS may
+             *     point at any Kubeify server.
+             */
+            route_from_any_server: boolean;
             routing?: components["schemas"]["ServerRoutingView"] | null;
+        };
+        /** @description The ordered middleware list of a domain. */
+        DomainMiddlewares: {
+            /**
+             * @description Middleware IDs of the domain's org, in the order they run (at most
+             *     10).
+             */
+            middlewares: string[];
         };
         /** @description Create or replace a domain. */
         DomainRequest: components["schemas"]["DomainConfig"] & {
             /** @description Basic-auth users (replaces the list; empty = no basic auth). */
             basic_auth?: components["schemas"]["BasicAuthUser"][];
+            /**
+             * @description The org's named middlewares to apply, in order (replaces the list;
+             *     omit to keep it). See `PUT /domains/{id}/middlewares`.
+             */
+            middlewares?: string[] | null;
         };
         /** @description A domain as the API shows it (no password hashes). */
         DomainView: {
@@ -9613,6 +9735,11 @@ export interface components {
             ip_allowlist: string[];
             /** @description `custom`, `generated` or `preview`. */
             kind: string;
+            /**
+             * @description Named middlewares applied after the domain's own allowlist, rate
+             *     limit and basic auth, in this order.
+             */
+            middlewares: components["schemas"]["AttachedMiddleware"][];
             /** @description Path prefix. */
             path_prefix: string;
             rate_limit?: components["schemas"]["RateLimitView"] | null;
@@ -9641,6 +9768,10 @@ export interface components {
              * @description Updated.
              */
             updated_at: string;
+            /** @description With `https`: the backend's certificate is not verified. */
+            upstream_insecure_skip_verify: boolean;
+            /** @description Backend protocol: `http` or `https`. */
+            upstream_scheme: components["schemas"]["UpstreamScheme"];
             /**
              * @description The URL (`https://host/prefix`, `http://` without the redirect when
              *     only plain HTTP is guaranteed).
@@ -12078,6 +12209,167 @@ export interface components {
             method: components["schemas"]["MfaMethod"];
             /** @description The `mfa_token` from the first step. */
             mfa_token: string;
+        };
+        /**
+         * @description The typed configuration of a named middleware.
+         *
+         *     In the API and the database, `basic_auth.users` holds user names only;
+         *     in a routing document it holds `user:bcrypt-hash` lines.
+         */
+        MiddlewareConfig: {
+            /**
+             * @description The authentication endpoint: an `https://` URL with a public
+             *     host name (see [`valid_forward_auth_address`]).
+             */
+            address: string;
+            /**
+             * @description Request headers sent to the authentication service (empty:
+             *     all of them).
+             */
+            auth_request_headers?: string[];
+            /**
+             * @description Headers copied from the authentication answer into the request
+             *     that reaches the app (e.g. `Remote-User`).
+             */
+            auth_response_headers?: string[];
+            /**
+             * @description Pass the client's `X-Forwarded-*` headers on to the
+             *     authentication service.
+             */
+            trust_forward_header?: boolean;
+            /** @enum {string} */
+            type: "forward_auth";
+        } | {
+            /** @enum {string} */
+            type: "basic_auth";
+            /** @description User names (API, database) or `user:hash` lines (documents). */
+            users?: string[];
+        } | {
+            /** @description IPs or CIDRs. */
+            source_range: string[];
+            /** @enum {string} */
+            type: "ip_allow_list";
+        } | {
+            /** @description Request headers. */
+            request?: {
+                [key: string]: string;
+            };
+            /** @description Response headers. */
+            response?: {
+                [key: string]: string;
+            };
+            /** @enum {string} */
+            type: "headers";
+        } | {
+            /**
+             * Format: int32
+             * @description Average requests per second.
+             */
+            average: number;
+            /**
+             * Format: int32
+             * @description Burst size.
+             */
+            burst: number;
+            /** @enum {string} */
+            type: "rate_limit";
+        } | {
+            /** @description 301/308 instead of 302/307. */
+            permanent?: boolean;
+            /** @description Regular expression matched against the full request URL. */
+            regex: string;
+            /** @description Target URL. */
+            replacement: string;
+            /** @enum {string} */
+            type: "redirect_regex";
+        };
+        /** @description One middleware and where it is used. */
+        MiddlewareDetail: components["schemas"]["MiddlewareView"] & {
+            /** @description The domains using it. */
+            used_by: components["schemas"]["MiddlewareUsage"][];
+        };
+        /**
+         * @description Kind of a named middleware (its stable stored name).
+         * @enum {string}
+         */
+        MiddlewareKind: "forward_auth" | "basic_auth" | "ip_allow_list" | "headers" | "rate_limit" | "redirect_regex";
+        /** @description An org's middlewares. */
+        MiddlewareList: {
+            /** @description By name. */
+            middlewares: components["schemas"]["MiddlewareView"][];
+        };
+        /** @description Create or replace a middleware. */
+        MiddlewareRequest: {
+            /**
+             * @description `basic_auth` only: the users (replaces the list; a user without a
+             *     password keeps the current one).
+             */
+            basic_auth?: components["schemas"]["BasicAuthUser"][];
+            /**
+             * @description Typed configuration. Its `type` cannot change on update. For
+             *     `basic_auth` the `users` field is ignored: send `basic_auth`.
+             */
+            config: components["schemas"]["MiddlewareConfig"];
+            /** @description Free text (at most 500 characters). */
+            description?: string;
+            /**
+             * @description Name (lowercase letters, digits, `-`; starts with a letter; unique
+             *     in the org).
+             */
+            name: string;
+        };
+        /** @description A domain using a middleware. */
+        MiddlewareUsage: {
+            /**
+             * Format: uuid
+             * @description Domain.
+             */
+            domain_id: string;
+            /** @description Host name. */
+            hostname: string;
+            /** @description Path prefix. */
+            path_prefix: string;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+        };
+        /** @description A middleware as the API shows it (basic auth: user names only). */
+        MiddlewareView: {
+            /** @description Typed configuration. */
+            config: components["schemas"]["MiddlewareConfig"];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Free text. */
+            description: string;
+            /**
+             * Format: int64
+             * @description How many domains use it.
+             */
+            domains: number;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["MiddlewareKind"];
+            /** @description Name (unique in the org): lowercase letters, digits and `-`. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
         };
         /** @description A pending invite addressed to the signed-in user. */
         MyInvite: {
@@ -14634,6 +14926,8 @@ export interface components {
             bootstrap_disabled?: boolean | null;
             /** @description Typed panel domain, required to disable the bootstrap port. */
             confirm?: string | null;
+            /** @description Ingress host name ("" to remove). */
+            ingress_hostname?: string | null;
             /**
              * @description Panel domain ("" to remove; removing it re-enables the bootstrap
              *     port). While the bootstrap port is closed a new name replaces the
@@ -14646,6 +14940,8 @@ export interface components {
             panel_domain?: string | null;
             /** @description Wildcard base ("" to remove). */
             preview_base_domain?: string | null;
+            /** @description Route from any server (n60). */
+            route_from_any_server?: boolean | null;
             /** @description sslip.io-style fallback. */
             sslip_enabled?: boolean | null;
         };
@@ -14656,6 +14952,13 @@ export interface components {
              *     the agents' join endpoint).
              */
             bootstrap_disabled: boolean;
+            /**
+             * @description The host name app domains point at with a CNAME (e.g.
+             *     `ingress.example.com`, whose A/AAAA records list one or more
+             *     Kubeify servers). Shown in domain setup instructions and accepted by
+             *     DNS checks; Kubeify does not manage its records. Null: not set.
+             */
+            ingress_hostname?: string | null;
             /**
              * @description Panel domain: the dashboard and API on 443 (D8). Null: only the
              *     bootstrap port.
@@ -14674,6 +14977,11 @@ export interface components {
              *     DNS record).
              */
             preview_base_domain?: string | null;
+            /**
+             * @description Every server's edge answers every domain and forwards it over the
+             *     mesh to the server running the app (decision n60). On by default.
+             */
+            route_from_any_server: boolean;
             /**
              * @description Fall back to sslip.io-style names (`<name>.<ip-dashed>.sslip.io`)
              *     without a wildcard base. Off by default: a third-party DNS service
@@ -16601,6 +16909,11 @@ export interface components {
             /** @description The exact contents of `manifest.json.minisig`. */
             signature: string;
         };
+        /**
+         * @description Protocol the edge speaks to a domain's backend.
+         * @enum {string}
+         */
+        UpstreamScheme: "http" | "https";
         /** @description Usage in every dimension. */
         Usage: {
             /**
@@ -16923,7 +17236,9 @@ export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
 export type SchemaApprovalView = components['schemas']['ApprovalView'];
 export type SchemaArtifactView = components['schemas']['ArtifactView'];
 export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsRequest'];
+export type SchemaAttachRequest = components['schemas']['AttachRequest'];
 export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
+export type SchemaAttachedMiddleware = components['schemas']['AttachedMiddleware'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
 export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
@@ -17058,6 +17373,7 @@ export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
 export type SchemaDomainConfig = components['schemas']['DomainConfig'];
 export type SchemaDomainList = components['schemas']['DomainList'];
+export type SchemaDomainMiddlewares = components['schemas']['DomainMiddlewares'];
 export type SchemaDomainRequest = components['schemas']['DomainRequest'];
 export type SchemaDomainView = components['schemas']['DomainView'];
 export type SchemaDrainNote = components['schemas']['DrainNote'];
@@ -17199,6 +17515,13 @@ export type SchemaMetricsView = components['schemas']['MetricsView'];
 export type SchemaMfaMethod = components['schemas']['MfaMethod'];
 export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
 export type SchemaMfaRequest = components['schemas']['MfaRequest'];
+export type SchemaMiddlewareConfig = components['schemas']['MiddlewareConfig'];
+export type SchemaMiddlewareDetail = components['schemas']['MiddlewareDetail'];
+export type SchemaMiddlewareKind = components['schemas']['MiddlewareKind'];
+export type SchemaMiddlewareList = components['schemas']['MiddlewareList'];
+export type SchemaMiddlewareRequest = components['schemas']['MiddlewareRequest'];
+export type SchemaMiddlewareUsage = components['schemas']['MiddlewareUsage'];
+export type SchemaMiddlewareView = components['schemas']['MiddlewareView'];
 export type SchemaMyInvite = components['schemas']['MyInvite'];
 export type SchemaMyInviteList = components['schemas']['MyInviteList'];
 export type SchemaMyInviteOrg = components['schemas']['MyInviteOrg'];
@@ -17462,6 +17785,7 @@ export type SchemaUpgradeRequest = components['schemas']['UpgradeRequest'];
 export type SchemaUpgradeStep = components['schemas']['UpgradeStep'];
 export type SchemaUploadCertificate = components['schemas']['UploadCertificate'];
 export type SchemaUploadRelease = components['schemas']['UploadRelease'];
+export type SchemaUpstreamScheme = components['schemas']['UpstreamScheme'];
 export type SchemaUsage = components['schemas']['Usage'];
 export type SchemaVarSource = components['schemas']['VarSource'];
 export type SchemaVariable = components['schemas']['Variable'];
@@ -20807,6 +21131,189 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DnsCheck"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDomainMiddlewares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The domain's middlewares, in order. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedMiddleware"][];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setDomainMiddlewares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainMiddlewares"];
+            };
+        };
+        responses: {
+            /** @description The new list; the edge is updated in the background. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedMiddleware"][];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or duplicate middlewares, too many, or a database's domain. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    attachDomainMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachRequest"];
+            };
+        };
+        responses: {
+            /** @description The new list (attaching one already attached moves it). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedMiddleware"][];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown middleware, too many, or a database's domain. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    detachDomainMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+                /** @description Middleware ID */
+                middleware_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new list (detaching one that is not attached changes nothing). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedMiddleware"][];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description No such domain (or no access). */
@@ -26847,6 +27354,149 @@ export interface operations {
             };
         };
     };
+    getMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Middleware ID */
+                middleware_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The middleware and the domains using it. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MiddlewareDetail"];
+                };
+            };
+            /** @description No such middleware (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Middleware ID */
+                middleware_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MiddlewareRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated; the edges using it are updated in the background. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MiddlewareView"];
+                };
+            };
+            /** @description Missing domain:manage at the org. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such middleware (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (the type cannot change). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Middleware ID */
+                middleware_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing domain:manage at the org. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such middleware (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Still attached to a domain (`middleware_in_use`): detach it first. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getNotificationChannel: {
         parameters: {
             query?: never;
@@ -28290,6 +28940,101 @@ export interface operations {
             };
             /** @description No such user (by `user_id`). */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMiddlewares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The org's named middlewares. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MiddlewareList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createMiddleware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MiddlewareRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MiddlewareView"];
+                };
+            };
+            /** @description Missing domain:manage at the org. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken (`name_taken`), or the org has 200 middlewares (`too_many`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
