@@ -275,19 +275,55 @@ fn scheme_for(host: &str) -> &'static str {
     }
 }
 
-/// Whether a token realm may receive the registry credentials: the same
-/// host, or the same registrable domain (`auth.docker.io` for
-/// `registry-1.docker.io`, `ghcr.io` for `ghcr.io`).
+/// Registries whose token service is on another origin: (registry host,
+/// token service host). Their realms receive the registry's credentials
+/// over HTTPS on the default port. Docker Hub's registry hosts use
+/// `auth.docker.io`; GitLab's registry uses `gitlab.com`. GHCR, Quay,
+/// GCR/Artifact Registry, ACR and public ECR serve their token endpoint on
+/// the registry host itself (the same origin).
+pub const TOKEN_SERVICES: &[(&str, &str)] = &[
+    ("registry-1.docker.io", "auth.docker.io"),
+    ("index.docker.io", "auth.docker.io"),
+    ("registry.gitlab.com", "gitlab.com"),
+];
+
+/// Scheme, host and port of a URL (the default port when none is given).
+fn origin(u: &Url) -> Option<(String, String, u16)> {
+    Some((
+        u.scheme().to_owned(),
+        u.host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase(),
+        u.port_or_known_default()?,
+    ))
+}
+
+/// Whether a token realm may receive the registry credentials: the
+/// registry's exact origin (scheme, host and port), or the known token
+/// service of the registry ([`TOKEN_SERVICES`], HTTPS on port 443).
 fn realm_trusted(realm: &Url, registry_host: &str) -> bool {
-    let Some(realm_host) = realm.host_str() else {
+    let scheme = scheme_for(registry_host);
+    let Some(registry) = Url::parse(&format!("{scheme}://{registry_host}/"))
+        .ok()
+        .as_ref()
+        .and_then(origin)
+    else {
         return false;
     };
-    let reg = registry_host.split(':').next().unwrap_or(registry_host);
-    let site = |h: &str| -> String {
-        let labels: Vec<&str> = h.split('.').collect();
-        labels[labels.len().saturating_sub(2)..].join(".")
+    let Some(realm) = origin(realm) else {
+        return false;
     };
-    realm_host == reg || (realm_host.contains('.') && site(realm_host) == site(reg))
+    if realm == registry {
+        return true;
+    }
+    realm.0 == "https"
+        && realm.2 == 443
+        && registry.0 == "https"
+        && registry.2 == 443
+        && TOKEN_SERVICES
+            .iter()
+            .any(|(reg, svc)| *reg == registry.1 && *svc == realm.1)
 }
 
 /// Parses a `WWW-Authenticate` challenge: the scheme and its parameters.
@@ -480,7 +516,11 @@ async fn token(
         );
     }
     let mut headers = vec![("user-agent", ua.to_owned())];
-    if let Some(b) = basic.filter(|_| realm_trusted(&realm, registry_host)) {
+    // Credentials only go to the registry's origin or its known token
+    // service; another realm is asked for an anonymous token.
+    let trusted = realm_trusted(&realm, registry_host);
+    let withheld = basic.is_some() && !trusted;
+    if let Some(b) = basic.filter(|_| trusted) {
         headers.push(("authorization", b.to_owned()));
     }
     let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
@@ -490,6 +530,12 @@ async fn token(
             message: "the registry's token service is rate limiting requests".into(),
             retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
         });
+    }
+    if withheld && matches!(status, 401 | 403) {
+        return Err(RegistryError::new(format!(
+            "the registry's token service ({}) is not on the registry's own address, so Kubeify does not send it the registry credentials, and it refused an anonymous token",
+            realm.host_str().unwrap_or_default()
+        )));
     }
     if !(200..300).contains(&status) {
         return Err(RegistryError::new(if matches!(status, 401 | 403) {
@@ -878,19 +924,76 @@ mod tests {
     }
 
     #[test]
-    fn credentials_only_go_to_the_registry_site() {
+    fn credentials_only_go_to_the_registry_origin() {
         let u = |s: &str| Url::parse(s).unwrap();
+        // Docker Hub's and GitLab's known token services.
         assert!(realm_trusted(
             &u("https://auth.docker.io/token"),
             "registry-1.docker.io"
         ));
+        assert!(realm_trusted(
+            &u("https://auth.docker.io/token"),
+            "index.docker.io"
+        ));
+        assert!(realm_trusted(
+            &u("https://gitlab.com/jwt/auth"),
+            "registry.gitlab.com"
+        ));
+        // The same origin.
         assert!(realm_trusted(&u("https://ghcr.io/token"), "ghcr.io"));
+        assert!(realm_trusted(&u("https://quay.io/v2/auth"), "quay.io"));
         assert!(realm_trusted(
             &u("https://reg.example.com:5000/t"),
             "reg.example.com:5000"
         ));
+        assert!(realm_trusted(
+            &u("http://127.0.0.1:5000/token"),
+            "127.0.0.1:5000"
+        ));
+        // Another host.
         assert!(!realm_trusted(&u("https://evil.io/token"), "ghcr.io"));
         assert!(!realm_trusted(&u("https://ghcr.io.evil.io/t"), "ghcr.io"));
+        // A shared public suffix is no common owner.
+        assert!(!realm_trusted(
+            &u("https://auth.other.co.uk/token"),
+            "registry.example.co.uk"
+        ));
+        assert!(!realm_trusted(
+            &u("https://evil.co.uk/token"),
+            "registry.example.co.uk"
+        ));
+        // Same registrable domain, other host: not without an entry.
+        assert!(!realm_trusted(
+            &u("https://auth.example.com/token"),
+            "registry.example.com"
+        ));
+        // Another port or scheme on the registry host.
+        assert!(!realm_trusted(
+            &u("https://reg.example.com:8443/t"),
+            "reg.example.com:5000"
+        ));
+        assert!(!realm_trusted(
+            &u("https://reg.example.com/t"),
+            "reg.example.com:5000"
+        ));
+        assert!(!realm_trusted(
+            &u("https://reg.example.com:5000/t"),
+            "reg.example.com"
+        ));
+        assert!(!realm_trusted(&u("http://ghcr.io/token"), "ghcr.io"));
+        // The known token service only for its registry, on HTTPS:443.
+        assert!(!realm_trusted(
+            &u("https://auth.docker.io/token"),
+            "ghcr.io"
+        ));
+        assert!(!realm_trusted(
+            &u("https://auth.docker.io:8443/token"),
+            "registry-1.docker.io"
+        ));
+        assert!(!realm_trusted(
+            &u("http://auth.docker.io/token"),
+            "registry-1.docker.io"
+        ));
     }
 
     #[test]
