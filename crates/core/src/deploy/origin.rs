@@ -17,6 +17,10 @@ pub enum OriginKind {
     Push,
     /// A pull request was opened or updated (preview deployments).
     PullRequest,
+    /// A watched image tag points at a new digest (opt-in image updates;
+    /// `repository` is the image's `registry/repository`, `branch` its
+    /// tag, `digest` the new digest).
+    ImageUpdate,
 }
 
 impl OriginKind {
@@ -27,6 +31,7 @@ impl OriginKind {
             Self::Manual => "manual",
             Self::Push => "push",
             Self::PullRequest => "pull_request",
+            Self::ImageUpdate => "image_update",
         }
     }
 }
@@ -67,6 +72,9 @@ pub struct DeployOrigin {
     /// point there. `None` (older events): `https://github.com`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// Image updates: the new digest (`sha256:…`) of the watched tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 /// `host[:port]` of a URL authority, lowercased, without user info. The
@@ -150,14 +158,17 @@ mod tests {
             actor: Some("octocat".into()),
             fork: true,
             web_url: None,
+            digest: None,
         };
         let v = serde_json::to_value(&o).unwrap_or_default();
         assert_eq!(v["kind"], "pull_request");
         assert_eq!(v["pull_request"], 12);
+        assert!(v.get("digest").is_none(), "absent unless set");
         let back: DeployOrigin = serde_json::from_value(v).unwrap_or_default();
         assert_eq!(back, o);
         assert_eq!(OriginKind::default(), OriginKind::Manual);
         assert_eq!(OriginKind::Push.as_str(), "push");
+        assert_eq!(OriginKind::ImageUpdate.as_str(), "image_update");
         assert_eq!(o.host(), "github.com");
         assert_eq!(
             o.repository_url().as_deref(),

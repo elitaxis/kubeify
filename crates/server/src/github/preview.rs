@@ -410,6 +410,7 @@ async fn update(
         actor: pr.sender.clone(),
         fork: pr.fork,
         web_url: Some(app.web_url.clone()),
+        digest: None,
     };
     let mut queued = 0;
     let mut refused = Vec::new();

@@ -30,6 +30,7 @@ pub mod build;
 pub mod controls;
 pub mod dedication;
 pub mod git;
+pub mod image_updates;
 pub mod job;
 pub mod ops;
 pub mod placement;
@@ -78,6 +79,12 @@ pub fn register(
     ))?;
     registry.register(Instrumented::new(
         TeardownHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        image_updates::ImageCheckHandler {
             state: state.clone(),
         },
         metrics.clone(),
@@ -577,6 +584,10 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
             "blanked copied secrets in previews whose template no longer allows them"
         ),
         Err(e) => tracing::warn!(error = %e, "cannot blank withdrawn preview secrets"),
+    }
+    // Image updates whose check is due.
+    if let Err(e) = image_updates::schedule(state).await {
+        tracing::warn!(error = %e, "cannot schedule image update checks");
     }
     job::reconcile_interrupted(state).await
 }

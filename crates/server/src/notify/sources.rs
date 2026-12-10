@@ -31,6 +31,16 @@ fn deployments_link(resource: Uuid) -> String {
     format!("/resources/{resource}/deployments")
 }
 
+/// What a deployment is called in notifications: its trigger, or "image
+/// update" for a deploy an image update started.
+fn what(d: &Deployment) -> &str {
+    if d.config["origin"]["kind"] == "image_update" {
+        "image update"
+    } else {
+        &d.trigger
+    }
+}
+
 /// `deploy.started` for a queued deploy, redeploy or rollback (other
 /// operations are not announced when they start).
 #[must_use]
@@ -41,7 +51,7 @@ pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
     Some(
         Event::new(
             "deploy.started",
-            format!("{slug}: {} #{} started", d.trigger, d.number),
+            format!("{slug}: {} #{} started", what(d), d.number),
         )
         .org(d.org_id.as_uuid())
         .project(d.project_id.as_uuid())
@@ -53,6 +63,7 @@ pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
             "deployment_id": d.id,
             "number": d.number,
             "trigger": d.trigger,
+            "origin": d.config["origin"]["kind"],
             "image": d.image,
         })),
     )
@@ -76,12 +87,12 @@ pub fn deploy_finished(
         {
             (
                 "deploy.succeeded",
-                format!("{slug}: {} #{} succeeded", d.trigger, d.number),
+                format!("{slug}: {} #{} succeeded", what(d), d.number),
             )
         }
         DeploymentState::Failed => (
             "deploy.failed",
-            format!("{slug}: {} #{} failed", d.trigger, d.number),
+            format!("{slug}: {} #{} failed", what(d), d.number),
         ),
         _ => return None,
     };
@@ -106,6 +117,7 @@ pub fn deploy_finished(
                 "deployment_id": d.id,
                 "number": d.number,
                 "trigger": d.trigger,
+                "origin": d.config["origin"]["kind"],
                 "error_code": code,
                 "kept_previous": kept_previous,
             })),

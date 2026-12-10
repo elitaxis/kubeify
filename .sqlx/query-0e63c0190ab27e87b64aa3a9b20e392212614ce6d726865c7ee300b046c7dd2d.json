@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_update_watches (resource_id, org_id, enabled, interval_seconds, next_check_at)\n           VALUES ($1, $2, $3, $4, CASE WHEN $3 THEN $5::timestamptz END)\n           ON CONFLICT (resource_id) DO UPDATE\n              SET enabled = EXCLUDED.enabled,\n                  interval_seconds = EXCLUDED.interval_seconds,\n                  -- Turning it on (or shortening the interval) checks soon;\n                  -- an unchanged enabled watch keeps its schedule.\n                  next_check_at = CASE\n                      WHEN NOT EXCLUDED.enabled THEN NULL\n                      WHEN NOT image_update_watches.enabled\n                           OR image_update_watches.next_check_at IS NULL\n                           OR image_update_watches.next_check_at > EXCLUDED.next_check_at\n                      THEN EXCLUDED.next_check_at\n                      ELSE image_update_watches.next_check_at END,\n                  updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e63c0190ab27e87b64aa3a9b20e392212614ce6d726865c7ee300b046c7dd2d"
+}

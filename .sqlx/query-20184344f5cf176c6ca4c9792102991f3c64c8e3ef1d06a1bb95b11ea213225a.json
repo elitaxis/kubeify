@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_update_watches\n              SET last_checked_at = now(), last_result = $2, last_message = left($3, 2000),\n                  latest = COALESCE($4, latest),\n                  last_triggered = COALESCE($5, last_triggered),\n                  last_deployment_id = COALESCE($6, last_deployment_id),\n                  updated_at = now()\n            WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "20184344f5cf176c6ca4c9792102991f3c64c8e3ef1d06a1bb95b11ea213225a"
+}

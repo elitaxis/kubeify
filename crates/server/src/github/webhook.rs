@@ -788,6 +788,7 @@ async fn push(
         actor: p.sender.clone(),
         fork: false,
         web_url: Some(app.web_url.clone()),
+        digest: None,
     };
     let mut out = Vec::new();
     for r in targets {

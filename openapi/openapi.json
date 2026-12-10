@@ -18131,6 +18131,173 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/image-updates": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "A resource's image updates (`resource:read`).",
+        "operationId": "getImageUpdates",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings and the last check.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageUpdatesView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Turns image updates on or off (`resource:update` and `deploy:create`:\nan enabled watch deploys on its own). Audited as\n`resource.image_updates`.",
+        "operationId": "setImageUpdates",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageUpdatesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageUpdatesView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update or deploy:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing to watch (`reason: not_eligible`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Interval out of range.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/image-updates/check": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Checks the watched tags now (`deploy:create`). With image updates on, a\nnew digest starts a deployment as a scheduled check would; with them\noff, the result only says whether one is available.",
+        "operationId": "checkImageUpdates",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The check ran (its outcome is `last_result`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageUpdatesView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/kubernetes": {
       "get": {
         "tags": [
@@ -28637,6 +28804,13 @@
             "type": "string",
             "description": "Full 40-character commit SHA the build is pinned to."
           },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image updates: the new digest (`sha256:…`) of the watched tag."
+          },
           "fork": {
             "type": "boolean",
             "description": "Pull requests: the head repository is a fork of the base repository\n(untrusted code; never receives secrets)."
@@ -33251,6 +33425,107 @@
           }
         }
       },
+      "ImageUpdatesRequest": {
+        "type": "object",
+        "description": "Changes a resource's image updates.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Roll out new digests automatically."
+          },
+          "interval_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes between checks (5–10080; default 60).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ImageUpdatesView": {
+        "type": "object",
+        "description": "A resource's image updates.",
+        "required": [
+          "enabled",
+          "interval_minutes",
+          "eligible",
+          "images"
+        ],
+        "properties": {
+          "eligible": {
+            "type": "boolean",
+            "description": "Whether anything can be watched (an image by tag, or compose\nservices pulling images by tag, of a deployed release)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Roll out new digests of the watched tags automatically."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WatchedImageView"
+            },
+            "description": "What is watched."
+          },
+          "ineligible_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not (when `eligible` is false)."
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes between checks (each check is jittered by up to a tenth).",
+            "minimum": 0
+          },
+          "last_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last check."
+          },
+          "last_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The deployment the last update started."
+          },
+          "last_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last check found or why it failed."
+          },
+          "last_result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`up_to_date`, `update_found`, `waiting`, `not_eligible` or `error`."
+          },
+          "next_check_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The next check (while enabled)."
+          }
+        }
+      },
       "ImportAppRequest": {
         "type": "object",
         "description": "Registers an existing GitHub App.",
@@ -37290,7 +37565,8 @@
         "enum": [
           "manual",
           "push",
-          "pull_request"
+          "pull_request",
+          "image_update"
         ]
       },
       "OsFacts": {
@@ -41425,6 +41701,101 @@
           }
         }
       },
+      "RolloutProgress": {
+        "type": "object",
+        "description": "A rollout's live state (the `roll_out` stage of a deployment).",
+        "properties": {
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose stacks: the service rolling out now."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The phase's last message."
+          },
+          "new_healthy": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Of those, past the health gate.",
+            "minimum": 0
+          },
+          "new_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "New replicas this rollout starts.",
+            "minimum": 0
+          },
+          "old_serving": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Of those, still serving.",
+            "minimum": 0
+          },
+          "old_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Replicas of the previous release when the rollout started (kept\nones included).",
+            "minimum": 0
+          },
+          "phase": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current phase: `pull`, `pre_deploy`, `stop_old`, `start`, `health`,\n`switch`, `post_deploy`, `drain`, `healthy` (done). Absent until the\nagent reports."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `stop_first`: `database` (one server per data volume) or\n`host_network` (replicas hold the host's ports)."
+          },
+          "service_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Compose stacks: the number of services.",
+            "minimum": 0
+          },
+          "service_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Compose stacks: its position (1-based) and the number of services.",
+            "minimum": 0
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How running replicas are replaced: `rolling` (new replicas pass the\nhealth gate before old ones stop), `stop_first` (old replicas stop\nfirst; see `reason`), or in Kubernetes mode `blue_green`/`canary`."
+          }
+        }
+      },
       "RolloutStrategy": {
         "oneOf": [
           {
@@ -43662,6 +44033,17 @@
           "message": {
             "type": "string",
             "description": "Last message."
+          },
+          "rollout": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RolloutProgress",
+                "description": "`roll_out` only: the rollout as the agent reports it (live while it\nruns, the last report afterwards)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "stage": {
             "type": "string",
@@ -46366,6 +46748,40 @@
           "name": {
             "type": "string",
             "description": "Name to use in the file API (the volume's name in the spec, or the\nvolume resource's slug)."
+          }
+        }
+      },
+      "WatchedImageView": {
+        "type": "object",
+        "description": "One image the watch follows.",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "current_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The digest the current release runs."
+          },
+          "image": {
+            "type": "string",
+            "description": "The reference as configured (a tag)."
+          },
+          "latest_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The digest the tag pointed at in the last check."
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose stacks: the service."
           }
         }
       },
