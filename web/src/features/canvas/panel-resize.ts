@@ -171,8 +171,9 @@ export function usePanelResize({
       let next: number | null | undefined
       if (event.key === "ArrowLeft") next = clampPanelWidth(base + step, bounds.min, bounds.max)
       else if (event.key === "ArrowRight") next = clampPanelWidth(base - step, bounds.min, bounds.max)
-      else if (event.key === "Home") next = bounds.max
-      else if (event.key === "End") next = bounds.min
+      // The separator's value is the panel width, so Home and End go to aria-valuemin and aria-valuemax.
+      else if (event.key === "Home") next = bounds.min
+      else if (event.key === "End") next = bounds.max
       else if (event.key === "Enter" || event.key === "0") next = null
       else return
       event.preventDefault()

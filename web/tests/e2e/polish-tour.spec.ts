@@ -45,6 +45,25 @@ test("sample canvas screens", async ({ page }) => {
     await ready(page)
     await shot(page, `05-panel-${tab}`)
   }
+  // The panel widened by dragging its edge, and maximized in place (only where the panel can be resized).
+  await page.goto(canvas("&resource=api&tab=deployments"))
+  await expect(page.locator("[data-canvas-panel]")).toBeVisible()
+  await ready(page)
+  const handle = page.locator("[data-panel-resize-handle]")
+  if (await handle.count()) {
+    const box = (await handle.boundingBox())!
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x - 260, box.y + box.height / 2, { steps: 8 })
+    await page.mouse.up()
+    await page.waitForTimeout(400)
+    await shot(page, "05x-panel-resized")
+    await page.locator("[data-canvas-panel] [data-panel-maximize]").click()
+    await page.waitForTimeout(400)
+    await shot(page, "05y-panel-maximized")
+    await page.locator("[data-canvas-panel] [data-panel-maximize]").click()
+    await page.locator("[data-panel-resize-handle]").dblclick()
+  }
   await page.goto(canvas())
   await expect(page.locator("[data-node-id]").first()).toBeVisible()
   await hydrated(page)

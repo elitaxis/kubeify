@@ -108,6 +108,14 @@ test.describe("canvas", () => {
     await panel(page).getByRole("button", { name: "Restore panel" }).click()
     const restored = (await panel(page).boundingBox())!
     expect(Math.abs(restored.width - before.width)).toBeLessThanOrEqual(2)
+
+    // Home and End go to the separator's own minimum and maximum width.
+    const separator = panel(page).getByRole("separator", { name: "Resize panel" })
+    await separator.focus()
+    await page.keyboard.press("Home")
+    await expect(separator).toHaveAttribute("aria-valuenow", (await separator.getAttribute("aria-valuemin"))!)
+    await page.keyboard.press("End")
+    await expect(separator).toHaveAttribute("aria-valuenow", (await separator.getAttribute("aria-valuemax"))!)
   })
 
   test("arrows move the selection spatially, Enter opens, and the panel follows", async ({ page }) => {
