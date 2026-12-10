@@ -240,6 +240,10 @@ struct Exec<'a> {
     items: Vec<RunItem>,
     steps: Vec<Step>,
     reboot_required: bool,
+    /// An automatic run whose policy does not include Docker: the agent
+    /// refuses a package transaction that would change the Docker Engine or
+    /// container runtime (pulled in as a dependency, Sol R1 #2).
+    refuse_runtime: bool,
 }
 
 impl JobHandler for HostUpdateHandler {
@@ -273,12 +277,18 @@ impl JobHandler for HostUpdateHandler {
         let m = membership(&self.state, server.id)
             .await
             .map_err(JobError::retryable)?;
+        let refuse_runtime = super::auto::is_automatic(&run)
+            && !super::auto::effective_for(&self.state, run.server_id, m.cluster_id)
+                .await
+                .map_err(JobError::retryable)?
+                .include_docker;
         let mut exec = Exec {
             state: &self.state,
             plan: serde_json::from_value(run.plan.clone()).unwrap_or_default(),
             items: serde_json::from_value(run.items.clone()).unwrap_or_default(),
             steps: serde_json::from_value(run.steps.clone()).unwrap_or_default(),
             reboot_required: run.reboot_required,
+            refuse_runtime,
             run,
             server,
             m,
@@ -775,6 +785,25 @@ impl Exec<'_> {
         } else {
             Vec::new()
         };
+        // Another item can still pull the Engine or runtime in as a
+        // dependency (Sol R1 #2): the agent checks the resolved transaction
+        // and then drains these first (or refuses, for an automatic run
+        // without the Docker opt-in).
+        let runtime_drain: Vec<String> = if docker {
+            Vec::new()
+        } else {
+            match super::plan::affected(self.state, self.server.id.as_uuid()).await {
+                Ok(r) => r.into_iter().map(|r| r.id.to_string()).collect(),
+                Err(e) => {
+                    return Outcome::Failed(
+                        format!(
+                            "cannot list the workloads on this server ({e}); nothing was changed"
+                        ),
+                        "plan_failed",
+                    );
+                }
+            }
+        };
         let targets: Vec<pb::host_update_apply::Target> = item
             .packages
             .iter()
@@ -790,6 +819,8 @@ impl Exec<'_> {
             rollback_on_failure: true,
             run_id: self.run.id.to_string(),
             verify_docker: docker,
+            refuse_runtime_changes: self.refuse_runtime,
+            runtime_drain_resource_ids: runtime_drain.clone(),
         }));
         let o = match self
             .command(
@@ -872,6 +903,8 @@ impl Exec<'_> {
                     rollback_on_failure: false,
                     run_id: self.run.id.to_string(),
                     verify_docker: docker,
+                    refuse_runtime_changes: false,
+                    runtime_drain_resource_ids: runtime_drain,
                 }));
                 match self
                     .command(

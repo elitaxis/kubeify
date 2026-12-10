@@ -318,12 +318,35 @@ impl Manager {
         if targets.is_empty() {
             return Ok(());
         }
+        for cmd in self.commands(host, targets, allow_downgrade).await? {
+            let cmd = cmd.timeout(INSTALL_TIMEOUT);
+            log(format!("$ {}", cmd.display()));
+            let out = host.run(&cmd).await?;
+            for line in out.stdout.lines().chain(out.stderr.lines()) {
+                if !line.trim().is_empty() {
+                    log(line.to_owned());
+                }
+            }
+            if !out.success() {
+                return Err(format!("{} failed: {}", cmd.display(), out.tail()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The commands that install `targets`.
+    async fn commands(
+        self,
+        host: &dyn Host,
+        targets: &[Target],
+        allow_downgrade: bool,
+    ) -> Result<Vec<Cmd>, String> {
         for t in targets {
             if !valid_name(&t.name) || t.version.as_deref().is_some_and(|v| !valid_version(v)) {
                 return Err(format!("invalid package {}", t.name));
             }
         }
-        let cmds: Vec<Cmd> = match self {
+        Ok(match self {
             Self::Apt => {
                 let mut args: Vec<String> =
                     vec!["install".into(), "-y".into(), "--only-upgrade".into()];
@@ -380,21 +403,49 @@ impl Manager {
                 }
                 v
             }
-        };
-        for cmd in cmds {
-            let cmd = cmd.timeout(INSTALL_TIMEOUT);
-            log(format!("$ {}", cmd.display()));
-            let out = host.run(&cmd).await?;
-            for line in out.stdout.lines().chain(out.stderr.lines()) {
-                if !line.trim().is_empty() {
-                    log(line.to_owned());
+        })
+    }
+
+    /// The packages installing `targets` would change, dependencies
+    /// included, without changing anything: `apt-get -s` (simulate) or
+    /// `dnf --assumeno` (the transaction table, then "Operation aborted").
+    ///
+    /// # Errors
+    ///
+    /// The tool failed or its output could not be read.
+    pub async fn resolve(
+        self,
+        host: &dyn Host,
+        targets: &[Target],
+        allow_downgrade: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for cmd in self.commands(host, targets, allow_downgrade).await? {
+            let mut cmd = cmd.timeout(QUERY_TIMEOUT);
+            match self {
+                // `-s` right after `apt-get`: nothing is downloaded or changed.
+                Self::Apt => cmd.argv.insert(1, "-s".into()),
+                // `--assumeno` instead of `-y`: the transaction is resolved
+                // and shown, then answered "no".
+                Self::Dnf => {
+                    cmd.argv.retain(|a| a != "-y");
+                    cmd.argv.insert(1, "--assumeno".into());
                 }
             }
-            if !out.success() {
-                return Err(format!("{} failed: {}", cmd.display(), out.tail()));
-            }
+            let res = host.run(&cmd).await?;
+            let text = format!("{}\n{}", res.stdout, res.stderr);
+            let names = match self {
+                Self::Apt if res.success() => parse_apt_simulation(&res.stdout),
+                Self::Dnf if res.success() || text.contains("Operation aborted") => {
+                    parse_dnf_transaction(&res.stdout)
+                }
+                _ => return Err(format!("{} failed: {}", cmd.display(), res.tail())),
+            };
+            out.extend(names);
         }
-        Ok(())
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     /// Installs saved package files (rollback).
@@ -494,6 +545,70 @@ impl Manager {
 
 /// A downloaded package file of `name` (`name_1.2_amd64.deb`,
 /// `name-1.2-1.el9.x86_64.rpm`).
+/// Package names `apt-get -s` would install, upgrade, downgrade or remove
+/// (`Inst NAME [OLD] (NEW …)`, `Remv NAME [OLD]`; an architecture
+/// qualifier is dropped).
+#[must_use]
+pub fn parse_apt_simulation(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            match it.next()? {
+                "Inst" | "Remv" | "Purg" => it.next(),
+                _ => None,
+            }
+        })
+        .map(|n| n.split_once(':').map_or(n, |(n, _)| n).to_owned())
+        .collect()
+}
+
+/// Package names in a dnf (4 or 5) transaction table: the rows under
+/// "Installing:", "Upgrading:", "Downgrading:", "Removing:", "Reinstalling:",
+/// "Obsoleting:" and their "… dependencies:" variants, plus the packages
+/// they replace.
+#[must_use]
+pub fn parse_dnf_transaction(out: &str) -> Vec<String> {
+    const SECTIONS: [&str; 7] = [
+        "Installing",
+        "Upgrading",
+        "Downgrading",
+        "Removing",
+        "Reinstalling",
+        "Obsoleting",
+        "Replacing",
+    ];
+    let mut names = Vec::new();
+    let mut inside = false;
+    for line in out.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            // A section header, the table's header, a rule or the summary.
+            inside = t.ends_with(':') && SECTIONS.iter().any(|s| t.starts_with(s));
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let mut it = t.split_whitespace();
+        let name = match it.next() {
+            Some("replacing") => it.next(),
+            other => other,
+        };
+        // A wrapped long name puts the architecture (and the rest of the
+        // row) on the next line.
+        const ARCHES: [&str; 9] = [
+            "noarch", "x86_64", "aarch64", "i686", "ppc64le", "s390x", "armv7hl", "src", "riscv64",
+        ];
+        if let Some(n) = name.filter(|n| valid_name(n) && !ARCHES.contains(n)) {
+            names.push(n.to_owned());
+        }
+    }
+    names
+}
+
 fn file_is_package(file: &str, name: &str) -> bool {
     (file.ends_with(".deb") && file.starts_with(&format!("{name}_")))
         || (file.ends_with(".rpm") && file.starts_with(&format!("{name}-")))
@@ -561,5 +676,66 @@ mod tests {
             kernel_key("5.14.0-427.16.1.el9_4.x86_64"),
             "5.14.0-427.16.1.el9_4"
         );
+    }
+
+    #[test]
+    fn apt_simulation_lists_dependencies() {
+        let out = "Reading package lists...
+Building dependency tree...
+The following packages will be upgraded:
+  libssl3t64 runc
+Inst libssl3t64 [3.5.1-1] (3.5.1-1+deb13u1 Debian-Security:13/stable-security [amd64])
+Inst runc:amd64 [1.1.15] (1.1.15+ds1-2+b1 Debian:13/stable [amd64]) []
+Remv docker.io [26.1.5+dfsg1-9]
+Conf libssl3t64 (3.5.1-1+deb13u1 Debian-Security:13/stable-security [amd64])
+";
+        assert_eq!(
+            parse_apt_simulation(out),
+            vec!["libssl3t64", "runc", "docker.io"]
+        );
+    }
+
+    #[test]
+    fn dnf_transaction_tables() {
+        let dnf4 = "Last metadata expiration check: 0:01:02 ago.
+Dependencies resolved.
+================================================================================
+ Package             Arch     Version                Repository           Size
+================================================================================
+Upgrading:
+ openssl-libs        x86_64   1:3.0.7-27.el9         baseos              2.1 M
+Upgrading dependencies:
+ containerd.io       x86_64   1.7.29-3.1.el9         docker-ce-stable     43 M
+Installing weak dependencies:
+ a-very-long-package-name-that-wraps
+                     noarch   1.0-1.el9              appstream            10 k
+
+Transaction Summary
+================================================================================
+Upgrade  2 Packages
+
+Operation aborted.
+";
+        assert_eq!(
+            parse_dnf_transaction(dnf4),
+            vec![
+                "openssl-libs",
+                "containerd.io",
+                "a-very-long-package-name-that-wraps"
+            ]
+        );
+        let dnf5 = "Package              Arch   Version        Repository      Size
+Upgrading:
+ moby-engine         x86_64 27.5.1-1.fc41  updates      90.0 MiB
+   replacing moby-engine x86_64 27.3.1-1.fc41 updates 89.0 MiB
+Transaction Summary:
+ Upgrading:          1 package
+Operation aborted by the user.
+";
+        assert_eq!(
+            parse_dnf_transaction(dnf5),
+            vec!["moby-engine", "moby-engine"]
+        );
+        assert!(parse_dnf_transaction("Dependencies resolved.\nNothing to do.\n").is_empty());
     }
 }

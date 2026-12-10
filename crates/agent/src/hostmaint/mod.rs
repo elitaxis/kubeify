@@ -36,13 +36,18 @@ use self::pkg::{Manager, Target};
 use crate::docker::{Report, RuntimeError, stage};
 
 /// Packages whose installed version is always reported.
-const TRACKED: [&str; 6] = [
+const TRACKED: [&str; 10] = [
     "docker-ce",
     "docker-ce-cli",
     "containerd.io",
     "wireguard-tools",
     "tailscale",
     "containerd",
+    // The Engine as distributions package it.
+    "docker.io",
+    "moby-engine",
+    "moby-containerd",
+    "runc",
 ];
 
 /// Grace after cancellation/timeout (and the cleanup grace) for a
@@ -280,9 +285,64 @@ impl HostMaint {
                 result,
             );
         }
-        let names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+        let mut names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+        let named = names.len();
+
+        // 0. What the transaction really changes (Sol R1 #2): a quiet item
+        // can pull the Docker Engine or container runtime in as a
+        // dependency, which restarts workloads. Refused for an automatic
+        // run without the Docker opt-in; otherwise those workloads drain.
+        let mut drain_ids: Vec<String> = cmd.drain_resource_ids.clone();
+        let mut verify_docker = cmd.verify_docker;
+        if cmd.refuse_runtime_changes
+            || (drain_ids.is_empty() && !cmd.runtime_drain_resource_ids.is_empty())
+        {
+            let touched = match m
+                .resolve(self.host.as_ref(), &targets, cmd.allow_downgrade)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    return fail(
+                        "transaction_unresolved",
+                        format!(
+                            "cannot tell which packages this update changes ({e}); nothing was changed"
+                        ),
+                        result,
+                    );
+                }
+            };
+            let runtime = kubeify_core::hostmaint::packages::runtime_packages(&touched);
+            if !runtime.is_empty() {
+                if cmd.refuse_runtime_changes {
+                    return fail(
+                        "runtime_change_refused",
+                        format!(
+                            "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
+                            runtime.join(", ")
+                        ),
+                        result,
+                    );
+                }
+                if drain_ids.is_empty() {
+                    log(format!(
+                        "the update also changes {}: workloads on this server stop and start again around it",
+                        runtime.join(", ")
+                    ));
+                    drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
+                    verify_docker = true;
+                }
+                // Their previous versions are saved and restored too.
+                for n in runtime {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+
         let before = m.installed(self.host.as_ref(), &names).await;
-        let missing: Vec<&str> = names
+        let missing: Vec<&str> = names[..named]
             .iter()
             .filter(|n| !before.contains_key(*n))
             .map(String::as_str)
@@ -363,7 +423,7 @@ impl HostMaint {
         }
 
         // 2. Drain.
-        let drain = !cmd.drain_resource_ids.is_empty();
+        let drain = !drain_ids.is_empty();
         let mut drained: Vec<String> = Vec::new();
         if drain {
             let Some(d) = docker else {
@@ -379,7 +439,7 @@ impl HostMaint {
                 "draining",
                 "stopping workloads (apps first, databases last)",
             );
-            match docker::stop_resources(d, &cmd.drain_resource_ids, &log).await {
+            match docker::stop_resources(d, &drain_ids, &log).await {
                 Ok(stopped) => {
                     for s in &stopped {
                         if !drained.contains(&s.resource_id) {
@@ -389,7 +449,7 @@ impl HostMaint {
                 }
                 Err(e) => {
                     // Bring back whatever was stopped; nothing changed yet.
-                    let order: Vec<String> = cmd.drain_resource_ids.iter().rev().cloned().collect();
+                    let order: Vec<String> = drain_ids.iter().rev().cloned().collect();
                     result.workloads = docker::start_resources(d, &order, START_WAIT, &log).await;
                     return fail("drain_failed", e, result);
                 }
@@ -397,8 +457,7 @@ impl HostMaint {
         }
         // Resources come back in reverse order (databases first); only the
         // ones this drain stopped count for verification.
-        let start_order: Vec<String> = cmd
-            .drain_resource_ids
+        let start_order: Vec<String> = drain_ids
             .iter()
             .rev()
             .filter(|r| drained.contains(r))
@@ -437,7 +496,7 @@ impl HostMaint {
         if let Some(p) = self
             .verify(
                 docker,
-                cmd.verify_docker || drain,
+                verify_docker || drain,
                 &start_order,
                 report,
                 &log,
@@ -505,7 +564,7 @@ impl HostMaint {
             if let Some(p) = self
                 .verify(
                     docker,
-                    cmd.verify_docker || drain,
+                    verify_docker || drain,
                     &start_order,
                     report,
                     &log,

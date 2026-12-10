@@ -243,26 +243,24 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
     let mut items = Vec::new();
     let has_pm = !report.package_manager.is_empty();
     // Package items.
-    for (component, main) in [
-        (Component::Os, None),
-        (Component::Kernel, None),
-        (Component::Docker, Some("docker-ce")),
-        (Component::Containerd, Some("containerd.io")),
-        (Component::Wireguard, Some("wireguard-tools")),
-        (Component::Tailscale, Some("tailscale")),
+    // The package that carries an item's version: Docker's own package
+    // first, then the distributions' (`docker.io`, `moby-engine`).
+    let docker_main: &[&str] = &["docker-ce", "docker.io", "moby-engine"];
+    let containerd_main: &[&str] = &["containerd.io", "containerd", "moby-containerd"];
+    for (component, mains) in [
+        (Component::Os, &[][..]),
+        (Component::Kernel, &[][..]),
+        (Component::Docker, docker_main),
+        (Component::Containerd, containerd_main),
+        (Component::Wireguard, &["wireguard-tools"][..]),
+        (Component::Tailscale, &["tailscale"][..]),
     ] {
         let pkgs = by.get(&component).cloned().unwrap_or_default();
-        let installed_main = main.and_then(|m| {
-            report
-                .installed
-                .get(m)
-                .or_else(|| {
-                    (m == "containerd.io")
-                        .then(|| report.installed.get("containerd"))
-                        .flatten()
-                })
-                .cloned()
-        });
+        let main = mains
+            .iter()
+            .copied()
+            .find(|m| report.installed.contains_key(*m) || pkgs.iter().any(|p| p.name == *m));
+        let installed_main = main.and_then(|m| report.installed.get(m).cloned());
         // Optional components appear only when installed (or upgradable).
         let optional = matches!(
             component,

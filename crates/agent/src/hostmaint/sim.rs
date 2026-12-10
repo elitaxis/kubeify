@@ -40,6 +40,10 @@ pub struct SimState {
     /// Health checks fail with this message (the agent "does not answer").
     #[serde(default)]
     pub fail_health: Option<String>,
+    /// Packages upgrading a package pulls in (name → dependencies): shown
+    /// by a simulated transaction and upgraded to their candidates with it.
+    #[serde(default)]
+    pub depends: BTreeMap<String, Vec<String>>,
 }
 
 /// A simulated host.
@@ -313,6 +317,15 @@ impl SimHost {
                     .insert(Path::new(dir).join(format!("{n}-{v}.x86_64.rpm")), v);
                 out(0, String::new(), "")
             }
+            _ if argv.first() == Some(&"apt-get")
+                && argv.get(1) == Some(&"-s")
+                && argv.contains(&"install") =>
+            {
+                Self::simulate(f, &argv, false)
+            }
+            ["dnf", "--assumeno", "upgrade" | "install" | "downgrade", ..] => {
+                Self::simulate(f, &argv, true)
+            }
             _ if argv.first() == Some(&"apt-get") && argv.contains(&"install") => {
                 Self::apt_install(f, &argv)
             }
@@ -323,6 +336,61 @@ impl SimHost {
                 specs @ ..,
             ] => Self::dnf_install(f, verb, specs),
             _ => out(127, String::new(), &format!("unexpected command: {line}")),
+        }
+    }
+
+    /// A simulated transaction: the named packages and their dependencies.
+    fn simulate(f: &SimState, argv: &[&str], dnf: bool) -> Output {
+        let specs = argv
+            .iter()
+            .skip_while(|a| !matches!(**a, "install" | "upgrade" | "downgrade"))
+            .skip(1)
+            .filter(|a| !a.starts_with('-'));
+        let mut names: Vec<String> = Vec::new();
+        for spec in specs {
+            let name = match spec.split_once('=') {
+                Some((n, _)) => n.to_owned(),
+                None => f
+                    .installed
+                    .keys()
+                    .filter(|n| spec == n || spec.starts_with(&format!("{n}-")))
+                    .max_by_key(|n| n.len())
+                    .cloned()
+                    .unwrap_or_else(|| (*spec).to_owned()),
+            };
+            let deps = f.depends.get(&name).cloned().unwrap_or_default();
+            names.push(name);
+            names.extend(deps);
+        }
+        let row = |n: &str| {
+            let cur = f.installed.get(n).cloned().unwrap_or_default();
+            let cand = f.candidates.get(n).map(|c| c.0.clone()).unwrap_or_default();
+            if dnf {
+                format!(" {n}   x86_64   {cand}   sim   1 M\n")
+            } else {
+                format!("Inst {n} [{cur}] ({cand} Sim:13/stable [amd64])\n")
+            }
+        };
+        let mut text = String::new();
+        if dnf {
+            text.push_str("Dependencies resolved.\nUpgrading:\n");
+        }
+        for n in &names {
+            text.push_str(&row(n));
+        }
+        if dnf {
+            out(1, text, "Operation aborted.\n")
+        } else {
+            out(0, text, "")
+        }
+    }
+
+    /// Upgrades the dependencies of `name` to their candidates.
+    fn pull_dependencies(f: &mut SimState, name: &str) {
+        for d in f.depends.get(name).cloned().unwrap_or_default() {
+            if let Some((c, _)) = f.candidates.get(&d).cloned() {
+                f.installed.insert(d, c);
+            }
         }
     }
 
@@ -375,6 +443,9 @@ impl SimHost {
             if !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
                 return out(100, String::new(), "E: Version not found");
             }
+            if !allow_down {
+                Self::pull_dependencies(f, &n);
+            }
             f.installed.insert(n, v);
         }
         out(0, "Setting up ...\n".into(), "")
@@ -423,6 +494,9 @@ impl SimHost {
             if f.fail_install.as_deref() == Some(n.as_str()) && verb != "downgrade" {
                 f.installed.insert(n, v);
                 return out(1, String::new(), "Error: Transaction failed");
+            }
+            if verb != "downgrade" {
+                Self::pull_dependencies(f, &n);
             }
             f.installed.insert(n, v);
         }

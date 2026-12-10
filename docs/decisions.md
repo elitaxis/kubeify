@@ -2530,6 +2530,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     Updates tab, audited `host_update.invalidated`) and its package set may
     be tried again in a later window. A run that started changing the host
     is never interrupted (n31 (6)).
+  - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
+    the distributions' (`docker.io`, `docker-cli`, `docker-buildx`,
+    `moby-*`) and the runtime under them (`containerd`, `containerd.io`,
+    `runc`) are the Docker/containerd items, never OS packages. Because a
+    quiet update can still pull one of them in as a dependency, the agent
+    resolves the package transaction first (`apt-get -s`, `dnf --assumeno`):
+    an automatic run without the Docker opt-in refuses it before any change
+    (`runtime_change_refused`); with the opt-in, and for a person's run,
+    the server's workloads drain around it like a Docker item and the
+    runtime packages are saved and restored with the rest on failure.
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does

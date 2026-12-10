@@ -443,3 +443,132 @@ async fn apply_reports_the_write_before_changing_the_host() {
     assert!(latch.calls_at_latch.lock().unwrap().is_none());
     assert_eq!(host.version("curl"), "8.14.1-2");
 }
+
+/// A host where upgrading `libssl3t64` (a security update) also upgrades
+/// `runc` as a dependency.
+fn runtime_dependency_host(manager: &str) -> FakeHost {
+    let host = if manager == "dnf" {
+        FakeHost::dnf()
+    } else {
+        FakeHost::apt()
+    };
+    let host = host
+        .with(
+            "libssl3t64",
+            "3.5.1-1",
+            Some(("3.5.1-2", "trixie-security")),
+        )
+        .with("runc", "1.1.15-1", Some(("1.1.15-2", "trixie")));
+    host.edit(|s| {
+        s.depends.insert("libssl3t64".into(), vec!["runc".into()]);
+    });
+    host
+}
+
+/// Sol R1 #2: an automatic run without the Docker opt-in refuses a
+/// transaction that pulls in the container runtime, before any change.
+#[tokio::test]
+async fn automatic_runs_refuse_a_runtime_pulled_in_as_a_dependency() {
+    for manager in ["apt", "dnf"] {
+        let host = runtime_dependency_host(manager);
+        let dir = tempfile::tempdir().unwrap();
+        let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+        let out = hm
+            .apply(
+                None,
+                &pb::HostUpdateApply {
+                    packages: vec![target("libssl3t64", "")],
+                    rollback_on_failure: true,
+                    run_id: "run-auto".into(),
+                    refuse_runtime_changes: true,
+                    ..Default::default()
+                },
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let err = out.error.expect("refused");
+        assert_eq!(err.code, "runtime_change_refused", "{manager}");
+        assert!(err.message.contains("runc"), "{}", err.message);
+        assert_eq!(
+            host.version("libssl3t64"),
+            "3.5.1-1",
+            "{manager}: unchanged"
+        );
+        assert_eq!(host.version("runc"), "1.1.15-1", "{manager}: unchanged");
+        let calls = host.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains(" -s ") || c.contains("--assumeno")),
+            "{manager}: the transaction was resolved: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| (c.contains(" install ") || c.contains(" upgrade "))
+                    && !c.contains(" -s ")
+                    && !c.contains("--assumeno")),
+            "{manager}: nothing installed: {calls:?}"
+        );
+    }
+}
+
+/// Sol R1 #2: a person's OS update that pulls in the runtime drains the
+/// server's workloads first (here: Docker is unreachable, so the drain and
+/// with it the update stop before any change).
+#[tokio::test]
+async fn manual_runs_drain_when_the_runtime_is_pulled_in() {
+    let host = runtime_dependency_host("apt");
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let sink = Sink::default();
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("libssl3t64", "")],
+                rollback_on_failure: true,
+                run_id: "run-manual".into(),
+                runtime_drain_resource_ids: vec!["res-1".into()],
+                ..Default::default()
+            },
+            &sink,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        out.error.expect("needs the drain").code,
+        "docker_unavailable"
+    );
+    assert_eq!(host.version("libssl3t64"), "3.5.1-1");
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("also changes runc")),
+        "the log says why workloads stop"
+    );
+
+    // Without a runtime in the transaction nothing drains (no Docker needed).
+    let quiet = FakeHost::apt().with("curl", "1", Some(("2", "trixie-security")));
+    let hm = HostMaint::with_host(Arc::new(quiet.clone()), dir.path());
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("curl", "")],
+                rollback_on_failure: true,
+                run_id: "run-quiet".into(),
+                refuse_runtime_changes: true,
+                runtime_drain_resource_ids: vec!["res-1".into()],
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(quiet.version("curl"), "2");
+}

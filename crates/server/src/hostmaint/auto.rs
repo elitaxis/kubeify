@@ -781,4 +781,53 @@ mod tests {
         assert!(mismatch(&[run_item("reboot", &[])], on(true), &report).is_some());
     }
 
+    /// Sol R1 #2: the Docker Engine as Debian packages it (`docker.io`) is
+    /// the Docker item, so a security update of it is left out without the
+    /// opt-in instead of passing as an OS package.
+    #[test]
+    fn distribution_docker_packages_need_the_docker_opt_in() {
+        let report = ScanReport {
+            package_manager: "apt".into(),
+            packages: vec![
+                pkg("docker.io", true),
+                pkg("runc", true),
+                pkg("containerd", true),
+                pkg("libssl3t64", true),
+            ],
+            installed: [("docker.io".to_owned(), "1".to_owned())].into(),
+            os_id: "debian".into(),
+            ..ScanReport::default()
+        };
+        let l = build(&report, &Context::default());
+        assert_eq!(
+            select(&l, false),
+            vec![("os".to_owned(), vec!["libssl3t64".to_owned()])]
+        );
+        let with = select(&l, true);
+        let docker = with.iter().find(|(c, _)| c == "docker").unwrap();
+        assert_eq!(docker.1, vec!["docker.io".to_owned()]);
+        let containerd = with.iter().find(|(c, _)| c == "containerd").unwrap();
+        assert!(containerd.1.contains(&"runc".to_owned()));
+        let item = l.iter().find(|i| i.component == "docker").unwrap();
+        assert!(item.affects_workloads);
+        assert_eq!(item.current.as_deref(), Some("1"));
+        // A runtime package inside a quiet item needs the opt-in too.
+        let off = Effective {
+            enabled: true,
+            include_docker: false,
+            source: Source::Instance,
+        };
+        let os = [RunItem {
+            component: "os".into(),
+            label: "OS packages".into(),
+            packages: vec![plan::PackageTarget {
+                name: "runc".into(),
+                from: "1".into(),
+                to: "2".into(),
+            }],
+            from: None,
+            to: None,
+        }];
+        assert!(mismatch(&os, off, &report).unwrap().contains("runc"));
+    }
 }
