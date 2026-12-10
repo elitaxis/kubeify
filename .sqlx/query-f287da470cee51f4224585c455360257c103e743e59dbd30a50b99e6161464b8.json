@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM image_scan_targets t\n         WHERE NOT EXISTS (SELECT 1 FROM unnest($1::text[], $2::uuid[]) AS c (digest, server)\n                           WHERE c.digest = t.image_digest AND c.server = t.server_id)\n           AND t.batch_id IS NULL\n           AND COALESCE(t.attempted_at, t.created_at) < $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f287da470cee51f4224585c455360257c103e743e59dbd30a50b99e6161464b8"
+}

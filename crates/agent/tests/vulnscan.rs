@@ -96,10 +96,24 @@ async fn scans_an_old_image_offline_with_the_cached_database() {
     assert_eq!(first.status, "ok", "{}", first.error);
     // What was scanned: the local (platform-specific) image.
     assert!(first.image_id.starts_with("sha256:"), "{}", first.image_id);
-    assert_eq!(
-        first.platform,
-        vulnscan::docker_platform(std::env::consts::ARCH).unwrap()
+    assert!(
+        first
+            .platform
+            .starts_with(vulnscan::docker_platform(std::env::consts::ARCH).unwrap()),
+        "{}",
+        first.platform
     );
+    // The results' key: the platform manifest of the (multi-platform)
+    // index on the containerd image store, the image ID on the classic one.
+    assert_eq!(first.platform_digest.len(), 71, "{}", first.platform_digest);
+    match first.platform_digest_kind.as_str() {
+        "manifest" => assert!(
+            !OLD_IMAGE.ends_with(&first.platform_digest),
+            "an index digest is not a platform image"
+        ),
+        "image_id" => assert_eq!(first.platform_digest, first.image_id),
+        other => panic!("platform_digest_kind {other}"),
+    }
     assert!(r.scanner_version.starts_with("0."), "{}", r.scanner_version);
     assert!(!r.db_updated_at.is_empty());
     let s: Summary = serde_json::from_str(&first.summary_json).unwrap();
@@ -145,6 +159,7 @@ async fn scans_an_old_image_offline_with_the_cached_database() {
         r.reports[0].error
     );
     assert!(r.reports[0].image_id.is_empty());
+    assert!(r.reports[0].platform_digest.is_empty());
 
     // Nothing is left behind: no scanner containers, no saved images.
     assert!(

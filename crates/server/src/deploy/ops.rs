@@ -84,10 +84,11 @@ pub struct Request {
     /// resolve their tag again on every deploy anyway.
     pub refresh_base: bool,
     /// Deploys only, an image update's: the digests it checked. The
-    /// snapshot keeps them; the deployment pulls exactly these (also after
-    /// an approval delay) and is skipped (`configuration_changed`) when
-    /// the resource's settings or current release no longer run the
-    /// checked tags.
+    /// deployment is the current release's snapshot (nothing rebuilt,
+    /// nothing saved since picked up) with only these services re-pinned;
+    /// it pulls exactly these digests (also after an approval delay) and
+    /// is skipped (`configuration_changed`) when the release it was made
+    /// from is no longer current or no longer runs the checked tags.
     pub image_pins: Vec<super::image_updates::ImagePin>,
 }
 
@@ -256,26 +257,32 @@ fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
     .into()
 }
 
-/// An image update's checked digests against what the resource runs and
-/// would deploy now: refused (`configuration_changed`) when a deploy or a
-/// saved change replaced a watched tag since the check.
-async fn check_image_pins(
+/// An image update's deployment: the current release `release` again
+/// (as deployed), only the checked services re-pinned; refused
+/// (`configuration_changed`) when a deploy or a saved image change
+/// replaced a watched tag since the check.
+async fn image_update_source(
     state: &AppState,
     resource: &Resource,
-    spec: &ResourceSpec,
-    pins: &[super::image_updates::ImagePin],
-) -> Result<(), ApiError> {
-    use super::image_updates::{CONFIGURATION_CHANGED, check_current, check_pulled};
+    release: &Deployment,
+    replicas: i32,
+    req: &Request,
+) -> Result<Source, ApiError> {
+    use super::image_updates::{CONFIGURATION_CHANGED, check_current, repin_snapshot};
     let changed = |m: String| conflict(m).with_extension("reason", json!(CONFIGURATION_CHANGED));
-    check_current(state, resource, pins)
+    check_current(state, resource, &req.image_pins)
         .await?
         .map_err(changed)?;
-    // A single image is known now; a compose stack's services when its
-    // file is read (checked again by the build).
-    if let Some(kubeify_core::deploy::Source::Image { image }) = &spec.source {
-        check_pulled(pins, &[(None, image.clone())]).map_err(changed)?;
+    // A new release from the current one's snapshot.
+    let mut s = from_release(release, replicas, true)?;
+    repin_snapshot(&mut s.config, release.id, &req.image_pins).map_err(changed)?;
+    if let Some(o) = &req.origin {
+        s.config["origin"] =
+            serde_json::to_value(o).map_err(|e| ApiError::from(CoreError::internal(e)))?;
     }
-    Ok(())
+    s.image_digest = None;
+    s.config_hash = snapshot::hash_config(&s.config);
+    Ok(s)
 }
 
 /// Checks the request's own fields (reason, override permissions).
@@ -499,7 +506,16 @@ async fn start_fresh(
         })
     };
     let desired_replicas = i32::try_from(spec.replicas).unwrap_or(1);
+    let image_update = req.trigger == Trigger::Deploy && !req.image_pins.is_empty();
     let mut source = match req.trigger {
+        Trigger::Deploy if image_update => {
+            let release = need_release()?;
+            let s = image_update_source(state, resource, &release, desired_replicas, &req).await?;
+            let run = snapshot::spec_of(&s.config).unwrap_or_else(|_| spec.clone());
+            crate::api::resources::check_registry_images(state, resource.org_id, resource.id, &run)
+                .await?;
+            s
+        }
         Trigger::Deploy => {
             crate::api::resources::check_registry_images(
                 state,
@@ -521,10 +537,6 @@ async fn start_fresh(
             }
             if req.refresh_base {
                 config["refresh_base"] = Value::Bool(true);
-            }
-            if !req.image_pins.is_empty() {
-                check_image_pins(state, resource, &spec, &req.image_pins).await?;
-                super::image_updates::set_pins(&mut config, &req.image_pins);
             }
             let config_hash = snapshot::hash_config(&config);
             Source {
@@ -602,7 +614,7 @@ async fn start_fresh(
         crate::ops::databases::rebase_release(state, &mut conn, resource, &mut source).await?;
     }
     // The workload this deployment would run.
-    let run_spec = if req.trigger == Trigger::Deploy {
+    let run_spec = if req.trigger == Trigger::Deploy && !image_update {
         spec.clone()
     } else {
         snapshot::spec_of(&source.config).unwrap_or_else(|_| spec.clone())
@@ -634,6 +646,7 @@ async fn start_fresh(
     if let (true, Some(settings)) = (needs_approval, protection) {
         // Approvers see exactly what will run: pin the commit of Git builds.
         if req.trigger == Trigger::Deploy
+            && !image_update
             && source.config["commit"].as_str().is_none_or(str::is_empty)
             && let Some(commit) = controls::requests::pin_commit(state, resource, &spec).await?
         {
@@ -826,7 +839,9 @@ pub(crate) async fn insert_and_enqueue(
         )));
     }
     let id = DeploymentId::generate();
+    // An image update reuses its release's built images.
     let builds = e.trigger == Trigger::Deploy
+        && super::image_updates::pins_of(&e.source.config).is_none()
         && snapshot::spec_of(&e.source.config).is_ok_and(|s| snapshot::needs_build(&s));
     let stages = initial_stages(builds);
     let source = e.source;

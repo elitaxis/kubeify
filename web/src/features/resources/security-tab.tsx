@@ -161,7 +161,7 @@ function Results({ data }: { data: ResourceVulnerabilities }) {
       {data.images
         .filter((i) => i.state === "unavailable" || i.state === "failed")
         .map((i) => (
-          <Notice key={i.digest} tone="warning" title={i.state === "unavailable" ? "Scanning isn’t available on this server right now" : "The last scan failed"}>
+          <Notice key={i.digest} tone="warning" title={noticeTitle(i)}>
             {i.error ? sentence(i.error) : "No reason given."}
             {i.scanned_at && i.state !== "ok" && i.counts && i.counts.critical + i.counts.high + i.counts.medium + i.counts.low + i.counts.unknown > 0 ? " The results below are from the previous scan." : ""}
           </Notice>
@@ -180,6 +180,11 @@ function Results({ data }: { data: ResourceVulnerabilities }) {
       )}
     </div>
   )
+}
+
+function noticeTitle(image: { state: string; reason?: string | null }): string {
+  if (image.reason === "agent_outdated") return "Scanner needs a newer agent"
+  return image.state === "unavailable" ? "Scanning isn’t available on this server right now" : "The last scan failed"
 }
 
 function Counts({ counts, fixable }: { counts: SeverityCounts; fixable: SeverityCounts }) {

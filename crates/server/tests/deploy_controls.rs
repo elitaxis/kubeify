@@ -868,3 +868,212 @@ async fn an_approved_only_if_running_request_never_starts_a_stopped_resource() {
         .unwrap_err();
     assert_eq!(err.reason(), Some("resource_stopped"), "{err:?}");
 }
+
+/// An image update ships only the watched image change (Sol R2 #4): its
+/// deployment (here through approval) is the running release's snapshot
+/// with the watched service re-pinned. A second service whose saved,
+/// undeployed settings moved from pinned digest A to B keeps A; a `build:`
+/// service keeps the release's built image and nothing is built.
+#[tokio::test]
+async fn an_image_update_ships_only_the_watched_image() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::image_updates::ImagePin;
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let server = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO servers (id, name, status) VALUES ($1, 'app-1', 'offline')")
+        .bind(server)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let project = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Watched", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    expect(
+        &o.put(
+            &format!("/api/v1/environments/{env}/protection"),
+            json!({"protected": true, "required_approvals": 1}),
+        )
+        .await,
+        200,
+    );
+    let a = format!("mirror.gcr.io/library/busybox@sha256:{}", "a".repeat(64));
+    let b = format!("mirror.gcr.io/library/busybox@sha256:{}", "b".repeat(64));
+    let built = format!("registry.internal/org/api@sha256:{}", "c".repeat(64));
+    let web_old = format!("docker.io/library/nginx:stable@sha256:{}", "d".repeat(64));
+    let checked = format!("sha256:{}", "e".repeat(64));
+    let stack = |side: &str| {
+        format!("services:\n  web:\n    image: nginx:stable\n  side:\n    image: {side}\n")
+    };
+    let created = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "Stack", "slug": "stack", "kind": "app",
+                   "placement": {"server_id": server},
+                   "spec": {"source": {"type": "compose", "inline": stack(&a)}}}),
+        )
+        .await,
+        201,
+    );
+    let rid: uuid::Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    // The running release, as its deploy pinned it: `web` from its tag,
+    // `side` pinned to A, `api` built from the repository.
+    let release = uuid::Uuid::now_v7();
+    let config = json!({
+        "spec": created["spec"],
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "build": {"server_id": server, "images": [built]},
+        "image_digest": web_old,
+        "compose": {"file": "compose.yaml", "volumes": [], "services": [
+            {"name": "web", "image": web_old, "requested_image": "nginx:stable", "built": false},
+            {"name": "side", "image": a, "requested_image": a, "built": false},
+            {"name": "api", "image": built, "requested_image": null, "built": true},
+        ]},
+    });
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image_digest, config,
+                                  config_hash, secrets_ciphertext)
+         SELECT $1, r.org_id, r.project_id, r.environment_id, r.id, $3, 1, 'deploy',
+                'succeeded', now(), $4, $5, 'release-hash', decode('00', 'hex')
+         FROM resources r WHERE r.id = $2",
+    )
+    .bind(release)
+    .bind(rid)
+    .bind(server)
+    .bind(&web_old)
+    .bind(&config)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE resources SET current_deployment_id = $1, desired_state = 'running' WHERE id = $2",
+    )
+    .bind(release)
+    .bind(rid)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Staged, not deployed: `side` moves from A to B.
+    let mut spec = created["spec"].clone();
+    spec["source"]["inline"] = json!(stack(&b));
+    expect(
+        &o.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
+            .await,
+        200,
+    );
+
+    let state = s.state();
+    let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+        .await
+        .unwrap()
+        .unwrap();
+    let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    let pin = |image: &str| ImagePin {
+        service: Some("web".into()),
+        image: image.into(),
+        digest: checked.clone(),
+    };
+    let req = |image: &str| Request {
+        only_if_running: true,
+        image_pins: vec![pin(image)],
+        ..Request::new(Trigger::Deploy)
+    };
+    // A tag the release does not run: skipped up front.
+    let err = ops::start(state, &caller, &r, &p, &e, req("nginx:mainline"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason(), Some("configuration_changed"), "{err:?}");
+
+    let Outcome::AwaitingApproval { request, .. } =
+        ops::start(state, &caller, &r, &p, &e, req("nginx:stable"))
+            .await
+            .unwrap()
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    let image = |c: &Value, n: &str| {
+        c["compose"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == n)
+            .unwrap()["image"]
+            .clone()
+    };
+    let c = &request.config;
+    assert_eq!(image(c, "side"), a.as_str(), "B must not ship: {c}");
+    assert_eq!(image(c, "api"), built.as_str(), "{c}");
+    assert_eq!(
+        image(c, "web"),
+        "nginx:stable",
+        "pulled by the checked digest: {c}"
+    );
+    assert_eq!(c["image_update"]["base"], release.to_string(), "{c}");
+    assert_eq!(c["build"], config["build"], "{c}");
+    assert!(c.get("image_digest").is_none(), "{c}");
+    assert!(!c.to_string().contains(&b), "{c}");
+    assert_eq!(
+        request.source_deployment_id.map(|d| d.as_uuid()),
+        Some(release)
+    );
+
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{}/approve", request.id),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "dispatched", "{decided}");
+    let (stages, config): (Value, Value) = sqlx::query_as(
+        "SELECT stages, config FROM deployments WHERE resource_id = $1 AND id <> $2",
+    )
+    .bind(rid)
+    .bind(release)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    // Nothing is built: the release's built image is reused.
+    let stage = |n: &str| {
+        stages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["stage"] == n)
+            .unwrap()["state"]
+            .clone()
+    };
+    assert_eq!(stage("build"), "skipped", "{stages}");
+    assert_eq!(stage("push"), "skipped", "{stages}");
+    assert_eq!(image(&config, "side"), a.as_str());
+}

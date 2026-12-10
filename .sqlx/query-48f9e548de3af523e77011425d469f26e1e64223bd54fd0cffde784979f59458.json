@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id!\" FROM image_scan_targets\n           WHERE requested_at IS NOT NULL\n           UNION\n           SELECT server_id FROM image_scan_batches",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "48f9e548de3af523e77011425d469f26e1e64223bd54fd0cffde784979f59458"
+}

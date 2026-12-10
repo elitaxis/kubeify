@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM image_vuln_scans v\n         WHERE NOT EXISTS (SELECT 1 FROM image_scan_targets t WHERE t.scan_key = v.scan_key)\n           AND v.scanned_at < $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2917d4752a374ad25faeae286402f768090ad997a0a59b9ebcc6dde5df4f394"
+}

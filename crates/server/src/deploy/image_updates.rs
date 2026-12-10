@@ -10,20 +10,25 @@
 //!              │              never digests, built images or databases
 //!              ├─ HEAD /v2/<repo>/manifests/<tag>   (registry credentials;
 //!              │              bearer/basic challenge; 429 → Retry-After)
-//!              └─ new digest → ops::start(Deploy, origin image_update,
-//!                   the checked digests pinned in the snapshot)
+//!              └─ new digest → ops::start(Deploy, origin image_update)
+//!                   snapshot = the current release's, only the checked
+//!                   services re-pinned (`image_update.{base,pins}`);
 //!                   freeze windows, allowed sources, policies, quotas,
 //!                   approvals, health gate and automatic rollback apply
 //!  execution  (deploy job, also after an approval delay)
-//!              ├─ the watched services and tags still what the current
-//!              │   release runs and what the snapshot pulls? else skipped
+//!              ├─ the release it was made from still current and still
+//!              │   running the checked tags? else skipped
 //!              │   (`configuration_changed`; the watch shows `skipped`)
+//!              ├─ no build: built services keep the release's images
 //!              └─ pulls `repo:tag@sha256:<checked>`: exactly what was checked
 //! ```
 //!
-//! - Only the tag the current release was deployed from is watched: an
-//!   image changed in the settings but not deployed yet is never shipped by
-//!   an image update.
+//! - Only the tag the current release was deployed from is watched, and an
+//!   update ships only that: its deployment is the running release's
+//!   snapshot (compose file, built images, environment and settings as
+//!   deployed) with the checked services re-pinned. Settings saved but not
+//!   deployed (another service's image, variables) are never shipped by an
+//!   image update.
 //! - The deployment pulls the digests the check found (pinned in its
 //!   snapshot as `image_update.pins`), never what the tag points at later.
 //! - A digest set is deployed once: when its deployment fails, the next
@@ -151,18 +156,20 @@ pub struct ImagePin {
     pub digest: String,
 }
 
-/// The snapshot key the pins are kept under.
+/// The snapshot key the pins are kept under (with `base`, the release the
+/// deployment re-pins).
 pub const PINS_KEY: &str = "image_update";
-
-/// Puts `pins` into a snapshot.
-pub fn set_pins(config: &mut Value, pins: &[ImagePin]) {
-    config[PINS_KEY] = json!({ "pins": pins });
-}
 
 /// The pins of an image update's snapshot (`None`: not an image update).
 #[must_use]
 pub fn pins_of(config: &Value) -> Option<Vec<ImagePin>> {
     serde_json::from_value(config.get(PINS_KEY)?.get("pins")?.clone()).ok()
+}
+
+/// The release an image update's snapshot was made from.
+#[must_use]
+pub fn base_of(config: &Value) -> Option<DeploymentId> {
+    serde_json::from_value(config.get(PINS_KEY)?.get("base")?.clone()).ok()
 }
 
 /// `repo:tag@sha256:…`: the tag as configured, pulled by the checked
@@ -175,6 +182,57 @@ pub fn pinned_reference(pin: &ImagePin) -> Option<String> {
 
 /// The code a skipped image update ends with.
 pub const CONFIGURATION_CHANGED: &str = "configuration_changed";
+
+/// Turns `config`, the snapshot of the release `base` (as it was deployed:
+/// its compose services, built images, environment and settings), into an
+/// image update's: only the checked services pull again, by the checked
+/// digests (the deploy job pins them, [`pinned_reference`]); every other
+/// service keeps the exact image the release runs and nothing is built.
+/// Settings saved since `base` but not deployed are not part of it.
+///
+/// # Errors
+///
+/// The message to skip the update with: the release does not run a
+/// checked service or tag.
+pub fn repin_snapshot(
+    config: &mut Value,
+    base: DeploymentId,
+    pins: &[ImagePin],
+) -> Result<(), String> {
+    let changed = |what: String| {
+        format!("skipped: the configuration changed since the image update was checked ({what})")
+    };
+    if let Some(services) = config["compose"]["services"].as_array_mut() {
+        for p in pins {
+            let Some(name) = p.service.as_deref() else {
+                return Err(changed(
+                    "a compose stack's images belong to services".into(),
+                ));
+            };
+            let svc = services
+                .iter_mut()
+                .find(|s| s["name"].as_str() == Some(name))
+                .ok_or_else(|| changed(format!("the release has no service {name}")))?;
+            if svc["built"].as_bool() == Some(true)
+                || svc["requested_image"].as_str() != Some(p.image.as_str())
+            {
+                return Err(changed(format!(
+                    "service {name} of the release does not pull {}",
+                    p.image
+                )));
+            }
+            // Pulled again by the deploy job, by the checked digest.
+            svc["image"] = Value::String(p.image.clone());
+        }
+    } else if pins.len() != 1 || pins[0].service.is_some() {
+        return Err(changed("the release is not a compose stack".into()));
+    }
+    if let Some(o) = config.as_object_mut() {
+        o.remove("image_digest");
+    }
+    config[PINS_KEY] = json!({ "base": base, "pins": pins });
+    Ok(())
+}
 
 fn pin_set(pins: &[ImagePin]) -> std::collections::BTreeSet<(Option<String>, String)> {
     pins.iter()
@@ -195,24 +253,26 @@ fn describe(set: &std::collections::BTreeSet<(Option<String>, String)>) -> Strin
         .join(", ")
 }
 
-/// Whether the images a deployment would pull by tag (`(service, image)`)
-/// are exactly the ones the image update checked; else why not.
+/// Whether an image update's deployment (snapshot `config`) still applies
+/// to `r`: the release it was made from is still the current one and still
+/// runs the checked tags; else why not.
 ///
 /// # Errors
 ///
-/// The message to end the deployment with (`skipped: …`).
-pub fn check_pulled(pins: &[ImagePin], pulled: &[(Option<String>, String)]) -> Result<(), String> {
-    let want = pin_set(pins);
-    let got: std::collections::BTreeSet<_> = pulled.iter().cloned().collect();
-    if want == got {
-        Ok(())
-    } else {
-        Err(format!(
-            "skipped: the configuration changed since the image update was checked (it checked {}; the resource's settings now pull {}); deploy it to roll out the change",
-            describe(&want),
-            describe(&got)
-        ))
+/// Database errors; `Ok(Err(message))` when it no longer applies.
+pub async fn still_current(
+    state: &AppState,
+    r: &Resource,
+    config: &Value,
+    pins: &[ImagePin],
+) -> Result<Result<(), String>, DbError> {
+    if base_of(config).is_none() || base_of(config) != r.current_deployment_id {
+        return Ok(Err(
+            "skipped: the running release changed since the image update was checked (a deploy, rollback or another update replaced it)"
+                .into(),
+        ));
     }
+    check_current(state, r, pins).await
 }
 
 /// Whether the resource's current release still runs the tags the image
@@ -1187,42 +1247,71 @@ mod tests {
     }
 
     #[test]
-    fn pins_are_kept_in_the_snapshot_and_compared_by_service_and_tag() {
+    fn an_update_re_pins_only_the_checked_services_of_the_release() {
         let d = format!("sha256:{}", "ab".repeat(32));
+        let a = format!("mirror.gcr.io/library/busybox@sha256:{}", "aa".repeat(32));
+        let base = DeploymentId::generate();
         let pin = |s: Option<&str>, i: &str| ImagePin {
             service: s.map(str::to_owned),
             image: i.to_owned(),
             digest: d.clone(),
         };
-        let pins = vec![pin(Some("web"), "nginx:1.29"), pin(Some("db"), "redis:7")];
-        let mut config = json!({"spec": {}});
+        // The release as deployed: a watched tag, a pinned image and a
+        // built service.
+        let release = json!({
+            "spec": {},
+            "image_digest": "docker.io/library/nginx:stable@sha256:00",
+            "build": {"images": ["registry.local/app@sha256:11"]},
+            "compose": {"services": [
+                {"name": "web", "image": "docker.io/library/nginx:stable@sha256:00",
+                 "requested_image": "nginx:stable", "built": false},
+                {"name": "side", "image": a, "requested_image": a, "built": false},
+                {"name": "api", "image": "registry.local/app@sha256:11",
+                 "requested_image": null, "built": true},
+            ]},
+        });
+        let pins = vec![pin(Some("web"), "nginx:stable")];
+        let mut config = release.clone();
         assert_eq!(pins_of(&config), None);
-        set_pins(&mut config, &pins);
+        repin_snapshot(&mut config, base, &pins).unwrap();
         assert_eq!(pins_of(&config).as_deref(), Some(&pins[..]));
+        assert_eq!(base_of(&config), Some(base));
+        assert!(config.get("image_digest").is_none(), "{config}");
+        let svc = |n: &str| {
+            config["compose"]["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == n)
+                .unwrap()
+                .clone()
+        };
+        // Only the watched service pulls again; the others run what the
+        // release runs (no build).
+        assert_eq!(svc("web")["image"], "nginx:stable");
+        assert_eq!(svc("side")["image"], a.as_str());
+        assert_eq!(svc("api")["image"], "registry.local/app@sha256:11");
+        assert_eq!(config["build"], release["build"]);
         assert_eq!(
             pinned_reference(&pins[0]).as_deref(),
-            Some(format!("docker.io/library/nginx:1.29@{d}").as_str())
+            Some(format!("docker.io/library/nginx:stable@{d}").as_str())
         );
-        let pulled = |v: &[(&str, &str)]| -> Vec<(Option<String>, String)> {
-            v.iter()
-                .map(|(s, i)| (Some((*s).to_owned()), (*i).to_owned()))
-                .collect()
-        };
-        assert!(check_pulled(&pins, &pulled(&[("db", "redis:7"), ("web", "nginx:1.29")])).is_ok());
-        // A saved, undeployed image change of a watched service.
-        let e =
-            check_pulled(&pins, &pulled(&[("db", "redis:7"), ("web", "nginx:1.30")])).unwrap_err();
-        assert!(e.starts_with("skipped: the configuration changed"), "{e}");
-        assert!(e.contains("web: nginx:1.30"), "{e}");
-        // A service added or removed.
-        assert!(check_pulled(&pins, &pulled(&[("web", "nginx:1.29")])).is_err());
-        assert!(
-            check_pulled(
-                &pins,
-                &pulled(&[("db", "redis:7"), ("web", "nginx:1.29"), ("x", "busybox:1")])
-            )
-            .is_err()
-        );
+        // The release does not run what was checked.
+        for bad in [
+            pin(Some("web"), "nginx:1.30"),
+            pin(Some("api"), "nginx:stable"),
+            pin(Some("gone"), "nginx:stable"),
+            pin(None, "nginx:stable"),
+        ] {
+            let mut c = release.clone();
+            let e = repin_snapshot(&mut c, base, &[bad]).unwrap_err();
+            assert!(e.starts_with("skipped: the configuration changed"), "{e}");
+        }
+        // A single image.
+        let mut single = json!({"spec": {}, "image_digest": "nginx@sha256:00"});
+        repin_snapshot(&mut single, base, &[pin(None, "nginx:stable")]).unwrap();
+        assert!(single.get("image_digest").is_none());
+        assert!(repin_snapshot(&mut json!({}), base, &[pin(Some("web"), "nginx:stable")]).is_err());
     }
 
     #[test]

@@ -1143,45 +1143,8 @@ pub async fn run(
             "services": services,
             "volumes": stack.volumes,
         });
-        // An image update pulls the digests it checked, as long as the
-        // stack (as the settings define it now) and the current release
-        // still pull the checked services and tags.
-        let pins = super::image_updates::pins_of(&config);
-        if let Some(pins) = &pins {
-            let pulled: Vec<(Option<String>, String)> = stack
-                .services
-                .iter()
-                .filter(|s| s.build.is_none())
-                .filter_map(|s| {
-                    let i = s.image.clone()?;
-                    (!ImageRef::parse(&i).is_ok_and(|r| r.is_pinned()))
-                        .then(|| (Some(s.name.clone()), i))
-                })
-                .collect();
-            let checked = match super::image_updates::check_pulled(pins, &pulled) {
-                Ok(()) => super::image_updates::check_current(state, resource, pins).await?,
-                Err(m) => Err(m),
-            };
-            // Ended as skipped; the deploy job records it on the watch.
-            if let Err(m) = checked {
-                return Ok(Err(End::cancelled(
-                    super::image_updates::CONFIGURATION_CHANGED,
-                    m,
-                )));
-            }
-        }
         // Pulled services are pinned on the app server before any rollout.
-        pin_compose_images(
-            state,
-            hub,
-            resource,
-            d,
-            &mut config,
-            pins.as_deref(),
-            stages,
-            ctx,
-        )
-        .await?
+        pin_compose_images(state, hub, resource, d, &mut config, None, stages, ctx).await?
     } else {
         match pinned_by_component.get("") {
             Some(p) => Ok(p.clone()),
@@ -1219,6 +1182,95 @@ pub async fn run(
     d.config = config;
     d.config_hash = hash;
     d.secrets_ciphertext = Some(sealed);
+    Ok(Ok(()))
+}
+
+/// An image update of a compose stack (its snapshot is the release's, see
+/// [`super::image_updates::repin_snapshot`]): pulls the checked services
+/// by the checked digests and pins them in the snapshot. Nothing is built;
+/// the other services keep the release's images.
+pub async fn repin_compose(
+    state: &AppState,
+    hub: &AgentHub,
+    resource: &Resource,
+    d: &mut Deployment,
+    pins: &[super::image_updates::ImagePin],
+    stages: &mut Value,
+    ctx: &JobContext,
+) -> Result<Result<(), End>, JobError> {
+    set_stage(
+        stages,
+        Stage::RollOut,
+        StageState::Running,
+        Some("pulling the updated images"),
+    );
+    db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
+    let mut config = d.config.clone();
+    let first = match pin_compose_images(
+        state,
+        hub,
+        resource,
+        d,
+        &mut config,
+        Some(pins),
+        stages,
+        ctx,
+    )
+    .await?
+    {
+        Ok(i) => i,
+        Err((c, m)) => return Ok(Err(End::failed(&c, m, true))),
+    };
+    // Every checked service now runs its checked digest.
+    for p in pins {
+        let ok = config["compose"]["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                s["name"].as_str() == p.service.as_deref()
+                    && s["image"]
+                        .as_str()
+                        .is_some_and(|i| i.ends_with(&format!("@{}", p.digest)))
+            });
+        if !ok {
+            return Ok(Err(End::failed(
+                "image_digest_mismatch",
+                format!(
+                    "service {}: the checked digest {} was not pinned",
+                    p.service.as_deref().unwrap_or_default(),
+                    p.digest
+                ),
+                true,
+            )));
+        }
+    }
+    config["image_digest"] = Value::String(first.clone());
+    let hash = snapshot::hash_config(&config);
+    let secrets = d.secrets_ciphertext.clone().unwrap_or_default();
+    db::set_deployment_snapshot(&state.pool, d.id, &first, &config, &hash, &secrets).await?;
+    let pinned: Vec<String> = pins
+        .iter()
+        .filter_map(|p| {
+            let name = p.service.as_deref()?;
+            config["compose"]["services"]
+                .as_array()?
+                .iter()
+                .find(|s| s["name"].as_str() == Some(name))
+                .and_then(|s| s["image"].as_str())
+                .map(|i| format!("{name}: {i}"))
+        })
+        .collect();
+    log(
+        state,
+        d.id,
+        "system",
+        &format!("pinned {}", pinned.join(", ")),
+    )
+    .await;
+    d.image_digest = Some(first);
+    d.config = config;
+    d.config_hash = hash;
     Ok(Ok(()))
 }
 

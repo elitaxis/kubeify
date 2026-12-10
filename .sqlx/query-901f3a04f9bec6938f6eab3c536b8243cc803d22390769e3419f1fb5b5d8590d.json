@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_scan_targets SET batch_id = $1\n         WHERE server_id = $2 AND image_digest = ANY($3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "901f3a04f9bec6938f6eab3c536b8243cc803d22390769e3419f1fb5b5d8590d"
+}

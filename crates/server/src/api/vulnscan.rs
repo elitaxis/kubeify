@@ -123,6 +123,12 @@ pub struct ImageView {
     /// agent too old, not enough disk, server offline: try later),
     /// `failed`.
     pub state: String,
+    /// Why not `ok`, when known: `agent_outdated` (the scanner needs a
+    /// newer agent on the server), `server_offline`.
+    pub reason: Option<String>,
+    /// The platform of the image scanned on the resource's server
+    /// (`linux/arm64/v8`).
+    pub platform: Option<String>,
     /// A scan is queued or running.
     pub scanning: bool,
     /// Why it is unavailable or failed (counts are then the last known).
@@ -235,9 +241,9 @@ async fn resource_view(state: &AppState, resource: Uuid) -> Result<ResourceView,
         });
     }
     let digests: Vec<String> = imgs.iter().map(|i| i.digest.clone()).collect();
-    // As the release's server runs them (its platform's image of a
-    // multi-platform digest).
-    let scans = db::scans(&state.pool, &r.arch, &digests).await?;
+    // As the release's server runs them (the platform image its containers
+    // use of a multi-platform digest).
+    let scans = db::scans(&state.pool, r.server_id, &digests).await?;
     let mut view = ResourceView {
         deployment_id: Some(r.deployment_id),
         ..empty("ok")
@@ -263,6 +269,8 @@ async fn resource_view(state: &AppState, resource: Uuid) -> Result<ResourceView,
             image: img.reference,
             digest: img.digest,
             state: st,
+            reason: scan.and_then(|s| s.reason.clone()),
+            platform: scan.and_then(|s| s.platform.clone()),
             scanning,
             error: scan.and_then(|s| s.error.clone()),
             scanned_at,

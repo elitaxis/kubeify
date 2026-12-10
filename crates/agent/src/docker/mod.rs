@@ -20,6 +20,7 @@
 pub mod build;
 pub mod channel;
 pub mod edge;
+pub mod engine_http;
 pub mod files;
 pub mod jobs;
 pub mod logs;
@@ -200,6 +201,13 @@ impl Runtime {
     #[must_use]
     pub fn state_dir(&self) -> &std::path::Path {
         &self.state_dir
+    }
+
+    /// The Docker Engine's socket (`/var/run/docker.sock`, `unix://…`, or
+    /// `tcp://…` in tests).
+    #[must_use]
+    pub fn socket(&self) -> &str {
+        &self.socket
     }
 
     /// The Docker Engine client (a Unix socket; `tcp://` only for tests

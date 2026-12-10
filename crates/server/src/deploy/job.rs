@@ -525,11 +525,17 @@ impl DeployHandler {
             .await;
         }
         let trigger = d.trigger()?;
+        // An image update's deployment is its release's snapshot, re-pinned
+        // (see `image_updates::repin_snapshot`): nothing is built.
+        let image_pins = (trigger == Trigger::Deploy)
+            .then(|| super::image_updates::pins_of(&d.config))
+            .flatten();
         let builds = snapshot::spec_of(&d.config)
             .map(|s| snapshot::needs_build(&s))
             .unwrap_or(false)
             && d.image_digest.is_none()
-            && trigger == Trigger::Deploy;
+            && trigger == Trigger::Deploy
+            && image_pins.is_none();
         set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
         if !builds {
             set_stage(
@@ -657,15 +663,7 @@ impl DeployHandler {
                 super::build::run(state, hub, &resource, &mut d, &mut stages, ctx).await?
             {
                 let cancelled = end.state == DeploymentState::Cancelled;
-                let skipped = (end.code.as_deref()
-                    == Some(super::image_updates::CONFIGURATION_CHANGED))
-                .then(|| end.message.clone().unwrap_or_default());
                 finish(state, &d, &mut stages, end).await?;
-                // An image update skipped: recorded on its watch once the
-                // deployment ended (see `image_updates::check`).
-                if let Some(m) = skipped {
-                    super::image_updates::skipped(state, resource.id, &m).await;
-                }
                 return if cancelled {
                     Err(JobError::Cancelled)
                 } else {
@@ -691,35 +689,47 @@ impl DeployHandler {
                     .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))
             }
         };
+        // An image update: only while the release it was made from is
+        // current and runs the checked tags; a stack's checked services are
+        // pinned now (the others keep the release's images).
+        if let Some(pins) = &image_pins {
+            let current =
+                super::image_updates::still_current(state, &resource, &d.config, pins).await?;
+            if let Err(m) = current {
+                let end = End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
+                let done = finish(state, &d, &mut stages, end).await;
+                // After the deployment ended (see `image_updates::check`).
+                super::image_updates::skipped(state, resource.id, &m).await;
+                return done;
+            }
+            if d.image_digest.is_none() && d.config["compose"]["services"].is_array() {
+                let pinned = super::build::repin_compose(
+                    state,
+                    hub,
+                    &resource,
+                    &mut d,
+                    pins,
+                    &mut stages,
+                    ctx,
+                )
+                .await?;
+                if let Err(end) = pinned {
+                    return finish(state, &d, &mut stages, end).await;
+                }
+            }
+        }
         // Resolve the tag to a digest and pin it in the snapshot.
         if d.image_digest.is_none() {
             let image = d
                 .image
                 .clone()
                 .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
-            // An image update pulls the digest it checked, as long as the
-            // resource still runs (and is set to) the checked tag.
-            let pin = match super::image_updates::pins_of(&d.config) {
-                Some(pins) if trigger == Trigger::Deploy => {
-                    let checked =
-                        match super::image_updates::check_pulled(&pins, &[(None, image.clone())]) {
-                            Ok(()) => {
-                                super::image_updates::check_current(state, &resource, &pins).await?
-                            }
-                            Err(m) => Err(m),
-                        };
-                    if let Err(m) = checked {
-                        let end =
-                            End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
-                        let done = finish(state, &d, &mut stages, end).await;
-                        // After the deployment ended (see `image_updates::check`).
-                        super::image_updates::skipped(state, resource.id, &m).await;
-                        return done;
-                    }
-                    pins.into_iter().find(|p| p.service.is_none())
-                }
-                _ => None,
-            };
+            // An image update pulls the digest it checked.
+            let pin = image_pins
+                .iter()
+                .flatten()
+                .find(|p| p.service.is_none())
+                .cloned();
             let pull = match &pin {
                 Some(p) => super::image_updates::pinned_reference(p).ok_or_else(|| {
                     JobError::permanent("the checked image reference is not valid")

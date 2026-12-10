@@ -11383,6 +11383,16 @@ export interface components {
             /** @description The image's operating system. */
             os?: string | null;
             /**
+             * @description The platform of the image scanned on the resource's server
+             *     (`linux/arm64/v8`).
+             */
+            platform?: string | null;
+            /**
+             * @description Why not `ok`, when known: `agent_outdated` (the scanner needs a
+             *     newer agent on the server), `server_offline`.
+             */
+            reason?: string | null;
+            /**
              * Format: date-time
              * @description Last scan.
              */

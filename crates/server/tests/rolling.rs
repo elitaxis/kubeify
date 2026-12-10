@@ -625,17 +625,29 @@ async fn every_replacement_keeps_a_healthy_replica() {
     assert_eq!(pinned.as_deref(), Some(latest.as_str()));
     assert_eq!(audited.as_deref(), Some(latest.as_str()));
 
-    // A compose stack watching the tag, whose saved (undeployed) settings
-    // now pull another tag: the new digest of the deployed tag never ships
-    // the undeployed change; the update is skipped.
+    // A compose stack watching `web`'s tag, with a second service pinned by
+    // digest (A). Its saved, undeployed settings now pin the second service
+    // to another digest (B) and `web` to another tag (Sol R2 #4): when the
+    // deployed tag moves, the update ships only that move. It is the
+    // running release with `web` re-pinned; B (which does not exist: a
+    // pull of it would fail the deploy) and the other tag never ship.
+    let (ok, out) = docker(&["pull", "-q", BUSYBOX]);
+    assert!(ok, "{out}");
+    let (ok, side_a) = docker(&["inspect", "--format", "{{index .RepoDigests 0}}", BUSYBOX]);
+    assert!(ok && side_a.contains("@sha256:"), "{side_a}");
+    let side_b = format!("mirror.gcr.io/library/busybox@sha256:{}", "0".repeat(64));
+    let stack = |web: &str, side: &str| {
+        format!(
+            "services:\n  web:\n    image: {web}\n  side:\n    image: {side}\n    command: [\"sleep\", \"3600\"]\n"
+        )
+    };
     let watched = expect(
         &api.post(
             &format!("/api/v1/environments/{env_id}/resources"),
             json!({
                 "name": "Watched", "slug": format!("watched{suffix}"), "kind": "app",
                 "placement": {"server_id": server_id},
-                "spec": {"source": {"type": "compose",
-                                    "inline": format!("services:\n  web:\n    image: {tagged}\n")}}
+                "spec": {"source": {"type": "compose", "inline": stack(&tagged, &side_a)}}
             }),
         )
         .await,
@@ -655,6 +667,29 @@ async fn every_replacement_keeps_a_healthy_replica() {
         "{wd}\n{}",
         logs(&api, &wd_id).await
     );
+    let services_of = |id: String| {
+        let pool = db.pool.clone();
+        async move {
+            let (config,): (Value,) =
+                sqlx::query_as("SELECT config FROM deployments WHERE id = $1::uuid")
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let image = |n: &str| {
+                config["compose"]["services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["name"] == n)
+                    .and_then(|s| s["image"].as_str())
+                    .unwrap()
+                    .to_owned()
+            };
+            (image("web"), image("side"), config)
+        }
+    };
+    let (web_before, side_before, _) = services_of(wd_id.clone()).await;
     expect(
         &api.put(
             &format!("/api/v1/resources/{wid}/image-updates"),
@@ -664,8 +699,9 @@ async fn every_replacement_keeps_a_healthy_replica() {
         200,
     );
     let mut spec = watched["spec"].clone();
-    spec["source"]["inline"] = json!(format!(
-        "services:\n  web:\n    image: localhost:{reg_port}/team/web:canary\n"
+    spec["source"]["inline"] = json!(stack(
+        &format!("localhost:{reg_port}/team/web:canary"),
+        &side_b
     ));
     expect(
         &api.patch(&format!("/api/v1/resources/{wid}"), json!({"spec": spec}))
@@ -682,28 +718,41 @@ async fn every_replacement_keeps_a_healthy_replica() {
         200,
     );
     assert_eq!(checked["last_result"], "update_found", "{checked}");
-    let skipped_id = checked["last_deployment_id"].as_str().unwrap().to_owned();
-    let sk = wait_deployment(&api, &skipped_id).await;
-    assert_eq!(sk["state"], "cancelled", "{sk}");
-    assert_eq!(sk["error_code"], "configuration_changed", "{sk}");
-    let iu = expect(
-        &api.get(&format!("/api/v1/resources/{wid}/image-updates"))
-            .await,
-        200,
+    let moved = checked["images"][0]["latest_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let upd_id = checked["last_deployment_id"].as_str().unwrap().to_owned();
+    let upd = wait_deployment(&api, &upd_id).await;
+    assert_eq!(
+        upd["state"],
+        "succeeded",
+        "{upd}\n{}",
+        logs(&api, &upd_id).await
     );
-    assert_eq!(iu["last_result"], "skipped", "{iu}");
+    let (web_after, side_after, config) = services_of(upd_id.clone()).await;
     assert!(
-        iu["last_message"]
+        web_after.ends_with(&format!("@{moved}")),
+        "{web_after} (was {web_before})"
+    );
+    assert!(web_after.contains("/team/web:stable@"), "{web_after}");
+    assert_eq!(side_after, side_before, "the staged digest B shipped");
+    assert!(!config.to_string().contains(&side_b), "{config}");
+    assert!(!config.to_string().contains(":canary"), "{config}");
+    // Made from the release it replaced; nothing was built or resolved
+    // again.
+    assert_eq!(config["image_update"]["base"], wd_id.as_str(), "{config}");
+    assert_eq!(upd["source_deployment_id"], wd_id.as_str(), "{upd}");
+    // The saved settings keep the undeployed change for the next deploy.
+    let now = expect(&api.get(&format!("/api/v1/resources/{wid}")).await, 200);
+    assert!(
+        now["spec"]["source"]["inline"]
             .as_str()
             .unwrap()
-            .starts_with("skipped: the configuration changed"),
-        "{iu}"
+            .contains(&side_b),
+        "{now}"
     );
-    // The stack still runs the release it had.
-    assert_eq!(
-        expect(&api.get(&format!("/api/v1/resources/{wid}")).await, 200)["current_deployment_id"],
-        wd_id.as_str()
-    );
+    assert_eq!(now["current_deployment_id"], upd_id.as_str());
 
     // Roll back to the first release.
     op(
