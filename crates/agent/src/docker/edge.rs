@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use bollard::Docker;
 use kubeify_core::deploy::naming;
-use kubeify_core::routing::model::AcmeTarget;
+use kubeify_core::routing::model::{AcmeTarget, MESH_WEB_PORT, MESH_WEBSECURE_PORT, Upstream};
 use kubeify_core::routing::{ServerRouting, traefik as render};
 use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -166,9 +166,10 @@ pub fn dynamic_config(r: &ResourceRoutes) -> Value {
 }
 
 /// The full dynamic file of one route key: published ports plus the HTTP
-/// services its domains need (`http_ports`).
+/// services its domains need (`http_ports`: container port and backend
+/// options).
 #[must_use]
-pub fn key_config(r: &ResourceRoutes, http_ports: &[u16]) -> Value {
+pub fn key_config(r: &ResourceRoutes, http_ports: &[(u16, Upstream)]) -> Value {
     let mut v = dynamic_config(r);
     if !http_ports.is_empty() {
         v["http"] = json!({
@@ -208,6 +209,19 @@ pub struct Layout {
     pub websecure: Option<u16>,
     /// PROXY protocol is trusted on `websecure` from this CIDR (front door).
     pub trusted_proxy: Option<String>,
+    /// Mesh entrypoints `meshweb`/`meshsecure` (route from any server,
+    /// decision n60), published on this mesh address only.
+    pub mesh: Option<MeshLayout>,
+}
+
+/// The edge's mesh entrypoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshLayout {
+    /// The server's mesh address (the host ports bind to it only).
+    pub address: std::net::IpAddr,
+    /// Peers' ranges: PROXY protocol (`meshsecure`) and `X-Forwarded-*`
+    /// (`meshweb`) are trusted from these only.
+    pub trusted: Vec<String>,
 }
 
 impl Layout {
@@ -230,8 +244,23 @@ impl Layout {
                     .map_or_else(|| "front".to_owned(), |p| p.to_string()),
                 self.trusted_proxy.as_deref().unwrap_or("")
             ));
+            // Only with a mesh section: edges without one keep their label
+            // (no recreation on upgrade).
+            if let Some(m) = &self.mesh {
+                l.push_str(&format!(
+                    ";mesh={};trust={}",
+                    m.address,
+                    m.trusted.join(",")
+                ));
+            }
         }
         l
+    }
+
+    /// The mesh entrypoints when HTTP is served.
+    #[must_use]
+    pub fn mesh(&self) -> Option<&MeshLayout> {
+        self.mesh.as_ref().filter(|_| self.http)
     }
 
     /// Host ports the container publishes.
@@ -278,6 +307,36 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
         if let Some(cidr) = &layout.trusted_proxy {
             args.push(format!(
                 "--entrypoints.websecure.proxyprotocol.trustedips={cidr}"
+            ));
+        }
+    }
+    if let Some(m) = layout.mesh() {
+        // Peers' edges only (the host ports bind to the mesh address):
+        // `meshsecure` takes the client address from PROXY protocol v2,
+        // `meshweb` from `X-Forwarded-*`, each trusted from the mesh's
+        // ranges only, never from the public interface.
+        let trusted = m.trusted.join(",");
+        args.push(format!(
+            "--entrypoints.{}.address=:{MESH_WEB_PORT}",
+            render::MESH_WEB
+        ));
+        args.push(format!(
+            "--entrypoints.{}.address=:{MESH_WEBSECURE_PORT}",
+            render::MESH_WEBSECURE
+        ));
+        for ep in [render::MESH_WEB, render::MESH_WEBSECURE] {
+            args.push(format!(
+                "--entrypoints.{ep}.transport.lifecycle.gracetimeout=10s"
+            ));
+        }
+        if !trusted.is_empty() {
+            args.push(format!(
+                "--entrypoints.{}.forwardedheaders.trustedips={trusted}",
+                render::MESH_WEB
+            ));
+            args.push(format!(
+                "--entrypoints.{}.proxyprotocol.trustedips={trusted}",
+                render::MESH_WEBSECURE
             ));
         }
     }
@@ -570,7 +629,7 @@ fn servers_of(v: Option<&Value>, field: &str) -> BTreeSet<String> {
 
 /// Whether Traefik serves exactly the configuration of `r` (published
 /// ports and HTTP services).
-async fn serves(docker: &Docker, r: &ResourceRoutes, http_ports: &[u16]) -> bool {
+async fn serves(docker: &Docker, r: &ResourceRoutes, http_ports: &[(u16, Upstream)]) -> bool {
     if !r.backends.is_empty() {
         for p in &r.ports {
             let svc = service_name(&r.resource_id, p);
@@ -584,13 +643,13 @@ async fn serves(docker: &Docker, r: &ResourceRoutes, http_ports: &[u16]) -> bool
                 return false;
             }
         }
-        for p in http_ports {
-            let svc = render::service_name(&r.resource_id, *p);
+        for (p, up) in http_ports {
+            let svc = render::upstream_service_name(&r.resource_id, *p, *up);
             let got = api_get(docker, &format!("/api/http/services/{svc}@file")).await;
             let want: BTreeSet<String> = r
                 .backends
                 .iter()
-                .map(|b| format!("http://{b}:{p}"))
+                .map(|b| render::backend_url(b, *p, *up))
                 .collect();
             if servers_of(got.as_ref(), "url") != want {
                 return false;
@@ -982,6 +1041,33 @@ fn apply_control_plane(
     }
 }
 
+/// Merges a TCP section into the routing file's (routers, services and
+/// transports of both).
+fn merge_tcp(routing: &mut Value, tcp: Value) {
+    if !routing.is_object() {
+        *routing = json!({});
+    }
+    let target = routing
+        .as_object_mut()
+        .map(|o| o.entry("tcp").or_insert_with(|| json!({})));
+    let Some(target) = target else { return };
+    for (k, v) in tcp.as_object().cloned().unwrap_or_default() {
+        match (target.get_mut(&k).and_then(Value::as_object_mut), v) {
+            (Some(existing), Value::Object(add)) => existing.extend(add),
+            (_, v) => {
+                target[&k] = v;
+            }
+        }
+    }
+}
+
+/// Whether `ip` is assigned to this host (Docker can only publish ports on
+/// it then; an edge whose mesh address is gone would not start at all, so
+/// the mesh entrypoints are left out until it is back).
+fn address_is_local(ip: std::net::IpAddr) -> bool {
+    std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
 // --------------------------------------------------------- convergence
 
 /// Everything the edge should serve, derived from the state files.
@@ -1001,7 +1087,20 @@ struct Desired {
 impl Desired {
     async fn load(docker: &Docker, edge_dir: &Path, settings: &pb::EdgeSettings) -> Self {
         let routes = load_all(edge_dir);
-        let routing = load_routing(edge_dir);
+        let mut routing = load_routing(edge_dir);
+        // The mesh address is not on this host (the interface is down):
+        // Docker could not publish the mesh entrypoints, so serve this
+        // server's own routes only until it is back (no router may name an
+        // entrypoint that does not exist).
+        if routing
+            .mesh
+            .as_ref()
+            .is_some_and(|m| !address_is_local(m.address))
+        {
+            tracing::warn!("the mesh address is not on this host: serving local routes only");
+            routing.mesh = None;
+            routing.forwarding = kubeify_core::routing::Forwarding::default();
+        }
         let cp = if routing.control_plane.is_some() || routing.acme == AcmeTarget::Local {
             control_plane_traefik(docker).await
         } else {
@@ -1028,6 +1127,10 @@ impl Desired {
                 Some(websecure)
             },
             trusted_proxy: front.and_then(|c| c.subnet.clone()),
+            mesh: routing.mesh.as_ref().map(|m| MeshLayout {
+                address: m.address,
+                trusted: m.trusted.clone(),
+            }),
         };
         let local_acme = cp
             .as_ref()
@@ -1083,7 +1186,7 @@ impl Desired {
                 &self.internal,
             );
             if let Some(tcp) = self.control_plane_passthrough() {
-                routing["tcp"] = tcp;
+                merge_tcp(&mut routing, tcp);
             }
             out.push((
                 ROUTING_FILE.to_owned(),
@@ -1099,13 +1202,23 @@ impl Desired {
     fn control_plane_passthrough(&self) -> Option<Value> {
         let cp = self.cp.as_ref().filter(|c| c.network.is_some())?;
         let section = self.routing.control_plane.as_ref()?;
-        if !self.layout.http || self.layout.websecure.is_none() {
+        if !self.layout.http {
             return None;
+        }
+        // `websecure` when this edge owns 443; `meshsecure` so other
+        // servers' edges reach the panel through this host (decision n60).
+        let mut eps = Vec::new();
+        if self.layout.websecure.is_some() {
+            eps.push("websecure");
+        }
+        if self.layout.mesh().is_some() {
+            eps.push(render::MESH_WEBSECURE);
         }
         render::edge_control_plane_passthrough(
             section,
             &format!("{}:{}", cp.name, cp.websecure_port),
             cp.proxy_trusted,
+            &eps,
         )
     }
 
@@ -1209,24 +1322,31 @@ async fn recreate(
     super::pull(docker, &settings.image, None, &super::ops::Quiet).await?;
     let mut bindings = HashMap::new();
     let mut exposed = Vec::new();
-    let mut bind = |container: u16, proto: &str, host: u16| {
+    let mut bind = |container: u16, proto: &str, host: u16, ip: Option<String>| {
         let key = format!("{container}/{proto}");
         exposed.push(key.clone());
         bindings.insert(
             key,
             Some(vec![bollard::models::PortBinding {
-                host_ip: None,
+                host_ip: ip,
                 host_port: Some(host.to_string()),
             }]),
         );
     };
     for (port, proto) in &d.layout.raw {
-        bind(*port, proto, *port);
+        bind(*port, proto, *port, None);
     }
     if d.layout.http {
-        bind(WEB_PORT, "tcp", d.layout.web);
+        bind(WEB_PORT, "tcp", d.layout.web, None);
         if let Some(p) = d.layout.websecure {
-            bind(WEBSECURE_PORT, "tcp", p);
+            bind(WEBSECURE_PORT, "tcp", p, None);
+        }
+    }
+    // The mesh entrypoints: on the mesh address only (never public; the
+    // host firewall accepts the mesh interface).
+    if let Some(m) = d.layout.mesh() {
+        for port in [MESH_WEB_PORT, MESH_WEBSECURE_PORT] {
+            bind(port, "tcp", port, Some(m.address.to_string()));
         }
     }
     let labels = HashMap::from([
@@ -1504,7 +1624,17 @@ async fn converge(
         };
         let fresh: BTreeSet<(u16, String)> =
             d.layout.host_ports().difference(&held).cloned().collect();
-        let busy = unavailable_ports(&fresh);
+        let mut busy = unavailable_ports(&fresh);
+        let held_mesh = matches!(&current, Some((label, true, _)) if label.contains(";mesh="));
+        if let Some(m) = d.layout.mesh()
+            && !held_mesh
+        {
+            for port in [MESH_WEB_PORT, MESH_WEBSECURE_PORT] {
+                if std::net::TcpListener::bind((m.address, port)).is_err() {
+                    busy.push((port, "tcp".to_owned()));
+                }
+            }
+        }
         if !busy.is_empty() {
             let list: Vec<String> = busy
                 .iter()
@@ -1804,6 +1934,12 @@ pub async fn apply_routing(
     // one removed) the revision is not applied. The edge already serves the
     // new routing; the server retries the whole (idempotent) command.
     apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
+    if let Some(m) = spec.mesh.as_ref().filter(|_| d.routing.mesh.is_none()) {
+        warnings.push(format!(
+            "the mesh address {} is not on this server, so it neither forwards other servers' domains nor receives them; it serves its own domains only until the mesh is back",
+            m.address
+        ));
+    }
     for r in &spec.routes {
         if d.missing_networks.contains(&r.network) {
             warnings.push(format!(
@@ -1873,7 +2009,7 @@ mod tests {
 
     #[test]
     fn key_config_adds_http_services_for_domains() {
-        let c = key_config(&routes(), &[8080]);
+        let c = key_config(&routes(), &[(8080, Upstream::default())]);
         assert!(c["tcp"].is_object());
         assert_eq!(
             c["http"]["services"]["h-0190abc-8080"]["loadBalancer"]["servers"],
@@ -1882,12 +2018,82 @@ mod tests {
         // Not deployed yet: an empty server list (503), routers stay valid.
         let mut none = routes();
         none.backends.clear();
-        let c = key_config(&none, &[80]);
+        let c = key_config(&none, &[(80, Upstream::default())]);
         assert_eq!(
             c["http"]["services"]["h-0190abc-80"]["loadBalancer"]["servers"],
             json!([])
         );
         assert!(c.get("tcp").is_none());
+    }
+
+    /// Route from any server (n60): the mesh entrypoints bind to the mesh
+    /// address only, trust PROXY protocol / forwarded headers from the
+    /// mesh ranges only, never appear in the public (firewall) ports, and
+    /// an edge without a mesh section keeps its label.
+    #[test]
+    fn mesh_entrypoints_are_mesh_only() {
+        let http = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..Layout::default()
+        };
+        let mesh = Layout {
+            mesh: Some(MeshLayout {
+                address: "10.213.128.5".parse().unwrap(),
+                trusted: vec!["10.213.128.0/17".into()],
+            }),
+            ..http.clone()
+        };
+        assert_eq!(http.label(), ";web=80;websecure=443;proxy=");
+        assert_eq!(
+            mesh.label(),
+            ";web=80;websecure=443;proxy=;mesh=10.213.128.5;trust=10.213.128.0/17"
+        );
+        assert_eq!(mesh.host_ports(), http.host_ports());
+        assert!(!mesh.host_ports().contains(&(8450, "tcp".into())));
+        let args = traefik_args(&mesh);
+        for want in [
+            "--entrypoints.meshweb.address=:8450",
+            "--entrypoints.meshsecure.address=:8451",
+            "--entrypoints.meshweb.forwardedheaders.trustedips=10.213.128.0/17",
+            "--entrypoints.meshsecure.proxyprotocol.trustedips=10.213.128.0/17",
+        ] {
+            assert!(args.contains(&want.to_owned()), "{want}: {args:?}");
+        }
+        // Never on the public entrypoints.
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--entrypoints.web.forwardedheaders")
+                    || a.contains("websecure.proxyprotocol"))
+        );
+        assert!(!traefik_args(&http).iter().any(|a| a.contains("mesh")));
+        // Without HTTP there are no mesh entrypoints either.
+        let off = Layout {
+            http: false,
+            ..mesh
+        };
+        assert!(off.mesh().is_none());
+        assert!(!traefik_args(&off).iter().any(|a| a.contains("mesh")));
+    }
+
+    #[test]
+    fn tcp_sections_are_merged() {
+        let mut routing = json!({"http": {}, "tcp": {"routers": {"a": 1}, "services": {"s": 1}}});
+        merge_tcp(
+            &mut routing,
+            json!({"routers": {"b": 2}, "serversTransports": {"t": 3}}),
+        );
+        assert_eq!(
+            routing["tcp"],
+            json!({"routers": {"a": 1, "b": 2}, "services": {"s": 1}, "serversTransports": {"t": 3}})
+        );
+        let mut empty = json!({});
+        merge_tcp(&mut empty, json!({"routers": {"b": 2}}));
+        assert_eq!(empty["tcp"]["routers"]["b"], 2);
+        assert!(address_is_local("127.0.0.1".parse().unwrap()));
+        assert!(!address_is_local("192.0.2.77".parse().unwrap()));
     }
 
     #[test]
@@ -2048,6 +2254,8 @@ mod tests {
             basic_auth: Vec::new(),
             ip_allowlist: Vec::new(),
             rate_limit: None,
+            middlewares: Vec::new(),
+            upstream: Upstream::default(),
         }
     }
 
@@ -2109,7 +2317,7 @@ mod tests {
             ),
             (
                 "0190-abc.yml".to_owned(),
-                render::to_file(&key_config(&routes(), &[80])).into_bytes(),
+                render::to_file(&key_config(&routes(), &[(80, Upstream::default())])).into_bytes(),
             ),
         ];
         let e = expected_objects(&files);
@@ -2293,7 +2501,7 @@ mod tests {
     #[test]
     fn the_edge_passes_the_panel_through_when_it_owns_443() {
         let dir = tempfile::tempdir().unwrap();
-        let desired = |websecure: Option<u16>, cp: Option<CpTraefik>| Desired {
+        let desired_mesh = |websecure: Option<u16>, cp: Option<CpTraefik>, mesh: bool| Desired {
             routes: Vec::new(),
             routing: panel_routing(),
             cp,
@@ -2303,11 +2511,17 @@ mod tests {
                 web: 80,
                 websecure,
                 trusted_proxy: None,
+                mesh: mesh.then(|| MeshLayout {
+                    address: "10.213.128.1".parse().unwrap(),
+                    trusted: vec!["10.213.128.0/17".into()],
+                }),
             },
             local_acme: None,
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
         };
+        let desired =
+            |websecure: Option<u16>, cp: Option<CpTraefik>| desired_mesh(websecure, cp, false);
         let routing_file = |d: &Desired| -> Value {
             let files = d.files(None);
             let (_, body) = files.iter().find(|(n, _)| n == ROUTING_FILE).unwrap();
@@ -2337,5 +2551,17 @@ mod tests {
         );
         // Not a control-plane host.
         assert!(routing_file(&desired(Some(443), None)).get("tcp").is_none());
+        // With mesh entrypoints, other servers' edges reach the panel
+        // through this host's `meshsecure` (n60) — on a front door too.
+        let front_mesh = routing_file(&desired_mesh(None, Some(cp_traefik(dir.path())), true));
+        assert_eq!(
+            front_mesh["tcp"]["routers"][render::EDGE_CP_PASSTHROUGH]["entryPoints"],
+            json!([render::MESH_WEBSECURE])
+        );
+        let owns_mesh = routing_file(&desired_mesh(Some(443), Some(cp_traefik(dir.path())), true));
+        assert_eq!(
+            owns_mesh["tcp"]["routers"][render::EDGE_CP_PASSTHROUGH]["entryPoints"],
+            json!(["websecure", render::MESH_WEBSECURE])
+        );
     }
 }
