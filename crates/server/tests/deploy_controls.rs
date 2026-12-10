@@ -1259,6 +1259,111 @@ async fn watched_image_resource(
     )
 }
 
+/// Sol R3 B3: a watch-triggered deploy runs the replicas running now (the
+/// release's, after a completed scale the scale's), never a saved count
+/// still waiting for a deploy; its job is `deploy.image_update` (B1).
+#[tokio::test]
+async fn an_image_update_keeps_the_applied_replicas() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::image_updates::ImagePin;
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    let release = insert_release(&db, rid, server, 1, &spec, 2).await;
+    // A completed scale to 3 (the saved spec follows a scale).
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, image_digest, config,
+                                  config_hash, secrets_ciphertext, replicas, release_id)
+         SELECT gen_random_uuid(), d.org_id, d.project_id, d.environment_id, d.resource_id,
+                d.server_id, 2, 'scale', 'succeeded', now(), d.image, d.image_digest, d.config,
+                d.config_hash, d.secrets_ciphertext, 3, d.id
+         FROM deployments d WHERE d.id = $1",
+    )
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A failed scale to 4 never ran.
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, image_digest, config,
+                                  config_hash, secrets_ciphertext, replicas, release_id)
+         SELECT gen_random_uuid(), d.org_id, d.project_id, d.environment_id, d.resource_id,
+                d.server_id, 3, 'scale', 'failed', now(), d.image, d.image_digest, d.config,
+                d.config_hash, d.secrets_ciphertext, 4, d.id
+         FROM deployments d WHERE d.id = $1",
+    )
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Staged, not deployed: 5 replicas.
+    let mut staged = spec.clone();
+    staged["replicas"] = json!(5);
+    expect(
+        &o.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": staged}))
+            .await,
+        200,
+    );
+
+    let state = s.state();
+    let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.spec["replicas"], 5);
+    let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    let checked = format!("sha256:{}", "e".repeat(64));
+    let req = Request {
+        only_if_running: true,
+        image_pins: vec![ImagePin {
+            service: None,
+            image: "nginx:stable".into(),
+            digest: checked.clone(),
+        }],
+        image_update_key: Some(format!("={checked}")),
+        ..Request::new(Trigger::Deploy)
+    };
+    let Outcome::Queued { deployment, .. } =
+        ops::start(state, &caller, &r, &p, &e, req).await.unwrap()
+    else {
+        panic!("an unprotected environment deploys at once");
+    };
+    assert_eq!(deployment.replicas, 3, "{deployment:?}");
+    assert_eq!(
+        deployment.config["image_update"]["key"],
+        format!("={checked}")
+    );
+    let kind: String = sqlx::query_scalar(
+        "SELECT j.kind FROM jobs j JOIN deployments d ON d.job_id = j.id WHERE d.id = $1",
+    )
+    .bind(deployment.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "deploy.image_update");
+}
+
 /// Sol R3 F1: approval and execution use one base check. An image update
 /// approved after a redeploy of the same snapshot (another release) is
 /// stale at dispatch, not skipped later by its job; the watch forgets the

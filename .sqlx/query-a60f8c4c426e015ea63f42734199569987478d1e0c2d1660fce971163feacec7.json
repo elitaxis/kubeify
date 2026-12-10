@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT replicas FROM deployments\n           WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'\n           ORDER BY number DESC\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "replicas",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "replicas"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a60f8c4c426e015ea63f42734199569987478d1e0c2d1660fce971163feacec7"
+}

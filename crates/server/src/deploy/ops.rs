@@ -521,7 +521,13 @@ async fn start_fresh(
     let mut source = match req.trigger {
         Trigger::Deploy if image_update => {
             let release = need_release()?;
-            let s = image_update_source(state, resource, &release, desired_replicas, &req).await?;
+            // The replicas running now (the release's, or a completed
+            // scale's), never a saved count still waiting for a deploy
+            // (Sol R3 B3).
+            let applied = db::applied_replicas(&state.pool, resource.id)
+                .await?
+                .unwrap_or(release.replicas);
+            let s = image_update_source(state, resource, &release, applied, &req).await?;
             let run = snapshot::spec_of(&s.config).unwrap_or_else(|_| spec.clone());
             crate::api::resources::check_registry_images(state, resource.org_id, resource.id, &run)
                 .await?;
