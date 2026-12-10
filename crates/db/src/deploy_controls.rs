@@ -642,6 +642,9 @@ pub struct DeploymentRequest {
     pub error_message: Option<String>,
     /// A database exposure change applied when the request is dispatched.
     pub pending_exposure: Option<Value>,
+    /// Not dispatched when the resource is stopped by then (an image
+    /// update's request).
+    pub only_if_running: bool,
 }
 
 impl DeploymentRequest {
@@ -709,6 +712,8 @@ pub struct NewDeploymentRequest<'a> {
     pub ttl_seconds: i32,
     /// Database exposure applied at dispatch.
     pub pending_exposure: Option<&'a Value>,
+    /// Not dispatched when the resource is stopped by then.
+    pub only_if_running: bool,
 }
 
 /// Inserts a request with the next number (call with the resource locked).
@@ -721,11 +726,12 @@ pub async fn insert_request(
                number, trigger, required_approvals, approver_role_id, origin, rollback_to,
                release_id, source_deployment_id, image, image_digest, config, config_hash,
                secrets_ciphertext, replicas, base_deployment_id, diff, override_freeze, reason,
-               idempotency_key, requested_by, requested_label, expires_at, pending_exposure)
+               idempotency_key, requested_by, requested_label, expires_at, pending_exposure,
+               only_if_running)
            VALUES ($1, $2, $3, $4, $5,
                (SELECT COALESCE(MAX(number), 0) + 1 FROM deployment_requests WHERE resource_id = $5),
                $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-               $23, $24, $25, now() + make_interval(secs => $26), $27)"#,
+               $23, $24, $25, now() + make_interval(secs => $26), $27, $28)"#,
         r.id,
         r.org_id as OrgId,
         r.project_id as ProjectId,
@@ -753,6 +759,7 @@ pub async fn insert_request(
         r.requested_label,
         f64::from(r.ttl_seconds),
         r.pending_exposure,
+        r.only_if_running,
     )
     .execute(conn)
     .await?;
@@ -776,7 +783,7 @@ pub async fn get_request<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running
            FROM deployment_requests WHERE id = $1"#,
         id,
     )
@@ -871,7 +878,7 @@ pub async fn list_requests<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running
            FROM deployment_requests
            WHERE org_id = $1
              AND ($2::uuid IS NULL OR project_id = $2)

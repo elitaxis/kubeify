@@ -735,3 +735,136 @@ async fn deploy_controls_end_to_end() {
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
 }
+
+/// A deploy that must not start a stopped resource (an image update's)
+/// keeps that through approval: approved after the resource was stopped,
+/// it is skipped (`stale`, `resource_stopped`, audited), never started.
+#[tokio::test]
+async fn an_approved_only_if_running_request_never_starts_a_stopped_resource() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let server = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO servers (id, name, status) VALUES ($1, 'app-1', 'offline')")
+        .bind(server)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let project = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Guarded", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    expect(
+        &o.put(
+            &format!("/api/v1/environments/{env}/protection"),
+            json!({"protected": true, "required_approvals": 1}),
+        )
+        .await,
+        200,
+    );
+    let rid = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "Web", "slug": "web", "kind": "app",
+                   "placement": {"server_id": server},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"}}}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+
+    let state = s.state();
+    let load = || async {
+        let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+            .await
+            .unwrap()
+            .unwrap();
+        let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (r, p, e)
+    };
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    let req = || Request {
+        only_if_running: true,
+        ..Request::new(Trigger::Deploy)
+    };
+    let (r, p, e) = load().await;
+    let Outcome::AwaitingApproval { request, .. } =
+        ops::start(state, &caller, &r, &p, &e, req()).await.unwrap()
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(request.only_if_running);
+
+    // Stopped while the request waits; approving it starts nothing.
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{}/approve", request.id),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "stale", "{decided}");
+    let (code, deployments, audited): (Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT error_code FROM deployment_requests WHERE id = $1),
+                (SELECT count(*) FROM deployments WHERE resource_id = $2),
+                (SELECT count(*) FROM audit_log WHERE action = 'deployment_request.stale'
+                   AND target_id = $1::text)",
+    )
+    .bind(request.id)
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(code.as_deref(), Some("resource_stopped"));
+    assert_eq!(deployments, 0);
+    assert_eq!(audited, 1);
+    let desired: String = sqlx::query_scalar("SELECT desired_state FROM resources WHERE id = $1")
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(desired, "stopped");
+
+    // Requested while stopped: refused up front.
+    let (r, p, e) = load().await;
+    let err = ops::start(state, &caller, &r, &p, &e, req())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason(), Some("resource_stopped"), "{err:?}");
+}

@@ -9,8 +9,9 @@
 //!                                    └──── past expires_at ─▶ expired ◀───────────────┘ (approved, never started)
 //!  approved, dispatch blocked: frozen / another deployment running → waits (retried by
 //!  housekeeping until it expires); policy or quota no longer satisfied → failed;
-//!  the running release changed (`base_changed`) or a rollback's target image was
-//!  retired (`image_retired`) → stale
+//!  the running release changed (`base_changed`), a rollback's target image was
+//!  retired (`image_retired`) or a request that must not start a stopped resource
+//!  finds it stopped (`resource_stopped`, an image update's: skipped) → stale
 //! ```
 //!
 //! A finished request (anything but pending or approved) keeps its metadata
@@ -128,6 +129,9 @@ pub struct NewRequest<'a> {
     pub(crate) reason: &'a str,
     pub(crate) idempotency_key: Option<&'a str>,
     pub(crate) exposure: Option<ops::Exposure>,
+    /// Not dispatched when the resource is stopped by then
+    /// ([`ops::Request::only_if_running`]).
+    pub(crate) only_if_running: bool,
 }
 
 /// The configuration diff a request would apply against the current
@@ -179,6 +183,9 @@ pub async fn create(
                 id: resource.id.to_string(),
             })
         })?;
+    if n.only_if_running && locked.desired_state == "stopped" {
+        return Err(ops::stopped_since());
+    }
     // Quotas are checked when the request is made (and again on dispatch).
     super::quota::enforce(m.conn(), &locked, n.quota_spec, true).await?;
     let superseded = if settings.supersede_pending {
@@ -216,6 +223,7 @@ pub async fn create(
             requested_label: &caller.label,
             ttl_seconds: settings.request_ttl_seconds,
             pending_exposure: exposure.as_ref(),
+            only_if_running: n.only_if_running,
         },
     )
     .await
@@ -262,6 +270,7 @@ pub async fn create(
             "reason": request.reason,
             "expires_at": request.expires_at,
             "exposure": request.pending_exposure,
+            "only_if_running": request.only_if_running,
         })),
     );
     crate::notify::emit(
@@ -670,6 +679,15 @@ async fn try_dispatch(
         .map_err(db_fail)?
         .filter(|x| x.state == "approved" && x.expires_at > OffsetDateTime::now_utc())
         .ok_or(Blocked::Gone)?;
+    // Asked not to start a stopped resource (an image update): stopped
+    // while the request waited, it is skipped, never started again.
+    if r.only_if_running && locked.desired_state == "stopped" {
+        return Err(Blocked::Stale(
+            "resource_stopped",
+            "skipped: the resource was stopped after this deploy was requested; it is not started again"
+                .into(),
+        ));
+    }
     let server_id = locked.server_id.ok_or_else(|| {
         Blocked::Fail(
             "not_placed".into(),

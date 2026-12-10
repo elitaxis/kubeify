@@ -11342,7 +11342,11 @@ export interface components {
             last_deployment_id?: string | null;
             /** @description What the last check found or why it failed. */
             last_message?: string | null;
-            /** @description `up_to_date`, `update_found`, `waiting`, `not_eligible` or `error`. */
+            /**
+             * @description `up_to_date`, `update_found`, `waiting`, `skipped` (its deployment
+             *     did not run: the configuration changed after the check),
+             *     `not_eligible` or `error`.
+             */
             last_result?: string | null;
             /**
              * Format: date-time

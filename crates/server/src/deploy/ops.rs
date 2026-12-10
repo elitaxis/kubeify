@@ -74,13 +74,21 @@ pub struct Request {
     pub exposure: Option<Exposure>,
     /// Refuse (`409 resource_stopped`) when the resource is stopped by the
     /// time its row is locked, like a restart: a system redeploy (a
-    /// certificate renewal's) must not start a resource someone stopped
-    /// after it was decided.
+    /// certificate renewal's, an image update's) must not start a resource
+    /// someone stopped after it was decided. Kept with a deployment request:
+    /// one dispatched after approval onto a stopped resource is skipped
+    /// (`stale`, `resource_stopped`).
     pub only_if_running: bool,
     /// Deploys only: rebuild against updated base images (no cached
     /// layers; recorded in the snapshot as `refresh_base`). Image sources
     /// resolve their tag again on every deploy anyway.
     pub refresh_base: bool,
+    /// Deploys only, an image update's: the digests it checked. The
+    /// snapshot keeps them; the deployment pulls exactly these (also after
+    /// an approval delay) and is skipped (`configuration_changed`) when
+    /// the resource's settings or current release no longer run the
+    /// checked tags.
+    pub image_pins: Vec<super::image_updates::ImagePin>,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -113,6 +121,7 @@ impl Request {
             exposure: None,
             only_if_running: false,
             refresh_base: false,
+            image_pins: Vec::new(),
         }
     }
 }
@@ -167,6 +176,13 @@ pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
 /// start makes (quotas count only running workloads).
 fn stopped_restart() -> ApiError {
     conflict("the resource is stopped; start it instead (restart only restarts running replicas)")
+        .with_extension("reason", json!("resource_stopped"))
+}
+
+/// A deploy that must not start a stopped resource
+/// ([`Request::only_if_running`]) found it stopped.
+pub(crate) fn stopped_since() -> ApiError {
+    conflict("the resource was stopped; it is not started again")
         .with_extension("reason", json!("resource_stopped"))
 }
 
@@ -238,6 +254,28 @@ fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
         id: id.to_string(),
     }
     .into()
+}
+
+/// An image update's checked digests against what the resource runs and
+/// would deploy now: refused (`configuration_changed`) when a deploy or a
+/// saved change replaced a watched tag since the check.
+async fn check_image_pins(
+    state: &AppState,
+    resource: &Resource,
+    spec: &ResourceSpec,
+    pins: &[super::image_updates::ImagePin],
+) -> Result<(), ApiError> {
+    use super::image_updates::{CONFIGURATION_CHANGED, check_current, check_pulled};
+    let changed = |m: String| conflict(m).with_extension("reason", json!(CONFIGURATION_CHANGED));
+    check_current(state, resource, pins)
+        .await?
+        .map_err(changed)?;
+    // A single image is known now; a compose stack's services when its
+    // file is read (checked again by the build).
+    if let Some(kubeify_core::deploy::Source::Image { image }) = &spec.source {
+        check_pulled(pins, &[(None, image.clone())]).map_err(changed)?;
+    }
+    Ok(())
 }
 
 /// Checks the request's own fields (reason, override permissions).
@@ -484,6 +522,10 @@ async fn start_fresh(
             if req.refresh_base {
                 config["refresh_base"] = Value::Bool(true);
             }
+            if !req.image_pins.is_empty() {
+                check_image_pins(state, resource, &spec, &req.image_pins).await?;
+                super::image_updates::set_pins(&mut config, &req.image_pins);
+            }
             let config_hash = snapshot::hash_config(&config);
             Source {
                 config,
@@ -614,6 +656,7 @@ async fn start_fresh(
                 reason: req.reason.as_deref().map(str::trim).unwrap_or_default(),
                 idempotency_key: req.idempotency_key.as_deref(),
                 exposure: req.exposure,
+                only_if_running: req.only_if_running,
             },
         )
         .await?;
@@ -631,10 +674,7 @@ async fn start_fresh(
         return Err(stopped_restart());
     }
     if locked.desired_state == "stopped" && req.only_if_running {
-        return Err(
-            conflict("the resource was stopped; it is not started again")
-                .with_extension("reason", json!("resource_stopped")),
-        );
+        return Err(stopped_since());
     }
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have

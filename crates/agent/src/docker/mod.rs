@@ -441,18 +441,24 @@ pub async fn pull(
         .inspect_image(image)
         .await
         .map_err(|e| RuntimeError::docker("image_pull_failed", "inspecting the image", &e))?;
-    let digest = inspect
-        .repo_digests
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|d| {
-            let r = kubeify_core::validate::ImageRef::parse(&d).ok()?;
-            (r.name() == parsed.name())
-                .then(|| r.digest().cloned())
-                .flatten()
+    // Pulled by digest: that digest (an image can carry several repository
+    // digests, e.g. its index's and its platform manifest's).
+    let digest = parsed
+        .digest()
+        .cloned()
+        .or_else(|| {
+            inspect
+                .repo_digests
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| {
+                    let r = kubeify_core::validate::ImageRef::parse(&d).ok()?;
+                    (r.name() == parsed.name())
+                        .then(|| r.digest().cloned())
+                        .flatten()
+                })
+                .next()
         })
-        .next()
-        .or_else(|| parsed.digest().cloned())
         .ok_or_else(|| {
             RuntimeError::new(
                 "image_digest_unknown",
