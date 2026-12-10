@@ -3,10 +3,9 @@
   display: grid;
   grid-template-areas:
     "top body"
-    "stage body"
     "foot body";
   grid-template-columns: minmax(0, 1fr) clamp(28rem, 40vw, 40rem);
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto 1fr;
   min-height: 100dvh;
   background-color: var(--color-bg);
   background-image: radial-gradient(circle, var(--color-canvas-dot) 1px, transparent 1.3px);
@@ -27,60 +26,6 @@
   gap: var(--space-2);
   font-weight: var(--weight-semibold);
 }
-
-/* Schematic frame: a picture of a project canvas, centred in the canvas side. */
-.stage {
-  display: grid;
-  grid-area: stage;
-  place-items: center;
-  min-width: 0;
-  min-height: 0;
-  padding: var(--space-6);
-  overflow: hidden;
-  container: stage / inline-size;
-}
-
-.schematic {
-  position: relative;
-  flex: none;
-}
-
-@container stage (max-width: 40rem) {
-  .schematic {
-    zoom: 0.8;
-  }
-}
-
-@container stage (max-width: 33rem) {
-  .schematic {
-    zoom: 0.64;
-  }
-}
-
-.schematicEdges {
-  position: absolute;
-  inset: 0;
-  overflow: visible;
-}
-
-.schematicEdges path {
-  fill: none;
-  stroke: var(--color-border-strong);
-  stroke-width: 1;
-}
-
-.schematicEdges circle {
-  fill: var(--color-border-strong);
-}
-
-/* The canvas's tile at a lower contrast: a quieter edge and secondary text. */
-.page .schematicTile {
-  border-color: var(--color-border);
-  color: var(--color-text-2);
-  cursor: default;
-  pointer-events: none;
-}
-
 
 .body {
   display: grid;
@@ -279,15 +224,17 @@
   line-height: var(--leading-xs);
 }
 
+/* The canvas side: the address you're signing in to, set to the width of the canvas (Geist Mono's advance
+   is 0.6em, so the size is the width over the number of characters), up to 6rem, with its facts under it. */
 .foot {
   display: grid;
   grid-area: foot;
+  align-self: center;
   gap: var(--space-5);
   min-width: 0;
   padding: var(--space-6);
 }
 
-/* The address you're signing in to, the one thing on the canvas worth reading from across the room. */
 .instance {
   display: grid;
   gap: var(--space-1);
@@ -300,35 +247,15 @@
   line-height: var(--leading-xs);
 }
 
-.instanceHost {
-  font-family: var(--font-mono);
-  font-size: clamp(1.5rem, 2.25vw, 2.25rem);
-  line-height: 1.2;
-  letter-spacing: -0.02em;
-  overflow-wrap: anywhere;
-}
-
+/* Phones only, where the canvas is folded away: the version and "Self-hosted" in the footer. */
 .footMeta {
-  display: flex;
+  display: none;
   flex-wrap: wrap;
+  justify-content: space-between;
   gap: var(--space-2) var(--space-5);
-  max-width: 32rem;
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--color-border-strong);
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
-}
-
-/* Address frame: the footer takes the canvas side, and the address is set to the width of the canvas
-   (Geist Mono's advance is 0.6em, so the size is the width over the number of characters), up to 6rem. */
-.page[data-frame="address"] .foot {
-  grid-row: 2 / span 2;
-  align-self: center;
-}
-
-.page[data-frame="address"] .footMeta {
-  display: none;
 }
 
 .plate {
@@ -398,30 +325,16 @@
   }
 
   .foot {
+    align-self: auto;
     padding: var(--space-4);
   }
 
-  .instance,
-  .plate,
-  .stage {
+  .plate {
     display: none;
   }
 
-  .page[data-frame="address"] .foot {
-    grid-row: auto;
-    grid-area: foot;
-    align-self: auto;
-  }
-
-  .page[data-frame="address"] .footMeta {
-    display: flex;
-  }
-
   .footMeta {
-    justify-content: space-between;
-    max-width: none;
-    padding-top: 0;
-    border-top: 0;
+    display: flex;
   }
 
   .narrowOnly {
@@ -500,11 +413,6 @@
 
 .skip {
   margin-top: var(--space-4);
-}
-
-.page .schematicKind {
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
 }
 
 /* Phones: a text button on its own line ("Use a recovery code", "Skip for now") grows its hit area to 44px

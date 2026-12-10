@@ -614,7 +614,7 @@
   }
 }
 
-/* ---- Ruled controls (n90). Scoped to [data-controls="ruled"], which only the sign-in pages set for now.
+/* ---- Ruled controls (n74). Scoped to [data-controls="ruled"], which only the sign-in pages set for now.
    The field is the frame: label, value, hint and error sit inside one squared cell, cells stacked in a group
    share their rules, and the field being typed in gets a 2px ink frame. ---- */
 :global([data-controls="ruled"]) .field:has(> .control, > .code) {

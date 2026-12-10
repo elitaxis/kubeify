@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n73`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n74`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -2639,7 +2639,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   findings, failed scans (the Security tab says why), and per-org
   vulnerability totals (the Overview lists per resource).
 
-- <a id="n90"></a>**2026-12-10, spec §12 (dashboard): ruled controls and the
+- <a id="n74"></a>**2026-12-10, spec §12 (dashboard): ruled controls and the
   sign-in canvas, second pass on [n64](#n64).** The owner found the sign-in
   controls generic and the canvas side too empty. (1) *Ruled controls*, on
   the signed-out pages only for now (`data-controls="ruled"` on the auth
@@ -2654,15 +2654,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   on. Passkeys and providers are ruled rows under "or" instead of a second
   stack of boxed buttons. Password fields say "Caps Lock is on" at their
   end. Labels stay sans and sentence case (mono remains for values). (2)
-  *The canvas side* has two treatments behind `?frame=` while the owner
-  chooses (kept in session storage): `address` (the default) sets the
-  instance's address as display type fitted to the canvas width (Geist
-  Mono's 0.6em advance, 1.75–6rem) with version, connection (HTTPS, or
-  HTTP flagged as not encrypted, read from the browser's own URL) and
-  "Self-hosted" under a hairline; `schematic` draws four tiles in the
-  canvas's own style and layout (web, api, worker, postgres; names and
-  kinds only, no images, states or addresses) above the address. Neither
-  shows anything about the instance beyond its address and version.
-  Recommended: `address`; design.md rules out decorative illustrations,
-  and the address is the one thing the canvas is there to say. The loser is
-  removed once chosen.
+  *The canvas side* sets the instance's address as display type fitted to
+  the canvas width (Geist Mono's 0.6em advance, 1.75–6rem) with Version,
+  Connection (HTTPS, or HTTP flagged as not encrypted, read from the
+  browser's own URL) and Hosting ("Self-hosted") under a hairline; nothing
+  else about the instance is shown, and on phones it folds into a footer
+  line. The address is the one thing the canvas is there to say. A second
+  treatment, four decorative resource tiles in the canvas's own style, was
+  tried side by side and rejected by the owner: made-up tiles on a sign-in
+  page look like someone else's project.
