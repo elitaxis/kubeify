@@ -241,6 +241,17 @@ async fn security_updates_install_themselves_in_the_window() {
                 .await,
             200,
         );
+        // Sol R3 B4: never in a state an older leader starts.
+        let raw: String =
+            sqlx::query_scalar("SELECT state FROM host_update_runs WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(
+            !["scheduled", "queued"].contains(&raw.as_str()),
+            "an automatic run waits as queued_guarded, not {raw}"
+        );
         if !["scheduled", "queued", "running"].contains(&r["state"].as_str().unwrap()) {
             break r;
         }
@@ -483,6 +494,60 @@ async fn security_updates_install_themselves_in_the_window() {
         "{plan}"
     );
 
+    // Sol R3 B4: the previous release's leader neither lists nor starts a
+    // waiting automatic run, and cannot queue a second run beside it (its
+    // own statements, verbatim, in a transaction that is rolled back).
+    let mut tx = db.pool.begin().await.unwrap();
+    let server_id: uuid::Uuid = server.parse().unwrap();
+    let guarded = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO host_update_runs (id, server_id, group_key, kind, items, plan, timing, state)
+         VALUES ($1, $2, 'pool', 'update', '[]', '{\"automatic\": true}', 'window', 'queued_guarded')",
+    )
+    .bind(guarded)
+    .bind(server_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let legacy_waiting: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM host_update_runs WHERE state IN ('scheduled', 'queued') ORDER BY created_at, id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        !legacy_waiting.contains(&guarded),
+        "an older leader would list it"
+    );
+    let started = sqlx::query(
+        "UPDATE host_update_runs SET state = 'running', job_id = $2, started_at = now()
+         WHERE id = $1 AND state IN ('scheduled', 'queued') AND cancel_requested_at IS NULL",
+    )
+    .bind(guarded)
+    .bind(uuid::Uuid::now_v7())
+    .execute(&mut *tx)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(started, 0, "an older leader would start it");
+    let second = sqlx::query(
+        "INSERT INTO host_update_runs (id, server_id, group_key, kind, items, plan, timing, state,
+             window_start, window_end, steps, requested_by)
+         VALUES ($1, $2, 'pool', 'update', '[]', '{}', 'now', 'queued', NULL, NULL, '[]', NULL)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(server_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(
+        second, 0,
+        "one unfinished run per server, queued_guarded included"
+    );
+    tx.rollback().await.unwrap();
+
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
 }
@@ -531,7 +596,7 @@ async fn queue_automatic_run(
                 items: &items,
                 plan: &plan,
                 timing: "window",
-                state: "queued",
+                state: "queued_guarded",
                 window_start: Some(start),
                 window_end: Some(start + time::Duration::hours(3)),
                 steps: &steps,

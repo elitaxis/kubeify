@@ -171,6 +171,22 @@ pub fn fingerprint(list: &[UpdateItemView], selection: &[(String, Vec<String>)])
     parts.join(";")
 }
 
+/// The state an automatic run waits in (Sol R3 B4): the previous release's
+/// host-maintenance leader starts only `scheduled` and `queued` runs (as
+/// `host_update.run` jobs an older worker may claim), so it never starts
+/// one of these. Shown as `queued` by the API.
+pub const QUEUED_GUARDED: &str = "queued_guarded";
+
+/// A run state as the API shows it (`queued_guarded` is `queued`).
+#[must_use]
+pub fn shown_state(state: String) -> String {
+    if state == QUEUED_GUARDED {
+        "queued".into()
+    } else {
+        state
+    }
+}
+
 /// Security updates a stored report lists (cheap check before planning).
 #[must_use]
 pub fn pending_security(report: &ScanReport) -> u32 {
@@ -375,7 +391,7 @@ async fn start_run(
             items: &items_v,
             plan: &plan_v,
             timing: "window",
-            state: "queued",
+            state: QUEUED_GUARDED,
             window_start: Some(window_start),
             window_end: Some(window_end),
             steps: &steps_v,

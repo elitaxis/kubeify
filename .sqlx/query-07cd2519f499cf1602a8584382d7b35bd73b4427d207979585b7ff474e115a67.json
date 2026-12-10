@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE host_update_runs SET state = 'running', job_id = $2, started_at = now()\n         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded') AND cancel_requested_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07cd2519f499cf1602a8584382d7b35bd73b4427d207979585b7ff474e115a67"
+}

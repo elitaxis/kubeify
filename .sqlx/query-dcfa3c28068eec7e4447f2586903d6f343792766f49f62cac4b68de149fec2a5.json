@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, server_id, group_key, kind, items, plan, timing, state, window_start, window_end,\n                steps, log, error_code, error_message, reboot_required, cluster_operation_id,\n                job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at\n         FROM host_update_runs\n         WHERE state IN ('scheduled', 'queued') ORDER BY created_at, id",
+  "query": "SELECT id, server_id, group_key, kind, items, plan, timing, state, window_start, window_end,\n                steps, log, error_code, error_message, reboot_required, cluster_operation_id,\n                job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at\n         FROM host_update_runs\n         WHERE server_id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
   "describe": {
     "columns": [
       {
@@ -247,7 +247,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -274,5 +276,5 @@
       true
     ]
   },
-  "hash": "23b59b7e0c5d0c2c1768ebfb84b171c430f8ce65bfc3078bb551a694a079e05f"
+  "hash": "dcfa3c28068eec7e4447f2586903d6f343792766f49f62cac4b68de149fec2a5"
 }
