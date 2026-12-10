@@ -2412,7 +2412,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   databases (two servers must never share a data volume) and host-network
   apps (their replicas hold the host's ports, so a second copy cannot
   start); it now has its own `stop_old` phase, and the dashboard says why
-  and that a short interruption is expected. (3) Compose `container_name`
+  and that a short interruption is expected. Every old replica must be
+  confirmed stopped (Docker reports it gone or not running) before a new
+  one starts: when a stop fails and the old process lives on, or Docker
+  cannot tell, the rollout fails with `stop_old_failed`, starts nothing
+  and keeps the previous release, saying it is (or may be) still serving
+  (Sol R1 #4). (3) Compose `container_name`
   is accepted: it becomes another host name of the service on the stack's
   network (checked against the service names and other `container_name`s),
   and Kubeify keeps naming the containers, because old and new replicas of
