@@ -1677,6 +1677,16 @@ pub async fn rollout_compose(
         }));
         let detail = format!("service {name} ({}/{n})", i + 1);
         set_stage(stages, Stage::RollOut, StageState::Running, Some(&detail));
+        let (strategy, reason) = super::docker_strategy(&resource.kind, &spec);
+        super::set_rollout(
+            stages,
+            &json!({
+                "component": name, "service_index": i + 1, "service_count": n,
+                "strategy": strategy, "reason": reason,
+                "phase": Value::Null, "old_total": Value::Null, "old_serving": Value::Null,
+                "new_total": Value::Null, "new_healthy": Value::Null,
+            }),
+        );
         db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
         log(state, d.id, "system", &format!("rolling out {detail}")).await;
         let rec = hub

@@ -391,6 +391,9 @@ pub(crate) async fn relay(
                 let dstate = match mode {
                     Relay::Rollout => {
                         set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                        if let Some(update) = super::rollout_update(&parsed) {
+                            super::set_rollout(stages, &update);
+                        }
                         DeploymentState::Deploying
                     }
                     Relay::Build if stage == "push" => {
@@ -545,6 +548,27 @@ impl DeployHandler {
         let k8s_target = crate::k8s::deploy::target(state, resource.environment_id)
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
+        // Which strategy replaces the running replicas (shown before the
+        // agent reports; it confirms it with every phase).
+        if let Ok(spec) = snapshot::spec_of(&d.config) {
+            let strategy = match &k8s_target {
+                Some(_) => (
+                    match spec.kubernetes.rollout {
+                        kubeify_core::deploy::kubernetes::RolloutStrategy::BlueGreen {} => {
+                            "blue_green"
+                        }
+                        kubeify_core::deploy::kubernetes::RolloutStrategy::Canary(_) => "canary",
+                        _ => "rolling",
+                    },
+                    None,
+                ),
+                None => super::docker_strategy(&resource.kind, &spec),
+            };
+            super::set_rollout(
+                &mut stages,
+                &json!({"strategy": strategy.0, "reason": strategy.1}),
+            );
+        }
         // Dedication, checked again where the work runs (final council
         // round 2, Sol #1): the target may have been dedicated to another
         // org since the deployment was queued. Stopping stays possible.
