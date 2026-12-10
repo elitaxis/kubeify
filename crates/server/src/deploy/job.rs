@@ -1,4 +1,5 @@
-//! The `deploy.run` and `resource.teardown` jobs.
+//! The `deploy.run` and `resource.teardown` jobs (and `deploy.image_update`,
+//! an image update's `deploy.run` under a kind older workers do not claim).
 //!
 //! `deploy.run` is idempotent: every agent command it dispatches carries an
 //! idempotency key derived from the deployment (`deploy:<id>:pull`,
@@ -32,6 +33,22 @@ pub struct DeployJob {
 
 impl Job for DeployJob {
     const KIND: &'static str = "deploy.run";
+    const MAX_ATTEMPTS: u32 = 3;
+}
+
+/// Runs one image update's deployment (Sol R3 B1): a kind control planes
+/// before image updates do not claim. Their `deploy.run` worker knows
+/// nothing of the checked digests in the snapshot (`image_update.pins`):
+/// it would pull whatever the tag points at when it runs, or rebuild a
+/// compose stack, during a rolling upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageUpdateDeployJob {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+}
+
+impl Job for ImageUpdateDeployJob {
+    const KIND: &'static str = "deploy.image_update";
     const MAX_ATTEMPTS: u32 = 3;
 }
 
@@ -965,7 +982,29 @@ impl JobHandler for DeployHandler {
     type Job = DeployJob;
 
     async fn handle(&self, job: DeployJob, ctx: JobContext) -> Result<(), JobError> {
-        let Some(d) = db::get_deployment(&self.state.pool, job.deployment_id).await? else {
+        self.handle_deployment(job.deployment_id, ctx).await
+    }
+}
+
+/// Handler for [`ImageUpdateDeployJob`]: the same deployment run.
+#[derive(Debug, Clone)]
+pub struct ImageUpdateDeployHandler(pub DeployHandler);
+
+impl JobHandler for ImageUpdateDeployHandler {
+    type Job = ImageUpdateDeployJob;
+
+    async fn handle(&self, job: ImageUpdateDeployJob, ctx: JobContext) -> Result<(), JobError> {
+        self.0.handle_deployment(job.deployment_id, ctx).await
+    }
+}
+
+impl DeployHandler {
+    async fn handle_deployment(
+        &self,
+        deployment_id: DeploymentId,
+        ctx: JobContext,
+    ) -> Result<(), JobError> {
+        let Some(d) = db::get_deployment(&self.state.pool, deployment_id).await? else {
             return Ok(());
         };
         if d.state()?.is_terminal() {

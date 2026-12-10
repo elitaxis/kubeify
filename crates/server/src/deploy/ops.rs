@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use super::controls;
-use super::job::DeployJob;
+use super::job::{DeployJob, ImageUpdateDeployJob};
 use super::{initial_stages, snapshot};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
@@ -881,17 +881,30 @@ pub(crate) async fn insert_and_enqueue(
         }
         Trigger::Restart | Trigger::Scale => {}
     }
-    let job = state
-        .queue
-        .enqueue_in(
-            &mut *conn,
-            &DeployJob { deployment_id: id },
-            EnqueueOptions::new()
-                .idempotency_key(format!("deploy:{id}"))
-                .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid())),
-        )
-        .await?
-        .id();
+    let options = EnqueueOptions::new()
+        .idempotency_key(format!("deploy:{id}"))
+        .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid()));
+    // An image update (also one approved after a delay) runs under a kind
+    // older control planes do not claim: their `deploy.run` worker would
+    // pull the tag, not the checked digest (Sol R3 B1).
+    let image_update =
+        e.trigger == Trigger::Deploy && super::image_updates::pins_of(&e.source.config).is_some();
+    let job = if image_update {
+        state
+            .queue
+            .enqueue_in(
+                &mut *conn,
+                &ImageUpdateDeployJob { deployment_id: id },
+                options,
+            )
+            .await?
+    } else {
+        state
+            .queue
+            .enqueue_in(&mut *conn, &DeployJob { deployment_id: id }, options)
+            .await?
+    }
+    .id();
     db::set_deployment_job(&mut *conn, id, job).await?;
     if let Some(ev) = crate::notify::sources::deploy_started(&d, &e.resource.slug) {
         crate::notify::emit(&mut *conn, ev).await?;

@@ -1076,4 +1076,91 @@ async fn an_image_update_ships_only_the_watched_image() {
     assert_eq!(stage("build"), "skipped", "{stages}");
     assert_eq!(stage("push"), "skipped", "{stages}");
     assert_eq!(image(&config, "side"), a.as_str());
+    // Started on approval, still under the kind older workers leave alone
+    // (Sol R3 B1).
+    let kind: String = sqlx::query_scalar(
+        "SELECT j.kind FROM jobs j JOIN deployments d ON d.job_id = j.id
+         WHERE d.resource_id = $1 AND d.id <> $2",
+    )
+    .bind(rid)
+    .bind(release)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "deploy.image_update");
+}
+
+/// Sol R3 B1: an image update's job is `deploy.image_update`, a kind a
+/// worker without its handler (the previous release's, whose `deploy.run`
+/// pulls the tag) never claims.
+#[tokio::test]
+async fn an_image_update_job_is_not_claimed_by_an_older_worker() {
+    use kubeify_core::DeploymentId;
+    use kubeify_db::queue::{
+        EnqueueOptions, Job as _, JobContext, JobQueue, JobRegistry, JobState, Worker, WorkerConfig,
+    };
+    use kubeify_server::deploy::{DeployJob, ImageUpdateDeployJob};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let queue = JobQueue::new(db.pool.clone());
+    let id = queue
+        .enqueue(
+            &ImageUpdateDeployJob {
+                deployment_id: DeploymentId::generate(),
+            },
+            EnqueueOptions::new(),
+        )
+        .await
+        .unwrap()
+        .id();
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The previous release registers `deploy.run`, nothing else of deploys.
+    let mut older = JobRegistry::new();
+    let r = ran.clone();
+    older
+        .register_fn(move |_: DeployJob, _: JobContext| {
+            let r = r.clone();
+            async move {
+                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .unwrap();
+    let mut cfg = WorkerConfig::new("older");
+    cfg.poll_interval = Duration::from_millis(50);
+    let worker = Worker::new(queue.clone(), older, cfg).unwrap().spawn();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    worker.shutdown().await;
+    let job = queue.get(id).await.unwrap().unwrap();
+    assert_eq!(job.kind, ImageUpdateDeployJob::KIND);
+    assert_eq!(job.kind, "deploy.image_update");
+    assert_eq!(job.state, JobState::Queued, "{job:?}");
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A worker of this release claims it.
+    let claimed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut current = JobRegistry::new();
+    let c = claimed.clone();
+    current
+        .register_fn(move |_: ImageUpdateDeployJob, _: JobContext| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .unwrap();
+    let mut cfg = WorkerConfig::new("current");
+    cfg.poll_interval = Duration::from_millis(50);
+    let worker = Worker::new(queue.clone(), current, cfg).unwrap().spawn();
+    wait_for(
+        "the image update job to run",
+        Duration::from_secs(20),
+        || {
+            let c = claimed.clone();
+            async move { c.load(std::sync::atomic::Ordering::SeqCst) == 1 }
+        },
+    )
+    .await;
+    worker.shutdown().await;
 }
