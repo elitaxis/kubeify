@@ -32,7 +32,11 @@
 //! PID namespace than Docker's) leaves Traefik's own 404 in place instead
 //! of turning unknown names into 502s. The process found through Docker's
 //! PID is checked to belong to the container (its cgroup names the
-//! container's ID) before its namespace is used.
+//! container's ID) before its namespace is used. The check and the
+//! namespace go through one handle on that process ([`ProcHandle`]: a
+//! pidfd plus its `/proc` directory), so a PID reused in between cannot
+//! put the socket into an unrelated process's namespace; the container is
+//! confirmed again before the route is installed.
 //!
 //! **The response** is the same for every method and path: `404`,
 //! `text/html`, `Cache-Control: no-store`, a CSP that allows nothing but
@@ -50,9 +54,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use std::os::fd::OwnedFd;
+
 use bollard::Docker;
 use kubeify_core::deploy::naming;
 use kubeify_core::routing::traefik as render;
+use rustix::fs::{Mode, OFlags};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -275,10 +282,116 @@ pub async fn serve(listener: TcpListener, stop: CancellationToken) {
     }
 }
 
-/// Binds `addr` inside the network namespace of process `pid` (a dedicated
-/// thread joins it, binds and exits, so no other work runs there).
-pub fn bind_in_netns(pid: i64, addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
+/// A handle on one process, so everything read about it is about the same
+/// process even if its PID is reused meanwhile (Sol R1 #10): a pidfd
+/// (Linux 5.8 and later) and its `/proc/<pid>` directory, whose files are
+/// opened relative to it. The directory is opened while the pidfd's
+/// process is alive (checked after), so both name the same process; on
+/// older kernels the directory alone pins it (its files fail once that
+/// process is gone, whoever gets the PID next).
+#[derive(Debug)]
+pub struct ProcHandle {
+    pid: i64,
+    pidfd: Option<OwnedFd>,
+    dir: OwnedFd,
+}
+
+impl ProcHandle {
+    /// Opens a handle on `pid`.
+    ///
+    /// # Errors
+    ///
+    /// No such process (or it exited while the handle was opened).
+    pub fn open(pid: i64) -> std::io::Result<Self> {
+        let raw = i32::try_from(pid)
+            .ok()
+            .filter(|p| *p > 0)
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid PID"))?;
+        let pidfd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty()).ok();
+        let dir = rustix::fs::open(
+            format!("/proc/{pid}"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let h = Self { pid, pidfd, dir };
+        if !h.alive() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("process {pid} exited"),
+            ));
+        }
+        Ok(h)
+    }
+
+    /// The PID it was opened for.
+    #[must_use]
+    pub const fn pid(&self) -> i64 {
+        self.pid
+    }
+
+    /// The process still runs (a pidfd turns readable when it exits;
+    /// without one, its `/proc` files are gone).
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        match &self.pidfd {
+            Some(fd) => {
+                let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+                let zero = rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(0))
+            }
+            None => self.open_file("ns/net").is_ok(),
+        }
+    }
+
+    fn open_file(&self, name: &str) -> std::io::Result<OwnedFd> {
+        Ok(rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    }
+
+    /// Its cgroup membership (`/proc/<pid>/cgroup`).
+    ///
+    /// # Errors
+    ///
+    /// The process is gone.
+    pub fn cgroup(&self) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let mut s = String::new();
+        std::fs::File::from(self.open_file("cgroup")?).read_to_string(&mut s)?;
+        Ok(s)
+    }
+
+    /// Its network namespace (`/proc/<pid>/ns/net`) and that namespace's
+    /// identity (device and inode).
+    ///
+    /// # Errors
+    ///
+    /// The process is gone.
+    pub fn netns(&self) -> std::io::Result<(OwnedFd, (u64, u64))> {
+        let fd = self.open_file("ns/net")?;
+        let id = ns_id(&fd)?;
+        Ok((fd, id))
+    }
+}
+
+/// The identity (device and inode) of a namespace file.
+fn ns_id(fd: &OwnedFd) -> std::io::Result<(u64, u64)> {
+    let st = rustix::fs::fstat(fd)?;
+    #[allow(clippy::useless_conversion)]
+    Ok((u64::from(st.st_dev), u64::from(st.st_ino)))
+}
+
+/// Binds `addr` inside the network namespace `ns` (a `/proc/<pid>/ns/net`
+/// file, opened through a [`ProcHandle`]). A dedicated thread joins it,
+/// binds and exits, so no other work runs there.
+pub fn bind_in_netns(ns: OwnedFd, addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     std::thread::Builder::new()
         .name("kubeify-netns-bind".into())
         .spawn(move || {
@@ -313,6 +426,8 @@ pub fn pid_is_container(cgroup: &str, id: &str) -> bool {
 struct Binding {
     container_id: String,
     netns: (u64, u64),
+    /// The process whose namespace it is in.
+    process: ProcHandle,
     stop: CancellationToken,
 }
 
@@ -354,7 +469,9 @@ impl Supervisor {
             match self.ensure(docker, &t, stop).await {
                 Ok(fresh) => {
                     self.warned.remove(&t.name);
-                    if fresh {
+                    // The container may have been replaced while binding:
+                    // install the route only for the one bound now.
+                    if fresh && self.confirm(docker, &t).await {
                         self.install(docker, &t).await;
                     }
                 }
@@ -402,22 +519,29 @@ impl Supervisor {
             }
             return Ok(false);
         }
-        let netns = netns_id(pid).ok_or_else(|| format!("cannot read /proc/{pid}/ns/net"))?;
-        if self
-            .bound
-            .get(&t.name)
-            .is_some_and(|b| b.container_id == id && b.netns == netns)
-        {
+        if self.bound.get(&t.name).is_some_and(|b| {
+            b.container_id == id
+                && b.process.pid() == pid
+                && b.process.alive()
+                && netns_id(pid) == Some(b.netns)
+        }) {
             return Ok(false);
         }
-        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        // One handle for the check and the namespace: a PID reused after
+        // Docker named it cannot slip in between.
+        let process =
+            ProcHandle::open(pid).map_err(|e| format!("cannot open process {pid}: {e}"))?;
+        let cgroup = process.cgroup().unwrap_or_default();
         if !pid_is_container(&cgroup, &id) {
             return Err(format!(
                 "process {pid} is not the container's (the agent does not share Docker's process namespace)"
             ));
         }
+        let (ns, netns) = process
+            .netns()
+            .map_err(|e| format!("cannot open the network namespace of process {pid}: {e}"))?;
         let addr: SocketAddr = render::NOT_FOUND_ADDR.parse().map_err(|e| format!("{e}"))?;
-        let listener = tokio::task::spawn_blocking(move || bind_in_netns(pid, addr))
+        let listener = tokio::task::spawn_blocking(move || bind_in_netns(ns, addr))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("binding {addr} in the container's network namespace: {e}"))?;
@@ -434,11 +558,39 @@ impl Supervisor {
             Binding {
                 container_id: id,
                 netns,
+                process,
                 stop: child,
             },
         );
         AVAILABLE.store(true, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// The socket bound for `t` is still in the namespace of the container
+    /// Docker runs under that name now (same ID and PID, process alive).
+    /// Otherwise the binding is dropped and the next check binds again.
+    async fn confirm(&mut self, docker: &Docker, t: &Target) -> bool {
+        let info = docker
+            .inspect_container(
+                &t.name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .ok();
+        let same = info.as_ref().is_some_and(|info| {
+            let state = info.state.as_ref();
+            self.bound.get(&t.name).is_some_and(|b| {
+                info.id.as_deref() == Some(b.container_id.as_str())
+                    && state.and_then(|s| s.running) == Some(true)
+                    && state.and_then(|s| s.pid) == Some(b.process.pid())
+                    && b.process.alive()
+                    && b.process.netns().is_ok_and(|(_, ns)| ns == b.netns)
+            })
+        });
+        if !same && let Some(b) = self.bound.remove(&t.name) {
+            b.stop.cancel();
+        }
+        same
     }
 
     /// Puts the catch-all into `t`'s dynamic configuration.
@@ -693,5 +845,43 @@ mod tests {
         let out = fetch().await;
         assert!(out.contains("HTTP/1.1 404 Not Found"), "{out}");
         stop.cancel();
+    }
+
+    /// Sol R1 #10: the cgroup check and the namespace go through one handle
+    /// on the process; once that process is gone (its PID free for reuse)
+    /// the handle reads nothing instead of another process's files.
+    #[test]
+    fn the_process_handle_reads_one_process_only() {
+        let me = i64::from(std::process::id());
+        let h = ProcHandle::open(me).unwrap();
+        assert!(h.alive());
+        assert_eq!(h.pid(), me);
+        assert_eq!(
+            h.cgroup().unwrap(),
+            std::fs::read_to_string("/proc/self/cgroup").unwrap()
+        );
+        let (ns, id) = h.netns().unwrap();
+        assert_eq!(Some(id), netns_id(me));
+        // The namespace fd is what the bind thread joins (joining needs
+        // CAP_SYS_ADMIN, so only as root).
+        if rustix::process::geteuid().is_root() {
+            let l = bind_in_netns(ns, "127.0.0.1:0".parse().unwrap()).unwrap();
+            assert!(l.local_addr().unwrap().ip().is_loopback());
+        }
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let h = ProcHandle::open(i64::from(child.id())).unwrap();
+        assert!(h.alive());
+        assert!(h.netns().is_ok());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!h.alive());
+        assert!(h.netns().is_err(), "a gone process has no namespace");
+        assert!(h.cgroup().is_err());
+        assert!(ProcHandle::open(-1).is_err());
+        assert!(ProcHandle::open(i64::from(i32::MAX) + 1).is_err());
     }
 }

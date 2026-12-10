@@ -908,9 +908,26 @@ pub async fn rollout(
             &format!("stopping {} old replica(s) first: {why}", old.len()),
         );
         stages.begin("stop_old");
+        // Every old replica must be confirmed stopped before a new one
+        // starts (Sol R1 #4): a stop Docker failed while the process lives
+        // on would put two servers on one data volume.
+        let mut stops = Vec::with_capacity(old.len());
         for c in &old {
-            let _ = super::stop_and_remove(&docker, &c.name, w.stop_grace_seconds).await;
-            remove_files(&rt.files_dir(), &c.name);
+            let stopped = super::stop_and_remove(&docker, &c.name, w.stop_grace_seconds).await;
+            let state = liveness(&docker, &c.name).await;
+            if matches!(state, Liveness::Gone | Liveness::Stopped) {
+                remove_files(&rt.files_dir(), &c.name);
+            }
+            stops.push(StopCheck {
+                name: c.name.clone(),
+                error: stopped.err().map(|e| e.message),
+                state,
+            });
+        }
+        if let Err((e, still_serving)) = stop_first_verdict(&stops) {
+            stages.end(false, &e.message);
+            report.log(pb::log_chunk::Stream::System, &e.message);
+            return Err(fail(e, still_serving || !keep.is_empty(), stages));
         }
         old.clear();
         progress.old_serving = keep.len();
@@ -1142,6 +1159,95 @@ pub async fn rollout(
     })
 }
 
+/// Whether an old replica's process still runs (after a stop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Liveness {
+    /// The container is gone.
+    Gone,
+    /// It exists and does not run.
+    Stopped,
+    /// It runs (or restarts, or is paused: its process holds the volume).
+    Running,
+    /// Docker could not tell.
+    Unknown(String),
+}
+
+/// The state of `name` according to Docker.
+async fn liveness(docker: &Docker, name: &str) -> Liveness {
+    match docker
+        .inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(c) => {
+            let s = c.state.unwrap_or_default();
+            if s.running == Some(true) || s.restarting == Some(true) || s.paused == Some(true) {
+                Liveness::Running
+            } else {
+                Liveness::Stopped
+            }
+        }
+        Err(e) if super::docker_status(&e) == Some(404) => Liveness::Gone,
+        Err(e) => Liveness::Unknown(e.to_string()),
+    }
+}
+
+/// One old replica's stop in a stop-first replacement.
+#[derive(Debug, Clone)]
+struct StopCheck {
+    name: String,
+    /// What Docker answered to the stop or removal.
+    error: Option<String>,
+    /// Its state afterwards.
+    state: Liveness,
+}
+
+/// Whether a stop-first replacement may start new replicas: only when
+/// every old replica is confirmed stopped. `Err((error, still_serving))`:
+/// nothing new starts; `still_serving` says whether an old replica may
+/// still run (and serve).
+fn stop_first_verdict(stops: &[StopCheck]) -> Result<(), (RuntimeError, bool)> {
+    let running: Vec<&StopCheck> = stops
+        .iter()
+        .filter(|s| s.state == Liveness::Running)
+        .collect();
+    let unknown: Vec<&StopCheck> = stops
+        .iter()
+        .filter(|s| matches!(s.state, Liveness::Unknown(_)))
+        .collect();
+    if running.is_empty() && unknown.is_empty() {
+        return Ok(());
+    }
+    let why = |s: &StopCheck| match (&s.error, &s.state) {
+        (Some(e), _) => format!("{} ({e})", s.name),
+        (None, Liveness::Unknown(e)) => format!("{} (its state is unknown: {e})", s.name),
+        (None, _) => s.name.clone(),
+    };
+    let msg = if running.is_empty() {
+        format!(
+            "could not confirm that the previous replica stopped: {}. No new replica was started, because two servers must never share a data volume; the previous one may still be serving",
+            unknown
+                .iter()
+                .map(|s| why(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        format!(
+            "the previous replica did not stop: {}. No new replica was started, because two servers must never share a data volume; the previous one is still serving",
+            running
+                .iter()
+                .chain(&unknown)
+                .map(|s| why(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Err((RuntimeError::new("stop_old_failed", msg), true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,5 +1458,47 @@ mod tests {
             read_only: false,
         });
         assert!(check_host_mounts(&ok).is_ok());
+    }
+
+    fn stop(name: &str, error: Option<&str>, state: Liveness) -> StopCheck {
+        StopCheck {
+            name: name.into(),
+            error: error.map(Into::into),
+            state,
+        }
+    }
+
+    /// Sol R1 #4: a stop-first replacement starts nothing new unless every
+    /// old replica is confirmed stopped, and says whether one still serves.
+    #[test]
+    fn stop_first_needs_every_old_replica_confirmed_stopped() {
+        assert!(stop_first_verdict(&[]).is_ok());
+        // Docker failed, but the container is gone or not running: fine.
+        assert!(
+            stop_first_verdict(&[
+                stop("db-1", Some("removing db-1: conflict"), Liveness::Stopped),
+                stop("db-2", None, Liveness::Gone),
+            ])
+            .is_ok()
+        );
+        // The stop failed and the process lives on: abort, still serving.
+        let (e, serving) = stop_first_verdict(&[stop(
+            "db-1",
+            Some("stopping db-1: Docker responded with status code 500"),
+            Liveness::Running,
+        )])
+        .unwrap_err();
+        assert_eq!(e.code, "stop_old_failed");
+        assert!(serving);
+        assert!(e.message.contains("db-1") && e.message.contains("status code 500"));
+        assert!(e.message.contains("still serving"), "{}", e.message);
+        // Docker cannot tell: abort too (may still serve).
+        let (e, serving) = stop_first_verdict(&[
+            stop("db-1", None, Liveness::Gone),
+            stop("db-2", Some("timeout"), Liveness::Unknown("timeout".into())),
+        ])
+        .unwrap_err();
+        assert!(serving);
+        assert!(e.message.contains("may still be serving"), "{}", e.message);
     }
 }

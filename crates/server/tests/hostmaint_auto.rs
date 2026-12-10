@@ -311,6 +311,138 @@ async fn security_updates_install_themselves_in_the_window() {
         .count();
     assert_eq!(autos, 1);
 
+    // Sol R1 #1: a queued automatic run is checked again when dispatched.
+    // A Docker item the policy does not include (any more): cancelled with
+    // the reason, nothing runs.
+    let window_from = now
+        .replace_second(0)
+        .unwrap()
+        .replace_nanosecond(0)
+        .unwrap();
+    let id = queue_automatic_run(&db, &server, "docker", "docker-ce", window_from).await;
+    let r = wait_cancelled(&api, &server, &id).await;
+    assert_eq!(r["error_code"], "policy_changed", "{r}");
+    assert!(
+        r["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("Docker and containerd are no longer included"),
+        "{r}"
+    );
+    assert!(
+        r["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] == "cancelled"),
+        "{r}"
+    );
+    // Planned for a window that is over (last week's): cancelled too.
+    let last_week = time::OffsetDateTime::now_utc() - time::Duration::days(7);
+    let id2 = queue_automatic_run(&db, &server, "os", "curl", last_week).await;
+    let r = wait_cancelled(&api, &server, &id2).await;
+    assert_eq!(r["error_code"], "window_closed", "{r}");
+    let after = sim::read_file(&sim_file(dir.path())).unwrap();
+    assert_eq!(
+        after.installed["docker-ce"], "5:29.0.0-1~debian.13~trixie",
+        "the invalidated run changed nothing"
+    );
+    let audit = expect(
+        &api.get(&format!(
+            "/api/v1/instance/audit?action=host_update.invalidated&target_id={server}&limit=10"
+        ))
+        .await,
+        200,
+    );
+    let entries = audit["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{audit}");
+    assert!(
+        entries.iter().all(|e| e["metadata"]["automatic"] == true),
+        "{audit}"
+    );
+
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
+}
+
+/// Inserts a queued automatic run of one package (as the leader would have
+/// planned it) for the window starting at `start`.
+async fn queue_automatic_run(
+    db: &TestDatabase,
+    server: &str,
+    component: &str,
+    package: &str,
+    start: time::OffsetDateTime,
+) -> String {
+    let server_id: uuid::Uuid = server.parse().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let items = json!([{
+        "component": component,
+        "label": component,
+        "packages": [{"name": package, "from": "1", "to": "2"}],
+        "from": null,
+        "to": null,
+    }]);
+    let plan = json!({
+        "stop_order": [],
+        "restarts_docker": component == "docker",
+        "cluster_upgrade": null,
+        "reboot_after": false,
+        "reboots": false,
+        "confirm_required": false,
+        "notes": [],
+        "automatic": true,
+    });
+    let steps = json!([
+        {"key": "baseline", "title": "Record the current health", "state": "pending", "detail": "", "data": null},
+        {"key": component, "title": "Update", "state": "pending", "detail": "", "data": null},
+    ]);
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(
+        kubeify_db::hostmaint::insert_run(
+            &mut tx,
+            &kubeify_db::hostmaint::NewRun {
+                id,
+                server_id,
+                group_key: "pool",
+                kind: "update",
+                items: &items,
+                plan: &plan,
+                timing: "window",
+                state: "queued",
+                window_start: Some(start),
+                window_end: Some(start + time::Duration::hours(3)),
+                steps: &steps,
+                requested_by: None,
+            },
+        )
+        .await
+        .unwrap(),
+        "no other run is active"
+    );
+    tx.commit().await.unwrap();
+    id.to_string()
+}
+
+async fn wait_cancelled(api: &Api, server: &str, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    loop {
+        let r = expect(
+            &api.get(&format!("/api/v1/servers/{server}/updates/runs/{id}"))
+                .await,
+            200,
+        );
+        if r["state"] == "cancelled" {
+            return r;
+        }
+        assert!(
+            ["scheduled", "queued"].contains(&r["state"].as_str().unwrap()),
+            "the run went ahead: {r}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run was not cancelled: {r}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }

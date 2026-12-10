@@ -96,6 +96,18 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
         .into_iter()
         .collect();
     for r in waiting {
+        // An automatic run goes ahead only while its policy still selects
+        // it and the window it was planned for is open (Sol R1 #1): one
+        // that waited past its window or whose policy changed is cancelled
+        // with the reason, and a fresh one is planned when it applies.
+        if super::auto::is_automatic(&r)
+            && let Some((code, why)) = super::auto::revalidate(state, &r, now).await?
+        {
+            let mut steps: Vec<super::run::Step> =
+                serde_json::from_value(r.steps.clone()).unwrap_or_default();
+            super::auto::invalidate(state, &r, &mut steps, code, &why).await?;
+            continue;
+        }
         if r.timing == "window" {
             let m = membership(state, ServerId::from_uuid(r.server_id)).await?;
             let (stored, _) = effective_windows(state, r.server_id, m.cluster_id).await?;

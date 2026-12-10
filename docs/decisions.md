@@ -2310,6 +2310,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     is published, no firewall or network changes, no new container. The
     process Docker reports must carry the container's ID in its cgroup
     (the agent shares Docker's PID namespace), otherwise nothing is bound.
+    The cgroup check and the namespace go through one handle on the process
+    (a pidfd on Linux 5.8+, plus its `/proc/<pid>` directory, files opened
+    relative to it), and the bind thread joins that namespace file, so a
+    PID reused in between cannot put the socket elsewhere; the container
+    (ID, PID, namespace) is confirmed again before the route is installed
+    (Sol R1 #10).
     Bounded: 64 connections at once, 8 KiB heads within 5 s, one request
     per connection; Traefik rate-limits the catch-all per client (50/s,
     burst 100).
@@ -2412,7 +2418,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   databases (two servers must never share a data volume) and host-network
   apps (their replicas hold the host's ports, so a second copy cannot
   start); it now has its own `stop_old` phase, and the dashboard says why
-  and that a short interruption is expected. (3) Compose `container_name`
+  and that a short interruption is expected. Every old replica must be
+  confirmed stopped (Docker reports it gone or not running) before a new
+  one starts: when a stop fails and the old process lives on, or Docker
+  cannot tell, the rollout fails with `stop_old_failed`, starts nothing
+  and keeps the previous release, saying it is (or may be) still serving
+  (Sol R1 #4). (3) Compose `container_name`
   is accepted: it becomes another host name of the service on the stack's
   network (checked against the service names and other `container_name`s),
   and Kubeify keeps naming the containers, because old and new replicas of
@@ -2519,6 +2530,27 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name a person gives. Because Docker's own repository does not mark
     security releases, an included Docker/containerd item is updated in
     full. k3s, Traefik and the agent are never part of it.
+  - **Checked again before it runs** (Sol R1 #1). A queued automatic run is
+    checked when the leader dispatches it and once more by the worker right
+    before its first host change: the policy that applies now must still
+    be on, still include Docker for a Docker/containerd item, every other
+    package must still be listed as a security update by the latest
+    detection, and the window it was planned for must still be open (a
+    person's window run: some window open). Otherwise it is cancelled with
+    the reason (`policy_changed` / `window_closed`, shown on the server's
+    Updates tab, audited `host_update.invalidated`) and its package set may
+    be tried again in a later window. A run that started changing the host
+    is never interrupted (n31 (6)).
+  - **The Engine in any packaging** (Sol R1 #2). Docker's own packages,
+    the distributions' (`docker.io`, `docker-cli`, `docker-buildx`,
+    `moby-*`) and the runtime under them (`containerd`, `containerd.io`,
+    `runc`) are the Docker/containerd items, never OS packages. Because a
+    quiet update can still pull one of them in as a dependency, the agent
+    resolves the package transaction first (`apt-get -s`, `dnf --assumeno`):
+    an automatic run without the Docker opt-in refuses it before any change
+    (`runtime_change_refused`); with the opt-in, and for a person's run,
+    the server's workloads drain around it like a Docker item and the
+    runtime packages are saved and restored with the rest on failure.
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does

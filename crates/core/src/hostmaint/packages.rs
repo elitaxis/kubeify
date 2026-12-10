@@ -338,14 +338,47 @@ pub const DOCKER_PACKAGES: [&str; 5] = [
     "docker-compose-plugin",
 ];
 
+/// The Docker Engine as packaged by distributions (Debian/Ubuntu
+/// `docker.io`, Fedora `moby-engine`, …): updating any of these restarts
+/// the Engine just like Docker's own packages (Sol R1 #2).
+const DISTRO_DOCKER_PACKAGES: [&str; 5] = [
+    "docker.io",
+    "docker-cli",
+    "docker-buildx",
+    "docker",
+    "docker-engine",
+];
+
+/// The container runtime under the Engine: updating it restarts running
+/// containers (or the Engine with them).
+const RUNTIME_PACKAGES: [&str; 4] = ["containerd", "containerd.io", "runc", "docker-runc"];
+
 /// The component of a package.
+///
+/// Every package that restarts the Docker Engine or the containers'
+/// runtime (Docker's repository, distribution packages, Moby) is the Docker
+/// or containerd item, so it is never mistaken for a quiet OS update: an
+/// update of one needs the planned outage (drain) and, when automatic, the
+/// policy's Docker opt-in.
 #[must_use]
 pub fn classify(name: &str) -> Component {
-    if DOCKER_PACKAGES.contains(&name) {
+    // apt may qualify a name with its architecture (`containerd:amd64`).
+    let name = name.split_once(':').map_or(name, |(n, _)| n);
+    if DOCKER_PACKAGES.contains(&name)
+        || DISTRO_DOCKER_PACKAGES.contains(&name)
+        || name.starts_with("docker-ce")
+        || name.starts_with("docker-buildx")
+    {
+        return Component::Docker;
+    }
+    if RUNTIME_PACKAGES.contains(&name) || matches!(name, "moby-containerd" | "moby-runc") {
+        return Component::Containerd;
+    }
+    if name.starts_with("moby-") {
+        // moby-engine, moby-cli, moby-buildx, moby-compose, moby-tini, …
         return Component::Docker;
     }
     match name {
-        "containerd.io" | "containerd" => return Component::Containerd,
         "wireguard-tools" | "wireguard" => return Component::Wireguard,
         "tailscale" => return Component::Tailscale,
         "kernel"
@@ -367,6 +400,26 @@ pub fn classify(name: &str) -> Component {
         return Component::Kernel;
     }
     Component::Os
+}
+
+/// The Docker Engine / container runtime packages among `names` (a
+/// resolved package transaction): changing any of them restarts workloads.
+#[must_use]
+pub fn runtime_packages<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names
+        .into_iter()
+        .filter(|n| {
+            matches!(
+                classify(n.as_ref()),
+                Component::Docker | Component::Containerd
+            )
+        })
+        .map(|n| n.as_ref().to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -406,6 +459,56 @@ openssh-server/jammy-updates,jammy-security 1:8.9p1-3ubuntu0.13 amd64 [upgradabl
         );
         assert_eq!(classify("linux-image-amd64"), Component::Kernel);
         assert_eq!(classify("containerd.io"), Component::Containerd);
+    }
+
+    /// Sol R1 #2: the Engine and runtime as distributions package them are
+    /// the Docker/containerd items, never quiet OS packages.
+    #[test]
+    fn distribution_docker_and_runtime_packages_are_not_os() {
+        for n in [
+            "docker-ce",
+            "docker-ce-cli",
+            "docker-ce-rootless-extras",
+            "docker.io",
+            "docker-cli",
+            "docker-buildx",
+            "docker-buildx-plugin",
+            "docker-compose-plugin",
+            "moby-engine",
+            "moby-cli",
+            "moby-buildx",
+            "moby-compose",
+            "docker",
+        ] {
+            assert_eq!(classify(n), Component::Docker, "{n}");
+        }
+        for n in [
+            "containerd",
+            "containerd.io",
+            "containerd:amd64",
+            "runc",
+            "moby-containerd",
+            "moby-runc",
+        ] {
+            assert_eq!(classify(n), Component::Containerd, "{n}");
+        }
+        for n in [
+            "docker-compose-v1-shim-free",
+            "libssl3t64",
+            "dockerfile-mode",
+            "openssl",
+        ] {
+            assert_ne!(classify(n), Component::Docker, "{n}");
+            assert_ne!(classify(n), Component::Containerd, "{n}");
+        }
+        assert!(Component::Containerd.affects_workloads());
+    }
+
+    /// Every package of the Docker/containerd items is a runtime package.
+    #[test]
+    fn runtime_packages_in_a_list() {
+        let got = runtime_packages(["libssl3t64", "runc", "docker.io:amd64", "openssl"]);
+        assert_eq!(got, vec!["runc".to_owned(), "docker.io:amd64".to_owned()]);
     }
 
     #[test]
