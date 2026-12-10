@@ -47,6 +47,7 @@ pub mod routing;
 pub mod secret;
 pub mod selfbackup;
 pub mod validate;
+pub mod vulnscan;
 
 pub use error::{Error, ErrorCode, FieldError, Result};
 pub use id::{
