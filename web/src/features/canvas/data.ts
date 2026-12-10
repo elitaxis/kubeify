@@ -102,7 +102,13 @@ function startedAt(latest: { created_at?: string | null; started_at?: string | n
   return Date.parse(latest.started_at ?? latest.created_at ?? new Date(0).toISOString())
 }
 
-export function toNode(resource: Resource, request: DeploymentRequest | undefined, now: number, address?: CanvasNode["address"]): CanvasNode {
+export function toNode(
+  resource: Resource,
+  request: DeploymentRequest | undefined,
+  now: number,
+  address?: CanvasNode["address"],
+  vulnerabilities?: CanvasNode["vulnerabilities"],
+): CanvasNode {
   const status = resourceStatus(resource)
   const latest = resource.release?.latest
   const flying = latest && inFlight(latest.state as DeploymentState) ? latest : null
@@ -120,6 +126,7 @@ export function toNode(resource: Resource, request: DeploymentRequest | undefine
     status: status.label,
     services: stackServices(resource),
     pending: request ? { age: shortAge(request.created_at, now || Date.now()) } : undefined,
+    vulnerabilities: vulnerabilities && vulnerabilities.critical + vulnerabilities.high > 0 ? vulnerabilities : undefined,
     deploymentId: flying?.deployment_id,
     progress: flying
       ? { number: flying.number, stage, done: STAGES.map((_, index) => index < stage), startedAt: startedAt(flying) }
