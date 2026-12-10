@@ -19,6 +19,8 @@ html {
   text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
   background: var(--color-bg);
+  /* Keep page width steady when switching between short and tall pages (e.g. Settings tabs). */
+  scrollbar-gutter: stable;
 }
 
 body {

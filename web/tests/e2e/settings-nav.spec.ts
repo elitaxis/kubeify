@@ -23,6 +23,27 @@ test("the overview lists the organization's pages with what's in them; each row 
   await expect(page).toHaveURL(/\/settings\/runtime-policy$/)
 })
 
+test("switching between settings sections and tabs keeps the left nav and heading steady", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto("/settings")
+  await settledPage(page)
+  const nav = page.getByRole("navigation", { name: "Settings" })
+  const baseNav = (await nav.boundingBox())!
+  const baseHeading = (await page.getByRole("heading", { level: 1 }).boundingBox())!
+
+  for (const path of ["/settings/members", "/settings/roles", "/settings/runtime-policy", "/settings/audit", "/settings/certificates"]) {
+    await page.goto(path)
+    await settledPage(page)
+    const nextNav = (await nav.boundingBox())!
+    const nextHeading = (await page.getByRole("heading", { level: 1 }).boundingBox())!
+    expect(Math.abs(nextNav.x - baseNav.x), `${path} nav x`).toBeLessThanOrEqual(1)
+    expect(Math.abs(nextNav.y - baseNav.y), `${path} nav y`).toBeLessThanOrEqual(1)
+    expect(Math.abs(nextNav.width - baseNav.width), `${path} nav width`).toBeLessThanOrEqual(1)
+    expect(Math.abs(nextHeading.x - baseHeading.x), `${path} h1 x`).toBeLessThanOrEqual(1)
+    expect(Math.abs(nextHeading.y - baseHeading.y), `${path} h1 y`).toBeLessThanOrEqual(1)
+  }
+})
+
 test("old addresses keep working and mark their new place", async ({ page }) => {
   // Pages that are tabs of one entry take its name as their title; the selected tab says which one.
   for (const [path, heading, entry, tab] of [

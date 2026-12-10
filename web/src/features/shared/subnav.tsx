@@ -36,7 +36,7 @@ export function SubnavBody({
   )?.href
   const index = pathname === indexHref
   return (
-    <div className={styles.body} data-index={(index && phoneIndexNav) || undefined}>
+    <div className={styles.body} data-subnav-shell="" data-index={(index && phoneIndexNav) || undefined}>
       <nav aria-label={label} className={styles.nav}>
         {before}
         {groups.map((group, position) => {
