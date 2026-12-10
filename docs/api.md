@@ -1568,7 +1568,11 @@ Events (system audit entries on the server, for Phase 9 notifications):
 `update.succeeded`, `update.failed` (with `rolled_back`), `disk.low` (at
 most daily per server while it lasts), `update.automatic` and the system
 audit entry `host_update.auto_request` (an automatic security run was
-queued). User actions: `host_update.detect`,
+queued), `host_update.invalidated` (a waiting automatic run its policy no
+longer selects, or a window run whose window closed before it changed
+anything, was cancelled: `run_id`, `automatic`, `code` `policy_changed` /
+`window_closed`, `reason`; the run ends `cancelled` with that reason as its
+error). User actions: `host_update.detect`,
 `host_update.request`, `host_update.cancel`, `server.reboot.request`,
 `maintenance_window.create|update|delete`,
 `host_maintenance.policy.update`,

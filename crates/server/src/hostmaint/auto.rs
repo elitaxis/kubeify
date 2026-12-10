@@ -19,6 +19,14 @@
 //!
 //! A server without a maintenance window (its own or its cluster's) never
 //! updates automatically.
+//!
+//! A queued run is checked again when it is dispatched and once more by the
+//! worker right before its first host change ([`revalidate`]): if the
+//! policy was turned off, Docker was taken out of it, a package is no
+//! longer a security update or the window closed, the run is cancelled
+//! with the reason ([`invalidate`], audited as `host_update.invalidated`)
+//! instead of going ahead. A run that started changing the host is never
+//! interrupted (n31 (6)).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -33,8 +41,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::items::{ItemAction, ScanReport, UpdateItemView};
-use super::plan::{self, Pick};
-use super::run::update_steps;
+use super::plan::{self, DrainPlan, Pick, RunItem};
+use super::run::{Step, update_steps};
 use super::{effective_windows, membership, scan, weekly, window};
 use crate::audit::{AuditEntry, AuditTarget, record_system};
 use crate::state::AppState;
@@ -365,6 +373,190 @@ async fn start_run(
     Ok(())
 }
 
+// ------------------------------------------------------------ revalidation
+
+/// Why an automatic run's items no longer match the policy that applies to
+/// its server now (`None`: they still do). `report` is the server's latest
+/// detection: every OS, kernel, WireGuard or Tailscale package must still
+/// be listed there as a security update.
+#[must_use]
+pub fn mismatch(items: &[RunItem], e: Effective, report: &ScanReport) -> Option<String> {
+    if !e.enabled {
+        return Some("automatic security updates were turned off for this server".into());
+    }
+    let runtime = |c: Component| matches!(c, Component::Docker | Component::Containerd);
+    for item in items {
+        let Some(c) = Component::parse(&item.component) else {
+            return Some(format!("{} is never updated automatically", item.label));
+        };
+        if runtime(c) {
+            if !e.include_docker {
+                return Some(
+                    "Docker and containerd are no longer included in automatic updates".into(),
+                );
+            }
+            continue;
+        }
+        if !QUIET.contains(&c) {
+            return Some(format!("{} is never updated automatically", item.label));
+        }
+        for p in &item.packages {
+            if runtime(kubeify_core::hostmaint::packages::classify(&p.name)) && !e.include_docker {
+                return Some(format!(
+                    "{} is part of the Docker Engine or container runtime, which automatic updates no longer include",
+                    p.name
+                ));
+            }
+            if !report
+                .packages
+                .iter()
+                .any(|s| s.name == p.name && s.security)
+            {
+                return Some(format!(
+                    "{} is no longer listed as a security update",
+                    p.name
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `run` was started by the automatic security updates policy.
+#[must_use]
+pub fn is_automatic(run: &db::Run) -> bool {
+    serde_json::from_value::<DrainPlan>(run.plan.clone()).is_ok_and(|p| p.automatic)
+}
+
+/// A waiting run (or one about to change the host) that must not go ahead:
+/// `(code, reason)`. Window runs need their window open now (an automatic
+/// run: the very window it was planned for); automatic runs need the
+/// policy that applies now to still select every item and package.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn revalidate(
+    state: &AppState,
+    run: &db::Run,
+    now: OffsetDateTime,
+) -> Result<Option<(&'static str, String)>, kubeify_core::Error> {
+    let automatic = is_automatic(run);
+    if run.timing != "window" && !automatic {
+        return Ok(None);
+    }
+    let m = membership(state, ServerId::from_uuid(run.server_id)).await?;
+    if run.timing == "window" {
+        let (stored, _) = effective_windows(state, run.server_id, m.cluster_id).await?;
+        let open = window::open_at(&weekly(&stored), now);
+        let same = match (open, run.window_start) {
+            (None, _) => false,
+            (Some((start, _)), Some(planned)) if automatic => start == planned,
+            (Some(_), _) => true,
+        };
+        if !same {
+            return Ok(Some((
+                "window_closed",
+                "the maintenance window closed before the run started; nothing was changed".into(),
+            )));
+        }
+    }
+    if automatic {
+        let e = effective_for(state, run.server_id, m.cluster_id).await?;
+        let items: Vec<RunItem> = serde_json::from_value(run.items.clone()).unwrap_or_default();
+        let report: ScanReport = db::scan(&state.pool, run.server_id)
+            .await?
+            .and_then(|s| serde_json::from_value(s.report).ok())
+            .unwrap_or_default();
+        if let Some(why) = mismatch(&items, e, &report) {
+            return Ok(Some((
+                "policy_changed",
+                format!("{why}; the automatic run was cancelled before changing anything"),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Cancels a run that no longer matches ([`revalidate`]) before it changed
+/// anything: its remaining steps say why, the reason is the run's error (the
+/// server's Updates tab shows it) and `host_update.invalidated` is audited.
+/// An automatic run's package set may be tried again in a later window.
+/// `false`: the run had ended already.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn invalidate(
+    state: &AppState,
+    run: &db::Run,
+    steps: &mut [Step],
+    code: &str,
+    reason: &str,
+) -> Result<bool, kubeify_core::Error> {
+    let at = OffsetDateTime::now_utc();
+    for s in steps.iter_mut() {
+        if matches!(s.state.as_str(), "pending" | "running") {
+            s.state = "cancelled".into();
+            s.detail = format!("not run: {reason}");
+            s.finished_at = Some(at);
+        }
+    }
+    let steps_v = serde_json::to_value(&*steps).map_err(kubeify_core::Error::internal)?;
+    let automatic = is_automatic(run);
+    let name = kubeify_db::servers::get_server(&state.pool, ServerId::from_uuid(run.server_id))
+        .await?
+        .map(|s| s.name)
+        .unwrap_or_default();
+    let stamp = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    if !db::finish_run(
+        &mut *tx,
+        run.id,
+        "cancelled",
+        Some(code),
+        Some(reason),
+        run.reboot_required,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
+    db::set_steps(&mut *tx, run.id, &steps_v).await?;
+    db::append_log(&mut *tx, run.id, &format!("{stamp} cancelled: {reason}\n")).await?;
+    if automatic
+        && let Some((fp, last)) = db::auto_update(&mut *tx, run.server_id).await?
+        && last == run.id
+        && !fp.is_empty()
+    {
+        // Not tried: the same set may run in a later window.
+        db::set_auto_update(&mut *tx, run.server_id, "", run.id).await?;
+    }
+    record_system(
+        &mut tx,
+        AuditEntry::new(
+            "host_update.invalidated",
+            AuditTarget::instance("server", Some(run.server_id.to_string()), name),
+        )
+        .metadata(json!({
+            "run_id": run.id,
+            "automatic": automatic,
+            "code": code,
+            "reason": reason,
+        })),
+    )
+    .await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    crate::wake::changed(state, crate::wake::Scheduler::HostMaint);
+    Ok(true)
+}
+
 // ------------------------------------------------------------ attention
 
 /// Pending host security updates of one server (from its last detection).
@@ -517,4 +709,76 @@ mod tests {
         );
         assert!(select(&quiet, true).is_empty());
     }
+
+    fn run_item(component: &str, names: &[&str]) -> RunItem {
+        RunItem {
+            component: component.into(),
+            label: component.into(),
+            packages: names
+                .iter()
+                .map(|n| plan::PackageTarget {
+                    name: (*n).into(),
+                    from: "1".into(),
+                    to: "2".into(),
+                })
+                .collect(),
+            from: None,
+            to: None,
+        }
+    }
+
+    /// Sol R1 #1: a queued automatic run is checked against the policy and
+    /// the latest detection that apply now.
+    #[test]
+    fn queued_runs_must_still_match_the_policy() {
+        let report = ScanReport {
+            package_manager: "apt".into(),
+            packages: vec![
+                pkg("libssl3t64", true),
+                pkg("base-files", false),
+                pkg("docker-ce", false),
+            ],
+            os_id: "debian".into(),
+            ..ScanReport::default()
+        };
+        let on = |docker| Effective {
+            enabled: true,
+            include_docker: docker,
+            source: Source::Instance,
+        };
+        let os = [run_item("os", &["libssl3t64"])];
+        let with_docker = [
+            run_item("os", &["libssl3t64"]),
+            run_item("docker", &["docker-ce"]),
+        ];
+        assert_eq!(mismatch(&os, on(false), &report), None);
+        assert_eq!(mismatch(&with_docker, on(true), &report), None);
+        // Turned off.
+        let off = Effective {
+            enabled: false,
+            ..on(true)
+        };
+        assert!(mismatch(&os, off, &report).unwrap().contains("turned off"));
+        // Docker taken out of the policy after the run was queued.
+        assert!(
+            mismatch(&with_docker, on(false), &report)
+                .unwrap()
+                .contains("Docker and containerd")
+        );
+        // Not (or no longer) a security update.
+        assert!(
+            mismatch(&[run_item("os", &["base-files"])], on(true), &report)
+                .unwrap()
+                .contains("no longer listed as a security update")
+        );
+        assert!(
+            mismatch(&os, on(false), &ScanReport::default())
+                .unwrap()
+                .contains("libssl3t64")
+        );
+        // Items automatic runs never touch.
+        assert!(mismatch(&[run_item("k3s", &[])], on(true), &report).is_some());
+        assert!(mismatch(&[run_item("reboot", &[])], on(true), &report).is_some());
+    }
+
 }

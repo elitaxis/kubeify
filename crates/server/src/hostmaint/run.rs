@@ -594,11 +594,43 @@ impl Exec<'_> {
         }
     }
 
+    /// Right before the first host change (Sol R1 #1): a window run whose
+    /// window closed meanwhile, or an automatic run its policy no longer
+    /// selects, is cancelled with the reason instead of going ahead. Once
+    /// a step past the baseline started, nothing is re-checked: a change
+    /// that began always finishes (n31 (6)).
+    async fn recheck_before_change(&mut self) -> Result<Option<Finish>, JobError> {
+        if self
+            .steps
+            .iter()
+            .any(|s| s.key != "baseline" && s.state != "pending")
+        {
+            return Ok(None);
+        }
+        let Some((code, why)) = super::auto::revalidate(self.state, &self.run, now())
+            .await
+            .map_err(JobError::retryable)?
+        else {
+            return Ok(None);
+        };
+        super::auto::invalidate(self.state, &self.run, &mut self.steps, code, &why)
+            .await
+            .map_err(JobError::retryable)?;
+        Ok(Some(Finish {
+            state: "cancelled",
+            code: Some(code.into()),
+            message: Some(why),
+        }))
+    }
+
     async fn update(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
         let b = match self.baseline().await? {
             Ok(b) => b,
             Err(f) => return Ok(f),
         };
+        if let Some(f) = self.recheck_before_change().await? {
+            return Ok(f);
+        }
         let mut final_state = "succeeded";
         let mut error: Option<(String, String)> = None;
         let items = self.items.clone();
@@ -968,6 +1000,9 @@ impl Exec<'_> {
             Ok(b) => b,
             Err(f) => return Ok(f),
         };
+        if let Some(f) = self.recheck_before_change().await? {
+            return Ok(f);
+        }
         let stop: Vec<String> = self.all_running();
         let start: Vec<String> = starts(&self.plan);
         let keys: Vec<String> = self.steps.iter().map(|s| s.key.clone()).collect();

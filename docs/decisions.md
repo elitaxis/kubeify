@@ -2519,6 +2519,17 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name a person gives. Because Docker's own repository does not mark
     security releases, an included Docker/containerd item is updated in
     full. k3s, Traefik and the agent are never part of it.
+  - **Checked again before it runs** (Sol R1 #1). A queued automatic run is
+    checked when the leader dispatches it and once more by the worker right
+    before its first host change: the policy that applies now must still
+    be on, still include Docker for a Docker/containerd item, every other
+    package must still be listed as a security update by the latest
+    detection, and the window it was planned for must still be open (a
+    person's window run: some window open). Otherwise it is cancelled with
+    the reason (`policy_changed` / `window_closed`, shown on the server's
+    Updates tab, audited `host_update.invalidated`) and its package set may
+    be tried again in a later window. A run that started changing the host
+    is never interrupted (n31 (6)).
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does
