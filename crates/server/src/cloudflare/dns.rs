@@ -63,6 +63,9 @@ pub const CONFIG_PHASE: &str = "http_config_settings";
 pub const DRIFT_INTERVAL: time::Duration = time::Duration::minutes(30);
 /// Names in conflict or missing a permission are looked at again this often.
 pub const RECHECK_INTERVAL: time::Duration = time::Duration::minutes(10);
+/// A name waiting for an ordering step is looked at again this often (and
+/// on every change that wakes the reconciler).
+pub const WAITING_RECHECK: time::Duration = time::Duration::seconds(5);
 /// A failed name is retried after this long.
 pub const ERROR_RETRY: time::Duration = time::Duration::minutes(2);
 /// Zone settings (AOP, SSL mode) are read again this often.
@@ -425,14 +428,39 @@ impl CertView {
     }
 }
 
-/// Whether every server routing `host` confirmed its current routing
-/// revision.
-async fn routing_applied(state: &AppState, host: &str) -> Result<bool, kubeify_db::DbError> {
+/// Whether every server routing `host` serves a routing document that no
+/// longer requires Cloudflare's client certificate for it: the document
+/// as it is now built leaves the name out, it is the one stored (same
+/// hash) and its agent confirmed that revision.
+async fn client_auth_dropped(state: &AppState, host: &str) -> Result<bool, CoreError> {
     if host.starts_with("*.") {
         return Ok(true);
     }
     let rows = certs_db::routed_hosts_routing(&state.pool, &[host.to_owned()]).await?;
-    Ok(rows.iter().all(|r| r.applied_revision >= r.revision))
+    let servers: BTreeSet<ServerId> = rows.iter().map(|r| r.server_id).collect();
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    for server in servers {
+        let doc = crate::routing::document(state, &mut conn, server).await?;
+        if doc
+            .spec
+            .cloudflare
+            .as_ref()
+            .is_some_and(|c| c.client_auth.iter().any(|h| h == host))
+        {
+            return Ok(false);
+        }
+        let Some(row) = kubeify_db::routing::server_routing(&mut *conn, server).await? else {
+            continue;
+        };
+        if row.spec_hash != crate::routing::hash(&doc.spec) || row.applied_revision < row.revision {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// What a pass did.
@@ -514,6 +542,9 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             row.synced_at = prev.synced_at;
             row.updated_at = prev.updated_at;
             certs_changed |= prev.cert_mode != cert_mode || changed;
+            // Edges stop requiring Cloudflare's client certificate for a
+            // name leaving the proxy before its record changes.
+            out.proxy_changed |= prev.proxied != proxied;
         } else {
             row.state = "pending".into();
             row.records = json!([]);
@@ -536,9 +567,22 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         if kept.contains(host) {
             continue;
         }
-        let Some(c) = conns.iter().find(|c| c.id == row.connection_id) else {
+        // The records go only when the name itself is gone (domain removed,
+        // setting changed) while its zone is still in the connection: a
+        // connection that stopped managing DNS, failed its check or no
+        // longer lists the zone (a transient listing problem must never
+        // delete records) only makes Kubeify forget the name.
+        let zone_listed = conns.iter().any(|c| {
+            c.id == row.connection_id && parse_zones(&c.zones).iter().any(|z| z.id == row.zone_id)
+        });
+        let Some(c) = conns
+            .iter()
+            .find(|c| c.id == row.connection_id)
+            .filter(|_| zone_listed)
+        else {
             db::delete_name(&state.pool, host).await?;
             certs_changed = true;
+            out.proxy_changed |= row.proxied_live;
             continue;
         };
         match remove_records(state, c, row).await {
@@ -615,7 +659,8 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         for item in items {
             let due = item.changed
                 || match item.row.state.as_str() {
-                    "pending" | "waiting" => true,
+                    "pending" => true,
+                    "waiting" => item.row.synced_at.is_none_or(|t| t < now - WAITING_RECHECK),
                     "ok" => item.row.synced_at.is_none_or(|t| t < now - DRIFT_INTERVAL),
                     "error" => item.row.synced_at.is_none_or(|t| t < now - ERROR_RETRY),
                     _ => {
@@ -931,7 +976,7 @@ async fn sync_name(
         let trusted = view
             .delivered(state, host, |c| c.source != select::ORIGIN_CA)
             .await?;
-        if !trusted || !routing_applied(state, host).await? {
+        if !trusted || !client_auth_dropped(state, host).await? {
             proxied = true;
             waiting = Some("waiting for a Let's Encrypt certificate to reach the servers before turning Cloudflare's proxy off".into());
         }

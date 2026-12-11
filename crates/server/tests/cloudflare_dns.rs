@@ -572,6 +572,46 @@ async fn management_switch_deep_names_and_instance_names() {
     let o = expect(&api.get("/api/v1/instance/origin").await, 200);
     assert_eq!(o["behind_cloudflare"], false);
 
+    // A connection that briefly lists no zones (a listing problem) never
+    // deletes records: Kubeify forgets the name and adopts its own record
+    // again (no duplicate) once the zone is back.
+    let before = m.records_named("a.deep.kbtest.net");
+    assert_eq!(before.len(), 1);
+    let zones: Value =
+        sqlx::query_scalar("SELECT zones FROM cloudflare_connections WHERE id = $1::uuid")
+            .bind(&cid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE cloudflare_connections SET zones = '[]' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    wait_for("the name to be forgotten", || async {
+        domain_view(&api, &did).await["cloudflare"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    assert_eq!(m.records_named("a.deep.kbtest.net"), before);
+    sqlx::query("UPDATE cloudflare_connections SET zones = $2 WHERE id = $1::uuid")
+        .bind(&cid)
+        .bind(&zones)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    wait_for("the name to be managed again", || async {
+        let v = domain_view(&api, &did).await;
+        (cf_name(&v, "a.deep.kbtest.net")?["state"] == "ok").then_some(())
+    })
+    .await;
+    let after = m.records_named("a.deep.kbtest.net");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["id"], before[0]["id"]);
+
     // Only `auto`, `on` and `off`.
     let bad = api
         .put(
