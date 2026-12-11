@@ -4,7 +4,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { DestructiveConfirm } from "@/components/ui/dialog"
+import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { DetailList } from "@/components/ui/detail-list"
 import { Notice } from "@/components/ui/notice"
@@ -363,7 +363,9 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
               ),
             }))}
           />
-          {origin.data.exposures.length ? <OriginFindings findings={origin.data.exposures} label="What reveals the instance" /> : null}
+          {origin.data.exposures.length ? (
+            <OriginFindings findings={origin.data.exposures} label="What reveals the instance" actions={{ ingress_unproxied: <ProxyIngressButton /> }} />
+          ) : null}
         </div>
       ) : (
         <SkeletonLines lines={3} label="Loading origin exposure…" />
@@ -375,6 +377,34 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
 // Setting a base or turning on sslip.io names also names, within seconds, every app already waiting for one
 // (environments that publish every app, pull request previews), in every org. The API counts them (`would_publish`):
 // the copy says how many, and saving asks first when it isn't none.
+// The ingress host name is DNS only by default (names outside Cloudflare may point at it) and so lists the servers'
+// addresses: one click proxies it (its `cloudflare_proxy`), when Kubeify manages its record.
+function ProxyIngressButton() {
+  const dns = useApi<{ ingress: string; names: { kind: string }[] }>("/instance/cloudflare/dns")
+  const [open, setOpen] = useState(false)
+  if (!dns.data || !dns.data.names.some((n) => n.kind === "ingress") || dns.data.ingress === "on") return null
+  return (
+    <>
+      <Button size="sm" onClick={() => setOpen(true)}>
+        Proxy it
+      </Button>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title="Proxy the ingress host name?"
+        description="Cloudflare then hides the servers’ addresses behind it, and Kubeify’s proxied names point through it. Names outside your Cloudflare account that CNAME to it stop working (Cloudflare refuses a proxied target in another account)."
+        confirmLabel="Proxy it"
+        onConfirm={async () => {
+          await api.put("/instance/cloudflare/dns", { ingress: "on" })
+          await invalidate("/instance/cloudflare/dns")
+          await invalidate("/instance/origin")
+          notify.success("The ingress host name will be proxied", { description: "Its record turns proxied once its certificate is in place." })
+        }}
+      />
+    </>
+  )
+}
+
 function GeneratedNames({ data }: { data: RoutingSettings }) {
   const [base, setBase] = useState(data.preview_base_domain ?? "")
   const [sslip, setSslip] = useState(data.sslip_enabled)

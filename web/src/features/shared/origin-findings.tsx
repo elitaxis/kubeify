@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { DetailList } from "@/components/ui/detail-list"
 import type { OriginFinding } from "@/lib/api/types"
 
@@ -12,13 +13,32 @@ const kindLabel: Record<string, string> = {
   sslip_enabled: "sslip.io names",
 }
 
-export function OriginFindings({ findings, label }: { findings: readonly OriginFinding[]; label: string }) {
+// `actions`: a control shown with the findings of a kind (e.g. "Proxy it" for the ingress host name).
+export function OriginFindings({
+  findings,
+  label,
+  actions,
+}: {
+  findings: readonly OriginFinding[]
+  label: string
+  actions?: Partial<Record<string, ReactNode>>
+}) {
   const seen = new Map<string, number>()
   const items = findings.map((f) => {
     const base = (kindLabel[f.kind] && !f.subject.includes(".") ? kindLabel[f.kind] : f.subject) || kindLabel[f.kind] || f.kind
     const n = (seen.get(base) ?? 0) + 1
     seen.set(base, n)
-    return { term: n === 1 ? base : `${base} (${n})`, value: f.message }
+    const action = actions?.[f.kind]
+    return {
+      term: n === 1 ? base : `${base} (${n})`,
+      value: action ? (
+        <>
+          {f.message} {action}
+        </>
+      ) : (
+        f.message
+      ),
+    }
   })
   return <DetailList label={label} items={items} termWidth="200px" />
 }

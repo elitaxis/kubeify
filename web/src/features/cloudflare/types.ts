@@ -56,7 +56,10 @@ export function managedNameLabel(n: CloudflareDnsName): { tone: "success" | "war
         ? { tone: "success", label: n.certificate === "origin_ca" ? "Proxied · origin certificate" : "Proxied" }
         : { tone: "idle", label: "DNS only" }
     case "waiting":
+      if (n.proxied && !n.proxied_live && n.records.length === 0) return { tone: "progress", label: "Not published yet" }
       return { tone: "progress", label: n.proxied && !n.proxied_live ? "Turning the proxy on" : n.proxied_live && !n.proxied ? "Turning the proxy off" : "Waiting" }
+    case "released":
+      return { tone: "idle", label: n.proxied_live ? "Not managed · proxied" : "Not managed" }
     case "conflict":
       return { tone: "warning", label: "Records Kubeify didn’t create" }
     case "missing_permission":
@@ -77,4 +80,15 @@ export const NAME_KIND_LABEL: Record<string, string> = {
   panel: "Panel domain",
   panel_pending: "Next panel domain",
   fallback: "Customer domains fallback",
+}
+
+// Which client certificate the servers check for a proxied name (Authenticated Origin Pulls).
+export const ORIGIN_PULL_LABEL = {
+  own: "Kubeify’s own certificate",
+  shared: "Cloudflare’s shared certificate",
+  none: "Off",
+} as const
+
+export function conflictsPath(connectionId: string): string {
+  return `/cloudflare-connections/${connectionId}/conflicts`
 }

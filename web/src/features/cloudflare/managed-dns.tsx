@@ -7,6 +7,7 @@
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
+import { ConfirmDialog } from "@/components/ui/dialog"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
@@ -20,6 +21,7 @@ import { invalidate, useApi } from "@/lib/data"
 import styles from "./cloudflare.module.css"
 import {
   NAME_KIND_LABEL,
+  ORIGIN_PULL_LABEL,
   PROXY_OPTIONS,
   managedDnsPath,
   managedNameLabel,
@@ -33,7 +35,8 @@ import {
 
 export function ManagedNameStatus({ name }: { name: CloudflareDnsName }) {
   const { tone, label } = managedNameLabel(name)
-  return <Status tone={tone} label={label} detail={name.detail ?? undefined} />
+  const detail = [name.detail, name.warning].filter(Boolean).join(" ")
+  return <Status tone={name.warning && tone === "success" ? "warning" : tone} label={label} detail={detail || undefined} />
 }
 
 // Records at the name: "A 203.0.113.10 (proxied)".
@@ -54,7 +57,9 @@ export function TakeOverButton({ name, onDone }: { name: CloudflareDnsName; onDo
       onClick={async () => {
         setBusy(true)
         try {
-          await api.post(path, { hostname: name.hostname })
+          // Exactly the records shown: one-shot, records added later stay a conflict.
+          const ids = name.conflicts.map((r) => r.id).filter((id): id is string => Boolean(id))
+          await api.post(path, { hostname: name.hostname, ...(ids.length ? { record_ids: ids } : {}) })
           notify.success(`Kubeify manages ${name.hostname} now`, { description: "Its records point at Kubeify within seconds." })
           await onDone?.()
         } catch (caught) {
@@ -102,7 +107,16 @@ function Zones({ zones }: { zones: readonly CloudflareZoneState[] }) {
           key: "aop",
           header: "Authenticated origin pulls",
           hideOnNarrow: true,
-          cell: (z) => <Status tone={zoneTone(z.authenticated_origin_pulls)} label={AOP_LABEL[z.authenticated_origin_pulls] ?? z.authenticated_origin_pulls} detail={z.authenticated_origin_pulls_detail ?? undefined} />,
+          cell: (z) =>
+            z.origin_pull_certificate === "own" ? (
+              <Status tone="success" label={ORIGIN_PULL_LABEL.own} detail={z.authenticated_origin_pulls_detail ?? undefined} />
+            ) : (
+              <Status
+                tone={z.origin_pull_certificate === "shared" ? "warning" : zoneTone(z.authenticated_origin_pulls)}
+                label={z.origin_pull_certificate === "shared" ? ORIGIN_PULL_LABEL.shared : (AOP_LABEL[z.authenticated_origin_pulls] ?? z.authenticated_origin_pulls)}
+                detail={z.authenticated_origin_pulls_detail ?? undefined}
+              />
+            ),
         },
       ]}
     />
@@ -148,7 +162,62 @@ function InstanceProxy({ data }: { data: InstanceCloudflareDns }) {
     <div className={styles.connection}>
       {field("panel", "Panel domain", "Automatic: proxied when Cloudflare’s free certificate covers the name.")}
       {field("base", "Generated names", "The wildcard record every generated name uses (with route from any server).")}
-      {field("ingress", "Ingress host name", "Automatic: DNS only, so names outside Cloudflare can point at it. Proxied hides the servers’ addresses.")}
+      {field(
+        "ingress",
+        "Ingress host name",
+        "Automatic: DNS only, so names outside Cloudflare can point at it (it lists the servers’ addresses; Kubeify’s proxied names never point through it). Proxied hides them, but names outside your Cloudflare account that CNAME to it stop working.",
+      )}
+    </div>
+  )
+}
+
+// Every conflict of one zone (through one connection) taken over at once, after listing them (audited per name).
+function BulkTakeOver({ names, onDone }: { names: readonly CloudflareDnsName[]; onDone: () => Promise<void> }) {
+  const [open, setOpen] = useState<string | null>(null)
+  const groups = new Map<string, CloudflareDnsName[]>()
+  for (const n of names) {
+    if (n.state !== "conflict") continue
+    const key = `${n.connection_id} ${n.zone}`
+    groups.set(key, [...(groups.get(key) ?? []), n])
+  }
+  if ([...groups.values()].every((g) => g.length < 2)) return null
+  return (
+    <div className={styles.connection}>
+      {[...groups.entries()]
+        .filter(([, g]) => g.length > 1)
+        .map(([key, group]) => {
+          const first = group[0]
+          if (!first) return null
+          return (
+            <div key={key}>
+              <Notice tone="warning" title={`${group.length} names in ${first.zone} have records Kubeify didn’t create`}>
+                <Button size="sm" onClick={() => setOpen(key)}>
+                  Take over all in {first.zone}…
+                </Button>
+              </Notice>
+              <ConfirmDialog
+                open={open === key}
+                onOpenChange={(next) => !next && setOpen(null)}
+                title={`Take over ${group.length} names in ${first.zone}?`}
+                description="Kubeify rewrites these records to point at your servers (once; records added later stay untouched). A proxied record stays proxied."
+                confirmLabel="Take over all"
+                onConfirm={async () => {
+                  await api.post(`/cloudflare-connections/${first.connection_id}/take-over`, { zone: first.zone, hostnames: group.map((n) => n.hostname) })
+                  notify.success(`Kubeify manages ${group.length} more names`, { description: "Their records point at Kubeify within seconds." })
+                  await onDone()
+                }}
+              >
+                <ul className={styles.note}>
+                  {group.map((n) => (
+                    <li key={n.hostname}>
+                      <span className="mono">{n.hostname}</span>: <span className="mono">{recordsText(n.conflicts)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </ConfirmDialog>
+            </div>
+          )
+        })}
     </div>
   )
 }
@@ -170,8 +239,9 @@ export function ManagedDns({ scope }: { scope: CloudflareScope }) {
         <div className={styles.connection}>
           <p className={styles.note}>
             For every name in a connected zone, Kubeify keeps a DNS record pointing at your servers. Names Cloudflare can proxy get the orange cloud, a Cloudflare
-            origin certificate and SSL Full (strict) for that name only; the zone’s own settings stay as they are. Records Kubeify didn’t create are never
-            changed unless you take them over.
+            origin certificate and SSL Full (strict) for that name only; the zone’s own settings stay as they are. Such a name is published only once it is ready,
+            already proxied, so your servers’ addresses never appear in DNS. Existing records that already point at your servers are adopted as they are; other
+            records Kubeify didn’t create are never changed unless you take them over.
           </p>
           {data.data.names.some((n) => n.state === "missing_permission") ? (
             <Notice tone="warning" title="A permission is missing">
@@ -179,6 +249,7 @@ export function ManagedDns({ scope }: { scope: CloudflareScope }) {
             </Notice>
           ) : null}
           {"panel" in data.data ? <InstanceProxy data={data.data} /> : null}
+          <BulkTakeOver names={data.data.names} onDone={reload} />
           <Names names={data.data.names} onChanged={reload} />
           <Zones zones={data.data.zones} />
         </div>

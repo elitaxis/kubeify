@@ -22,7 +22,7 @@ import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
@@ -382,7 +382,9 @@ function OrgNamesNotices({ scope, notices }: { scope: CloudflareScope; notices: 
 
 function ConnectionView({ scope, connection, canManage }: { scope: CloudflareScope; connection: CloudflareConnection; canManage: boolean }) {
   const [checking, setChecking] = useState(false)
-  const [dialog, setDialog] = useState<"token" | "rename" | "delete" | null>(null)
+  const [dialog, setDialog] = useState<"token" | "rename" | "delete" | "leave" | null>(null)
+  // What Kubeify still keeps at Cloudflare through the connection (a refused disconnect).
+  const [leftBehind, setLeftBehind] = useState<string | null>(null)
   const c = connection
   const check = async () => {
     setChecking(true)
@@ -487,7 +489,34 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
             "Wildcard certificates of its zones fail to renew until another connection or DNS provider holds the zone.",
           ]}
           onConfirm={async () => {
-            await api.delete(connectionPath(c.id), { confirm: c.name })
+            try {
+              await api.delete(connectionPath(c.id), { confirm: c.name })
+            } catch (caught) {
+              if (!isReason(caught, "cloudflare_objects")) throw caught
+              setLeftBehind(errorMessage(caught))
+              setDialog("leave")
+              return
+            }
+            await invalidate(connectionsPath(scope))
+            setDialog(null)
+          }}
+        />
+      ) : null}
+      {dialog === "leave" ? (
+        <DestructiveConfirm
+          trigger={false}
+          open
+          onOpenChange={(open) => !open && setDialog(null)}
+          resourceName={c.name}
+          resourceKind="Cloudflare connection"
+          actionLabel="Disconnect anyway"
+          description="Kubeify still keeps things at Cloudflare through this connection. Without its token nothing can clean them up later:"
+          consequences={[
+            leftBehind ?? "Kubeify’s DNS records, SSL rules or certificates stay at Cloudflare.",
+            "They stay there as they are (listed in the audit log); remove them in Cloudflare’s dashboard when you no longer need them.",
+          ]}
+          onConfirm={async () => {
+            await api.delete(connectionPath(c.id), { confirm: c.name, leave_at_cloudflare: true })
             await invalidate(connectionsPath(scope))
             setDialog(null)
           }}
