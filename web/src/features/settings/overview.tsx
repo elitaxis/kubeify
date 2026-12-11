@@ -4,6 +4,8 @@ import { ChevronRight } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import type { ReactNode } from "react"
+import { attentionLabel, type AttentionMark } from "@/components/shell/attention"
+import { AttentionDot } from "@/components/shell/sidebar-nav"
 import { Skeleton } from "@/components/ui/skeleton"
 import styles from "./settings.module.css"
 
@@ -12,6 +14,8 @@ export interface OverviewRow {
   name: string
   // What's there now, in a few words. `undefined` while it loads.
   summary: ReactNode | undefined
+  // Something on that page (or under it) needs a look: the shell's attention dot after the name.
+  attention?: AttentionMark | null
 }
 
 // One ruled row per place, each row the link: its name and what's in it now. The pages themselves hold the
@@ -22,9 +26,14 @@ export function OverviewRows({ label, rows }: { label: string; rows: readonly Ov
       {rows.map((row) => (
         <li key={row.href} className={styles.rowItem}>
           <Link href={row.href} className={styles.row}>
-            <span className={styles.rowName}>{row.name}</span>
+            <span className={styles.rowName}>
+              {row.name}
+              <AttentionDot mark={row.attention ?? null} />
+            </span>
             <span className={styles.rowSummary}>{row.summary === undefined ? <Skeleton width="9rem" /> : row.summary}</span>
             <ChevronRight aria-hidden="true" className={styles.rowChevron} />
+            {/* Last, so the row still reads name first, then what's there. */}
+            {row.attention ? <span className="visually-hidden">{attentionLabel("", row.attention)}</span> : null}
           </Link>
         </li>
       ))}

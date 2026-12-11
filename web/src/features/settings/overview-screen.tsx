@@ -2,6 +2,8 @@
 
 import type { Route } from "next"
 import type { ReactNode } from "react"
+import { pathMark } from "@/components/shell/attention"
+import { useAttentionEntries } from "@/components/shell/attention-context"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status } from "@/components/ui/status"
 import type { Certificate } from "@/features/certs/types"
@@ -67,6 +69,9 @@ export function SettingsOverviewScreen() {
   const updates = useApi<UpdatesOverview>(instanceAdmin ? "/instance/updates" : null)
 
   const items = visibleItems(orgSettings.items, can)
+  // The side list is hidden on phones, so the rows carry its attention dots: each place's own, and the
+  // instance's pages together on its row.
+  const entries = useAttentionEntries()
   const summaries: Record<string, ReactNode | undefined> = {
     "/settings/members": summarize(members, (data) => {
       const people = new Set(data.items.map((item) => item.user.id)).size
@@ -92,8 +97,9 @@ export function SettingsOverviewScreen() {
         name: item.label,
         // Pages grouped under one entry say what they hold.
         summary: item.tabs && !(item.href in summaries) ? joined(...item.tabs.map((tab) => tab.label)) : summaries[item.href],
+        attention: pathMark(entries, item.href, { also: [...(item.also ?? []), ...(item.tabs ?? []).map((tab) => tab.href)] }),
       })),
-    ...(instanceAdmin ? [{ href: instanceHome, name: "Instance", summary: instanceSummary(version, updates.error ? null : updates) }] : []),
+    ...(instanceAdmin ? [{ href: instanceHome, name: "Instance", summary: instanceSummary(version, updates.error ? null : updates), attention: pathMark(entries, "/settings/instance") }] : []),
   ]
 
   return (

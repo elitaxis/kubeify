@@ -98,18 +98,21 @@ test.describe("attention indicators", () => {
     await expect(page.getByRole("tooltip")).toContainText("Settings — 2 items need attention")
     await sidebar(page).getByRole("button", { name: "Expand sidebar" }).click()
 
-    // Settings: the step into the instance's list, then its Mail and Updates items.
+    // Settings: the instance's Mail and Updates items in the one list, and the overview's Instance row.
     await page.goto("/settings")
     await hydrated(page)
     const settings = page.getByRole("navigation", { name: "Settings" })
-    await expect(settings.getByRole("link", { name: "Instance — 2 items need attention" })).toBeVisible()
-    await expect(settings.getByRole("link", { name: /Members/ })).not.toHaveAccessibleName(/attention/)
-    await page.goto("/settings/instance/mail")
-    await hydrated(page)
-    const instance = page.getByRole("navigation", { name: "Instance settings" })
+    const instance = settings.getByRole("list", { name: "Instance" })
     await expect(instance.getByRole("link", { name: "Mail — 1 item needs attention" })).toBeVisible()
     await expect(instance.getByRole("link", { name: "Updates — 1 item needs attention" })).toBeVisible()
     await expect(instance.getByRole("link", { name: "Encryption keys", exact: true })).toBeVisible()
+    await expect(settings.getByRole("link", { name: /Members/ })).not.toHaveAccessibleName(/attention/)
+    const rows = page.getByRole("list", { name: "Organization settings" })
+    await expect(rows.getByRole("link", { name: /^Instance\b.* — 2 items need attention$/ })).toBeVisible()
+    await expect(rows.getByRole("link", { name: /^Members/ })).not.toHaveAccessibleName(/attention/)
+    await page.goto("/settings/instance/mail")
+    await hydrated(page)
+    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Instance" }).getByRole("link", { name: "Mail — 1 item needs attention" })).toHaveAttribute("aria-current", "page")
 
     // Backups: the Kubeify itself tab, not Overview.
     await page.goto("/backups")
