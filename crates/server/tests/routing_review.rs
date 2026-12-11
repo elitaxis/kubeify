@@ -485,6 +485,7 @@ async fn a_stale_routing_document_never_gets_a_newer_revision() {
         },
         edge_hosts: Vec::new(),
         control_plane_hosts: Vec::new(),
+        origin: Default::default(),
     };
     // Instance B: snapshot revision 0, builds the newer document, stores it.
     let newer = doc(true);

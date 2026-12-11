@@ -26,7 +26,7 @@ use ipnet::IpNet;
 use kubeify_core::routing::ServerRouting;
 use kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY;
 use kubeify_core::routing::origin::{
-    CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, Finding, OriginInputs, OriginPlan,
+    CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, OriginFinding, OriginInputs, OriginPlan,
     ServedName, document_ranges, interim_proxied,
 };
 use kubeify_core::{Error as CoreError, ServerId};
@@ -205,7 +205,7 @@ pub async fn server_origin(
     };
     let plan = kubeify_core::routing::origin::plan(&inputs);
     let section = (inputs.behind_cloudflare || mode == CloudflareOnly::On)
-        .then(|| CloudflareOrigin {
+        .then_some(CloudflareOrigin {
             ranges,
             firewall_only: plan.firewall_only,
         })
@@ -220,9 +220,9 @@ pub async fn server_origin(
 /// What reveals the instance (rather than one server): the panel domain
 /// and the ingress host name not proxied, sslip.io-style names on.
 #[must_use]
-pub fn instance_findings(settings: &db::RoutingSettings) -> Vec<Finding> {
+pub fn instance_findings(settings: &db::RoutingSettings) -> Vec<OriginFinding> {
     let mut out = Vec::new();
-    let finding = |kind: &str, subject: &str, message: String| Finding {
+    let finding = |kind: &str, subject: &str, message: String| OriginFinding {
         kind: kind.into(),
         subject: subject.into(),
         message,
@@ -286,7 +286,10 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> JoinHandle<()> {
 
 /// Whether a server's setting may be `on` (see
 /// [`kubeify_core::routing::origin::on_refused`]).
-pub async fn refuse_on(state: &AppState, server: ServerId) -> Result<Option<Finding>, CoreError> {
+pub async fn refuse_on(
+    state: &AppState,
+    server: ServerId,
+) -> Result<Option<OriginFinding>, CoreError> {
     let mut conn = state
         .pool
         .acquire()

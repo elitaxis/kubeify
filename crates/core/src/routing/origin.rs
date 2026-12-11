@@ -259,7 +259,7 @@ pub struct OriginInputs {
 /// firewall off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct Finding {
+pub struct OriginFinding {
     /// `unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,
     /// `web_ports_open`, `join_endpoint`, `firewall_unmanaged`,
     /// `not_behind_cloudflare`, `turned_off`, `kubernetes_node`,
@@ -272,7 +272,7 @@ pub struct Finding {
     pub message: String,
 }
 
-impl Finding {
+impl OriginFinding {
     fn new(kind: &str, subject: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
@@ -288,9 +288,9 @@ pub struct OriginPlan {
     /// The firewall admits only Cloudflare on the edge's public web ports.
     pub firewall_only: bool,
     /// Why it is off (empty when on).
-    pub blockers: Vec<Finding>,
+    pub blockers: Vec<OriginFinding>,
     /// What reveals this server's address while the setting is what it is.
-    pub exposures: Vec<Finding>,
+    pub exposures: Vec<OriginFinding>,
 }
 
 /// Why `on` cannot be set on this server (refused by the API), if it
@@ -299,9 +299,9 @@ pub struct OriginPlan {
 /// to it directly (never through Cloudflare); a Kubernetes node's ingress
 /// owns 80/443.
 #[must_use]
-pub fn on_refused(i: &OriginInputs) -> Option<Finding> {
+pub fn on_refused(i: &OriginInputs) -> Option<OriginFinding> {
     if i.kubernetes_node {
-        return Some(Finding::new(
+        return Some(OriginFinding::new(
             "kubernetes_node",
             "",
             "this server is a Kubernetes node: its cluster's ingress owns ports 80 and 443, so Kubeify does not restrict them",
@@ -310,14 +310,14 @@ pub fn on_refused(i: &OriginInputs) -> Option<Finding> {
     match &i.control_plane {
         Some(ControlPlaneInputs {
             edge_owns_443: Some(false),
-        }) => Some(Finding::new(
+        }) => Some(OriginFinding::new(
             "join_endpoint",
             "443/tcp",
             "port 443 of this control-plane host also carries the join endpoint and the mesh relay, which servers reach directly, never through Cloudflare. Re-run `kubeify install --join-port 0` (servers then join through the dashboard port) or another join port, so the edge owns 443; then this can be turned on",
         )),
         Some(ControlPlaneInputs {
             edge_owns_443: None,
-        }) => Some(Finding::new(
+        }) => Some(OriginFinding::new(
             "edge_unknown",
             "",
             "this control-plane host has not reported which Traefik owns port 443 yet",
@@ -336,7 +336,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     // others are refused under `on`).
     for n in &i.names {
         if n.sslip {
-            exposures.push(Finding::new(
+            exposures.push(OriginFinding::new(
                 "sslip_name",
                 &n.hostname,
                 format!(
@@ -345,7 +345,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
                 ),
             ));
         } else if !n.proxied {
-            exposures.push(Finding::new(
+            exposures.push(OriginFinding::new(
                 "unproxied_name",
                 &n.hostname,
                 format!(
@@ -357,22 +357,22 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     }
     let unproxied = i.names.iter().any(|n| n.sslip || !n.proxied);
     match i.mode {
-        CloudflareOnly::Off => blockers.push(Finding::new(
+        CloudflareOnly::Off => blockers.push(OriginFinding::new(
             "turned_off",
             "",
             "the Cloudflare-only firewall is turned off for this server",
         )),
-        CloudflareOnly::Auto if !i.behind_cloudflare => blockers.push(Finding::new(
+        CloudflareOnly::Auto if !i.behind_cloudflare => blockers.push(OriginFinding::new(
             "not_behind_cloudflare",
             "",
             "the instance is not marked as behind Cloudflare",
         )),
-        CloudflareOnly::Auto if unproxied => blockers.push(Finding::new(
+        CloudflareOnly::Auto if unproxied => blockers.push(OriginFinding::new(
             "unproxied_name",
             "",
             "some names this server answers are not proxied by Cloudflare (listed below)",
         )),
-        CloudflareOnly::Auto if i.names.is_empty() => blockers.push(Finding::new(
+        CloudflareOnly::Auto if i.names.is_empty() => blockers.push(OriginFinding::new(
             "no_names",
             "",
             "this server's edge serves no web names",
@@ -382,14 +382,14 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     if i.mode != CloudflareOnly::Off {
         blockers.extend(on_refused(i));
         if !i.ranges_ok {
-            blockers.push(Finding::new(
+            blockers.push(OriginFinding::new(
                 "no_ranges",
                 "",
                 "no usable list of Cloudflare's address ranges",
             ));
         }
         if !i.agent_capable {
-            blockers.push(Finding::new(
+            blockers.push(OriginFinding::new(
                 "agent_too_old",
                 "",
                 "this server's agent is too old to apply a Cloudflare-only firewall; upgrade it",
@@ -398,14 +398,14 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     }
     let firewall_only = blockers.is_empty();
     if firewall_only && i.firewall_managed == Some(false) {
-        exposures.push(Finding::new(
+        exposures.push(OriginFinding::new(
             "firewall_unmanaged",
             "",
             "Kubeify does not manage this server's firewall, so ports 80 and 443 stay open to everyone; allow only Cloudflare's ranges in your own firewall",
         ));
     }
     if !firewall_only && !i.names.is_empty() && !i.kubernetes_node {
-        exposures.push(Finding::new(
+        exposures.push(OriginFinding::new(
             "web_ports_open",
             "80/tcp, 443/tcp",
             "ports 80 and 443 accept every client, not only Cloudflare: anyone who finds this server's address reaches its apps directly",
@@ -413,21 +413,21 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     }
     if let Some(cp) = &i.control_plane {
         let shared = cp.edge_owns_443 == Some(false);
-        exposures.push(Finding::new(
+        exposures.push(OriginFinding::new(
             "join_endpoint",
             if shared { "443/tcp" } else { "" },
             "as a control-plane host it answers the join endpoint and the bootstrap port directly (servers never connect through Cloudflare), which reveals its address",
         ));
     }
     for p in &i.raw_ports {
-        exposures.push(Finding::new(
+        exposures.push(OriginFinding::new(
             "raw_port",
             p,
             format!("port {p} is published directly, so it reveals this server's address"),
         ));
     }
     for name in &i.database_domains {
-        exposures.push(Finding::new(
+        exposures.push(OriginFinding::new(
             "database_domain",
             name,
             format!(
@@ -550,7 +550,7 @@ mod tests {
         }
     }
 
-    fn kinds(f: &[Finding]) -> Vec<&str> {
+    fn kinds(f: &[OriginFinding]) -> Vec<&str> {
         f.iter().map(|f| f.kind.as_str()).collect()
     }
 

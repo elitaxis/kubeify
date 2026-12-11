@@ -8,7 +8,7 @@
 use axum::Json;
 use axum::extract::State;
 use kubeify_core::authz::InstancePermission;
-use kubeify_core::routing::origin::{CloudflareOnly, Finding};
+use kubeify_core::routing::origin::{CloudflareOnly, OriginFinding};
 use kubeify_core::{Error as CoreError, ServerId};
 use kubeify_db::routing as db;
 use serde::{Deserialize, Serialize};
@@ -39,12 +39,12 @@ pub struct ServerOriginView {
     /// the agent; it applies it when Kubeify manages the host firewall).
     pub cloudflare_only_active: bool,
     /// Why it is not active (empty when it is).
-    pub blockers: Vec<Finding>,
+    pub blockers: Vec<OriginFinding>,
     /// Why `on` cannot be chosen on this server (a control-plane host whose
     /// join endpoint shares port 443, a Kubernetes node), if it cannot.
-    pub on_refused: Option<Finding>,
+    pub on_refused: Option<OriginFinding>,
     /// What reveals this server's address.
-    pub exposures: Vec<Finding>,
+    pub exposures: Vec<OriginFinding>,
     /// The agent confirmed the current routing document (with this
     /// setting).
     pub in_sync: bool,
@@ -179,7 +179,7 @@ pub struct InstanceOriginView {
     pub ranges_source: String,
     /// What reveals the instance (panel domain or ingress host name not
     /// proxied, sslip.io-style names on).
-    pub exposures: Vec<Finding>,
+    pub exposures: Vec<OriginFinding>,
     /// Every server.
     pub servers: Vec<ServerOriginView>,
 }
