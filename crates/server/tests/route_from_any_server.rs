@@ -84,6 +84,7 @@ fn route(id: &str, host: &str) -> HttpRoute {
         rate_limit: None,
         middlewares: Vec::new(),
         upstream: Upstream::default(),
+        customer_hosts: Vec::new(),
     }
 }
 
@@ -327,6 +328,7 @@ async fn a_request_to_any_edge_reaches_the_owner() {
             https_redirect: false,
             www_redirect: WwwRedirect::None,
             restricted: true,
+            customer_hosts: Vec::new(),
         })
         .collect();
     let reachable = BTreeSet::from(["srv-a".to_owned(), "srv-b".to_owned()]);

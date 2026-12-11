@@ -136,6 +136,7 @@ pub fn token_scopes(permissions: &[String], instance: &[String]) -> TokenScopes 
     TokenScopes {
         permissions,
         instance,
+        resource: None,
     }
 }
 
@@ -195,7 +196,10 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         req.extensions_mut().insert(Identity::ApiToken {
             token_id: row.id,
             user_id: row.user_id,
-            scopes: token_scopes(&row.permissions, &row.instance_permissions),
+            scopes: TokenScopes {
+                resource: row.resource_id,
+                ..token_scopes(&row.permissions, &row.instance_permissions)
+            },
         });
         return next.run(req).await;
     }

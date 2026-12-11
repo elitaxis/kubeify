@@ -924,9 +924,9 @@ every zone the token can see, and **origin protection**, which hides your
 servers' addresses behind Cloudflare's proxy. With a connection Kubeify
 keeps your domains' DNS records itself — proxied through Cloudflare where
 it can, with a Cloudflare origin certificate and SSL Full (strict) for each
-of those names — and validates wildcard certificates (DNS-01) in those
-zones; customer domains (Cloudflare for SaaS) build on the same connection.
-Origin protection works with or without a connection.
+of those names — validates wildcard certificates (DNS-01) in those zones,
+and lets your apps' customers bring their own domains (Cloudflare for SaaS,
+below). Origin protection works with or without a connection.
 
 ### Connecting Cloudflare
 
@@ -1115,6 +1115,58 @@ ranges are the ones described under
 [Cloudflare's addresses](#connecting-cloudflare) (published at
 <https://www.cloudflare.com/ips/>); servers whose agent is older than this
 release ignore all of this until upgraded.
+
+### Customer domains (Cloudflare for SaaS)
+
+Let an app's customers use their own domains: Alice adds
+`store.alice.com CNAME shop.example.com`, Cloudflare issues the
+certificate, and her visitors reach your app with `Host: store.alice.com`
+([n79](decisions.md#n79)). Your app can add and remove its customers'
+domains itself through the API.
+
+1. **Once per zone, in Cloudflare** (only the owner can): *SSL/TLS →
+   Custom Hostnames → Enable Cloudflare for SaaS*. Cloudflare asks for a
+   payment method; 100 customer domains are included, then $0.10 each per
+   month. The connection's token needs *Zone → SSL and Certificates → Edit*
+   (in the pre-filled token) and, so Kubeify can create the fallback origin,
+   *Zone → DNS → Edit*.
+2. **The app's own domain** (e.g. `shop.example.com`) must be in that zone
+   with a **proxied** (orange cloud) record pointing at your servers: it is
+   Cloudflare's custom origin for every customer domain, so the app's own
+   certificate keeps serving them.
+3. **Switch on**: the app's *Domains* tab → *Customer domains* → pick that
+   domain → *Turn on*. Kubeify checks the zone and sets a fallback origin
+   when it has none (a proxied `kubeify-saas-fallback.<zone>` record it
+   owns). Anything left for you (Cloudflare for SaaS off, the origin record
+   missing or grey, the SSL mode Off/Flexible) is listed with a link into
+   Cloudflare's dashboard; *Check setup again* after fixing it. Turn on
+   *Behind Cloudflare* (above) too, so your app sees visitors' addresses.
+4. **Add customer domains** in the section (or from the app, below): each
+   shows the records to send the customer — the CNAME, an optional TXT that
+   validates the name before they switch, and with *TXT* certificate
+   validation the certificate's TXT record. Status turns *Active* once
+   Cloudflare validated the name and issued the certificate (minutes after
+   the CNAME is in place); you are notified if Cloudflare gives up.
+5. **From the app**: *Create a token for the app* (section menu) mints a
+   token that can only manage this app's customer domains:
+
+   ```sh
+   curl -X POST https://kubeify.example.com/api/v1/resources/<app id>/custom-hostnames \
+     -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"hostname": "store.alice.com"}'
+   ```
+
+   The answer has `records` (what the customer adds) and `state`; `GET
+   /api/v1/custom-hostnames/<id>` follows it, `DELETE` removes it.
+
+Limits: Docker mode only; one origin domain per app; customers at a zone's
+apex need a DNS provider with CNAME flattening or ALIAS records; caps
+`cloudflare.custom_hostnames_per_resource` (100) and
+`cloudflare.custom_hostnames_per_org` (1000). Whether Cloudflare's *Full
+(strict)* mode accepts the app's certificate for customer domains is
+unconfirmed (n79): if customers see Cloudflare error 526, set the zone's
+SSL mode to *Full*, or add a configuration rule with SSL *Full* for
+requests whose host is not in your zone.
 
 ## Connecting GitHub
 

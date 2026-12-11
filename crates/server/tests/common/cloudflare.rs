@@ -212,6 +212,41 @@ impl MockCloudflare {
         self.inner.lock().unwrap().calls.clone()
     }
 
+    /// Sets a custom hostname's statuses (`status`, `ssl.status`).
+    pub fn set_hostname_status(&self, hostname: &str, status: &str, ssl_status: &str) {
+        let mut i = self.inner.lock().unwrap();
+        for h in i.custom_hostnames.values_mut() {
+            if h["hostname"] == hostname {
+                h["status"] = json!(status);
+                h["ssl"]["status"] = json!(ssl_status);
+                if status == "active" {
+                    h["ownership_verification"] = Value::Null;
+                }
+            }
+        }
+    }
+
+    /// A custom hostname by name, as the mock holds it.
+    #[must_use]
+    pub fn hostname(&self, hostname: &str) -> Option<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .custom_hostnames
+            .values()
+            .find(|h| h["hostname"] == hostname)
+            .cloned()
+    }
+
+    /// Enables Cloudflare for SaaS on a zone.
+    pub fn enable_saas(&self, zone: &str) {
+        for z in &mut self.inner.lock().unwrap().zones {
+            if z.id == zone {
+                z.saas = true;
+            }
+        }
+    }
+
     /// Sets the `/ips` answer (`None`: fails).
     pub fn set_ips(&self, v4: &[&str], v6: &[&str]) {
         self.inner.lock().unwrap().ips =
@@ -660,7 +695,12 @@ async fn dispatch(
                         .settings
                         .get(&(zone.clone(), (*s).to_owned()))
                         .cloned()
-                        .unwrap_or(json!("off"));
+                        // A new zone's SSL mode is Full; other settings off.
+                        .unwrap_or(if *s == "ssl" {
+                            json!("full")
+                        } else {
+                            json!("off")
+                        });
                     ok(json!({"id": s, "value": v, "editable": true}))
                 }
                 ("PATCH", ["settings", s]) => {

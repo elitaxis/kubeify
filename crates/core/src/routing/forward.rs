@@ -42,6 +42,10 @@ pub struct OwnedRoute {
     pub www_redirect: WwwRedirect,
     /// It has an IP allowlist (own or a named middleware).
     pub restricted: bool,
+    /// Customer domains (decision n79): they reach the edge with the
+    /// route's own name as TLS name, so they are forwarded with its HTTP
+    /// routes (port 80, relays) and never as TLS names of their own.
+    pub customer_hosts: Vec<String>,
 }
 
 /// What one server forwards.
@@ -73,6 +77,8 @@ struct Entry<'a> {
     route: &'a OwnedRoute,
     hostname: String,
     https_redirect: bool,
+    /// The route's own name (not its www alias).
+    main: bool,
 }
 
 /// The forwarding plan of server `this`. `reachable`: the servers whose
@@ -90,12 +96,14 @@ pub fn plan(this: &str, routes: &[OwnedRoute], reachable: &BTreeSet<String>) -> 
             route: r,
             hostname: r.hostname.clone(),
             https_redirect: r.https_redirect,
+            main: true,
         });
         if let Some(alias) = www_alias(&r.hostname, r.www_redirect) {
             entries.push(Entry {
                 route: r,
                 hostname: alias,
                 https_redirect: false,
+                main: false,
             });
         }
     }
@@ -134,6 +142,11 @@ pub fn plan(this: &str, routes: &[OwnedRoute], reachable: &BTreeSet<String>) -> 
                 https_redirect: e.https_redirect,
                 peer: e.route.owner.clone(),
                 restricted: e.route.restricted,
+                customer_hosts: if e.main {
+                    e.route.customer_hosts.clone()
+                } else {
+                    Vec::new()
+                },
             };
             if primary == this {
                 out.relay.push(HttpForward {
@@ -159,6 +172,7 @@ mod tests {
             https_redirect: true,
             www_redirect: WwwRedirect::None,
             restricted: false,
+            customer_hosts: Vec::new(),
         }
     }
 
@@ -247,5 +261,28 @@ mod tests {
         assert!(!www.https_redirect);
         let main = p.http.iter().find(|h| h.hostname == "example.com").unwrap();
         assert!(main.https_redirect && main.restricted);
+    }
+
+    #[test]
+    fn customer_domains_travel_with_their_route_on_http_only() {
+        let mut shop = r("a", "shop.example.com", "/");
+        shop.customer_hosts = vec!["store.alice.test".into()];
+        shop.www_redirect = WwwRedirect::WwwToApex;
+        let p = plan("b", &[shop], &reach(&["a", "b"]));
+        // TLS: only the route's own names (Cloudflare sends its SNI).
+        let tls: Vec<&str> = p.tls.iter().map(|t| t.hostname.as_str()).collect();
+        assert_eq!(tls, ["shop.example.com", "www.shop.example.com"]);
+        let main = p
+            .http
+            .iter()
+            .find(|h| h.hostname == "shop.example.com")
+            .unwrap();
+        assert_eq!(main.customer_hosts, ["store.alice.test"]);
+        let www = p
+            .http
+            .iter()
+            .find(|h| h.hostname == "www.shop.example.com")
+            .unwrap();
+        assert!(www.customer_hosts.is_empty());
     }
 }

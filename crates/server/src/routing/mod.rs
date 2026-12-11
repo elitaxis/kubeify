@@ -197,7 +197,32 @@ pub async fn http_route(state: &AppState, d: &db::Domain) -> Result<HttpRoute, C
             scheme: UpstreamScheme::parse(&d.upstream_scheme),
             insecure_skip_verify: d.upstream_insecure,
         },
+        customer_hosts: Vec::new(),
     })
+}
+
+/// Customer domains (Cloudflare for SaaS, decision n79) by the resource and
+/// origin domain they ride on.
+type CustomerHosts = std::collections::BTreeMap<(kubeify_core::ResourceId, String), Vec<String>>;
+
+/// The customer domains the edges route, by resource and origin domain
+/// (exact names that pass the document's validation, at most
+/// `MAX_CUSTOMER_HOSTS` each).
+async fn customer_hosts(conn: &mut PgConnection) -> Result<CustomerHosts, CoreError> {
+    let mut out = CustomerHosts::new();
+    for r in kubeify_db::custom_hostnames::routed(conn).await? {
+        if !kubeify_core::routing::model::valid_stored_hostname(&r.hostname)
+            || r.hostname.starts_with("*.")
+            || r.hostname == r.origin_hostname
+        {
+            continue;
+        }
+        let v = out.entry((r.resource_id, r.origin_hostname)).or_default();
+        if v.len() < kubeify_core::routing::model::MAX_CUSTOMER_HOSTS {
+            v.push(r.hostname);
+        }
+    }
+    Ok(out)
 }
 
 /// A server's mesh address as the mesh allocator stored it
@@ -400,7 +425,8 @@ pub async fn document(
         .map(|d| (server, d))
         .collect();
     let attached = kubeify_db::middlewares::for_server(&mut *conn, Some(server)).await?;
-    let served = served_routes(state, rows, attached, &capable_servers).await?;
+    let customers = customer_hosts(&mut *conn).await?;
+    let served = served_routes(state, rows, attached, &capable_servers, &customers).await?;
     let mut edge_hosts = Vec::new();
     for (_, d, r) in &served.routes {
         for host in r.tls_names() {
@@ -513,6 +539,7 @@ async fn served_routes(
     rows: Vec<(ServerId, db::Domain)>,
     attached: Vec<(Uuid, i32, kubeify_db::middlewares::Middleware)>,
     capable: &std::collections::BTreeSet<ServerId>,
+    customers: &CustomerHosts,
 ) -> Result<Served, CoreError> {
     let mut by_domain: std::collections::BTreeMap<Uuid, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -537,6 +564,10 @@ async fn served_routes(
     for (owner, d) in rows {
         let mut r = http_route(state, &d).await?;
         r.middlewares = by_domain.remove(&d.id).unwrap_or_default();
+        // Customer domains ride on every path of their origin domain.
+        if let Some(c) = customers.get(&(d.resource_id, d.hostname.clone())) {
+            r.customer_hosts.clone_from(c);
+        }
         if r.middlewares.iter().any(|m| broken.contains(m)) {
             tracing::warn!(domain = %d.id, "not routing a domain whose middleware is invalid");
             continue;
@@ -588,7 +619,8 @@ async fn forwarding(
         .filter(|(owner, d)| srv.dedicated_org_id.is_none_or(|o| o == d.org_id) || *owner == srv.id)
         .collect();
     let attached = kubeify_db::middlewares::for_server(&mut *conn, None).await?;
-    let served = served_routes(state, rows, attached, capable).await?;
+    let customers = customer_hosts(&mut *conn).await?;
+    let served = served_routes(state, rows, attached, capable, &customers).await?;
     let owned: Vec<forward::OwnedRoute> = served
         .routes
         .into_iter()
@@ -605,6 +637,7 @@ async fn forwarding(
             path_prefix: r.path_prefix,
             https_redirect: r.https_redirect,
             www_redirect: r.www_redirect,
+            customer_hosts: r.customer_hosts,
         })
         .collect();
     let reachable: std::collections::BTreeSet<String> = ing.peers.keys().map(|s| key(*s)).collect();

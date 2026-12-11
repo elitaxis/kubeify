@@ -75,6 +75,7 @@ fn route(id: &str, host: &str) -> HttpRoute {
         rate_limit: None,
         middlewares: Vec::new(),
         upstream: Upstream::default(),
+        customer_hosts: Vec::new(),
     }
 }
 
@@ -306,6 +307,7 @@ async fn behind_cloudflare_the_visitor_is_seen_and_cannot_be_forged() {
             https_redirect: false,
             www_redirect: WwwRedirect::None,
             restricted: *h == "allow.example.com",
+            customer_hosts: Vec::new(),
         })
         .collect();
     let reachable = BTreeSet::from(["srv-a".to_owned(), "srv-b".to_owned()]);

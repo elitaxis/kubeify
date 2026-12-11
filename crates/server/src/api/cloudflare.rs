@@ -478,6 +478,14 @@ pub(crate) async fn delete(
 ) -> Result<(), ApiError> {
     check_confirm(confirm, &c.name)?;
     let mut m = Mutation::begin(&state.pool, caller).await?;
+    let used =
+        kubeify_db::custom_hostnames::settings_using_connection(&mut *m.conn(), c.id).await?;
+    if used > 0 {
+        return Err(CoreError::Conflict(format!(
+            "{used} resource(s) use this connection for customer domains; switch them off first"
+        ))
+        .into());
+    }
     db::delete_connection(m.conn(), c.id).await?;
     m.commit(AuditEntry::new(
         "cloudflare_connection.delete",

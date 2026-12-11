@@ -26,6 +26,8 @@
 //!   certificates read it).
 //! - [`origin_ca`]: Cloudflare Origin CA certificates (n78).
 //! - [`setup`]: the pre-filled "create token" links.
+//! - [`saas`]: customer domains through Cloudflare for SaaS (n79) and
+//!   their sync job.
 
 pub mod check;
 pub mod client;
@@ -36,6 +38,7 @@ pub mod origin_ca;
 pub mod plan;
 pub mod proxied;
 pub mod ranges;
+pub mod saas;
 pub mod setup;
 
 use std::time::Duration;
@@ -74,6 +77,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
         move |leadership| run(s.clone(), leadership),
     )));
     tasks.extend(dns::start(state, stop));
+    tasks.extend(saas::start(state, stop));
     tasks
 }
 

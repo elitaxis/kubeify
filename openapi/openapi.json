@@ -3547,6 +3547,146 @@
         }
       }
     },
+    "/api/v1/custom-hostnames/{id}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "One customer domain.",
+        "operationId": "getCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The customer domain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Removes a customer domain: it stops routing at once and is removed at\nCloudflare in the background.",
+        "operationId": "deleteCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Asks Cloudflare about a customer domain now (after the customer changed\ntheir DNS) and restarts the polling backoff.",
+        "operationId": "checkCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked (or queued, when Cloudflare is slow).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/databases/catalogue": {
       "get": {
         "tags": [
@@ -18292,6 +18432,361 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/custom-hostnames": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "A resource's customer domains with Cloudflare's statuses and the\nrecords each customer adds.",
+        "operationId": "listCustomHostnames",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Customer domains.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Adds a customer domain: Kubeify creates the custom hostname at\nCloudflare (custom origin = the resource's origin domain) and answers\nwith the records the customer adds. It routes once Cloudflare accepted\nit; Cloudflare sends traffic once the customer's CNAME is in place and\nthe certificate is issued.",
+        "operationId": "createCustomHostname",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCustomHostname"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created at Cloudflare.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid host name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Cloudflare could not be reached; nothing was kept.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Customer domains of a resource: on or off, and what is missing.",
+        "operationId": "getCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Switches customer domains on (or moves them to another of the\nresource's domains in the same zone) and checks the zone: Kubeify sets\na fallback origin where none exists and reports what only the owner can\ndo in Cloudflare (enable Cloudflare for SaaS, proxy the origin record).",
+        "operationId": "setCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CustomHostnameSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "On; `status`/`problems` say what is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains exist in another zone, or the resource cannot have them (database, Kubernetes).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (unknown connection, domain not the resource's or not in the zone).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Switches customer domains off: every customer domain is removed at\nCloudflare (in the background) and stops routing at once.",
+        "operationId": "disableCustomHostnames",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Off."
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access), or not on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings/check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Checks the zone's setup again now (after fixing something in\nCloudflare).",
+        "operationId": "checkCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access), or not on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/deploy": {
       "post": {
         "tags": [
@@ -26063,6 +26558,14 @@
             "type": "string",
             "description": "Non-secret prefix (`kbt_` + 8 characters) to recognize it."
           },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The only resource the token may act on (None: every target its\npermissions allow)."
+          },
           "status": {
             "type": "string",
             "description": "`active`, `expired` or `revoked`."
@@ -29601,6 +30104,27 @@
         },
         "additionalProperties": false
       },
+      "CreateCustomHostname": {
+        "type": "object",
+        "description": "Add a customer domain.",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "certificate_validation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`http` (default: automatic once the customer's CNAME is in place) or\n`txt` (the customer adds a TXT record, so the certificate exists\nbefore they switch the CNAME)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The customer's host name (`store.alice.test`; no wildcards, not in\nthe resource's own zone)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateDatabaseRequest": {
         "type": "object",
         "description": "Create a database.",
@@ -30138,6 +30662,14 @@
             },
             "description": "Org permission strings (see `GET /permissions`)."
           },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Restrict the token to one resource: it grants nothing anywhere else,\ntakes only resource permissions the caller holds on that resource,\nand no instance permissions (e.g. an app's own token with\n`custom_hostname:manage` for its customer domains)."
+          },
           "totp_code": {
             "type": [
               "string",
@@ -30644,6 +31176,264 @@
           }
         }
       },
+      "CustomHostnameList": {
+        "type": "object",
+        "description": "A resource's customer domains.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "cname_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What customers point their CNAME at (null: customer domains off)."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomHostnameView"
+            },
+            "description": "Customer domains, newest first."
+          }
+        }
+      },
+      "CustomHostnameSettingsRequest": {
+        "type": "object",
+        "description": "Switch customer domains on.",
+        "required": [
+          "connection_id",
+          "origin_hostname"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A Cloudflare connection of the resource's org (or of the instance,\nfor instance admins)."
+          },
+          "origin_hostname": {
+            "type": "string",
+            "description": "One of the resource's own domains (exact name, routed at `/`) in a\nzone of that connection: Cloudflare's custom origin for customer\ndomains and the CNAME target customers use. It must be a proxied\nrecord in the zone."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CustomHostnameSettingsView": {
+        "type": "object",
+        "description": "Customer domains of a resource: on or off, where, and what is missing.",
+        "required": [
+          "enabled",
+          "status",
+          "problems",
+          "count",
+          "max_per_resource",
+          "org_count",
+          "max_per_org",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomerDomainCandidate"
+            },
+            "description": "Zones and domains it could be switched on with (callers with\n`domain:manage` only; empty otherwise)."
+          },
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last setup check."
+          },
+          "cname_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What customers point their CNAME at (the origin domain)."
+          },
+          "connection_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "connection_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Connection name."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains of this resource."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Switched on."
+          },
+          "max_per_org": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most customer domains of the organization.",
+            "minimum": 0
+          },
+          "max_per_resource": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most customer domains this resource may have.",
+            "minimum": 0
+          },
+          "org_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains of the organization."
+          },
+          "origin_hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resource's own domain: Cloudflare's custom origin for customer\ndomains."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupProblem"
+            },
+            "description": "What is missing, and where to fix it."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ready`, `action_required` (see `problems`), `error` (Cloudflare\ncould not be asked), `off`."
+          },
+          "zone_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zone."
+          },
+          "zone_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zone name."
+          }
+        }
+      },
+      "CustomHostnameView": {
+        "type": "object",
+        "description": "A customer domain.",
+        "required": [
+          "id",
+          "hostname",
+          "state",
+          "certificate_validation",
+          "records",
+          "errors",
+          "created_at",
+          "next_check_at"
+        ],
+        "properties": {
+          "activated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it became active."
+          },
+          "certificate_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate expiry."
+          },
+          "certificate_validation": {
+            "type": "string",
+            "description": "Certificate validation: `http` (automatic once the CNAME is in\nplace) or `txt` (a TXT record, so the certificate exists before the\nswitch)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cloudflare's validation errors."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The customer's host name."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last time Kubeify asked Cloudflare."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last failed call to Cloudflare, if the last one failed."
+          },
+          "next_check_at": {
+            "type": "string",
+            "description": "Next time Kubeify asks."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomerRecord"
+            },
+            "description": "What the customer adds, in their DNS (or on their site for `HTTP`)."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Resource (null: the resource is gone; removal at Cloudflare pending)."
+          },
+          "ssl_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's certificate status (`initializing`,\n`pending_validation`, `pending_issuance`, `active`, ...)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending` (validation or certificate under way), `active` (serving),\n`failed` (see `errors`), `deleting`."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's hostname status (`pending`, `active`, `moved`,\n`blocked`, ...)."
+          }
+        }
+      },
       "CustomMetric": {
         "type": "object",
         "description": "A per-pod custom metric target.",
@@ -30662,6 +31452,78 @@
           }
         },
         "additionalProperties": false
+      },
+      "CustomerDomainCandidate": {
+        "type": "object",
+        "description": "A zone and domain customer domains can ride on.",
+        "required": [
+          "connection_id",
+          "connection_name",
+          "zone_id",
+          "zone_name",
+          "origin_hostname",
+          "custom_hostnames"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "connection_name": {
+            "type": "string",
+            "description": "Connection name."
+          },
+          "custom_hostnames": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "What the connection's last check found for custom hostnames on the\nzone: `granted`, `unavailable` (Cloudflare for SaaS not enabled),\n`denied`, `unknown`."
+          },
+          "origin_hostname": {
+            "type": "string",
+            "description": "The resource's domain in that zone."
+          },
+          "zone_id": {
+            "type": "string",
+            "description": "Zone."
+          },
+          "zone_name": {
+            "type": "string",
+            "description": "Zone name."
+          }
+        }
+      },
+      "CustomerRecord": {
+        "type": "object",
+        "description": "A DNS record (or HTTP token) the customer puts in place.",
+        "required": [
+          "type",
+          "name",
+          "value",
+          "purpose",
+          "required"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Record name (`HTTP`: the URL)."
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`routing` (sends the traffic), `ownership` (proves the name is\ntheirs before the switch), `certificate` (lets Cloudflare issue the\ncertificate)."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Needed (false: optional, e.g. ownership before the CNAME switch)."
+          },
+          "type": {
+            "type": "string",
+            "description": "`CNAME`, `TXT` or `HTTP` (a file the customer serves)."
+          },
+          "value": {
+            "type": "string",
+            "description": "Record value (`HTTP`: the body)."
+          }
+        }
       },
       "DatabaseList": {
         "type": "object",
@@ -46428,6 +47290,36 @@
           }
         },
         "additionalProperties": false
+      },
+      "SetupProblem": {
+        "type": "object",
+        "description": "Something the zone or the resource lacks for customer domains.",
+        "required": [
+          "kind",
+          "message",
+          "blocking"
+        ],
+        "properties": {
+          "action_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where to fix it (Cloudflare's dashboard), when known."
+          },
+          "blocking": {
+            "type": "boolean",
+            "description": "Customer domains cannot work until it is fixed."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `fallback_origin`, `fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in words."
+          }
+        }
       },
       "SetupRequest": {
         "type": "object",

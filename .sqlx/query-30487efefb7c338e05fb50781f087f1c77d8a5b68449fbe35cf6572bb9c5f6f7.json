@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, permissions,\n                                   instance_permissions, expires_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           RETURNING id AS \"id: ApiTokenId\", user_id AS \"user_id: UserId\", name, prefix,\n                     permissions, instance_permissions, expires_at, created_at, last_used_at,\n                     host(last_used_ip) AS last_used_ip, revoked_at",
+  "query": "SELECT t.id AS \"id: ApiTokenId\", t.user_id AS \"user_id: UserId\", t.name, t.prefix,\n                  t.permissions, t.instance_permissions, t.expires_at, t.created_at,\n                  t.last_used_at, host(t.last_used_ip) AS last_used_ip, t.revoked_at,\n                  t.resource_id AS \"resource_id: ResourceId\"\n           FROM api_tokens t JOIN users u ON u.id = t.user_id\n           WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now()\n             AND u.status = 'active' AND u.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -118,18 +118,22 @@
             "name": "revoked_at"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "resource_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Uuid",
-        "Text",
-        "Text",
-        "Bytea",
-        "TextArray",
-        "TextArray",
-        "Timestamptz"
+        "Bytea"
       ]
     },
     "nullable": [
@@ -143,8 +147,9 @@
       false,
       true,
       null,
+      true,
       true
     ]
   },
-  "hash": "0beabe45ed94d6674b6601146a187295918d2589601ac7b0654d6a6a148dd43e"
+  "hash": "30487efefb7c338e05fb50781f087f1c77d8a5b68449fbe35cf6572bb9c5f6f7"
 }

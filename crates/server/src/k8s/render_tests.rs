@@ -175,6 +175,7 @@ impl Fixture {
                 }),
                 middlewares: Vec::new(),
                 upstream: Default::default(),
+                customer_hosts: Vec::new(),
             }],
             tls: vec![Tls {
                 certificate_id: Uuid::from_u128(0xce),

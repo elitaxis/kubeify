@@ -1179,6 +1179,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/custom-hostnames/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One customer domain. */
+        get: operations["getCustomHostname"];
+        put?: never;
+        post?: never;
+        /**
+         * Removes a customer domain: it stops routing at once and is removed at
+         *     Cloudflare in the background.
+         */
+        delete: operations["deleteCustomHostname"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/custom-hostnames/{id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks Cloudflare about a customer domain now (after the customer changed
+         *     their DNS) and restarts the polling backoff.
+         */
+        post: operations["checkCustomHostname"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/databases/catalogue": {
         parameters: {
             query?: never;
@@ -5033,6 +5074,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/custom-hostnames": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A resource's customer domains with Cloudflare's statuses and the
+         *     records each customer adds.
+         */
+        get: operations["listCustomHostnames"];
+        put?: never;
+        /**
+         * Adds a customer domain: Kubeify creates the custom hostname at
+         *     Cloudflare (custom origin = the resource's origin domain) and answers
+         *     with the records the customer adds. It routes once Cloudflare accepted
+         *     it; Cloudflare sends traffic once the customer's CNAME is in place and
+         *     the certificate is issued.
+         */
+        post: operations["createCustomHostname"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Customer domains of a resource: on or off, and what is missing. */
+        get: operations["getCustomHostnameSettings"];
+        /**
+         * Switches customer domains on (or moves them to another of the
+         *     resource's domains in the same zone) and checks the zone: Kubeify sets
+         *     a fallback origin where none exists and reports what only the owner can
+         *     do in Cloudflare (enable Cloudflare for SaaS, proxy the origin record).
+         */
+        put: operations["setCustomHostnameSettings"];
+        post?: never;
+        /**
+         * Switches customer domains off: every customer domain is removed at
+         *     Cloudflare (in the background) and stops routing at once.
+         */
+        delete: operations["disableCustomHostnames"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks the zone's setup again now (after fixing something in
+         *     Cloudflare).
+         */
+        post: operations["checkCustomHostnameSettings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/deploy": {
         parameters: {
             query?: never;
@@ -7227,6 +7342,12 @@ export interface components {
             permissions: string[];
             /** @description Non-secret prefix (`kbt_` + 8 characters) to recognize it. */
             prefix: string;
+            /**
+             * Format: uuid
+             * @description The only resource the token may act on (None: every target its
+             *     permissions allow).
+             */
+            resource_id?: string | null;
             /** @description `active`, `expired` or `revoked`. */
             status: string;
         };
@@ -8844,6 +8965,20 @@ export interface components {
             /** @description Name (default `Cloudflare`, or the token's account name). */
             name?: string | null;
         };
+        /** @description Add a customer domain. */
+        CreateCustomHostname: {
+            /**
+             * @description `http` (default: automatic once the customer's CNAME is in place) or
+             *     `txt` (the customer adds a TXT record, so the certificate exists
+             *     before they switch the CNAME).
+             */
+            certificate_validation?: string | null;
+            /**
+             * @description The customer's host name (`store.alice.test`; no wildcards, not in
+             *     the resource's own zone).
+             */
+            hostname: string;
+        };
         /** @description Create a database. */
         CreateDatabaseRequest: {
             /** @description Deploy right away (default true). */
@@ -9085,6 +9220,14 @@ export interface components {
             passkey?: components["schemas"]["PasskeyProof"] | null;
             /** @description Org permission strings (see `GET /permissions`). */
             permissions?: string[];
+            /**
+             * Format: uuid
+             * @description Restrict the token to one resource: it grants nothing anywhere else,
+             *     takes only resource permissions the caller holds on that resource,
+             *     and no instance permissions (e.g. an app's own token with
+             *     `custom_hostname:manage` for its customer domains).
+             */
+            resource_id?: string | null;
             /** @description Re-authentication: a current TOTP code. */
             totp_code?: string | null;
         };
@@ -9330,6 +9473,138 @@ export interface components {
              */
             number: number;
         };
+        /** @description A resource's customer domains. */
+        CustomHostnameList: {
+            /** @description What customers point their CNAME at (null: customer domains off). */
+            cname_target?: string | null;
+            /** @description Customer domains, newest first. */
+            items: components["schemas"]["CustomHostnameView"][];
+        };
+        /** @description Switch customer domains on. */
+        CustomHostnameSettingsRequest: {
+            /**
+             * Format: uuid
+             * @description A Cloudflare connection of the resource's org (or of the instance,
+             *     for instance admins).
+             */
+            connection_id: string;
+            /**
+             * @description One of the resource's own domains (exact name, routed at `/`) in a
+             *     zone of that connection: Cloudflare's custom origin for customer
+             *     domains and the CNAME target customers use. It must be a proxied
+             *     record in the zone.
+             */
+            origin_hostname: string;
+        };
+        /** @description Customer domains of a resource: on or off, where, and what is missing. */
+        CustomHostnameSettingsView: {
+            /**
+             * @description Zones and domains it could be switched on with (callers with
+             *     `domain:manage` only; empty otherwise).
+             */
+            candidates: components["schemas"]["CustomerDomainCandidate"][];
+            /** @description Last setup check. */
+            checked_at?: string | null;
+            /** @description What customers point their CNAME at (the origin domain). */
+            cname_target?: string | null;
+            /**
+             * Format: uuid
+             * @description Connection.
+             */
+            connection_id?: string | null;
+            /** @description Connection name. */
+            connection_name?: string | null;
+            /**
+             * Format: int64
+             * @description Customer domains of this resource.
+             */
+            count: number;
+            /** @description Switched on. */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Most customer domains of the organization.
+             */
+            max_per_org: number;
+            /**
+             * Format: int32
+             * @description Most customer domains this resource may have.
+             */
+            max_per_resource: number;
+            /**
+             * Format: int64
+             * @description Customer domains of the organization.
+             */
+            org_count: number;
+            /**
+             * @description The resource's own domain: Cloudflare's custom origin for customer
+             *     domains.
+             */
+            origin_hostname?: string | null;
+            /** @description What is missing, and where to fix it. */
+            problems: components["schemas"]["SetupProblem"][];
+            /**
+             * @description `ready`, `action_required` (see `problems`), `error` (Cloudflare
+             *     could not be asked), `off`.
+             */
+            status: string;
+            /** @description Zone. */
+            zone_id?: string | null;
+            /** @description Zone name. */
+            zone_name?: string | null;
+        };
+        /** @description A customer domain. */
+        CustomHostnameView: {
+            /** @description When it became active. */
+            activated_at?: string | null;
+            /** @description Certificate expiry. */
+            certificate_expires_at?: string | null;
+            /**
+             * @description Certificate validation: `http` (automatic once the CNAME is in
+             *     place) or `txt` (a TXT record, so the certificate exists before the
+             *     switch).
+             */
+            certificate_validation: string;
+            /** @description Created. */
+            created_at: string;
+            /** @description Cloudflare's validation errors. */
+            errors: string[];
+            /** @description The customer's host name. */
+            hostname: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Last time Kubeify asked Cloudflare. */
+            last_checked_at?: string | null;
+            /** @description The last failed call to Cloudflare, if the last one failed. */
+            last_error?: string | null;
+            /** @description Next time Kubeify asks. */
+            next_check_at: string;
+            /** @description What the customer adds, in their DNS (or on their site for `HTTP`). */
+            records: components["schemas"]["CustomerRecord"][];
+            /**
+             * Format: uuid
+             * @description Resource (null: the resource is gone; removal at Cloudflare pending).
+             */
+            resource_id?: string | null;
+            /**
+             * @description Cloudflare's certificate status (`initializing`,
+             *     `pending_validation`, `pending_issuance`, `active`, ...).
+             */
+            ssl_status?: string | null;
+            /**
+             * @description `pending` (validation or certificate under way), `active` (serving),
+             *     `failed` (see `errors`), `deleting`.
+             */
+            state: string;
+            /**
+             * @description Cloudflare's hostname status (`pending`, `active`, `moved`,
+             *     `blocked`, ...).
+             */
+            status?: string | null;
+        };
         /** @description A per-pod custom metric target. */
         CustomMetric: {
             /** @description Metric name as the metrics adapter serves it. */
@@ -9339,6 +9614,45 @@ export interface components {
              *     `500m`).
              */
             target_average_value: string;
+        };
+        /** @description A zone and domain customer domains can ride on. */
+        CustomerDomainCandidate: {
+            /**
+             * Format: uuid
+             * @description Connection.
+             */
+            connection_id: string;
+            /** @description Connection name. */
+            connection_name: string;
+            /**
+             * @description What the connection's last check found for custom hostnames on the
+             *     zone: `granted`, `unavailable` (Cloudflare for SaaS not enabled),
+             *     `denied`, `unknown`.
+             */
+            custom_hostnames: components["schemas"]["CloudflareGrant"];
+            /** @description The resource's domain in that zone. */
+            origin_hostname: string;
+            /** @description Zone. */
+            zone_id: string;
+            /** @description Zone name. */
+            zone_name: string;
+        };
+        /** @description A DNS record (or HTTP token) the customer puts in place. */
+        CustomerRecord: {
+            /** @description Record name (`HTTP`: the URL). */
+            name: string;
+            /**
+             * @description `routing` (sends the traffic), `ownership` (proves the name is
+             *     theirs before the switch), `certificate` (lets Cloudflare issue the
+             *     certificate).
+             */
+            purpose: string;
+            /** @description Needed (false: optional, e.g. ownership before the CNAME switch). */
+            required: boolean;
+            /** @description `CNAME`, `TXT` or `HTTP` (a file the customer serves). */
+            type: string;
+            /** @description Record value (`HTTP`: the body). */
+            value: string;
         };
         /** @description Databases of an environment. */
         DatabaseList: {
@@ -17072,6 +17386,21 @@ export interface components {
              */
             rotate?: boolean;
         };
+        /** @description Something the zone or the resource lacks for customer domains. */
+        SetupProblem: {
+            /** @description Where to fix it (Cloudflare's dashboard), when known. */
+            action_url?: string | null;
+            /** @description Customer domains cannot work until it is fixed. */
+            blocking: boolean;
+            /**
+             * @description `saas_not_enabled`, `token_permission`, `origin_record_missing`,
+             *     `origin_not_proxied`, `fallback_origin`, `fallback_pending`,
+             *     `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`.
+             */
+            kind: string;
+            /** @description What to do, in words. */
+            message: string;
+        };
         /** @description Create the first admin. */
         SetupRequest: {
             /** @description Owner's display name. */
@@ -18700,6 +19029,7 @@ export type SchemaCopyView = components['schemas']['CopyView'];
 export type SchemaCreateAcmeCertificate = components['schemas']['CreateAcmeCertificate'];
 export type SchemaCreateBackupRequest = components['schemas']['CreateBackupRequest'];
 export type SchemaCreateCloudflareConnection = components['schemas']['CreateCloudflareConnection'];
+export type SchemaCreateCustomHostname = components['schemas']['CreateCustomHostname'];
 export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
 export type SchemaCreateDestinationRequest = components['schemas']['CreateDestinationRequest'];
 export type SchemaCreateDnsProvider = components['schemas']['CreateDnsProvider'];
@@ -18726,7 +19056,13 @@ export type SchemaCronRunList = components['schemas']['CronRunList'];
 export type SchemaCronRunLogs = components['schemas']['CronRunLogs'];
 export type SchemaCronRunView = components['schemas']['CronRunView'];
 export type SchemaCurrentReleaseView = components['schemas']['CurrentReleaseView'];
+export type SchemaCustomHostnameList = components['schemas']['CustomHostnameList'];
+export type SchemaCustomHostnameSettingsRequest = components['schemas']['CustomHostnameSettingsRequest'];
+export type SchemaCustomHostnameSettingsView = components['schemas']['CustomHostnameSettingsView'];
+export type SchemaCustomHostnameView = components['schemas']['CustomHostnameView'];
 export type SchemaCustomMetric = components['schemas']['CustomMetric'];
+export type SchemaCustomerDomainCandidate = components['schemas']['CustomerDomainCandidate'];
+export type SchemaCustomerRecord = components['schemas']['CustomerRecord'];
 export type SchemaDatabaseList = components['schemas']['DatabaseList'];
 export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
@@ -19133,6 +19469,7 @@ export type SchemaSessionUser = components['schemas']['SessionUser'];
 export type SchemaSessionView = components['schemas']['SessionView'];
 export type SchemaSetEnvironmentRuntime = components['schemas']['SetEnvironmentRuntime'];
 export type SchemaSetRecoveryKeyRequest = components['schemas']['SetRecoveryKeyRequest'];
+export type SchemaSetupProblem = components['schemas']['SetupProblem'];
 export type SchemaSetupRequest = components['schemas']['SetupRequest'];
 export type SchemaSetupStatusView = components['schemas']['SetupStatusView'];
 export type SchemaSeverityCounts = components['schemas']['SeverityCounts'];
@@ -21828,6 +22165,118 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CronRunLogs"];
+                };
+            };
+        };
+    };
+    getCustomHostname: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Customer domain ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The customer domain. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameView"];
+                };
+            };
+            /** @description No such customer domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCustomHostname: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Customer domain ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing custom_hostname:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such customer domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkCustomHostname: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Customer domain ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked (or queued, when Cloudflare is slow). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameView"];
+                };
+            };
+            /** @description Missing custom_hostname:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such customer domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -33033,6 +33482,285 @@ export interface operations {
             };
             /** @description Invalid schedule, time zone, command, ... */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listCustomHostnames: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Customer domains. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameList"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createCustomHostname: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCustomHostname"];
+            };
+        };
+        responses: {
+            /** @description Created at Cloudflare. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameView"];
+                };
+            };
+            /** @description Missing custom_hostname:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid host name. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Cloudflare could not be reached; nothing was kept. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getCustomHostnameSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameSettingsView"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setCustomHostnameSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomHostnameSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description On; `status`/`problems` say what is missing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameSettingsView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Customer domains exist in another zone, or the resource cannot have them (database, Kubernetes). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (unknown connection, domain not the resource's or not in the zone). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableCustomHostnames: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Off. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access), or not on. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkCustomHostnameSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameSettingsView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access), or not on. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

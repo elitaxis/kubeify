@@ -28,6 +28,7 @@ import { middlewaresPath } from "@/features/certs/middlewares"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
+import { CustomerDomains } from "./customer-domains"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -265,6 +266,7 @@ function DomainsPanel() {
           <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
         ) : null}
       </Section>
+      {resource.kind === "app" || resource.kind === "service" ? <CustomerDomains /> : null}
       {editing ? (
         <DomainDialog
           key={editing === "new" ? "new" : editing.id}

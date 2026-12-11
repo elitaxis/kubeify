@@ -466,7 +466,8 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   instance_permissions?: [...], expires_in_days, current_password? |
   totp_code?}` → `201 {token, ...}` (show `token` once; re-authentication
   as for TOTP; offer only `GET /me/permissions` → `held_anywhere`, others
-  get `422` with code `permission_not_held`); `DELETE /me/tokens/{id}`. While the instance requires
+  get `422` with code `permission_not_held`; `resource_id` limits the token
+  to one resource, see "Customer domains" below); `DELETE /me/tokens/{id}`. While the instance requires
   2FA, the tokens of a user without TOTP or a passkey are refused with
   `403 reason: two_factor_setup_required` until they enroll.
 - Leaving an org (`DELETE /memberships/{own id}`) needs the browser session
@@ -1292,6 +1293,65 @@ expires within 14 days.
   connection" with *Test connection* and *Manage in Cloudflare settings*;
   *Add DNS provider* no longer offers Cloudflare and links to the
   Cloudflare page.
+
+### Customer domains (Cloudflare for SaaS, n79): routes
+
+Tag `routing`. An app's customers bring their own domains: Kubeify creates
+each as a Cloudflare custom hostname whose custom origin is one of the
+app's own domains, so the customer adds `CNAME <their name> → <the app's
+domain>` and Cloudflare issues their certificate. Writes are audited
+(`custom_hostnames.enable`, `.disable`, `custom_hostname.create`,
+`.delete`; system entries `custom_hostname.failed`,
+`custom_hostnames.disable` when a resource was deleted).
+
+| Method and path | What |
+|---|---|
+| `GET /resources/{id}/custom-hostnames/settings` | `custom_hostname:manage` or `resource:read`. `{enabled, connection_id, connection_name, zone_id, zone_name, origin_hostname, cname_target, status, problems, checked_at, count, max_per_resource, org_count, max_per_org, candidates}`. `status`: `off`, `ready`, `action_required` (a blocking problem), `error` (Cloudflare unreachable). `problems`: `[{kind, message, blocking, action_url?}]`, kinds `saas_not_enabled` (enable it in Cloudflare's dashboard: needs a payment method), `token_permission`, `origin_record_missing`, `origin_not_proxied`, `fallback_origin`, `fallback_pending`, `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`. `candidates` (callers with `domain:manage`): the resource's exact domains routed at `/` that lie in a zone of a usable connection, with the zone's last-checked `custom_hostnames` grant. |
+| `PUT /resources/{id}/custom-hostnames/settings` | `domain:manage`. `{connection_id, origin_hostname}`: switch on (apps and services, Docker mode; the connection is the resource's org's, or the instance's for instance admins). Checks the zone at once (≤ 20 s; the job finishes a slow one) and sets a fallback origin when the zone has none (`kubeify-saas-fallback.<zone>`, a proxied record Kubeify owns). `409` when customer domains exist under another zone or origin, for a database or Kubernetes environment; `422` (`not_found`, `not_a_domain`, `not_in_zone`, `zone_apex`). |
+| `DELETE /resources/{id}/custom-hostnames/settings` | `domain:manage`. Switch off: every customer domain stops routing at once and is removed at Cloudflare in the background. `204`. |
+| `POST /resources/{id}/custom-hostnames/settings/check` | `domain:manage`. Re-runs the zone check; returns the settings. |
+| `GET /resources/{id}/custom-hostnames` | `custom_hostname:manage` or `resource:read`. `{items, cname_target}`. |
+| `POST /resources/{id}/custom-hostnames` | `custom_hostname:manage`. `{hostname, certificate_validation?: "http" \| "txt"}` (default `http`: automatic once the CNAME is in place; `txt`: a TXT record so the certificate exists before the switch). Created at Cloudflare in the request; `201` with the view. `409`: customer domains off, the name taken (another customer domain, a domain or redirect of any org, the panel, the public base URL, an instance or org wildcard base, under another org's wildcard), a cap reached (`cloudflare.custom_hostnames_per_resource` / `_per_org`), Cloudflare refused it (message included). `422`: invalid name, wildcard (`wildcard`), in the app's own zone (`own_zone`). `503`: Cloudflare unreachable (nothing kept). |
+| `GET /custom-hostnames/{id}`, `DELETE /custom-hostnames/{id}` | Read (`custom_hostname:manage` or `resource:read`); remove (`custom_hostname:manage`, `204`: stops routing at once, removed at Cloudflare in the background). |
+| `POST /custom-hostnames/{id}/check` | `custom_hostname:manage`. Asks Cloudflare now and restarts the polling backoff; returns the view. |
+
+The view (`CustomHostnameView`): `id`, `resource_id`, `hostname`, `state`
+(`pending`, `active`, `failed`, `deleting`), Cloudflare's `status` and
+`ssl_status`, `certificate_validation`, `records` — `[{type, name, value,
+purpose, required}]`: `CNAME <hostname> → <origin>` (`routing`, required),
+`TXT _cf-custom-hostname.<hostname>` (`ownership`, optional: validates the
+name before the CNAME switch), certificate `TXT` records (`certificate`,
+required with `txt`) —, `errors` (Cloudflare's), `last_error` (the last
+failed call), `certificate_expires_at`, `created_at`, `activated_at`,
+`last_checked_at`, `next_check_at`.
+
+**The app's own token.** `POST /me/tokens` takes `resource_id`: the token
+then acts on that resource only (any other target: `403`/`404`), takes only
+resource-level permissions the caller holds there, and no instance
+permissions (`422` `not_a_resource_permission`, `permission_not_held`,
+`not_allowed`). With `permissions: ["custom_hostname:manage"]` the app can
+list, add, check and remove its customer domains and nothing else. Tokens
+show `resource_id` in `GET /me/tokens`.
+
+Notifications (group `cloudflare`): `cloudflare.custom_hostname_failed`
+(Cloudflare stopped validating it: `moved`, `blocked`, `deleted`) and
+`cloudflare.custom_hostname_certificate` (certificate timed out, expired,
+deleted), once per state.
+
+### Customer domains screen (n79)
+
+On a resource's **Domains** tab (apps and services), a *Customer domains*
+section: off, it explains the feature and offers the app's domains in
+connected zones ("Customers point their CNAME at …", marked when the zone
+has no Cloudflare for SaaS yet) and *Turn on*; on, the CNAME target
+(copyable), the setup status, each problem as a notice with *Open in
+Cloudflare*, the table of customer domains (status with Cloudflare's
+hostname and certificate status, polled while validating), *Add customer
+domain* (name, certificate validation), per row *Instructions for the
+customer…* (each record copyable, plus all of it as text to send), *Check
+now*, *Remove…*; the menu has *Check setup again*, *Create a token for the
+app…* (re-authentication, then the token once with an example request) and
+*Turn off…*.
 
 ### Certificates screens (Phase 5)
 

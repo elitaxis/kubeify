@@ -2153,6 +2153,53 @@ proxied name answers only with a client certificate from the origin-pull CA
 (inline in the TLS options), a grey name and unknown names on the same edge
 answer everyone, and through a second edge passing the name through over
 the mesh (n60) the owner checks the certificate end to end.
+## Customer domains: Cloudflare for SaaS (n79)
+
+```text
+ customer DNS: store.alice.test CNAME shop.example.com (proxied, SaaS zone)
+        │
+ Cloudflare edge: custom hostname store.alice.test
+        │  custom_origin_server = shop.example.com  →  SNI shop.example.com
+        │                                              Host store.alice.test
+        ▼
+ any edge :443 ── TCP HostSNI(shop.example.com) passthrough (n60) ──▶ owner meshsecure
+                                                                       └─ HTTPS router
+                                                (Host(shop) || Host(store.alice.test)),
+                                                 the app's certificate, its middlewares
+```
+
+- **Data.** `customer_domain_settings` (one per resource: connection,
+  zone, origin domain, setup status and problems), `custom_hostnames`
+  (one per customer domain: Cloudflare ID, Kubeify state `pending` /
+  `active` / `failed` / `deleting`, Cloudflare's statuses, ownership and
+  certificate records, polling backoff, alert keys; `resource_id` set to
+  NULL when the resource is purged, so removal at Cloudflare still
+  happens), `cloudflare_saas_zones` (the zone's fallback origin and whether
+  Kubeify set it / created its record). `api_tokens.resource_id` limits a
+  token to one resource (`TokenScopes::resource`).
+- **Routing.** `routing::document` loads the routed customer domains once
+  (`custom_hostnames::routed`: accepted by Cloudflare, not being removed,
+  settings present) and `served_routes` puts them on every route of their
+  resource whose host name is the origin (`HttpRoute.customer_hosts`);
+  `forward::plan` copies them onto the route's port 80 forwards and relays
+  (`HttpForward.customer_hosts`), never onto TLS forwards (the SNI is the
+  origin's). `traefik::route_rule` ORs them into the route's `Host` matcher
+  for every router of the route (local, `-cf`, `meshweb`, forwards,
+  relays). Both fields are skipped in JSON when empty. Changes kick the
+  resource's server and `peers_changed` (every server's forwarding may
+  carry them). The origin protection planner (n77) counts customer names
+  as proxied.
+- **Lifecycle** (`cloudflare::saas`). Create: row committed under the
+  hostname locks, then `POST custom_hostnames` in the request (failure
+  removes the row); the answer's records and statuses are stored
+  (`observe`). The `cloudflare_saas` leader polls due rows (`next_delay`:
+  pending `poll_interval·2^n` ≤ 30 min, active 12 h, failed 6 h, final
+  never), alerts once per failed state, removes `deleting` rows at
+  Cloudflare (retry with backoff), disables settings of deleted resources,
+  re-checks setups (10 min while action is needed, daily when ready) and
+  cleans up zones nothing uses (`delete_fallback_origin` only while it is
+  Kubeify's; `ensure_owned_record` / `remove_owned_record` only touch
+  records carrying n76's marker — a stand-in for n78's managed records).
 
 ## Kubernetes access contract (Phase 6, shared)
 

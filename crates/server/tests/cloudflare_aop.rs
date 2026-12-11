@@ -132,6 +132,7 @@ fn route(id: &str, host: &str) -> HttpRoute {
         rate_limit: None,
         middlewares: Vec::new(),
         upstream: Upstream::default(),
+        customer_hosts: Vec::new(),
     }
 }
 
@@ -244,6 +245,7 @@ async fn proxied_names_require_cloudflares_client_certificate() {
             https_redirect: false,
             www_redirect: WwwRedirect::None,
             restricted: false,
+            customer_hosts: Vec::new(),
         })
         .collect();
     let plan = forward::plan(

@@ -137,6 +137,7 @@ fn route(id: &str, host: &str, path: &str) -> HttpRoute {
         rate_limit: None,
         middlewares: Vec::new(),
         upstream: Upstream::default(),
+        customer_hosts: Vec::new(),
     }
 }
 
@@ -266,6 +267,7 @@ async fn unknown_host_names_get_the_page_and_nothing_else_changes() {
                 peer: "srv-b".into(),
                 https_redirect: false,
                 restricted: false,
+                customer_hosts: Vec::new(),
             }],
             ..Forwarding::default()
         },

@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n77`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n79`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -3424,3 +3424,176 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name to the origin (documented for Full (strict)), and the 81053
     answer to a CNAME next to other records (the mock follows the
     documented behaviour).
+- <a id="n79"></a>**2026-12-11, spec §6 (routing, certificates): customer
+  domains through Cloudflare for SaaS** (Cloudflare integration, phase D;
+  builds on [n76](#n76), [n77](#n77) and [n60](#n60); phase B, n78, runs
+  in parallel). The owner's scenario: an app on Kubeify (`shop`, at
+  `shop.example.com`) lets *its customers* bring their domains — Alice adds
+  `store.alice.com CNAME shop.example.com`, Cloudflare issues the
+  customer-facing certificate, and requests reach the app with
+  `Host: store.alice.com`; the app adds and removes its customers' domains
+  itself through Kubeify's API with a narrowly scoped token.
+  - **Verified in Cloudflare's public docs (2026-12-11).** *Plans*
+    (Cloudflare for SaaS plans page): available on Free, Pro, Business
+    (Enterprise via the account team), 100 custom hostnames included, then
+    $0.10 each up to 50,000; **custom origin server on every plan**; **SNI
+    rewrite for custom origin: Enterprise only** (an entitlement); custom
+    metadata, wildcard custom hostnames, custom certificates: Enterprise.
+    *Enabling* is a dashboard step (SSL/TLS → Custom Hostnames → Enable;
+    non-Enterprise accounts must add a payment method) — no API, so
+    Kubeify only detects it (a read of `/zones/{id}/custom_hostnames`
+    refused as not entitled) and links the page. *Fallback origin*: a
+    proxied A/AAAA/CNAME record in the zone, set with `PUT
+    /zones/{id}/custom_hostnames/fallback_origin` `{origin}`; status goes
+    to `active` once deployed (changing it is non-disruptive). *Create*:
+    `POST /zones/{id}/custom_hostnames` `{hostname, ssl: {method: http |
+    txt | email, type: dv, settings: {min_tls_version}}, custom_origin_server,
+    custom_origin_sni}`; the custom origin must be a name with a proxied
+    A/AAAA/CNAME record in the zone (no IPs, no wildcard record); the zone
+    apex must not be a custom hostname; the create answer may lack the
+    validation records (a later GET has them). *Hostname validation*:
+    pre-validation by TXT (`ownership_verification` `{type: txt, name:
+    _cf-custom-hostname.<host>, value}`) or HTTP
+    (`ownership_verification_http` `{http_url, http_body}`), or real-time
+    validation once the customer's CNAME points at the zone. Statuses:
+    `pending`, `active`, `active_redeploying`, `moved` (out of active for
+    the whole backoff, or no longer pointing at the zone), `deleted` (after
+    7 days `moved`), `blocked`, plus `pending_deletion`, `pending_blocked`,
+    `pending_migration`, `test_*`, `provisioned`. Cloudflare's own schedule:
+    75 checks over 7 days (10 in the first 20 minutes, then up to every 4
+    hours). *Certificate (DCV)*: `http` (automatic once the hostname points
+    at the zone; Cloudflare serves the token), `txt` (records in
+    `ssl.validation_records[].txt_name/txt_value`, so the certificate can
+    exist before the switch) or delegated DCV; `ssl.status` from
+    `initializing`, `pending_validation`, `pending_issuance`,
+    `pending_deployment`, `active` to `*_timed_out`, `expired`,
+    `deleted`, `inactive`. Ready for traffic = `status: active`,
+    `ssl.status: active` and the CNAME in place. *What the origin sees*
+    ("Connection request details" and "Custom origin server"): Cloudflare
+    forwards `Host` exactly as the visitor sent it (the customer's name);
+    the SNI is the customer's name with the fallback origin and **the
+    custom origin's name with a custom origin** (default; a rewrite needs
+    the Enterprise entitlement). *Full (strict)*: the origin certificate
+    must be valid, from a public CA or Cloudflare's Origin CA, and its
+    CN/SAN must match "the requested or target hostname"; the custom-origin
+    page adds that, because SNI and `Host` differ, "you will not be able to
+    use the Full (strict) on your origins".
+  - **Routing: custom origin = the app's own domain.** Kubeify creates every
+    customer domain with `custom_origin_server` = one of the app's own
+    domains in the zone (chosen when switching customer domains on; an
+    exact name routed at `/`), never a `custom_origin_sni`. So Cloudflare
+    connects with SNI `shop.example.com` and `Host: store.alice.com`:
+    route from any server (n60) passes the TLS connection by SNI to the
+    app's server unchanged, the app's existing certificate (Let's Encrypt,
+    or n78's Origin CA) is the one presented, and no certificate is ever
+    needed for a customer's name. The app's HTTP routers match the customer
+    names besides their own (`(Host(shop) || Host(store.alice.com))`, every
+    path of the origin domain, every entrypoint incl. `meshweb`, the
+    `-cf` split of n77), and port 80 forwards and HTTPS relays of n60
+    carry them (`HttpRoute.customer_hosts`, `HttpForward.customer_hosts`,
+    left out of the JSON when empty so no document's hash changes on
+    upgrade). They are never TLS names (no certificate orders, no
+    passthrough routers of their own). *Traefik v3.5's domain-fronting
+    check* (`pkg/middlewares/snicheck`, read 2026-12-11) answers `421`
+    only when SNI and `Host` differ **and** their TLS options differ
+    (options per host name from the HTTPS routers' `Host` rules, else
+    the default); customer names sit in the same router as the origin
+    name, so they always share its TLS options (also when n78 gives proxied
+    names their own options for authenticated origin pulls). Plans below
+    Enterprise need nothing more: the fallback for "no SNI rewrite" *is*
+    the default custom-origin behaviour. *Not chosen*: routing by the
+    fallback origin (SNI = customer name) would need a certificate per
+    customer name at the origin or Cloudflare's Full (not strict) mode.
+  - **Full (strict) for customer domains — unconfirmed.** Whether
+    Cloudflare validates the origin certificate of a custom-origin request
+    against the custom origin (the SNI: passes with the app's certificate)
+    or the `Host` (fails, `526`) is stated both ways in Cloudflare's docs
+    ("requested or target hostname" vs. "you will not be able to use the
+    Full (strict)"); only a real zone can tell. Kubeify does not change the
+    zone's SSL mode for customer domains (n78's per-hostname rules match the
+    app's own name, not customers'); the setup check reports `Off` (no
+    HTTPS) and `Flexible` (a redirect loop with Kubeify's HTTPS redirect).
+    If a real zone in Full (strict) shows `526` for customer domains, the
+    remedy is a configuration rule `ssl: full` for requests whose
+    `http.host` is not the zone's (or the zone mode Full).
+  - **Switching on (as automatic as the API allows).** `PUT
+    /resources/{id}/custom-hostnames/settings {connection_id,
+    origin_hostname}` (`domain:manage`; apps and services in Docker mode;
+    org connections, instance connections for instance admins). The check
+    (`cloudflare::saas::check_setup`, also on demand and every 10 minutes
+    while something is missing, daily when ready) reports, each with
+    `blocking` and Cloudflare's dashboard link where useful:
+    `saas_not_enabled`, `token_permission` (SSL and Certificates → Edit),
+    `origin_record_missing` / `origin_not_proxied` (the custom origin must
+    be proxied; n78 creates that record, until then the owner does),
+    `fallback_origin`, `fallback_pending`, `ssl_mode`,
+    `behind_cloudflare_off` (non-blocking: visitors' addresses, n77). A
+    zone without a fallback origin gets one: Kubeify creates the proxied
+    record `kubeify-saas-fallback.<zone>` (CNAME to the ingress host name,
+    else the origin domain; marked `Managed by Kubeify…` like n76's
+    records, never overwriting a record it does not own) and sets it. A
+    fallback origin someone else set is used and left alone. When no
+    resource and no customer domain uses the zone any more, Kubeify removes
+    the fallback origin it set (only if still the one it set) and its
+    record. The helper (`saas::ensure_owned_record`) is self-contained so
+    n78's managed-record function can replace it.
+  - **Customer domains.** `POST /resources/{id}/custom-hostnames
+    {hostname, certificate_validation: http | txt}` (`custom_hostname:manage`):
+    exact names only (wildcards need Enterprise), not in the app's own zone
+    ("add it as a domain"), not sslip.io-style; refused (`409`) when the
+    name is another customer domain, routed as a domain or www redirect by
+    anyone, the panel's or the public base URL's, an instance or org
+    wildcard base, under another org's wildcard or base (the same
+    `check_ownership` and hostname locks as domains); and the reverse: a
+    domain cannot take a customer domain's name. Caps:
+    `cloudflare.custom_hostnames_per_resource` (100, Cloudflare's included
+    count) and `cloudflare.custom_hostnames_per_org` (1000). The row is
+    committed, then created at Cloudflare in the request (a failure deletes
+    the row and answers `409`/`503`; a duplicate with the same origin from
+    an earlier attempt is adopted). The answer lists the exact records:
+    `CNAME <host> → <origin>` (required), the ownership TXT (optional,
+    validates before the switch), certificate TXT records (required with
+    `txt`). It routes once Cloudflare accepted it (Cloudflare only sends
+    traffic for active ones, so there is no gap waiting for a poll).
+    `DELETE /custom-hostnames/{id}` stops routing at once and the sync job
+    removes it at Cloudflare; `POST /custom-hostnames/{id}/check` polls now.
+  - **Sync job** (leader `cloudflare_saas`, every 10 s or on a local wake):
+    polls due customer domains — pending ones after
+    `cloudflare.custom_hostnames_poll_interval` (60 s) doubling per
+    unchanged answer up to 30 minutes, active ones twice a day (certificate
+    problems), failed ones every 6 hours, final ones (`blocked`, `deleted`)
+    no more unless asked —; summarizes Cloudflare's statuses as `pending`
+    / `active` / `failed`; raises `cloudflare.custom_hostname_failed`
+    (validation) or `cloudflare.custom_hostname_certificate` once per
+    failed state (audited `custom_hostname.failed`); removes `deleting`
+    ones at Cloudflare (retrying with backoff); switches customer domains
+    off for deleted resources (also soft-deleted ones: a restored app comes
+    back without them) and removes them at Cloudflare; rows outlive a
+    purged resource (`resource_id` set to NULL) until removed there.
+    Deleting a connection that customer domains use, or the origin domain
+    (or renaming it, or moving it off `/`), is refused with `409`.
+  - **The app's own token.** API tokens may be limited to one resource
+    (`api_tokens.resource_id`, `POST /me/tokens {…, resource_id}`): such a
+    token grants nothing on any other target (`TokenScopes::resource`;
+    `Actor::permissions_at` is empty elsewhere, `visible` is false
+    elsewhere, `is_member_of` false for every org), takes only resource-level permissions the caller holds on
+    that resource and no instance permissions. With the new
+    `custom_hostname:manage` (Owner, Admin, Maintainer, like
+    `domain:manage`) it can list, add, check and remove that app's customer
+    domains and nothing else — not the switch, the app's domains or any
+    other resource. The Domains tab mints one ("Create a token for the
+    app").
+  - **Limits.** Docker mode only (Kubernetes environments are refused: the
+    cluster ingress has no customer-host routing yet). One origin per
+    resource (a compose stack's customer domains reach the service of the
+    chosen domain). Agents of earlier releases ignore `customer_hosts`
+    (their edges answer customer names with the 404 page until updated).
+    Customers at a zone apex need a DNS provider with CNAME flattening or
+    ALIAS (apex proxying is Enterprise). Deleting an org removes its rows
+    without removing the custom hostnames at Cloudflare.
+  - *Only a real account can confirm*: that a zone without Cloudflare for
+    SaaS answers the custom-hostname read with an entitlement error (the
+    mock follows n76's probe), the exact create answer for `http`
+    validation (which records appear when), the Full (strict) behaviour
+    above, how quickly a fallback origin turns `active`, and that the SNI
+    for a custom origin is exactly its name (so n60 passthrough matches).

@@ -143,6 +143,8 @@ permissions! {
     DeployCancel = "deploy:cancel", Resource, "Cancel running or queued deploys.";
     /// Domains.
     DomainManage = "domain:manage", Resource, "Manage domains, redirects, middlewares and certificates.";
+    /// Customer domains (Cloudflare for SaaS).
+    CustomHostnameManage = "custom_hostname:manage", Resource, "Add and remove the customer domains of a resource (Cloudflare for SaaS); what an app's own API token needs to let its customers bring their domains.";
     /// Logs.
     LogRead = "log:read", Resource, "View live and historical logs.";
     /// Container terminal.

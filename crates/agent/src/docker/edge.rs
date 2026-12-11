@@ -2589,6 +2589,7 @@ mod tests {
             rate_limit: None,
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         }
     }
 

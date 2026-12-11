@@ -435,6 +435,57 @@ pub fn cloudflare_connection_failing(c: &kubeify_db::cloudflare::Connection, why
     e
 }
 
+/// `cloudflare.custom_hostname_failed` (validation) or
+/// `cloudflare.custom_hostname_certificate` (`certificate`).
+#[must_use]
+pub fn custom_hostname_failed(
+    h: &kubeify_db::custom_hostnames::CustomHostname,
+    certificate: bool,
+) -> Event {
+    let (kind, title, what) = if certificate {
+        (
+            "cloudflare.custom_hostname_certificate",
+            format!("Customer domain {} has a certificate problem", h.hostname),
+            format!(
+                "Cloudflare reports the certificate as {}.",
+                h.ssl_status.as_deref().unwrap_or("failing")
+            ),
+        )
+    } else {
+        (
+            "cloudflare.custom_hostname_failed",
+            format!("Customer domain {} is not validated", h.hostname),
+            format!(
+                "Cloudflare reports it as {}: the customer's CNAME (or ownership record) was missing for too long, or Cloudflare blocked the name.",
+                h.cf_status.as_deref().unwrap_or("failed")
+            ),
+        )
+    };
+    let errors = if h.errors.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Cloudflare said: {}.",
+            h.errors.join("; ").trim_end_matches('.')
+        )
+    };
+    let mut e = Event::new(kind, title)
+        .severity(Severity::Error)
+        .detail(format!(
+            "{what}{errors} Check the records the customer must add (resource → Domains → Customer domains), then use \"Check now\"."
+        ))
+        .org(h.org_id.as_uuid())
+        .coalesce(format!("{kind}:{}", h.id))
+        .meta(json!({"custom_hostname_id": h.id, "hostname": h.hostname,
+                     "status": h.cf_status, "ssl_status": h.ssl_status}));
+    if let Some(r) = h.resource_id {
+        e = e
+            .resource(r.as_uuid())
+            .link(format!("/resources/{r}/domains"));
+    }
+    e
+}
+
 /// `cloudflare.token_expiring`.
 #[must_use]
 pub fn cloudflare_token_expiring(c: &kubeify_db::cloudflare::Connection, days_left: i64) -> Event {
