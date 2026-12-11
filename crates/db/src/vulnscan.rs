@@ -303,20 +303,26 @@ pub struct Outcome<'a> {
 }
 
 /// Stores the outcome of batch `batch`'s member `w` on `server`. The
-/// results of an `ok` scan replace those of its platform image. The
-/// request is cleared only when it is still the generation the batch
-/// claimed (a newer request scans again). An `unavailable` or `failed`
-/// scan keeps the previous results (shown as last known).
+/// results of an `ok` scan replace those of its platform image, unless
+/// they were made with an older vulnerability database than the stored
+/// ones (Sol R4 L6: another server's scanner may lag behind; results of
+/// an unknown database age never replace dated ones). The request is
+/// cleared only when it is still the generation the batch claimed (a
+/// newer request scans again). An `unavailable` or `failed` scan keeps the
+/// previous results (shown as last known). Returns whether an `ok` scan's
+/// results were stored (`false` for an older database's, and for any
+/// outcome that is not `ok`).
 pub async fn put_outcome(
     conn: &mut sqlx::PgConnection,
     server: Uuid,
     batch: Uuid,
     w: &Wanted,
     o: &Outcome<'_>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let mut accepted = false;
     if let Some(f) = &o.found {
-        sqlx::query!(
+        accepted = sqlx::query!(
             "INSERT INTO image_vuln_scans AS v (scan_key, key_kind, platform, image_id,
                  scanned_at, scanner_version, db_updated_at, critical, high,
                  fixable_critical, fixable_high, summary)
@@ -328,7 +334,9 @@ pub async fn put_outcome(
                      db_updated_at = COALESCE(EXCLUDED.db_updated_at, v.db_updated_at),
                      critical = EXCLUDED.critical, high = EXCLUDED.high,
                      fixable_critical = EXCLUDED.fixable_critical,
-                     fixable_high = EXCLUDED.fixable_high, summary = EXCLUDED.summary",
+                     fixable_high = EXCLUDED.fixable_high, summary = EXCLUDED.summary
+               WHERE v.db_updated_at IS NULL
+                  OR EXCLUDED.db_updated_at >= v.db_updated_at",
             f.scan_key,
             f.key_kind,
             f.platform,
@@ -342,7 +350,9 @@ pub async fn put_outcome(
             f.summary
         )
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
     sqlx::query!(
         "UPDATE image_scan_targets SET
@@ -363,7 +373,7 @@ pub async fn put_outcome(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(accepted)
 }
 
 /// Records that `resource` was told of the fixable findings `fingerprint`

@@ -432,14 +432,7 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
                     let rep = r.reports.iter().find(|x| x.image == w.image_ref);
                     match rep.map(|x| scanned(x, platform)) {
                         Some(Ok((x, s))) => {
-                            let o = Stored {
-                                state: "ok",
-                                reason: None,
-                                error: None,
-                                found: Some((&s, x)),
-                            };
-                            store(state, server, batch.id, w, &o, Some(meta)).await?;
-                            announce(state, &x.platform_digest, &s).await;
+                            store_ok(state, server, batch.id, w, x, &s, meta).await?;
                         }
                         Some(Err((st, msg))) => {
                             let o = Stored::problem(st, None, &msg);
@@ -531,6 +524,44 @@ impl<'a> Stored<'a> {
     }
 }
 
+/// Stores an `ok` scan of `w` (report `x`, summary `s`, scanner version
+/// and database build time `meta`) and announces its findings, only when
+/// its results were stored: a result made with an older vulnerability
+/// database than the stored one is ignored (Sol R4 L6), neither replacing
+/// the summary nor announcing or clearing anything. Returns whether it was
+/// stored.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn store_ok(
+    state: &AppState,
+    server: Uuid,
+    batch: Uuid,
+    w: &db::Wanted,
+    x: &pb::ImageScanReport,
+    s: &Summary,
+    meta: (&str, Option<OffsetDateTime>),
+) -> Result<bool, kubeify_core::Error> {
+    let o = Stored {
+        state: "ok",
+        reason: None,
+        error: None,
+        found: Some((s, x)),
+    };
+    let accepted = store(state, server, batch, w, &o, Some(meta)).await?;
+    if accepted {
+        announce(state, &x.platform_digest, s).await;
+    } else {
+        tracing::info!(
+            scan_key = %x.platform_digest,
+            %server,
+            "kept the stored scan results: this scan used an older vulnerability database"
+        );
+    }
+    Ok(accepted)
+}
+
 async fn store(
     state: &AppState,
     server: Uuid,
@@ -538,7 +569,7 @@ async fn store(
     w: &db::Wanted,
     o: &Stored<'_>,
     meta: Option<(&str, Option<OffsetDateTime>)>,
-) -> Result<(), kubeify_core::Error> {
+) -> Result<bool, kubeify_core::Error> {
     let n = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     let summary_v = o.found.and_then(|(s, _)| serde_json::to_value(s).ok());
     let found = match (o.found, &summary_v) {
@@ -574,8 +605,8 @@ async fn store(
             found,
         },
     )
-    .await?;
-    Ok(())
+    .await
+    .map_err(Into::into)
 }
 
 /// Fixable critical/high findings, as a stable fingerprint.
