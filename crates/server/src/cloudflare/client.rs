@@ -1068,9 +1068,10 @@ pub struct DnsRecord {
     /// ID.
     pub id: String,
     /// Full name.
+    #[serde(default)]
     pub name: String,
     /// Type.
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     pub record_type: String,
     /// Content.
     #[serde(default)]
