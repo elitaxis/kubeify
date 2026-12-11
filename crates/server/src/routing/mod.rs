@@ -909,6 +909,8 @@ pub fn records_status(pushed: i64, applied: u64) -> bool {
 pub fn kick(state: &AppState, server: ServerId) {
     sync_in_background(state, server);
     peers_changed();
+    // Managed DNS records follow domains and servers (decision n78).
+    crate::cloudflare::dns::changed(state);
 }
 
 fn peers_wake() -> &'static tokio::sync::Notify {
@@ -1318,6 +1320,7 @@ async fn sync_all(state: &AppState) {
 /// known at hand: a project or environment deleted or restored).
 pub fn kick_all(state: &AppState) {
     generated_changed(state);
+    crate::cloudflare::dns::changed(state);
     let s = state.clone();
     tokio::spawn(async move { sync_all(&s).await });
 }

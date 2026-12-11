@@ -729,6 +729,9 @@ pub fn edge_routing_guarded(
             &mut tcp,
         );
     }
+    // Authenticated Origin Pulls (decision n78): names Cloudflare proxies
+    // accept only Cloudflare's client certificate.
+    let tls_options = client_auth_options(spec, &mut routers);
     let mut http = Map::new();
     http.insert("routers".into(), Value::Object(routers));
     http.insert("middlewares".into(), Value::Object(mw));
@@ -758,7 +761,71 @@ pub fn edge_routing_guarded(
     if !tcp.is_empty() {
         out["tcp"] = Value::Object(tcp);
     }
+    if let Some(o) = tls_options {
+        out["tls"] = json!({ "options": { CLOUDFLARE_CLIENT_AUTH: o } });
+    }
     out
+}
+
+/// TLS options of the names whose requests must carry Cloudflare's client
+/// certificate (Authenticated Origin Pulls, decision n78).
+pub const CLOUDFLARE_CLIENT_AUTH: &str = "kubeify-cloudflare-aop";
+
+/// The exact host names a router rule matches (`Host(`…`)`; wildcard
+/// `HostRegexp` rules name none).
+fn rule_hosts(rule: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = rule;
+    while let Some(i) = rest.find("Host(`") {
+        let after = &rest[i + "Host(`".len()..];
+        let Some(end) = after.find("`)") else { break };
+        // `HostSNI(` / `HostRegexp(` never match `Host(` + backtick.
+        out.push(&after[..end]);
+        rest = &after[end..];
+    }
+    out
+}
+
+/// Points every TLS-terminating router whose host names all need
+/// Cloudflare's client certificate at [`CLOUDFLARE_CLIENT_AUTH`], and
+/// returns those options (None: nothing to require). Traefik picks TLS
+/// options by SNI, so every router of such a name (direct, `-cf`,
+/// `-local`, mesh, relay, alias) carries them; a router that mixes such a
+/// name with others keeps the default options (Traefik then serves that
+/// name without the requirement rather than refusing the others).
+fn client_auth_options(spec: &ServerRouting, routers: &mut Map<String, Value>) -> Option<Value> {
+    let cf = spec.cloudflare.as_ref()?;
+    let ca = cf.origin_pull_ca.as_deref()?;
+    if cf.client_auth.is_empty() {
+        return None;
+    }
+    let mut used = false;
+    for r in routers.values_mut() {
+        let Some(tls) = r.get("tls").and_then(Value::as_object) else {
+            continue;
+        };
+        if tls
+            .get("passthrough")
+            .is_some_and(|p| p == &Value::Bool(true))
+        {
+            continue;
+        }
+        let hosts = rule_hosts(r["rule"].as_str().unwrap_or_default());
+        if !hosts.is_empty() && hosts.iter().all(|h| cf.client_auth.iter().any(|c| c == h)) {
+            r["tls"] = json!({ "options": CLOUDFLARE_CLIENT_AUTH });
+            used = true;
+        }
+    }
+    used.then(|| {
+        json!({
+            "minVersion": "VersionTLS12",
+            "sniStrict": false,
+            "clientAuth": {
+                "caFiles": [ca],
+                "clientAuthType": "RequireAndVerifyClientCert",
+            },
+        })
+    })
 }
 
 /// `host` with brackets for IPv6.
@@ -2133,7 +2200,100 @@ mod tests {
                 &crate::routing::cloudflare_ips::builtin_ranges(),
             ),
             firewall_only: false,
+            client_auth: Vec::new(),
+            origin_pull_ca: None,
         }
+    }
+
+    /// Authenticated Origin Pulls (n78): every TLS router of a proxied name
+    /// (direct, Cloudflare, mesh, alias) requires Cloudflare's client
+    /// certificate; other names, passthrough and the catch-all keep the
+    /// default options, so direct visitors of grey-cloud names on the same
+    /// edge are unaffected.
+    #[test]
+    fn proxied_names_require_cloudflare_client_certificates() {
+        let mut a = route("a", "app.example.com", "/");
+        a.www_redirect = WwwRedirect::ApexToWww;
+        let b = route("b", "grey.example.com", "/");
+        let mut spec = mesh_spec(vec![a, b]);
+        spec.forwarding.tls = vec![crate::routing::model::TlsForward {
+            hostname: "other.example.com".into(),
+            peer: "srv-a".into(),
+            restricted: false,
+        }];
+        let mut c = cloudflare();
+        c.client_auth = vec![
+            "app.example.com".into(),
+            "www.app.example.com".into(),
+            "other.example.com".into(),
+        ];
+        // Without the CA nothing is required.
+        spec.cloudflare = Some(c.clone());
+        let none = edge_routing(&spec, None);
+        assert!(none.get("tls").is_none());
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        assert!(c.validate().is_ok());
+        spec.cloudflare = Some(c);
+        let out = edge_routing(&spec, None);
+        let opts = &out["tls"]["options"][CLOUDFLARE_CLIENT_AUTH];
+        assert_eq!(
+            opts["clientAuth"]["clientAuthType"],
+            "RequireAndVerifyClientCert"
+        );
+        assert!(
+            opts["clientAuth"]["caFiles"][0]
+                .as_str()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+        let routers = out["http"]["routers"].as_object().unwrap();
+        let mut required = 0;
+        for (name, r) in routers {
+            let Some(tls) = r.get("tls") else { continue };
+            let rule = r["rule"].as_str().unwrap();
+            if rule.contains("Host(`app.example.com`)")
+                || rule.contains("Host(`www.app.example.com`)")
+            {
+                assert_eq!(tls["options"], CLOUDFLARE_CLIENT_AUTH, "{name}");
+                required += 1;
+            } else {
+                assert!(tls.get("options").is_none(), "{name}: {tls}");
+            }
+        }
+        // The route and its alias (one router each, on the public and mesh
+        // entrypoints).
+        assert_eq!(required, 2, "{required}");
+        assert_eq!(routers["d-a-tls"]["tls"]["options"], CLOUDFLARE_CLIENT_AUTH);
+        assert!(routers["d-b-tls"]["tls"].get("options").is_none());
+        // Passthrough of another server's proxied name: untouched (the
+        // owner's edge asks for the certificate end to end).
+        let tcp = out["tcp"]["routers"].as_object().unwrap();
+        assert!(tcp.values().all(|r| r["tls"].get("options").is_none()));
+        assert_eq!(
+            rule_hosts(
+                "(Host(`a.b`) && PathPrefix(`/x`)) && !ClientIP(`1.2.3.4`) || HostRegexp(`x`)"
+            ),
+            vec!["a.b"]
+        );
+    }
+
+    #[test]
+    fn client_auth_sections_are_validated() {
+        let mut c = cloudflare();
+        c.client_auth = vec!["app.example.com".into()];
+        assert!(c.validate().is_err(), "needs the CA");
+        c.origin_pull_ca =
+            Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".into());
+        assert!(c.validate().is_ok());
+        c.origin_pull_ca =
+            Some("-----BEGIN CERTIFICATE-----\n{{ x }}\n-----END CERTIFICATE-----".into());
+        assert!(c.validate().is_err());
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        c.client_auth = vec!["*.example.com".into()];
+        assert!(c.validate().is_err(), "exact names only");
+        // Unset fields keep earlier documents' serialization (and hash).
+        let plain = serde_json::to_value(cloudflare()).unwrap();
+        assert!(plain.get("client_auth").is_none() && plain.get("origin_pull_ca").is_none());
     }
 
     /// Behind Cloudflare (n77): requests from Cloudflare's ranges get their

@@ -2780,6 +2780,7 @@ mod tests {
         write(Some(CloudflareOrigin {
             ranges: ranges.clone(),
             firewall_only: true,
+            ..CloudflareOrigin::default()
         }));
         let plan = m.plan(&mesh()).await.unwrap();
         let o = plan.policy.origin_only.clone().unwrap();
@@ -2796,12 +2797,14 @@ mod tests {
         write(Some(CloudflareOrigin {
             ranges: ranges.clone(),
             firewall_only: false,
+            ..CloudflareOrigin::default()
         }));
         assert!(m.plan(&mesh()).await.unwrap().policy.origin_only.is_none());
         // A section that fails validation restricts nothing.
         write(Some(CloudflareOrigin {
             ranges: vec!["10.0.0.0/8".into()],
             firewall_only: true,
+            ..CloudflareOrigin::default()
         }));
         assert!(m.plan(&mesh()).await.unwrap().policy.origin_only.is_none());
         // On a front-door control-plane host the edge does not own 443:
@@ -2810,6 +2813,7 @@ mod tests {
         write(Some(CloudflareOrigin {
             ranges,
             firewall_only: true,
+            ..CloudflareOrigin::default()
         }));
         let plan = m.plan(&mesh()).await.unwrap();
         assert_eq!(plan.policy.origin_only.unwrap().tcp, BTreeSet::from([80]));

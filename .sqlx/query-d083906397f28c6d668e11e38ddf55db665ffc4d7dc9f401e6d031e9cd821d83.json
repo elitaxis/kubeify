@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO cloudflare_connections (id, org_id, name, token, created_by)\n           VALUES ($1, $2, $3, $4, $5)\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                  token_kind, token_status, token_expires_at, accounts, zones, status,\n                  last_check_at, last_check_error, last_ok_at, alerted, manage_dns,\n                  created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM cloudflare_connections WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,17 @@
       },
       {
         "ordinal": 16,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -215,10 +226,6 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Uuid",
-        "Text",
-        "Bytea",
         "Uuid"
       ]
     },
@@ -239,10 +246,11 @@
       true,
       true,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "38ae3cba91aef0364730a5a4d625ce42af1e5bbfe9b9c42db92b872486b094d3"
+  "hash": "d083906397f28c6d668e11e38ddf55db665ffc4d7dc9f401e6d031e9cd821d83"
 }

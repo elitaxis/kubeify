@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE cloudflare_connections\n           SET status = $3, last_check_at = now(), last_check_error = $4,\n               last_ok_at = CASE WHEN $3 IN ('ok', 'limited') THEN now() ELSE last_ok_at END,\n               token_id = CASE WHEN $5 THEN $6 ELSE token_id END,\n               token_kind = CASE WHEN $5 THEN $7 ELSE token_kind END,\n               token_status = CASE WHEN $5 THEN $8 ELSE token_status END,\n               token_expires_at = CASE WHEN $5 THEN $9 ELSE token_expires_at END,\n               accounts = COALESCE($10, accounts),\n               zones = COALESCE($11, zones)\n           WHERE id = $1 AND token = $2\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                  token_kind, token_status, token_expires_at, accounts, zones, status,\n                  last_check_at, last_check_error, last_ok_at, alerted, manage_dns,\n                  created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM cloudflare_connections\n           WHERE last_check_at IS NULL OR last_check_at < $1\n           ORDER BY last_check_at NULLS FIRST, id\n           LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,17 @@
       },
       {
         "ordinal": 16,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -215,17 +226,8 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Bytea",
-        "Text",
-        "Text",
-        "Bool",
-        "Text",
-        "Text",
-        "Text",
         "Timestamptz",
-        "Jsonb",
-        "Jsonb"
+        "Int8"
       ]
     },
     "nullable": [
@@ -245,10 +247,11 @@
       true,
       true,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "b3a0444f62ea054330bdaef8d6229476aff49188a766d93d713a26c17c743172"
+  "hash": "f0a827e7e6eb376850dde86d3e72b9bcc95e5544b65d197a3b9853fa60901384"
 }

@@ -16,6 +16,7 @@ pub mod backups;
 pub mod builds;
 pub mod certs;
 pub mod cloudflare;
+pub mod cloudflare_dns;
 pub mod clusters;
 pub mod common;
 pub mod containers;
@@ -785,6 +786,13 @@ fn certs_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(cloudflare::check))
         .routes(routes!(cloudflare::ip_ranges))
+        .routes(routes!(
+            cloudflare_dns::get_instance,
+            cloudflare_dns::put_instance
+        ))
+        .routes(routes!(cloudflare_dns::take_over_instance))
+        .routes(routes!(cloudflare_dns::get_org))
+        .routes(routes!(cloudflare_dns::take_over_domain))
 }
 
 /// The public GitHub webhook receiver (signature-authenticated).

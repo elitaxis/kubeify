@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE cloudflare_connections SET zones = $2\n           WHERE id = $1 AND zones = '[]'::jsonb\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
+  "query": "UPDATE cloudflare_connections\n           SET name = $2,\n               token = COALESCE($3, token),\n               token_format = CASE WHEN $3::bytea IS NULL THEN token_format ELSE 'token' END,\n               status = CASE WHEN $3::bytea IS NULL THEN status ELSE 'unchecked' END,\n               token_id = CASE WHEN $3::bytea IS NULL THEN token_id END,\n               token_kind = CASE WHEN $3::bytea IS NULL THEN token_kind END,\n               token_status = CASE WHEN $3::bytea IS NULL THEN token_status END,\n               token_expires_at = CASE WHEN $3::bytea IS NULL THEN token_expires_at END,\n               last_check_at = CASE WHEN $3::bytea IS NULL THEN last_check_at END,\n               last_check_error = CASE WHEN $3::bytea IS NULL THEN last_check_error END,\n               alerted = CASE WHEN $3::bytea IS NULL THEN alerted ELSE '{}' END,\n               updated_at = now()\n           WHERE id = $1\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,17 @@
       },
       {
         "ordinal": 16,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -216,7 +227,8 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Jsonb"
+        "Text",
+        "Bytea"
       ]
     },
     "nullable": [
@@ -236,10 +248,11 @@
       true,
       true,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "3e0eb87815b920fbcabc9a7c8c62b3c6428897e061903d7086777128ffbf2524"
+  "hash": "3b2bb1d1fd9a88db0a2c2ad429f3c7dea3802ce546fe8f0b668faad6325495ed"
 }

@@ -37,6 +37,79 @@ pub struct CloudflareOrigin {
     /// ports (80/443).
     #[serde(default)]
     pub firewall_only: bool,
+    /// Names Cloudflare proxies whose TLS connections must present
+    /// Cloudflare's client certificate (Authenticated Origin Pulls,
+    /// decision n78): exact host names only. Left out when empty, so
+    /// earlier documents keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_auth: Vec<String>,
+    /// The CA (PEM) that signed Cloudflare's client certificate, required
+    /// with `client_auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_pull_ca: Option<String>,
+}
+
+/// Most names with Authenticated Origin Pulls in one document.
+pub const MAX_CLIENT_AUTH: usize = 10_000;
+/// Largest origin-pull CA bundle a document may carry.
+pub const MAX_ORIGIN_PULL_CA: usize = 64 * 1024;
+
+/// Cloudflare's origin-pull CA for global Authenticated Origin Pulls
+/// (`origin-pull.cloudflare.net`, valid until 2029-11-01; from
+/// <https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem>,
+/// read 2026-12-11; SHA-256 fingerprint 9A:1A:C2:B4:BE:15:F9:F2:7E:EE:20:A7:
+/// 34:CB:A4:E9:89:8F:61:00:1B:3B:D7:C8:4B:69:B5:6A:3E:25:A2:B9). The control
+/// plane's `cloudflare.origin_pull_ca_file` replaces it.
+pub const CLOUDFLARE_ORIGIN_PULL_CA: &str = concat!(
+    "-----BEGIN CERTIFICATE-----\n",
+    "MIIGCjCCA/KgAwIBAgIIV5G6lVbCLmEwDQYJKoZIhvcNAQENBQAwgZAxCzAJBgNV\n",
+    "BAYTAlVTMRkwFwYDVQQKExBDbG91ZEZsYXJlLCBJbmMuMRQwEgYDVQQLEwtPcmln\n",
+    "aW4gUHVsbDEWMBQGA1UEBxMNU2FuIEZyYW5jaXNjbzETMBEGA1UECBMKQ2FsaWZv\n",
+    "cm5pYTEjMCEGA1UEAxMab3JpZ2luLXB1bGwuY2xvdWRmbGFyZS5uZXQwHhcNMTkx\n",
+    "MDEwMTg0NTAwWhcNMjkxMTAxMTcwMDAwWjCBkDELMAkGA1UEBhMCVVMxGTAXBgNV\n",
+    "BAoTEENsb3VkRmxhcmUsIEluYy4xFDASBgNVBAsTC09yaWdpbiBQdWxsMRYwFAYD\n",
+    "VQQHEw1TYW4gRnJhbmNpc2NvMRMwEQYDVQQIEwpDYWxpZm9ybmlhMSMwIQYDVQQD\n",
+    "ExpvcmlnaW4tcHVsbC5jbG91ZGZsYXJlLm5ldDCCAiIwDQYJKoZIhvcNAQEBBQAD\n",
+    "ggIPADCCAgoCggIBAN2y2zojYfl0bKfhp0AJBFeV+jQqbCw3sHmvEPwLmqDLqynI\n",
+    "42tZXR5y914ZB9ZrwbL/K5O46exd/LujJnV2b3dzcx5rtiQzso0xzljqbnbQT20e\n",
+    "ihx/WrF4OkZKydZzsdaJsWAPuplDH5P7J82q3re88jQdgE5hqjqFZ3clCG7lxoBw\n",
+    "hLaazm3NJJlUfzdk97ouRvnFGAuXd5cQVx8jYOOeU60sWqmMe4QHdOvpqB91bJoY\n",
+    "QSKVFjUgHeTpN8tNpKJfb9LIn3pun3bC9NKNHtRKMNX3Kl/sAPq7q/AlndvA2Kw3\n",
+    "Dkum2mHQUGdzVHqcOgea9BGjLK2h7SuX93zTWL02u799dr6Xkrad/WShHchfjjRn\n",
+    "aL35niJUDr02YJtPgxWObsrfOU63B8juLUphW/4BOjjJyAG5l9j1//aUGEi/sEe5\n",
+    "lqVv0P78QrxoxR+MMXiJwQab5FB8TG/ac6mRHgF9CmkX90uaRh+OC07XjTdfSKGR\n",
+    "PpM9hB2ZhLol/nf8qmoLdoD5HvODZuKu2+muKeVHXgw2/A6wM7OwrinxZiyBk5Hh\n",
+    "CvaADH7PZpU6z/zv5NU5HSvXiKtCzFuDu4/Zfi34RfHXeCUfHAb4KfNRXJwMsxUa\n",
+    "+4ZpSAX2G6RnGU5meuXpU5/V+DQJp/e69XyyY6RXDoMywaEFlIlXBqjRRA2pAgMB\n",
+    "AAGjZjBkMA4GA1UdDwEB/wQEAwIBBjASBgNVHRMBAf8ECDAGAQH/AgECMB0GA1Ud\n",
+    "DgQWBBRDWUsraYuA4REzalfNVzjann3F6zAfBgNVHSMEGDAWgBRDWUsraYuA4REz\n",
+    "alfNVzjann3F6zANBgkqhkiG9w0BAQ0FAAOCAgEAkQ+T9nqcSlAuW/90DeYmQOW1\n",
+    "QhqOor5psBEGvxbNGV2hdLJY8h6QUq48BCevcMChg/L1CkznBNI40i3/6heDn3IS\n",
+    "zVEwXKf34pPFCACWVMZxbQjkNRTiH8iRur9EsaNQ5oXCPJkhwg2+IFyoPAAYURoX\n",
+    "VcI9SCDUa45clmYHJ/XYwV1icGVI8/9b2JUqklnOTa5tugwIUi5sTfipNcJXHhgz\n",
+    "6BKYDl0/UP0lLKbsUETXeTGDiDpxZYIgbcFrRDDkHC6BSvdWVEiH5b9mH2BON60z\n",
+    "0O0j8EEKTwi9jnafVtZQXP/D8yoVowdFDjXcKkOPF/1gIh9qrFR6GdoPVgB3SkLc\n",
+    "5ulBqZaCHm563jsvWb/kXJnlFxW+1bsO9BDD6DweBcGdNurgmH625wBXksSdD7y/\n",
+    "fakk8DagjbjKShYlPEFOAqEcliwjF45eabL0t27MJV61O/jHzHL3dknXeE4BDa2j\n",
+    "bA+JbyJeUMtU7KMsxvx82RmhqBEJJDBCJ3scVptvhDMRrtqDBW5JShxoAOcpFQGm\n",
+    "iYWicn46nPDjgTU0bX1ZPpTpryXbvciVL5RkVBuyX2ntcOLDPlZWgxZCBp96x07F\n",
+    "AnOzKgZk4RzZPNAxCXERVxajn/FLcOhglVAKo5H0ac+AitlQ0ip55D2/mf8o72tM\n",
+    "fVQ6VpyjEXdiIXWUq/o=\n",
+    "-----END CERTIFICATE-----\n",
+);
+
+/// Whether `pem` looks like a bundle of PEM certificates safe to put in a
+/// Traefik file (no template actions, no backticks).
+#[must_use]
+pub fn valid_ca_bundle(pem: &str) -> bool {
+    pem.len() <= MAX_ORIGIN_PULL_CA
+        && pem.contains("-----BEGIN CERTIFICATE-----")
+        && pem.contains("-----END CERTIFICATE-----")
+        && !pem.contains("-----BEGIN PRIVATE")
+        && !pem.contains("PRIVATE KEY-----")
+        && pem.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | ' ' | '\n' | '\r')
+        })
 }
 
 impl CloudflareOrigin {
@@ -53,6 +126,21 @@ impl CloudflareOrigin {
         }
         if self.firewall_only && (self.v4().is_empty() || self.v6().is_empty()) {
             return Err("a Cloudflare-only firewall needs IPv4 and IPv6 ranges".into());
+        }
+        if !self.client_auth.is_empty() {
+            if self.client_auth.len() > MAX_CLIENT_AUTH {
+                return Err("too many names with authenticated origin pulls".into());
+            }
+            if let Some(h) = self
+                .client_auth
+                .iter()
+                .find(|h| h.starts_with("*.") || !super::model::valid_stored_hostname(h))
+            {
+                return Err(format!("invalid authenticated origin pull name {h:?}"));
+            }
+            if !self.origin_pull_ca.as_deref().is_some_and(valid_ca_bundle) {
+                return Err("authenticated origin pulls need a valid CA bundle".into());
+            }
         }
         Ok(())
     }
@@ -149,17 +237,18 @@ impl CloudflareOnly {
 pub struct ServedName {
     /// Host name (`*.base` for a wildcard).
     pub hostname: String,
-    /// Cloudflare proxies it (orange cloud). Until Kubeify manages DNS
-    /// records (decision n78), the control plane derives this from the
-    /// instance setting ([`interim_proxied`]).
+    /// Cloudflare proxies it (orange cloud): its managed record's proxied
+    /// flag (decision n78); for a name whose record Kubeify does not
+    /// manage, the instance setting ([`interim_proxied`]).
     pub proxied: bool,
     /// An sslip.io-style name (it contains the server's address).
     pub sslip: bool,
 }
 
-/// The interim "is this name proxied" (decision n77): every name is,
-/// when the instance is marked as behind Cloudflare, except sslip.io-style
-/// names (Cloudflare cannot proxy a zone it does not hold). Database
+/// "Is this name proxied" for a name whose record Kubeify does not manage
+/// (decision n77; managed records carry their own flag, n78): every such
+/// name is, when the instance is marked as behind Cloudflare, except
+/// sslip.io-style names (Cloudflare cannot proxy a zone it does not hold). Database
 /// domains never are (they carry raw TCP), but they are not HTTP names and
 /// are listed as database ports instead.
 #[must_use]
@@ -437,6 +526,7 @@ mod tests {
         let ok = CloudflareOrigin {
             ranges: all.clone(),
             firewall_only: true,
+            ..CloudflareOrigin::default()
         };
         assert_eq!(ok.validate(), Ok(()));
         for bad in [
@@ -448,12 +538,14 @@ mod tests {
             let c = CloudflareOrigin {
                 ranges: bad.clone(),
                 firewall_only: false,
+                ..CloudflareOrigin::default()
             };
             assert!(c.validate().is_err(), "{bad:?}");
         }
         let v4_only = CloudflareOrigin {
             ranges: ok.v4(),
             firewall_only: true,
+            ..CloudflareOrigin::default()
         };
         assert!(
             v4_only.validate().is_err(),

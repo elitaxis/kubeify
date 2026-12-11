@@ -62,7 +62,7 @@ pub struct CertSummary {
     pub id: Uuid,
     /// Name.
     pub name: String,
-    /// `acme` or `custom`.
+    /// `acme`, `custom` or `origin_ca` (Cloudflare Origin CA).
     pub source: String,
     /// Issuer.
     pub issuer: Option<String>,
@@ -130,10 +130,11 @@ pub async fn for_hostnames(
     let certs = db::certificates_for_org(pool, org).await?;
     let routed = db::routed_hosts_named(pool, &names).await?;
     let dists = db::list_distributions(pool).await?;
+    let proxied = crate::cloudflare::proxied::Proxied::load(pool).await?;
     let now = OffsetDateTime::now_utc();
     Ok(names
         .iter()
-        .map(|h| compute(h, org, &certs, &routed, &dists, now))
+        .map(|h| compute(h, org, &certs, &routed, &dists, now, proxied.cert_proxy(h)))
         .collect())
 }
 
@@ -146,8 +147,9 @@ pub fn compute(
     routed: &[db::RoutedHostRow],
     dists: &[db::Distribution],
     now: OffsetDateTime,
+    proxy: select::Proxy,
 ) -> HostCertStatus {
-    let best = select::best_for(host, org, certs, now);
+    let best = select::best_for_with(host, org, certs, now, proxy);
     let deliveries = routed
         .iter()
         .filter(|r| r.hostname == host && (r.org_id == org || org.is_none()))
@@ -169,7 +171,11 @@ pub fn compute(
             }
         })
         .collect();
-    let ordered: Vec<&Certificate> = select::acme_for(host, org, certs).collect();
+    // Orders in flight: ACME, and Origin CA for a name Cloudflare proxies
+    // (or is about to).
+    let ordered: Vec<&Certificate> = select::acme_for(host, org, certs)
+        .chain(select::origin_for(host, org, certs).filter(|_| proxy.allow_origin))
+        .collect();
     let in_flight = ordered.iter().find(|c| c.issue_state == "issuing");
     let failed = ordered
         .iter()

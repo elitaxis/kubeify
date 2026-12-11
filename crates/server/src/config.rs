@@ -910,6 +910,30 @@ pub const KEYS: &[Key] = &[
         "How often a Cloudflare API call refused with 429 (rate limit) or a temporary error is retried, with backoff.",
     ),
     key(
+        "cloudflare.dns_interval",
+        Kind::Duration,
+        "60s",
+        "How often managed DNS records at Cloudflare are reconciled at the latest (changes wake it at once; drift is looked for every 30 minutes).",
+    ),
+    key(
+        "cloudflare.authenticated_origin_pulls",
+        Kind::Bool,
+        "true",
+        "Turn on Cloudflare's Authenticated Origin Pulls on zones with proxied names Kubeify manages, and make the edges require Cloudflare's client certificate for those names.",
+    ),
+    key(
+        "cloudflare.origin_pull_ca_file",
+        Kind::Path,
+        "",
+        "PEM file with the CA of Cloudflare's origin-pull client certificate (default: the built-in copy of Cloudflare's origin_pull_ca, valid until 2029-11-01).",
+    ),
+    key(
+        "cloudflare.origin_ca_validity_days",
+        Kind::Int,
+        "5475",
+        "Validity of Cloudflare Origin CA certificates Kubeify requests: 7, 30, 90, 365, 730, 1095 or 5475 days.",
+    ),
+    key(
         "certs.route53_endpoint",
         Kind::Str,
         "",
@@ -1383,6 +1407,14 @@ pub struct CloudflareConfig {
     pub ips_refresh_interval: Duration,
     /// Retries of rate-limited or temporarily failing calls.
     pub max_retries: u32,
+    /// Backstop period of the managed DNS reconciler (n78).
+    pub dns_interval: Duration,
+    /// Authenticated Origin Pulls for proxied names (n78).
+    pub authenticated_origin_pulls: bool,
+    /// The origin-pull CA (None: the built-in one).
+    pub origin_pull_ca_file: Option<PathBuf>,
+    /// Validity of Origin CA certificates (days).
+    pub origin_ca_validity_days: u32,
 }
 
 /// Default ACME directory (Let's Encrypt production).
@@ -2340,6 +2372,29 @@ fn build_cloudflare(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Cloudflar
             Duration::from_secs(60),
         ),
         max_retries: r.int("cloudflare.max_retries", 4, 0, 10),
+        dns_interval: r.duration(
+            "cloudflare.dns_interval",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        ),
+        authenticated_origin_pulls: r.bool("cloudflare.authenticated_origin_pulls", true),
+        origin_pull_ca_file: r
+            .text("cloudflare.origin_pull_ca_file", Kind::Path)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        origin_ca_validity_days: {
+            let d = r.int("cloudflare.origin_ca_validity_days", 5475, 7, 5475);
+            if crate::cloudflare::client::ORIGIN_CA_VALIDITY_DAYS.contains(&d) {
+                d
+            } else {
+                r.err(
+                    "cloudflare.origin_ca_validity_days",
+                    format_args!("must be one of 7, 30, 90, 365, 730, 1095, 5475; got {d}"),
+                );
+                5475
+            }
+        },
     }
 }
 

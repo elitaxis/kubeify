@@ -249,6 +249,7 @@ pub async fn list_domains(
         .map(|(reason, _)| reason.to_owned());
     let mut views: Vec<DomainView> = list.iter().map(DomainView::from).collect();
     domains::with_middlewares(&state.pool, &mut views).await?;
+    fill_cloudflare(&state, &mut views).await?;
     let settings = db::settings(&state.pool).await?;
     Ok(Json(DomainList {
         domains: views,
@@ -378,6 +379,7 @@ pub async fn create_domain(
     .await?;
     let id = Uuid::now_v7();
     let attach = req.middlewares.clone();
+    let proxy = check_proxy_choice(&r, req.cloudflare_proxy)?;
     let w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     domains::lock_database_domain(m.conn(), &r, id).await?;
@@ -402,11 +404,15 @@ pub async fn create_domain(
     if let Some(list) = &attach {
         kubeify_db::middlewares::set_for_domain(m.conn(), id, list).await?;
     }
+    if let Some(p) = proxy {
+        kubeify_db::cloudflare_dns::set_domain_proxied(&mut *m.conn(), id, p.to_pref()).await?;
+    }
     let d = db::get(&mut *m.conn(), id)
         .await?
         .ok_or_else(|| not_found("domain", id))?;
     let mut view = DomainView::from(&d);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
+    domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut view)).await?;
     m.commit(
         AuditEntry::new("domain.create", domain_audit(&d))
             .diff(None::<&DomainView>, Some(&view))
@@ -418,6 +424,34 @@ pub async fn create_domain(
     }
     database_domain_changed(&state, &r).await;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// The Cloudflare views of domains (n78).
+async fn fill_cloudflare(state: &AppState, views: &mut [DomainView]) -> Result<(), ApiError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    domains::with_cloudflare(&mut conn, views).await?;
+    Ok(())
+}
+
+/// A database's domain is always DNS only (Cloudflare's proxy carries no
+/// database connections).
+fn check_proxy_choice(
+    r: &kubeify_db::deploy::Resource,
+    p: Option<crate::cloudflare::dns::ProxyChoice>,
+) -> Result<Option<crate::cloudflare::dns::ProxyChoice>, ApiError> {
+    if r.kind == "database" && p == Some(crate::cloudflare::dns::ProxyChoice::On) {
+        return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: "cloudflare_proxy".into(),
+            code: "database_domain".into(),
+            message: "a database's domain is always DNS only: Cloudflare's proxy does not carry database connections".into(),
+        }])
+        .into());
+    }
+    Ok(p)
 }
 
 /// A database's domain changed: its certificate is checked now (names,
@@ -468,6 +502,7 @@ pub async fn get_domain(
     let (d, _) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
     let mut view = DomainView::from(&d);
     domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
+    fill_cloudflare(&state, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
 }
 
@@ -491,6 +526,7 @@ pub async fn update_domain(
 ) -> Result<Json<DomainView>, ApiError> {
     let (before, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let attach = req.middlewares.clone();
+    let proxy = check_proxy_choice(&r, req.cloudflare_proxy)?;
     let w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
     // Generated and preview names belong to Kubeify (the preview URL, the
     // label under the wildcard base): their routing options can change,
@@ -515,17 +551,23 @@ pub async fn update_domain(
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     let mut old = DomainView::from(&before);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut old)).await?;
+    domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut old)).await?;
     db::update(m.conn(), before.id, &w)
         .await
         .map_err(unique_conflict)?;
     if let Some(list) = &attach {
         kubeify_db::middlewares::set_for_domain(m.conn(), before.id, list).await?;
     }
+    if let Some(p) = proxy {
+        kubeify_db::cloudflare_dns::set_domain_proxied(&mut *m.conn(), before.id, p.to_pref())
+            .await?;
+    }
     let d = db::get(&mut *m.conn(), before.id)
         .await?
         .ok_or_else(|| not_found("domain", before.id))?;
     let mut view = DomainView::from(&d);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
+    domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut view)).await?;
     let mut meta = serde_json::json!({"resource_id": r.id});
     if before.basic_auth_sealed != d.basic_auth_sealed {
         meta["basic_auth_changed"] = serde_json::Value::Bool(true);
@@ -596,6 +638,25 @@ async fn expected_addresses(state: &AppState, server: Option<ServerId>) -> Vec<I
     }
 }
 
+/// The hint for a name whose record Kubeify manages at Cloudflare (its
+/// own row, or the generated names' wildcard covering it).
+pub(crate) async fn managed_dns_check(
+    state: &AppState,
+    hostname: &str,
+) -> Result<Option<DnsCheck>, ApiError> {
+    let host = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let row = match kubeify_db::cloudflare_dns::get_name(&state.pool, &host).await? {
+        Some(r) => Some(r),
+        None => match host.split_once('.') {
+            Some((_, parent)) => {
+                kubeify_db::cloudflare_dns::get_name(&state.pool, &format!("*.{parent}")).await?
+            }
+            None => None,
+        },
+    };
+    Ok(row.as_ref().and_then(dns::managed))
+}
+
 /// A DNS check of `hostname` routed on `server` for a resource of
 /// `environment`: with route from any server (n60) any Kubeify server's
 /// public address, or the ingress host name's addresses, is fine. Not for
@@ -607,6 +668,10 @@ pub(crate) async fn dns_check(
     server: Option<ServerId>,
     environment: kubeify_core::EnvironmentId,
 ) -> Result<DnsCheck, ApiError> {
+    // A record Kubeify manages at Cloudflare (n78): its state is known.
+    if let Some(check) = managed_dns_check(state, hostname).await? {
+        return Ok(check);
+    }
     let own = expected_addresses(state, server).await;
     let settings = db::settings(&state.pool).await?;
     let cluster = server.is_none()
@@ -1170,7 +1235,9 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
     // panel domain to the control plane too.
     let settings = db::settings(&state.pool).await.ok();
     let cf = crate::cloudflare::ranges::current(&state.pool).await;
+    let managed = managed_dns_check(state, panel).await.ok().flatten();
     let mut dns = match settings.filter(|s| s.route_from_any_server) {
+        _ if managed.is_some() => managed.clone().unwrap_or_default(),
         Some(s) => {
             let mut any = expected.clone();
             if let Ok(list) = crate::routing::ingress_servers(state).await {

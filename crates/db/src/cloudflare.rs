@@ -47,6 +47,8 @@ pub struct Connection {
     pub last_ok_at: Option<OffsetDateTime>,
     /// Notifications already sent for the current state.
     pub alerted: Vec<String>,
+    /// Kubeify manages DNS records in its zones (decision n78).
+    pub manage_dns: bool,
     /// Creator.
     pub created_by: Option<UserId>,
     /// Created.
@@ -81,7 +83,7 @@ pub async fn insert_connection(
            VALUES ($1, $2, $3, $4, $5)
            RETURNING id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                      token_kind, token_status, token_expires_at, accounts, zones, status,
-                     last_check_at, last_check_error, last_ok_at, alerted,
+                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                      created_by AS "created_by: UserId", created_at, updated_at"#,
         c.id,
         c.org_id as Option<OrgId>,
@@ -102,7 +104,7 @@ pub async fn get_connection<'e>(
         Connection,
         r#"SELECT id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                   token_kind, token_status, token_expires_at, accounts, zones, status,
-                  last_check_at, last_check_error, last_ok_at, alerted,
+                  last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                   created_by AS "created_by: UserId", created_at, updated_at
            FROM cloudflare_connections WHERE id = $1"#,
         id
@@ -120,7 +122,7 @@ pub async fn list_connections<'e>(
         Connection,
         r#"SELECT id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                   token_kind, token_status, token_expires_at, accounts, zones, status,
-                  last_check_at, last_check_error, last_ok_at, alerted,
+                  last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                   created_by AS "created_by: UserId", created_at, updated_at
            FROM cloudflare_connections WHERE org_id IS NOT DISTINCT FROM $1
            ORDER BY lower(name), id"#,
@@ -141,7 +143,7 @@ pub async fn connections_due<'e>(
         Connection,
         r#"SELECT id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                   token_kind, token_status, token_expires_at, accounts, zones, status,
-                  last_check_at, last_check_error, last_ok_at, alerted,
+                  last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                   created_by AS "created_by: UserId", created_at, updated_at
            FROM cloudflare_connections
            WHERE last_check_at IS NULL OR last_check_at < $1
@@ -180,7 +182,7 @@ pub async fn update_connection(
            WHERE id = $1
            RETURNING id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                      token_kind, token_status, token_expires_at, accounts, zones, status,
-                     last_check_at, last_check_error, last_ok_at, alerted,
+                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                      created_by AS "created_by: UserId", created_at, updated_at"#,
         id,
         name,
@@ -269,7 +271,7 @@ pub async fn record_check<'e>(
            WHERE id = $1 AND token = $2
            RETURNING id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                      token_kind, token_status, token_expires_at, accounts, zones, status,
-                     last_check_at, last_check_error, last_ok_at, alerted,
+                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                      created_by AS "created_by: UserId", created_at, updated_at"#,
         id,
         token,
@@ -301,7 +303,7 @@ pub async fn seed_zones<'e>(
            WHERE id = $1 AND zones = '[]'::jsonb
            RETURNING id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                      token_kind, token_status, token_expires_at, accounts, zones, status,
-                     last_check_at, last_check_error, last_ok_at, alerted,
+                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
                      created_by AS "created_by: UserId", created_at, updated_at"#,
         id,
         zones

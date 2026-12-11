@@ -120,7 +120,8 @@ pub struct CertificateView {
     pub id: Uuid,
     /// Owning org (null: instance-owned, serves every org).
     pub org_id: Option<Uuid>,
-    /// `acme` or `custom`.
+    /// `acme`, `custom` or `origin_ca` (a Cloudflare Origin CA certificate
+    /// for names Cloudflare proxies, issued and renewed automatically).
     pub source: String,
     /// Name.
     pub name: String,
@@ -1482,6 +1483,13 @@ pub async fn delete_certificate(
             .metadata(json!({"domains": c.domains, "source": c.source, "fingerprint_sha256": c.fingerprint_sha256})),
     )
     .await?;
+    // A Cloudflare Origin CA certificate is revoked at Cloudflare too
+    // (n78); a proxied name that still needs one gets a new one.
+    if c.source == crate::certs::select::ORIGIN_CA
+        && let Err(e) = crate::cloudflare::origin_ca::revoke(&state, &c).await
+    {
+        tracing::warn!(certificate = %c.id, error = %e, "cannot revoke a deleted Origin CA certificate; it expires on its own");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1510,7 +1518,7 @@ pub async fn renew_certificate(
     let c = load_cert(&state, &caller, id).await?;
     let owner = owner_of(c.org_id);
     authorize_certs(&caller, owner)?;
-    if c.source != "acme" {
+    if c.source != "acme" && c.source != crate::certs::select::ORIGIN_CA {
         return Err(CoreError::Conflict(
             "uploaded certificates are renewed by uploading a new one".into(),
         )
@@ -1709,7 +1717,8 @@ async fn create_provider(
         .map_err(|(f, m)| ApiError::invalid_field(f, "provider_invalid", m))?;
         let token = req.credentials["api_token"].as_str().unwrap_or_default();
         let mut c =
-            super::cloudflare::create(state, caller, owner, Some(&name), token, None).await?;
+            super::cloudflare::create(state, caller, owner, Some(&name), token, None, false)
+                .await?;
         if !zones.is_empty() && crate::cloudflare::connections::zone_names(&c).is_empty() {
             let seeded: Vec<Value> = zones.iter().map(|z| json!({"name": z})).collect();
             if let Some(u) =
@@ -1886,9 +1895,16 @@ pub async fn update_provider(
             None => None,
         };
         let name = req.name.as_deref().map(clean_name).transpose()?;
-        let updated =
-            super::cloudflare::update(&state, &caller, &c, name.as_deref(), token.as_deref(), None)
-                .await?;
+        let updated = super::cloudflare::update(
+            &state,
+            &caller,
+            &c,
+            name.as_deref(),
+            token.as_deref(),
+            None,
+            None,
+        )
+        .await?;
         return Ok(Json(connection_as_provider(&updated)));
     }
     let p = load_provider(&state, &caller, id).await?;

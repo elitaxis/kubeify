@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1\n           ORDER BY created_at, id",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -291,6 +291,17 @@
       },
       {
         "ordinal": 26,
+        "name": "cloudflare_cert_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "cloudflare_cert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -301,7 +312,7 @@
         }
       },
       {
-        "ordinal": 27,
+        "ordinal": 28,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -312,7 +323,7 @@
         }
       },
       {
-        "ordinal": 28,
+        "ordinal": 29,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -324,9 +335,7 @@
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -356,9 +365,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "fb05674d8a8a1d5f2a4ef61101ed7c34a27fb967707248fc41eddd989636a2d6"
+  "hash": "36cc8c90eab641290539199a51c55035fae823527417f369b79783a85a12cb28"
 }

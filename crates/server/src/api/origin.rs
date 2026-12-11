@@ -170,9 +170,16 @@ pub async fn update_server_origin(
 /// The instance's origin protection.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct InstanceOriginView {
-    /// The instance is behind Cloudflare (`PUT /instance/routing`,
-    /// `behind_cloudflare`).
+    /// The instance is behind Cloudflare: a record Kubeify manages is
+    /// proxied through a Cloudflare connection (n78), or the instance
+    /// setting is on (`setting_behind_cloudflare`).
     pub behind_cloudflare: bool,
+    /// The instance setting (`PUT /instance/routing`, `behind_cloudflare`):
+    /// an explicit override that also counts names whose DNS Kubeify does
+    /// not manage as proxied.
+    pub setting_behind_cloudflare: bool,
+    /// Some record Kubeify manages is proxied at Cloudflare.
+    pub managed_proxied: bool,
     /// Cloudflare's ranges the edges trust and firewalls admit.
     pub cloudflare_ranges: Vec<String>,
     /// Where they come from: `fetched` (Cloudflare's `/ips`, refreshed
@@ -205,11 +212,14 @@ pub async fn get_instance_origin(
     }
     // The same in-memory list the documents and the panel's trust use.
     let ranges = state.cloudflare_ranges.get();
+    let proxied = crate::cloudflare::proxied::Proxied::load(&state.pool).await?;
     Ok(Json(InstanceOriginView {
-        behind_cloudflare: origin::behind_cloudflare(&settings),
+        behind_cloudflare: origin::behind_cloudflare(&settings, &proxied),
+        setting_behind_cloudflare: settings.behind_cloudflare,
+        managed_proxied: proxied.any_live(),
         cloudflare_ranges: kubeify_core::routing::origin::document_ranges(&ranges.nets),
         ranges_source: ranges.source,
-        exposures: origin::instance_findings(&settings),
+        exposures: origin::instance_findings(&settings, &proxied),
         servers,
     }))
 }

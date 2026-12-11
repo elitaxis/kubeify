@@ -261,6 +261,7 @@ async fn behind_cloudflare_the_visitor_is_seen_and_cannot_be_forged() {
     let cloudflare = CloudflareOrigin {
         ranges: vec![format!("{cf_ip}/32")],
         firewall_only: false,
+        ..CloudflareOrigin::default()
     };
     idle(&cf, &public, &cf_ip);
     idle(&direct, &public, &direct_ip);

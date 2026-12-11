@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names SET state = 'pending' WHERE connection_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7fba2bf8f23543bf5cb628f5984bd6dd8fe282f9fa8e94733e8a6680ef40c52"
+}

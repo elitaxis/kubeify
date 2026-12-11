@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_connections SET manage_dns = $2 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e19aa66d2a6455fc0d59a7b87ef1e219b1a72190e28921cd7b1c7d91e6201ba2"
+}

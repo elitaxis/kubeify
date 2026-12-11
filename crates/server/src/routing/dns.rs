@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 use crate::cloudflare::ranges::Ranges;
 
 /// Result of a DNS check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct DnsCheck {
     /// The name looked up (for `*.base`: a probe name under the base).
     pub hostname: String,
@@ -87,6 +87,42 @@ pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[Ip
         status: status.to_owned(),
         message,
     }
+}
+
+/// The hint for a name whose record Kubeify manages at Cloudflare
+/// (decision n78): the API's view of the record replaces the lookup when
+/// it is in place (`ok`, or `proxied` when Cloudflare proxies it); a
+/// managed name in another state is checked by lookup as usual.
+#[must_use]
+pub fn managed(n: &kubeify_db::cloudflare_dns::DnsName) -> Option<DnsCheck> {
+    if n.state != "ok" {
+        return None;
+    }
+    let targets: Vec<String> = n
+        .records
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["content"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let how = if n.proxied_live {
+        "proxied by Cloudflare"
+    } else {
+        "DNS only"
+    };
+    Some(DnsCheck {
+        hostname: n.hostname.clone(),
+        resolved: Vec::new(),
+        expected: targets.clone(),
+        status: if n.proxied_live { "proxied" } else { "ok" }.to_owned(),
+        message: format!(
+            "Kubeify manages this record in the Cloudflare zone {} ({how}, pointing at {}).",
+            n.zone_name,
+            targets.join(", ")
+        ),
+    })
 }
 
 /// The panel check reached this installation over HTTPS through the name:

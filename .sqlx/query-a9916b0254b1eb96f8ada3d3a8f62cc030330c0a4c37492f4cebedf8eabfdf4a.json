@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                  token_kind, token_status, token_expires_at, accounts, zones, status,\n                  last_check_at, last_check_error, last_ok_at, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM cloudflare_connections\n           WHERE last_check_at IS NULL OR last_check_at < $1\n           ORDER BY last_check_at NULLS FIRST, id\n           LIMIT $2",
+  "query": "UPDATE cloudflare_connections SET zones = $2\n           WHERE id = $1 AND zones = '[]'::jsonb\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,17 @@
       },
       {
         "ordinal": 16,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -215,8 +226,8 @@
     ],
     "parameters": {
       "Left": [
-        "Timestamptz",
-        "Int8"
+        "Uuid",
+        "Jsonb"
       ]
     },
     "nullable": [
@@ -236,10 +247,11 @@
       true,
       true,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "9efeebae0534338a1cb02e0e99dc2711d35695f01c6cfc29933bf612e277c8ee"
+  "hash": "a9916b0254b1eb96f8ada3d3a8f62cc030330c0a4c37492f4cebedf8eabfdf4a"
 }

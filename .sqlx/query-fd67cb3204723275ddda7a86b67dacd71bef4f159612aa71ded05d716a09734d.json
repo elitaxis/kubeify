@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates ORDER BY created_at, id",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -291,6 +291,17 @@
       },
       {
         "ordinal": 26,
+        "name": "cloudflare_cert_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "cloudflare_cert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -301,7 +312,7 @@
         }
       },
       {
-        "ordinal": 27,
+        "ordinal": 28,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -312,7 +323,7 @@
         }
       },
       {
-        "ordinal": 28,
+        "ordinal": 29,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -324,7 +335,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -354,9 +367,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "75ef6a4c992e17587769244ff5e64bebe5586d9f5b87376578fabb9d49f257b5"
+  "hash": "fd67cb3204723275ddda7a86b67dacd71bef4f159612aa71ded05d716a09734d"
 }

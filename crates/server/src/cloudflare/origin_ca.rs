@@ -1,0 +1,178 @@
+//! Cloudflare Origin CA certificates (decision n78): the private key is
+//! generated here and sealed like every other certificate key; Cloudflare
+//! only receives the CSR. Cloudflare trusts these certificates (SSL Full
+//! (strict)), browsers do not, so they serve names Cloudflare proxies
+//! only (`certs::select::Proxy`).
+//!
+//! A certificate row has `source = 'origin_ca'`, its connection in
+//! `dns_provider_id` and Cloudflare's ID in `cloudflare_cert_id` (to
+//! revoke it). Issuance and renewal run as the usual `cert.issue` job.
+
+use base64::Engine as _;
+use kubeify_db::certs::Certificate;
+use zeroize::Zeroizing;
+
+use super::client::{CfError, NewOriginCertificate};
+use super::connections::client_for;
+use crate::certs::acme::IssueError;
+use crate::certs::pem::{self, KeyType, ParsedChain};
+use crate::state::AppState;
+
+/// An issued Origin CA certificate.
+#[derive(Debug)]
+pub struct Issued {
+    /// Chain and facts.
+    pub chain: ParsedChain,
+    /// Private key (PKCS#8 PEM).
+    pub key_pem: Zeroizing<String>,
+    /// Cloudflare's ID.
+    pub cloudflare_id: String,
+}
+
+/// Cloudflare's request type for a key type (`origin-ecc` for ECDSA).
+#[must_use]
+pub const fn request_type(kind: KeyType) -> &'static str {
+    match kind {
+        KeyType::EcdsaP256 | KeyType::EcdsaP384 => "origin-ecc",
+        KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => "origin-rsa",
+    }
+}
+
+/// A CSR in PEM form.
+#[must_use]
+pub fn csr_pem(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE REQUEST-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(chunk));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE REQUEST-----\n");
+    out
+}
+
+fn cf_err(e: &CfError) -> IssueError {
+    IssueError::Acme {
+        message: format!("Cloudflare Origin CA: {e}"),
+        rate_limited: matches!(e, CfError::RateLimited { .. }),
+    }
+}
+
+/// Issues (or renews) an Origin CA certificate for `cert`'s names through
+/// its connection.
+///
+/// # Errors
+///
+/// A missing connection, Cloudflare's refusal, an unusable answer.
+pub async fn issue(state: &AppState, cert: &Certificate) -> Result<Issued, IssueError> {
+    let conn_id = cert.dns_provider_id.ok_or_else(|| {
+        IssueError::Config("the Origin CA certificate names no Cloudflare connection".into())
+    })?;
+    let conn = kubeify_db::cloudflare::get_connection(&state.pool, conn_id)
+        .await?
+        .ok_or_else(|| IssueError::Config("its Cloudflare connection was removed".into()))?;
+    if conn.org_id != cert.org_id {
+        return Err(IssueError::Config(
+            "the Cloudflare connection belongs to another owner".into(),
+        ));
+    }
+    let client = client_for(state, &conn)
+        .await
+        .map_err(|e| IssueError::Internal(e.to_string()))?;
+    let kind = KeyType::parse(&cert.key_type).unwrap_or(KeyType::EcdsaP256);
+    let key = pem::generate_key(kind).map_err(|e| IssueError::Internal(e.to_string()))?;
+    let csr =
+        pem::csr(&key.key_pair, &cert.domains).map_err(|e| IssueError::Internal(e.to_string()))?;
+    let issued = client
+        .create_origin_certificate(&NewOriginCertificate {
+            csr: csr_pem(&csr),
+            hostnames: cert.domains.clone(),
+            request_type: request_type(kind).into(),
+            requested_validity: state.config.cloudflare.origin_ca_validity_days,
+        })
+        .await
+        .map_err(|e| cf_err(&e))?;
+    let chain = pem::parse_chain(&issued.certificate).map_err(|e| IssueError::Acme {
+        message: format!("Cloudflare returned an unusable certificate: {e}"),
+        rate_limited: false,
+    })?;
+    if !pem::key_matches(&chain, &key) {
+        return Err(IssueError::Acme {
+            message: "Cloudflare returned a certificate for another key".into(),
+            rate_limited: false,
+        });
+    }
+    if let Some(missing) = cert.domains.iter().find(|d| {
+        !chain
+            .sans
+            .iter()
+            .any(|s| crate::certs::select::covers(s, d))
+    }) {
+        return Err(IssueError::Acme {
+            message: format!("Cloudflare's certificate does not cover {missing}"),
+            rate_limited: false,
+        });
+    }
+    Ok(Issued {
+        chain,
+        key_pem: key.pkcs8_pem,
+        cloudflare_id: issued.id,
+    })
+}
+
+/// Revokes `cert`'s current Origin CA certificate at Cloudflare (nothing
+/// to do without an ID or connection; already revoked counts as done).
+///
+/// # Errors
+///
+/// Cloudflare's refusal (the caller logs it; the certificate expires on
+/// its own).
+pub async fn revoke(state: &AppState, cert: &Certificate) -> Result<(), String> {
+    let (Some(id), Some(conn_id)) = (cert.cloudflare_cert_id.as_deref(), cert.dns_provider_id)
+    else {
+        return Ok(());
+    };
+    let Some(conn) = kubeify_db::cloudflare::get_connection(&state.pool, conn_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let client = client_for(state, &conn).await.map_err(|e| e.to_string())?;
+    client
+        .revoke_origin_certificate(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrs_and_request_types() {
+        let k = pem::generate_key(KeyType::EcdsaP256).unwrap();
+        let der = pem::csr(&k.key_pair, &["a.example.com".into()]).unwrap();
+        let p = csr_pem(&der);
+        assert!(p.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"));
+        assert!(p.ends_with("-----END CERTIFICATE REQUEST-----\n"));
+        assert!(p.lines().all(|l| l.len() <= 64));
+        assert_eq!(request_type(KeyType::EcdsaP384), "origin-ecc");
+        assert_eq!(request_type(KeyType::Rsa2048), "origin-rsa");
+    }
+
+    /// The bundled origin-pull CA is Cloudflare's (fingerprint as read
+    /// from its documentation on 2026-12-11).
+    #[test]
+    fn bundled_origin_pull_ca() {
+        let ca = kubeify_core::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA;
+        assert!(kubeify_core::routing::origin::valid_ca_bundle(ca));
+        let c = pem::parse_chain(ca).unwrap();
+        assert_eq!(
+            c.fingerprint_sha256,
+            "9a1ac2b4be15f9f27eee20a734cba4e9898f61001b3bd7c84b69b56a3e25a2b9"
+        );
+        assert_eq!(c.subject, "origin-pull.cloudflare.net");
+        assert_eq!(c.not_after.year(), 2029);
+    }
+}

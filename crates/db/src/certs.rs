@@ -369,7 +369,7 @@ pub struct Certificate {
     pub id: Uuid,
     /// Org (None: instance-owned).
     pub org_id: Option<OrgId>,
-    /// `acme` or `custom`.
+    /// `acme`, `custom` or `origin_ca` (Cloudflare Origin CA, n78).
     pub source: String,
     /// Display name.
     pub name: String,
@@ -417,6 +417,8 @@ pub struct Certificate {
     pub acme_account_id: Option<Uuid>,
     /// Last order URL.
     pub acme_order_url: Option<String>,
+    /// Cloudflare's ID of an Origin CA certificate (`origin_ca`).
+    pub cloudflare_cert_id: Option<String>,
     /// Creator.
     pub created_by: Option<UserId>,
     /// Created.
@@ -432,7 +434,7 @@ pub struct NewCertificate<'a> {
     pub id: Uuid,
     /// Org.
     pub org_id: Option<OrgId>,
-    /// `acme` / `custom`.
+    /// `acme`, `custom` or `origin_ca`.
     pub source: &'a str,
     /// Name.
     pub name: &'a str,
@@ -488,7 +490,7 @@ pub async fn get_certificate<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE id = $1"#,
         id
@@ -508,7 +510,7 @@ pub async fn list_certificates<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE org_id IS NOT DISTINCT FROM $1
            ORDER BY lower(name), id"#,
@@ -528,7 +530,7 @@ pub async fn list_all_certificates<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates ORDER BY created_at, id"#
     )
@@ -548,7 +550,7 @@ pub async fn certificates_for_org<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1
            ORDER BY created_at, id"#,
@@ -570,7 +572,7 @@ pub async fn claim_issuance<'e>(
     Ok(sqlx::query!(
         r#"UPDATE certificates
            SET issue_state = 'issuing', issue_started_at = now(), updated_at = now()
-           WHERE id = $1 AND source = 'acme'
+           WHERE id = $1 AND source IN ('acme', 'origin_ca')
              AND (issue_state <> 'issuing'
                   OR issue_started_at < now() - make_interval(secs => $2::bigint::double precision))
              AND ($3 OR next_attempt_at IS NULL OR next_attempt_at <= now())"#,
@@ -641,6 +643,22 @@ pub async fn store_material(
     .await?
     .rows_affected()
         > 0)
+}
+
+/// Notes Cloudflare's ID of an Origin CA certificate (decision n78).
+pub async fn set_cloudflare_cert_id<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    cloudflare_id: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE certificates SET cloudflare_cert_id = $2 WHERE id = $1",
+        id,
+        cloudflare_id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
 }
 
 /// Records a failed issuance attempt (`failed`, with the next attempt).

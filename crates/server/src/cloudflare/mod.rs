@@ -20,12 +20,21 @@
 //! - [`ranges`]: Cloudflare's edge address ranges (fetched daily, built-in
 //!   fallback).
 //! - [`dns01`]: the DNS-01 provider backed by a connection.
+//! - [`dns`], [`plan`]: managed DNS records, per-host SSL rules and
+//!   Authenticated Origin Pulls (decision n78; leader `cloudflare_dns`).
+//! - [`proxied`]: which names Cloudflare proxies (routing and
+//!   certificates read it).
+//! - [`origin_ca`]: Cloudflare Origin CA certificates (n78).
 //! - [`setup`]: the pre-filled "create token" links.
 
 pub mod check;
 pub mod client;
 pub mod connections;
+pub mod dns;
 pub mod dns01;
+pub mod origin_ca;
+pub mod plan;
+pub mod proxied;
 pub mod ranges;
 pub mod setup;
 
@@ -64,6 +73,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
         stop.clone(),
         move |leadership| run(s.clone(), leadership),
     )));
+    tasks.extend(dns::start(state, stop));
     tasks
 }
 

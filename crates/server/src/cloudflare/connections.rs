@@ -535,6 +535,7 @@ mod tests {
             last_check_error: None,
             last_ok_at: None,
             alerted: vec![],
+            manage_dns: true,
             created_by: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,

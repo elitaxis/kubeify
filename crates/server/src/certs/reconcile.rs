@@ -126,14 +126,31 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     //    and preview names under the instance's wildcard base share one
     //    instance-owned `*.base` certificate when an instance DNS provider
     //    can validate it (no certificate per preview: Let's Encrypt's
-    //    per-domain limits).
+    //    per-domain limits). Names Cloudflare proxies (or is about to)
+    //    through a managed record get a Cloudflare Origin CA certificate
+    //    instead (decision n78), for their own name or the managed
+    //    wildcard covering them; Let's Encrypt only while that one is not
+    //    coming (failing) or once the name leaves the proxy.
+    let proxied = {
+        let mut conn = state.pool.acquire().await?;
+        crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?
+    };
     let base_wildcard = preview_base_wildcard(state).await;
     let mut wanted: BTreeSet<(Option<OrgId>, String)> = BTreeSet::new();
+    let mut origin_wanted: BTreeSet<(Option<OrgId>, String, Uuid)> = BTreeSet::new();
     let all_routed = routed
         .iter()
         .map(|r| (r.org_id, &r.hostname))
         .chain(cluster_routed.iter().map(|r| (r.org_id, &r.hostname)));
     for (org, hostname) in all_routed {
+        if let Some(o) = proxied.origin_target(hostname) {
+            let coming = select::origin_for(&o.1, o.0, &certs)
+                .any(|c| select::usable(c, now) || c.failures < ORIGIN_FALLBACK_AFTER);
+            origin_wanted.insert(o);
+            if coming {
+                continue;
+            }
+        }
         match &base_wildcard {
             Some(w) if select::covers(w, hostname) => {
                 wanted.insert((None, w.clone()));
@@ -143,6 +160,17 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             }
         }
     }
+    // Let's Encrypt is needed where nothing usable serves the name as it
+    // will be served: a name leaving the proxy needs a publicly trusted
+    // certificate even while its Origin CA one still works.
+    let acme_proxy = |host: &str| {
+        let p = proxied.cert_proxy(host);
+        if p.allow_origin && !p.prefer_origin && proxied.live(host) {
+            select::Proxy::default()
+        } else {
+            p
+        }
+    };
     // A manual ACME certificate that failed and serves nothing does not
     // hold the name back: an automatic one is ordered next to it (it may
     // never succeed, DS 5 R3 #1). A failed automatic one is retried itself.
@@ -150,14 +178,21 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         wanted
             .iter()
             .filter(|(org, host)| {
-                select::best_for(host, *org, certs, now).is_none()
+                select::best_for_with(host, *org, certs, now, acme_proxy(host)).is_none()
                     && !select::acme_for(host, *org, certs)
                         .any(|c| c.auto || c.issue_state != "failed")
             })
             .cloned()
             .collect()
     };
-    if auto_issue && !missing(&certs).is_empty() {
+    let origin_missing = |certs: &[Certificate]| -> Vec<(Option<OrgId>, String, Uuid)> {
+        origin_wanted
+            .iter()
+            .filter(|(org, name, _)| select::origin_for(name, *org, certs).next().is_none())
+            .cloned()
+            .collect()
+    };
+    if (auto_issue && !missing(&certs).is_empty()) || !origin_missing(&certs).is_empty() {
         // Passes can overlap (a leader change: `kubeify_db::leader`). Order
         // under a lock and decide again from the certificates as they are
         // now, so no name is ordered twice.
@@ -166,7 +201,12 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             .execute(&mut *tx)
             .await?;
         certs = db::list_all_certificates(&mut *tx).await?;
-        for (org, host) in missing(&certs) {
+        let acme_now = if auto_issue {
+            missing(&certs)
+        } else {
+            Vec::new()
+        };
+        for (org, host) in acme_now {
             let id = Uuid::now_v7();
             let wildcard = host.starts_with("*.");
             let c = db::insert_certificate(
@@ -189,11 +229,40 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             tracing::info!(hostname = %host, "ordering a certificate for a routed name");
             certs.push(c);
         }
+        for (org, name, connection) in origin_missing(&certs) {
+            let c = db::insert_certificate(
+                &mut tx,
+                &db::NewCertificate {
+                    id: Uuid::now_v7(),
+                    org_id: org,
+                    source: select::ORIGIN_CA,
+                    name: &name,
+                    domains: std::slice::from_ref(&name),
+                    auto: true,
+                    challenge: None,
+                    dns_provider_id: Some(connection),
+                    key_type: &key_type,
+                    created_by: None,
+                },
+            )
+            .await?;
+            tracing::info!(hostname = %name, "requesting a Cloudflare Origin CA certificate for a proxied name");
+            certs.push(c);
+        }
         tx.commit().await?;
     }
 
     // 2. Due issuance and renewals; unused automatic certificates go.
+    let delivered: HashSet<Uuid> = db::list_distributions(&state.pool)
+        .await?
+        .into_iter()
+        .flat_map(|d| d.certificate_ids)
+        .collect();
     for c in &certs {
+        if c.source == select::ORIGIN_CA {
+            origin_step(state, c, &origin_wanted, &delivered, now).await?;
+            continue;
+        }
         if c.source != "acme" {
             continue;
         }
@@ -244,8 +313,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     let mut desired: BTreeMap<(ServerId, String), Vec<&Certificate>> = BTreeMap::new();
     for r in &routed {
         let entry = desired.entry((r.server_id, r.target.clone())).or_default();
-        if let Some(c) = select::best_for(&r.hostname, r.org_id, &certs, now)
-            && !entry.iter().any(|x| x.id == c.id)
+        if let Some(c) = select::best_for_with(
+            &r.hostname,
+            r.org_id,
+            &certs,
+            now,
+            proxied.cert_proxy(&r.hostname),
+        ) && !entry.iter().any(|x| x.id == c.id)
         {
             entry.push(c);
         }
@@ -324,6 +398,51 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     db::purge_http_challenges(&state.pool).await?;
     if let Err(e) = acme::sweep_dns_records(state).await {
         tracing::warn!(error = %e, "sweeping leftover DNS-01 records");
+    }
+    Ok(())
+}
+
+/// An Origin CA certificate whose first issuance failed this often lets
+/// the name get a Let's Encrypt certificate meanwhile.
+pub const ORIGIN_FALLBACK_AFTER: i32 = 2;
+
+/// Issuance, renewal and removal of one Origin CA certificate: issued and
+/// renewed while some proxied name needs it; once none does and no
+/// Traefik holds it any more, revoked at Cloudflare and deleted.
+async fn origin_step(
+    state: &AppState,
+    c: &Certificate,
+    wanted: &BTreeSet<(Option<OrgId>, String, Uuid)>,
+    delivered: &HashSet<Uuid>,
+    now: OffsetDateTime,
+) -> Result<(), kubeify_db::DbError> {
+    let needed = !c.auto
+        || wanted.iter().any(|(org, name, _)| {
+            *org == c.org_id && c.domains.iter().any(|d| d.eq_ignore_ascii_case(name))
+        });
+    if !needed {
+        if c.issue_state != "issuing" && !delivered.contains(&c.id) {
+            if let Err(e) = crate::cloudflare::origin_ca::revoke(state, c).await {
+                tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; it is deleted anyway and expires on its own");
+            }
+            db::delete_certificate(&state.pool, c.id).await?;
+            tracing::info!(certificate = %c.id, "removed an unused Origin CA certificate");
+        }
+        return Ok(());
+    }
+    let due_retry = c.next_attempt_at.is_none_or(|t| t <= now);
+    let stale = c.issue_state == "issuing"
+        && c.issue_started_at
+            .is_some_and(|t| t < now - time::Duration::seconds(issue::STALE_CLAIM_SECS));
+    let first = c.chain_pem.is_none() && c.issue_state != "issuing" && due_retry;
+    let renew = c.chain_pem.is_some()
+        && c.renew_after.is_some_and(|t| t <= now)
+        && c.issue_state != "issuing"
+        && due_retry;
+    if first || renew || stale {
+        let mut tx = state.pool.begin().await?;
+        issue::enqueue(&state.queue, &mut tx, c, false).await?;
+        tx.commit().await?;
     }
     Ok(())
 }

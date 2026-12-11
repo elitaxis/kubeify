@@ -218,6 +218,109 @@ impl MockCloudflare {
             Some(json!({"ipv4_cidrs": v4, "ipv6_cidrs": v6, "etag": "e1"}));
     }
 
+    /// Every DNS record (each has `zone_id`).
+    #[must_use]
+    pub fn records(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .records
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The A/AAAA/CNAME records named `name`.
+    #[must_use]
+    pub fn records_named(&self, name: &str) -> Vec<Value> {
+        self.records()
+            .into_iter()
+            .filter(|r| {
+                r["name"] == name && matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME"))
+            })
+            .collect()
+    }
+
+    /// Adds a record someone else created (no Kubeify comment).
+    pub fn add_record(&self, zone: &str, record_type: &str, name: &str, content: &str) -> String {
+        let mut i = self.inner.lock().unwrap();
+        i.next_id += 1;
+        let id = format!("ext{:04}", i.next_id);
+        i.records.insert(
+            id.clone(),
+            json!({"id": id, "zone_id": zone, "type": record_type, "name": name,
+                   "content": content, "proxied": false, "ttl": 1, "tags": []}),
+        );
+        id
+    }
+
+    /// Sets a zone setting (`ssl`, `tls_client_auth`, ...).
+    pub fn set_setting(&self, zone: &str, setting: &str, value: Value) {
+        self.inner
+            .lock()
+            .unwrap()
+            .settings
+            .insert((zone.to_owned(), setting.to_owned()), value);
+    }
+
+    /// A zone setting (`off` when never set).
+    #[must_use]
+    pub fn setting(&self, zone: &str, setting: &str) -> Value {
+        self.inner
+            .lock()
+            .unwrap()
+            .settings
+            .get(&(zone.to_owned(), setting.to_owned()))
+            .cloned()
+            .unwrap_or(json!("off"))
+    }
+
+    /// The rules of a zone's `phase` entry point.
+    #[must_use]
+    pub fn phase_rules(&self, zone: &str, phase: &str) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rulesets
+            .values()
+            .find(|r| r["zone_id"] == zone && r["phase"] == phase)
+            .and_then(|r| r["rules"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Adds a rule someone else created to a zone's `phase` entry point
+    /// (creating it).
+    pub fn add_foreign_rule(&self, zone: &str, phase: &str, rule: Value) {
+        let mut i = self.inner.lock().unwrap();
+        let existing = i
+            .rulesets
+            .iter()
+            .find(|(_, r)| r["zone_id"] == zone && r["phase"] == phase)
+            .map(|(k, _)| k.clone());
+        let id = existing.unwrap_or_else(|| {
+            i.next_id += 1;
+            format!("rs{:04}", i.next_id)
+        });
+        let mut r = rule;
+        r["id"] = json!(format!("foreign-{}", rules_len_hint()));
+        let set = i.rulesets.entry(id.clone()).or_insert_with(|| {
+            json!({"id": id, "zone_id": zone, "name": "default", "kind": "zone", "phase": phase, "rules": []})
+        });
+        set["rules"].as_array_mut().unwrap().push(r);
+    }
+
+    /// Origin CA certificates issued so far.
+    #[must_use]
+    pub fn origin_certs(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .origin_certs
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// Serves on a free local port; returns `http://127.0.0.1:<port>`.
     pub async fn serve(&self) -> String {
         let app = Router::new()
@@ -395,14 +498,34 @@ async fn dispatch(
                             "Content for A record is invalid. Must be a valid IPv4 address",
                         );
                     }
-                    let id = match rest {
-                        ["dns_records", id] => {
-                            if !i.records.contains_key(*id) {
+                    let own_id = match rest {
+                        ["dns_records", id] => Some((*id).to_owned()),
+                        _ => None,
+                    };
+                    // A CNAME cannot share its name with A/AAAA/CNAME
+                    // records (Cloudflare: 81053), nor with other types.
+                    let name = body["name"].as_str().unwrap_or_default();
+                    let clash = i.records.values().any(|r| {
+                        r["zone_id"] == zone.as_str()
+                            && r["name"] == name
+                            && own_id.as_deref() != r["id"].as_str()
+                            && (t == "CNAME" || r["type"] == "CNAME")
+                    });
+                    if clash {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            81053,
+                            "An A, AAAA, or CNAME record with that host already exists.",
+                        );
+                    }
+                    let id = match own_id {
+                        Some(id) => {
+                            if !i.records.contains_key(&id) {
                                 return err(StatusCode::NOT_FOUND, 81044, "Record does not exist.");
                             }
-                            (*id).to_owned()
+                            id
                         }
-                        _ => next_id(&mut i, "rec"),
+                        None => next_id(&mut i, "rec"),
                     };
                     let mut r = body.clone();
                     r["id"] = json!(id);
@@ -693,7 +816,14 @@ async fn dispatch(
                 return err(StatusCode::BAD_REQUEST, 1012, "Invalid CSR");
             }
             let id = next_id(&mut i, "");
-            let c = json!({"id": id, "certificate": "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n",
+            // A real CSR gets a real certificate from the mock's Origin CA
+            // (the probes' deliberately broken ones a placeholder).
+            let days = body["requested_validity"].as_i64().unwrap_or(5475);
+            let pem = origin_sign(body["csr"].as_str().unwrap_or_default(), &names, days)
+                .unwrap_or_else(|| {
+                    "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n".to_owned()
+                });
+            let c = json!({"id": id, "certificate": pem,
                 "hostnames": names, "request_type": body["request_type"], "requested_validity": body["requested_validity"],
                 "expires_on": "2041-01-01 00:00:00 +0000 UTC"});
             i.origin_certs.insert(id, c.clone());
@@ -716,6 +846,32 @@ async fn dispatch(
         }
         _ => err(StatusCode::NOT_FOUND, 7003, "No route for the URI"),
     }
+}
+
+/// Signs `csr` (PEM) for `names` like Cloudflare's Origin CA (a mock CA;
+/// `None` when it is not a parseable CSR).
+fn origin_sign(csr: &str, names: &[String], days: i64) -> Option<String> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, IsCa, Issuer,
+        KeyPair, SanType,
+    };
+    let mut req = CertificateSigningRequestParams::from_pem(csr).ok()?;
+    let key = KeyPair::generate().ok()?;
+    let mut ca = CertificateParams::new(Vec::<String>::new()).ok()?;
+    ca.distinguished_name.push(
+        DnType::CommonName,
+        "Mock Cloudflare Origin SSL ECC Certificate Authority",
+    );
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = Issuer::new(ca, &key);
+    req.params.subject_alt_names = names
+        .iter()
+        .filter_map(|n| n.clone().try_into().ok().map(SanType::DnsName))
+        .collect();
+    let now = time::OffsetDateTime::now_utc();
+    req.params.not_before = now - time::Duration::days(1);
+    req.params.not_after = now + time::Duration::days(days);
+    req.signed_by(&issuer).ok().map(|c| c.pem())
 }
 
 fn rules_len_hint() -> u64 {

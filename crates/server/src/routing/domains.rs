@@ -45,6 +45,12 @@ pub struct DomainRequest {
     /// omit to keep it). See `PUT /domains/{id}/middlewares`.
     #[serde(default)]
     pub middlewares: Option<Vec<Uuid>>,
+    /// Cloudflare's proxy for the name when Kubeify manages its record
+    /// through a Cloudflare connection (decision n78): `auto` (default),
+    /// `on` or `off`. Omit to keep it. Database domains are always DNS
+    /// only.
+    #[serde(default)]
+    pub cloudflare_proxy: Option<crate::cloudflare::dns::ProxyChoice>,
 }
 
 /// A named middleware attached to a domain.
@@ -113,6 +119,12 @@ pub struct DomainView {
     /// The URL (`https://host/prefix`, `http://` without the redirect when
     /// only plain HTTP is guaranteed).
     pub url: String,
+    /// Cloudflare's proxy setting (decision n78; applies when a Cloudflare
+    /// connection manages the name's record).
+    pub cloudflare_proxy: crate::cloudflare::dns::ProxyChoice,
+    /// The records Kubeify manages at Cloudflare for the name and its www
+    /// alias (empty: no connection holds its zone, or not synced yet).
+    pub cloudflare: Vec<crate::cloudflare::dns::NameView>,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
@@ -161,6 +173,8 @@ impl From<&db::Domain> for DomainView {
             upstream_scheme: kubeify_core::routing::UpstreamScheme::parse(&d.upstream_scheme),
             upstream_insecure_skip_verify: d.upstream_insecure,
             middlewares: Vec::new(),
+            cloudflare_proxy: crate::cloudflare::dns::ProxyChoice::Auto,
+            cloudflare: Vec::new(),
             url: format!(
                 "{scheme}://{}{path}",
                 d.hostname.replace("*.", "<subdomain>.")
@@ -435,6 +449,41 @@ pub async fn with_middlewares<'e>(
                 kind: a.kind,
             });
         }
+    }
+    Ok(())
+}
+
+/// Fills the Cloudflare part of domain views (n78): the proxy setting and
+/// the managed records of each name.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn with_cloudflare(
+    conn: &mut PgConnection,
+    views: &mut [DomainView],
+) -> Result<(), kubeify_db::DbError> {
+    use kubeify_db::cloudflare_dns as cf;
+    let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
+    let prefs = cf::domains_proxied(&mut *conn, &ids).await?;
+    let names = cf::names_for_domains(&mut *conn, &ids).await?;
+    let zones = if names.is_empty() {
+        Vec::new()
+    } else {
+        cf::list_zone_states(&mut *conn).await?
+    };
+    for v in views.iter_mut() {
+        v.cloudflare_proxy = crate::cloudflare::dns::ProxyChoice::from_pref(
+            prefs
+                .iter()
+                .find(|(id, _)| *id == v.id)
+                .and_then(|(_, p)| *p),
+        );
+        v.cloudflare = names
+            .iter()
+            .filter(|n| n.domain_id == Some(v.id))
+            .map(|n| crate::cloudflare::dns::name_view(n, &zones))
+            .collect();
     }
     Ok(())
 }

@@ -76,6 +76,10 @@ pub struct CloudflareConnectionView {
     pub capabilities: Vec<CapabilitySummary>,
     /// Carried over from a Cloudflare DNS provider (same ID).
     pub migrated_from_dns_provider: bool,
+    /// Kubeify manages DNS records in its zones: proxied records, origin
+    /// certificates, per-host SSL rules (decision n78). Off for
+    /// connections carried over from a DNS provider until turned on.
+    pub manage_dns: bool,
     /// Last check.
     pub last_check_at: Option<String>,
     /// Last check that found the token working.
@@ -104,6 +108,7 @@ pub fn view(c: &Connection) -> CloudflareConnectionView {
         capabilities: check::summarize(&zones),
         zones,
         migrated_from_dns_provider: c.token_format == "dns_provider",
+        manage_dns: c.manage_dns,
         last_check_at: c.last_check_at.map(rfc3339),
         last_ok_at: c.last_ok_at.map(rfc3339),
         created_at: rfc3339(c.created_at),
@@ -131,6 +136,9 @@ pub struct CreateCloudflareConnection {
     /// find it on its own (optional).
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Manage DNS records in the token's zones (default true; n78).
+    #[serde(default)]
+    pub manage_dns: Option<bool>,
 }
 
 /// Change a connection. A new token is verified before it replaces the
@@ -147,6 +155,10 @@ pub struct UpdateCloudflareConnection {
     /// The account of an account-owned token (optional).
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Manage DNS records in the token's zones (n78). Turning it off keeps
+    /// the records Kubeify created (it stops changing them).
+    #[serde(default)]
+    pub manage_dns: Option<bool>,
 }
 
 /// Cloudflare's edge address ranges in force.
@@ -320,6 +332,7 @@ pub(crate) async fn create(
     name: Option<&str>,
     api_token: &str,
     account_id: Option<&str>,
+    manage_dns: bool,
 ) -> Result<Connection, ApiError> {
     authorize_providers(caller, owner)?;
     let token = clean_token(api_token)?;
@@ -348,7 +361,11 @@ pub(crate) async fn create(
     )
     .await
     .map_err(|e| super::common::conflict_on_unique(e, KIND, "name"))?;
-    let c = record(m.conn(), &c, &out).await?;
+    if !manage_dns {
+        kubeify_db::cloudflare_dns::set_manage_dns(&mut *m.conn(), id, false).await?;
+    }
+    let mut c = record(m.conn(), &c, &out).await?;
+    c.manage_dns = manage_dns;
     m.commit(
         AuditEntry::new(
             "cloudflare_connection.create",
@@ -358,11 +375,13 @@ pub(crate) async fn create(
             "status": c.status,
             "token_kind": c.token_kind,
             "zones": connections::zone_names(&c),
+            "manage_dns": manage_dns,
         })),
     )
     .await?;
     connections::alert(state, &c).await;
     finish_in_background(state, &c, &out);
+    crate::cloudflare::dns::changed(state);
     Ok(c)
 }
 
@@ -396,6 +415,7 @@ pub(crate) async fn update(
     name: Option<&str>,
     api_token: Option<&str>,
     account_id: Option<&str>,
+    manage_dns: Option<bool>,
 ) -> Result<Connection, ApiError> {
     let owner = owner_of(c.org_id);
     let name = match name {
@@ -423,12 +443,21 @@ pub(crate) async fn update(
     if let Some(out) = &out {
         updated = record(m.conn(), &updated, out).await?;
     }
+    if let Some(on) = manage_dns {
+        kubeify_db::cloudflare_dns::set_manage_dns(&mut *m.conn(), c.id, on).await?;
+        kubeify_db::cloudflare_dns::mark_connection_pending(&mut *m.conn(), c.id).await?;
+        updated.manage_dns = on;
+    }
+    let after_dns = updated.manage_dns;
     m.commit(
         AuditEntry::new(
             "cloudflare_connection.update",
             audit_target(owner, KIND, c.id, &name),
         )
-        .diff(Some(&json!({"name": c.name})), Some(&json!({"name": name})))
+        .diff(
+            Some(&json!({"name": c.name, "manage_dns": c.manage_dns})),
+            Some(&json!({"name": name, "manage_dns": after_dns})),
+        )
         .metadata(json!({"token_changed": api_token.is_some(), "status": updated.status})),
     )
     .await?;
@@ -436,6 +465,7 @@ pub(crate) async fn update(
         connections::alert(state, &updated).await;
         finish_in_background(state, &updated, out);
     }
+    crate::cloudflare::dns::changed(state);
     Ok(updated)
 }
 
@@ -561,6 +591,7 @@ pub async fn create_org(
         req.name.as_deref(),
         &req.api_token,
         req.account_id.as_deref(),
+        req.manage_dns.unwrap_or(true),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(view(&c))))
@@ -590,6 +621,7 @@ pub async fn create_instance(
         req.name.as_deref(),
         &req.api_token,
         req.account_id.as_deref(),
+        req.manage_dns.unwrap_or(true),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(view(&c))))
@@ -639,6 +671,7 @@ pub async fn patch(
         req.name.as_deref(),
         req.api_token.as_deref(),
         req.account_id.as_deref(),
+        req.manage_dns,
     )
     .await?;
     Ok(Json(view(&updated)))

@@ -45,6 +45,7 @@ pub mod backups;
 pub mod builds;
 pub mod certs;
 pub mod cloudflare;
+pub mod cloudflare_dns;
 pub mod cluster_registry;
 pub mod clusters;
 pub mod dedication;

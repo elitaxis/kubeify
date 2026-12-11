@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates WHERE id = $1",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1\n           ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -291,6 +291,17 @@
       },
       {
         "ordinal": 26,
+        "name": "cloudflare_cert_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "cloudflare_cert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
         "name": "created_by: UserId",
         "type_info": "Uuid",
         "origin": {
@@ -301,7 +312,7 @@
         }
       },
       {
-        "ordinal": 27,
+        "ordinal": 28,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -312,7 +323,7 @@
         }
       },
       {
-        "ordinal": 28,
+        "ordinal": 29,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -356,9 +367,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "ccaf6a463cb31397b28a8279bfe1372ad879109335134e696ef4a4172278b85f"
+  "hash": "dfa8153ceb7211a8e0718d6e218167b1920e9720832a3b8b7bff62cfdf8eca43"
 }
