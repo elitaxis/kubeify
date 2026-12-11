@@ -185,6 +185,26 @@ pub trait Host: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Kills a child's process group when dropped (a timeout, or the command
+/// future dropped), unless the child finished.
+struct GroupKill(Option<u32>);
+
+impl GroupKill {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.and_then(|p| i32::try_from(p).ok())
+            && let Some(pid) = rustix::process::Pid::from_raw(pid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// The real host.
 #[derive(Debug, Clone, Default)]
 pub struct SystemHost;
@@ -200,6 +220,12 @@ impl Host for SystemHost {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Its own process group: a timeout (or the command being
+            // dropped) kills the tool and everything it started (dpkg,
+            // maintainer scripts), not only the direct child.
+            .process_group(0)
             .kill_on_drop(true);
         for (k, v) in &cmd.env {
             c.env(k, v);
@@ -207,10 +233,15 @@ impl Host for SystemHost {
         if let Some(d) = &cmd.cwd {
             c.current_dir(d);
         }
-        let out = tokio::time::timeout(cmd.timeout, c.output())
+        let child = c
+            .spawn()
+            .map_err(|e| format!("cannot run {program}: {e}"))?;
+        let group = GroupKill(child.id());
+        let out = tokio::time::timeout(cmd.timeout, child.wait_with_output())
             .await
             .map_err(|_| format!("{} did not finish in {:?}", cmd.display(), cmd.timeout))?
             .map_err(|e| format!("cannot run {program}: {e}"))?;
+        group.disarm();
         Ok(Output {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -291,5 +322,55 @@ impl Host for SystemHost {
         } else {
             Err(format!("systemctl reboot failed: {}", out.tail()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A timed-out command is killed with everything it started (its own
+    /// process group), not only the direct child.
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+        let err = SystemHost
+            .run(&Cmd::new(&["sh", "-c", &script]).timeout(Duration::from_millis(500)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Killed (gone, or a zombie until its new parent reaps it).
+        let mut gone = false;
+        for _ in 0..50 {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, r)| r.chars().next()))
+                .flatten();
+            if matches!(state, None | Some('Z' | 'X')) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "the background child {pid} still runs");
+
+        // A finished command's output is unchanged.
+        let out = SystemHost
+            .run(&Cmd::new(&["sh", "-c", "echo hi; echo err >&2; exit 3"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (Some(3), "hi\n", "err\n")
+        );
     }
 }
