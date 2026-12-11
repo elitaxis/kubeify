@@ -417,6 +417,20 @@ pub async fn clear_announcements<'e>(
     Ok(())
 }
 
+/// The stored results' summary of the platform image `scan_key` (the
+/// accepted ones, see [`put_outcome`]), if it was ever scanned.
+pub async fn stored_summary<'e>(
+    e: impl PgExecutor<'e>,
+    scan_key: &str,
+) -> Result<Option<Value>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT summary FROM image_vuln_scans WHERE scan_key = $1",
+        scan_key
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// The images (digest and server) whose latest successful scan found the
 /// platform image `scan_key`.
 pub async fn targets_of<'e>(

@@ -2502,8 +2502,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   stack) during a rolling upgrade; deployments started when a request is
   approved use it too. Its deployment request waits as `pending_guarded`,
   then `approved_guarded` (Sol review R4 K1; migration
-  `20280128120000`), states the previous release's approval endpoint
-  (which decides `pending` requests only) and housekeeping dispatcher
+  `20280128120000`, which swaps the state `CHECK` for a `NOT VALID` widened
+  one under `lock_timeout = 5s` so approvals never queue behind it for
+  long; `…120001` validates it and `…120002` moves older open requests,
+  each in its own transaction, Sol R5), states the previous release's
+  approval endpoint (which decides `pending` requests only) and housekeeping dispatcher
   (which starts `approved` ones only, through `deploy.run`) never match;
   the API, the UI and notifications show them as `pending` / `approved`,
   and only upgraded instances approve, start, expire or cancel one. Like
@@ -2741,7 +2744,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     its version; half-installed, unpacked, half-configured or
     triggers-pending packages are listed with their state, so a restore
     that unpacked the old version but failed to configure it is
-    `rollback_incomplete`, never `rolled_back`. Held packages stay in the
+    `rollback_incomplete`, never `rolled_back`. The other way round (Sol
+    R5): a version the rollback must take away counts as present in any
+    state (`1.0-1 [unpacked]` is still `1.0-1`, compared by the version
+    itself), so a partly installed new package is removed, never taken as
+    already gone. Held packages stay in the
     snapshot. Because apt runs with its own locking off under the agent's
     lock, which also skips apt's "dpkg was interrupted" check, the agent
     checks under the lock itself: a journal in `/var/lib/dpkg/updates/` or
@@ -2808,7 +2815,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     migration builds its two partial indexes in its transaction, not
     `CONCURRENTLY`: `host_update_runs` holds one row per update or reboot
     run (hundreds, not millions), so the build holds the table's lock for
-    milliseconds, and only host-maintenance writers wait.
+    milliseconds, and only host-maintenance writers wait. Its locks are
+    bounded (Sol R5): it runs with `lock_timeout = 5s`, so behind an open
+    transaction it gives up after 5 s instead of queueing the leader's
+    writes, and the migration runner tries it again (for up to 2 minutes);
+    the widened `CHECK` is added `NOT VALID` and validated by the next
+    migration (`20280125120001`, SHARE UPDATE EXCLUSIVE, writes go on).
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does
@@ -2935,7 +2947,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     batch; a result is stored when its database is as new or newer
     (results of an unknown database age never replace dated ones), and an
     ignored one changes nothing but its server's target state (logged).
-    Announcements (below) follow only a stored result. Images no current
+    Announcements (below) follow only a stored result; an ignored scan
+    still links its image to the stored results, so a resource on that
+    server that was not told of the stored findings is told of them then
+    (Sol R5: otherwise a server that ran the image later, with a lagging
+    database, never announced it to its resources). Images no current
     release runs are deleted 30 days after their last scan (a rollback
     target scanned again on deploy), and results nothing points at with
     them, so the tables follow what runs, not history.

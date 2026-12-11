@@ -330,6 +330,12 @@ pub fn wants_of(changed: &BTreeMap<PkgKey, Delta>) -> Wants {
         .collect()
 }
 
+/// Whether `now` holds version `v` in any state (`1.2-1 [unpacked]` holds
+/// `1.2-1`): compared by the version itself, without the dpkg state.
+fn has_version(now: &Versions, v: &str) -> bool {
+    now.iter().any(|x| bare(x) == bare(v))
+}
+
 fn show(v: &Versions) -> String {
     if v.is_empty() {
         "not installed".into()
@@ -346,11 +352,14 @@ pub fn mismatches(want: &Wants, snap: &Snapshot) -> Vec<String> {
     for (k, ws) in want {
         let now = versions_of(snap, k);
         for w in ws {
+            // A wanted version counts only fully installed (dpkg: a version
+            // shown with its state does not); an unwanted one counts in any
+            // state (Sol R5: `1 [unpacked]` is still version 1 on the host).
             let (ok, expected) = match w {
-                Want::Exactly(v) => (now.len() == 1 && now.contains(v), v.clone()),
-                Want::Has(v) => (now.contains(v), v.clone()),
-                Want::Lacks(v) if now.len() <= 1 => (!now.contains(v), "not installed".into()),
-                Want::Lacks(v) => (!now.contains(v), format!("{v} not installed")),
+                Want::Exactly(v) => (now.len() == 1 && now.contains(bare(v)), bare(v).to_owned()),
+                Want::Has(v) => (now.contains(bare(v)), bare(v).to_owned()),
+                Want::Lacks(v) if now.len() <= 1 => (!has_version(&now, v), "not installed".into()),
+                Want::Lacks(v) => (!has_version(&now, v), format!("{} not installed", bare(v))),
                 Want::Absent => (now.is_empty(), "not installed".into()),
             };
             if !ok {
@@ -1202,28 +1211,33 @@ impl Manager {
                     return Err(format!("invalid version of {}: {v}", key.display()));
                 }
                 // An empty architecture: each installed one.
+                // By the version itself: `1.2-1 [unpacked]` is `1.2-1`.
                 let installed = |v: Option<&String>| {
                     current
                         .iter()
                         .filter(|(k, _)| key.matches(&k.name, &k.arch))
                         .flat_map(|(k, vs)| vs.iter().map(move |x| (k.clone(), x.clone())))
-                        .filter(|(_, x)| v.is_none_or(|v| x == v))
+                        .filter(|(_, x)| v.is_none_or(|v| bare(x) == bare(v)))
                         .collect::<Vec<_>>()
                 };
                 match w {
-                    // Not fully installed (dpkg: shown with its state)
-                    // counts as not there.
-                    Want::Exactly(v) | Want::Has(v) if !now.contains(v) => {
+                    // A wanted version not fully installed (dpkg: shown
+                    // with its state) counts as not there: installed again.
+                    Want::Exactly(v) | Want::Has(v) if !now.contains(bare(v)) => {
                         let v = bare(v).to_owned();
                         if !put.contains(&(key.clone(), v.clone())) {
                             put.push((key.clone(), v));
                         }
                     }
                     // Exactly: no other version beside it.
-                    Want::Exactly(v) => {
-                        remove.extend(installed(None).into_iter().filter(|(_, x)| x != v))
-                    }
-                    Want::Lacks(v) if now.contains(v) => remove.extend(installed(Some(v))),
+                    Want::Exactly(v) => remove.extend(
+                        installed(None)
+                            .into_iter()
+                            .filter(|(_, x)| x.as_str() != bare(v)),
+                    ),
+                    // An unwanted version in any state (a partly installed
+                    // one too, Sol R5) is removed.
+                    Want::Lacks(v) if has_version(&now, v) => remove.extend(installed(Some(v))),
                     Want::Absent => remove.extend(installed(None)),
                     _ => {}
                 }
@@ -2157,6 +2171,22 @@ Operation aborted by the user.
         assert_eq!(
             mismatches(&want, &snap),
             vec!["half:amd64 expected 4, found 4 [half-configured]"]
+        );
+        // Sol R5: an unwanted version is there in any state; a wanted one
+        // only fully installed.
+        let mut want = Wants::new();
+        want.insert(
+            PkgKey::new("unpacked", "amd64"),
+            vec![Want::Lacks("3".into())],
+        );
+        want.insert(PkgKey::new("half", "amd64"), vec![Want::Has("4".into())]);
+        want.insert(PkgKey::new("a", "amd64"), vec![Want::Lacks("2".into())]);
+        assert_eq!(
+            mismatches(&want, &snap),
+            vec![
+                "half:amd64 expected 4, found 4 [half-configured]",
+                "unpacked:amd64 expected not installed, found 3 [unpacked]",
+            ]
         );
     }
 

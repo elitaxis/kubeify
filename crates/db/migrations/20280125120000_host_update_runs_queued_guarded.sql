@@ -7,12 +7,21 @@
 -- once: the point is that the previous release does not match it. It sees
 -- such a run only in listings (an unknown state shown as is), and cannot
 -- cancel one; an upgraded instance can.
+--
+-- Under a short `lock_timeout` (Sol R5, docs/migrations.md "Locks during an
+-- upgrade"): the constraint swap takes an ACCESS EXCLUSIVE lock and the
+-- index builds a SHARE lock; behind an open transaction they wait at most
+-- 5 s (the runner then tries again) instead of queueing the host
+-- maintenance leader's writes behind them. The widened constraint is added
+-- `NOT VALID` (no scan) and validated by `…120001`.
+SET LOCAL lock_timeout = '5s';
 -- kubeify:expand-safe: only widens the allowed states; every state the previous release writes stays allowed
 ALTER TABLE host_update_runs DROP CONSTRAINT host_update_runs_state_check;
--- kubeify:expand-safe: the widened list accepts every state the previous release writes
+-- kubeify:expand-safe: the widened list accepts every state the previous release writes; NOT VALID skips the scan
 ALTER TABLE host_update_runs ADD CONSTRAINT host_update_runs_state_check
     CHECK (state IN ('scheduled', 'queued', 'queued_guarded', 'running', 'succeeded',
-                     'failed', 'rolled_back', 'cancelled'));
+                     'failed', 'rolled_back', 'cancelled'))
+    NOT VALID;
 -- At most one unfinished run per server, `queued_guarded` included. Built in
 -- this transaction: `host_update_runs` holds one row per update or reboot
 -- (small), and the existing index already allows at most one row per server

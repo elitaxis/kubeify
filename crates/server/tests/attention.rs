@@ -1325,7 +1325,11 @@ async fn an_older_vulnerability_database_never_replaces_fresher_results() {
     assert_eq!(stored().await, (1, Some(newer)));
     assert_eq!(found().await, 1);
 
-    // Server B, older database, finds nothing: ignored.
+    // Server B runs the image too (another resource) and scans it with an
+    // older database that finds nothing: its results are ignored, but its
+    // resource hears of the stored findings (Sol R5).
+    let b = app(&o, &env, "app-b", server_b).await;
+    release_of(&db, &b, &reference).await;
     let ok = kubeify_server::vulnscan::store_ok(
         state,
         server_b.as_uuid(),
@@ -1339,13 +1343,24 @@ async fn an_older_vulnerability_database_never_replaces_fresher_results() {
     .unwrap();
     assert!(!ok, "an older database's results are ignored");
     assert_eq!(stored().await, (1, Some(newer)));
-    let kept: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM image_vuln_announcements WHERE scan_key = $1")
-            .bind(&platform)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(kept, 1, "what resources were told is not reset");
+    assert_eq!(
+        found().await,
+        2,
+        "B's resource is told of the stored findings"
+    );
+    let told: Vec<String> = sqlx::query_scalar(
+        "SELECT r.slug FROM image_vuln_announcements a JOIN resources r ON r.id = a.resource_id
+          WHERE a.scan_key = $1 AND a.fingerprint <> '' ORDER BY r.slug",
+    )
+    .bind(&platform)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        told,
+        ["app-a", "app-b"],
+        "what A was told is not reset; B is told"
+    );
     // Unknown database age: ignored too.
     let ok = kubeify_server::vulnscan::store_ok(
         state,
@@ -1373,7 +1388,7 @@ async fn an_older_vulnerability_database_never_replaces_fresher_results() {
     .await
     .unwrap();
     assert!(ok);
-    assert_eq!(found().await, 1);
+    assert_eq!(found().await, 2);
     // A newer database that no longer finds it: stored.
     let newest = at(1_796_968_800);
     let ok = kubeify_server::vulnscan::store_ok(

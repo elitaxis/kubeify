@@ -144,11 +144,14 @@ impl Server {
         tasks.push(hub_task);
         // Invalid or missing concurrent indexes are built again in the
         // background, outside the migration lock (Sol R4 L4): never holds
-        // up this start or another instance's migrations.
-        tasks.push(tokio::spawn(repair_indexes(
-            pool.clone(),
-            background.clone(),
-        )));
+        // up this start or another instance's migrations. Only where this
+        // instance may change the schema (Sol R5).
+        if repairs_indexes(&config.database) {
+            tasks.push(tokio::spawn(repair_indexes(
+                pool.clone(),
+                background.clone(),
+            )));
+        }
 
         let agents = if !config.agent.enabled {
             tracing::info!("agent endpoints disabled (agent.enabled=false)");
@@ -481,6 +484,14 @@ pub async fn migrate_scoped(
     Ok(())
 }
 
+/// Whether this instance checks the concurrent indexes after startup: a
+/// rebuild is a schema change, so only when it runs migrations
+/// (`database.run_migrations`; an instance whose operator migrates by
+/// hand leaves the indexes alone too).
+fn repairs_indexes(cfg: &DatabaseConfig) -> bool {
+    cfg.run_migrations
+}
+
 /// Checks the concurrent indexes once, shortly after startup (see
 /// [`kubeify_db::migrate::repair_concurrent_indexes`]); stops with the
 /// server.
@@ -619,5 +630,24 @@ mod tests {
         let cfg = server_cfg(&file.join("sub"));
         let (_, warn) = resolve_instance_id(&cfg);
         assert!(warn.unwrap().contains("ephemeral"));
+    }
+
+    /// Sol R5: the background index repair changes the schema, so an
+    /// instance told not to migrate (`database.run_migrations = false`)
+    /// never starts it.
+    #[test]
+    fn index_repair_follows_the_migration_opt_out() {
+        let cfg = |run_migrations| DatabaseConfig {
+            url: crate::config::Secret::new("postgres://localhost/kubeify"),
+            max_connections: 1,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(1),
+            statement_timeout: None,
+            connect_timeout: Duration::from_secs(1),
+            run_migrations,
+            migration_lock_timeout: Duration::from_secs(1),
+        };
+        assert!(repairs_indexes(&cfg(true)));
+        assert!(!repairs_indexes(&cfg(false)));
     }
 }

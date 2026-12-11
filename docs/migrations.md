@@ -171,8 +171,10 @@ each with a warning in the log.
 
 The check runs outside the migration lock, on its own connection, so it
 never holds up a starting instance or another instance's migrations
-(Sol R4 L4). Only one instance runs it at a time: it takes a
-non-blocking advisory lock (`kubeify.index_repair`), and an instance that
+(Sol R4 L4). It is a schema change, so only an instance that runs
+migrations (`database.run_migrations`, the default) checks; with
+migrations turned off nothing is built (Sol R5). Only one instance runs
+it at a time: it takes a non-blocking advisory lock (`kubeify.index_repair`), and an instance that
 does not get it skips the check. Each statement runs with `lock_timeout =
 30s` (a concurrent build waits for transactions that started before it;
 one that stays open past that makes the build fail rather than wait) and
@@ -207,6 +209,30 @@ during a quiet period: the lock lasts only as long as the build.
 **Add a CHECK / FOREIGN KEY / NOT NULL constraint** to existing data: add it
 `NOT VALID` first, then `VALIDATE CONSTRAINT` in a later migration, so the
 long scan doesn't hold an exclusive lock.
+
+**Locks during an upgrade.** An `ALTER TABLE` that takes an ACCESS
+EXCLUSIVE lock (swapping a `CHECK`, adding a constraint, even `NOT
+VALID`) waits for every open transaction on the table, and while it
+waits every later read and write of the table queues behind it. On a
+table ordinary traffic writes (deployment requests: approvals; host
+update runs: the host-maintenance leader), keep each such step in its
+own short migration that starts with `SET LOCAL lock_timeout = '5s';`
+and does nothing slow: it then gives up after 5 s instead of stalling
+traffic, its transaction rolls back (nothing recorded), and the runner
+(`kubeify_db::migrate`) runs it again after a pause, for up to 2 minutes
+(`LOCK_CONFLICT_RETRY`), still under the migration lock; after that the
+start (or update step) fails and the next one tries again. Validation
+(`VALIDATE CONSTRAINT`, SHARE UPDATE EXCLUSIVE: reads and writes go on)
+and backfills (row locks; give them the same `lock_timeout`) go in later
+migrations, each its own transaction. To widen a state `CHECK` in place:
+`DROP CONSTRAINT` and `ADD CONSTRAINT … NOT VALID` under the same name in
+one migration (the table is never unconstrained, and the new values are
+writable before any backfill uses them), then `VALIDATE CONSTRAINT`, then
+the backfill (`20280128120000`–`…120002`; `crates/db/tests/migrations.rs`
+checks that a read gets through while such a migration waits). Only
+transactional migrations are retried; a `-- no-transaction` file never
+sets a `lock_timeout` (an interrupted concurrent build leaves an invalid
+index, see above).
 
 **Add a state/enum value**: states are `TEXT` + `CHECK`, not Postgres enums.
 Widen the `CHECK` in release N; start *writing* the new value only in N+1, so

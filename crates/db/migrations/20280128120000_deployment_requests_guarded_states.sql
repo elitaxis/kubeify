@@ -12,14 +12,20 @@
 -- treats it as finished, so it drops the sealed secret bundle (the
 -- request then fails at dispatch, `invalid_snapshot`, and the next check
 -- asks again) and may free its idempotency key. Neither starts anything.
+--
+-- Three steps, so ordinary approval traffic never queues behind a long
+-- lock (Sol R5, docs/migrations.md "Locks during an upgrade"): this one
+-- swaps the constraint for the widened one `NOT VALID` (no scan; checked on
+-- every write from now on) under a short `lock_timeout`, so its brief
+-- ACCESS EXCLUSIVE lock waits at most 5 s behind an open transaction
+-- (the runner then tries again, see `kubeify_db::migrate`);
+-- `…120001` validates it (SHARE UPDATE EXCLUSIVE: reads and writes go on);
+-- `…120002` moves older open requests to the guarded states.
+SET LOCAL lock_timeout = '5s';
 -- kubeify:expand-safe: only widens the allowed states; every state the previous release writes stays allowed
 ALTER TABLE deployment_requests DROP CONSTRAINT deployment_requests_state_check;
--- kubeify:expand-safe: the widened list accepts every state the previous release writes
+-- kubeify:expand-safe: the widened list accepts every state the previous release writes; NOT VALID skips the scan
 ALTER TABLE deployment_requests ADD CONSTRAINT deployment_requests_state_check
     CHECK (state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded', 'dispatched',
-                     'rejected', 'expired', 'superseded', 'cancelled', 'failed', 'stale'));
--- Open image-update requests made before this migration (by builds of this
--- release before the guarded states) wait guarded too.
--- kubeify:expand-safe: moves only open image-update requests, which the previous release never made, into states it does not match
-UPDATE deployment_requests SET state = state || '_guarded'
- WHERE state IN ('pending', 'approved') AND config ? 'image_update';
+                     'rejected', 'expired', 'superseded', 'cancelled', 'failed', 'stale'))
+    NOT VALID;

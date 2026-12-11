@@ -1207,6 +1207,73 @@ async fn control_plane_rollbacks_restore_missing_packages_and_verify() {
     }
 }
 
+/// Sol R5: a package the rollback must remove that dpkg lists as only
+/// partly installed (`1.0-1 [unpacked]`) is still that version: it is
+/// removed, never counted as already gone.
+#[tokio::test]
+async fn a_partly_installed_new_package_is_removed_by_the_rollback() {
+    let host = removal_host("apt");
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let out = hm
+        .apply(
+            None,
+            &forward("run-unpacked"),
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("libnew"), "1.0-1");
+    // Later, something leaves the new dependency unpacked.
+    host.edit(|s| {
+        s.status.insert("libnew".into(), "iU ".into());
+    });
+    let restore: Vec<pb::PackageState> = out
+        .result
+        .changes
+        .iter()
+        .map(|c| pb::PackageState {
+            name: c.name.clone(),
+            arch: c.arch.clone(),
+            version: c.from_version.clone(),
+            updated_version: c.to_version.clone(),
+        })
+        .collect();
+    assert!(
+        restore
+            .iter()
+            .any(|p| p.name == "libnew" && p.version.is_empty() && p.updated_version == "1.0-1"),
+        "{restore:?}"
+    );
+    let r = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("libfoo", "1.0-1")],
+                allow_downgrade: true,
+                run_id: "run-unpacked".into(),
+                restore,
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert!(r.result.rolled_back, "{:?}", r.result.rollback_incomplete);
+    assert_eq!(host.version("libnew"), "", "removed, not left unpacked");
+    assert!(
+        host.calls()
+            .iter()
+            .any(|c| c.contains("libnew-") && !c.contains(" -s ")),
+        "{:?}",
+        host.calls()
+    );
+    assert_eq!(host.version("libfoo"), "1.0-1");
+    assert_eq!(host.version("oldtool"), "2.0-1");
+}
+
 /// A host whose restore commands exit 0 without doing anything.
 #[derive(Debug)]
 struct SilentRestore(FakeHost);
