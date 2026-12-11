@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT zone_id FROM cloudflare_saas_zones WHERE connection_id = $1 ORDER BY zone_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "48d09bac9661d81fbd5e791f68b77fb6103a2ec61e1ec4385aebe7814dce0917"
+}

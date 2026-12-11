@@ -14,8 +14,8 @@ use kubeify_core::OrgId;
 use kubeify_core::authz::BuiltinRole;
 use kubeify_db::testing::TestDatabase;
 use kubeify_server::cloudflare::client::{
-    CfError, Client, DnsRecordFilter, NewCustomHostname, NewCustomHostnameSsl, NewDnsRecord,
-    NewOriginCertificate, RetryPolicy, Rule, TokenKind, managed_comment,
+    CfError, Client, DnsRecordFilter, MarkOwner, NewCustomHostname, NewCustomHostnameSsl,
+    NewDnsRecord, NewOriginCertificate, RetryPolicy, Rule, TokenKind, owned_comment,
 };
 use kubeify_server::cloudflare::{check, connections, ranges};
 use serde_json::{Value, json};
@@ -86,11 +86,11 @@ async fn client_covers_the_api_surface() {
         content: "192.0.2.10".into(),
         ttl: 1,
         proxied: Some(true),
-        comment: Some(managed_comment("app")),
+        comment: Some(owned_comment("abcde12345", "app")),
         tags: vec![],
     };
     let r = c.create_dns_record(&z1, &rec).await.unwrap();
-    assert!(r.is_kubeify_managed());
+    assert_eq!(r.owner("abcde12345"), MarkOwner::Ours);
     assert_eq!(r.proxied, Some(true));
     let mut rec2 = rec.clone();
     rec2.content = "192.0.2.11".into();
@@ -192,7 +192,8 @@ async fn client_covers_the_api_surface() {
     };
     let rs = c.add_rule(&z1, &rs.id, &ours).await.unwrap();
     assert_eq!(rs.rules.len(), 2);
-    let added = rs.rules.iter().find(|r| r.is_kubeify()).unwrap().clone();
+    let ours_ref = |r: &Rule| r.reference.as_deref() == Some("kubeify_ssl_app");
+    let added = rs.rules.iter().find(|r| ours_ref(r)).unwrap().clone();
     let rid = added.id.clone().unwrap();
     let mut changed = ours.clone();
     changed.action_parameters = json!({"ssl": "full"});
@@ -200,7 +201,7 @@ async fn client_covers_the_api_surface() {
     assert_eq!(
         rs.rules
             .iter()
-            .find(|r| r.is_kubeify())
+            .find(|r| ours_ref(r))
             .unwrap()
             .action_parameters["ssl"],
         "full"
@@ -212,7 +213,7 @@ async fn client_covers_the_api_surface() {
         .unwrap()
         .unwrap();
     assert_eq!(rs.rules.len(), 1);
-    assert!(!rs.rules[0].is_kubeify());
+    assert!(!ours_ref(&rs.rules[0]));
 
     // Zone settings.
     assert_eq!(

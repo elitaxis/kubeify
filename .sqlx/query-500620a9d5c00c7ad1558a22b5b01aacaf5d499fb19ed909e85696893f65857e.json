@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT connection_id FROM customer_domain_settings\n           WHERE zone_id = $1 AND connection_id <> $2\n           ORDER BY created_at, resource_id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "connection_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "500620a9d5c00c7ad1558a22b5b01aacaf5d499fb19ed909e85696893f65857e"
+}

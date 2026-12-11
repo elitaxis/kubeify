@@ -827,6 +827,16 @@ async fn ownership(
                 "'{name}' would cover '{other}', which another organization uses"
             ));
         }
+        // A customer domain (n79) is routed by exact name, which outranks
+        // a wildcard: another org's wildcard over it would silently not
+        // apply there, so it is refused like another org's domain.
+        if let Some(other) =
+            kubeify_db::custom_hostnames::other_org_under(&mut *conn, base, org).await?
+        {
+            return conflict(format!(
+                "'{name}' would cover '{other}', a customer domain of another organization's app"
+            ));
+        }
         return Ok(());
     }
     if reserved.contains(&name) {

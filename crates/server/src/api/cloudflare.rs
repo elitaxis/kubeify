@@ -499,9 +499,11 @@ pub struct DeleteConnectionRequest {
     /// The connection's name, typed to confirm.
     pub confirm: String,
     /// Disconnect even though Kubeify still keeps DNS records,
-    /// configuration rules, client certificates or Origin CA certificates
-    /// at Cloudflare through it: they stay there as they are (listed in the
-    /// audit entry), and Kubeify stops changing them.
+    /// configuration rules, client certificates, Origin CA certificates or
+    /// a zone's customer domains setup (fallback origin, SSL rule) at
+    /// Cloudflare through it: they stay there as they are (listed in the
+    /// audit entry), and Kubeify stops changing them. Never covers custom
+    /// hostnames still being removed (`reason: customer_domains_remain`).
     #[serde(default)]
     pub leave_at_cloudflare: bool,
 }
@@ -516,10 +518,15 @@ fn short_list(v: &[String]) -> String {
     }
 }
 
-/// Deletes a connection (type its name to confirm). Refused while Kubeify
-/// keeps objects at Cloudflare through it (`409`, `reason:
+/// Deletes a connection (type its name to confirm). Refused while
+/// resources use it for customer domains; while custom hostnames are still
+/// being removed through it (`409`, `reason: customer_domains_remain`,
+/// always: they are billed and their rows are the only record); and while
+/// Kubeify keeps other objects at Cloudflare through it (`409`, `reason:
 /// cloudflare_objects`), unless `leave_at_cloudflare`: they would be left
-/// there with nothing to clean them up (Opus L2).
+/// there with nothing to clean them up (Opus L2). A zone's customer
+/// domains setup moves to another connection the zone's customer domains
+/// use, when there is one.
 pub(crate) async fn delete(
     state: &AppState,
     caller: &Caller,
@@ -537,8 +544,50 @@ pub(crate) async fn delete(
         ))
         .into());
     }
+    // Customer domains (n79) still to be removed at Cloudflare through this
+    // connection keep it, even with `leave_at_cloudflare`: Cloudflare bills
+    // custom hostnames and keeps sending their visitors to the origin, and
+    // their rows are Kubeify's only record of them (the removal runs in the
+    // background; a failing token is fixed by updating it).
+    let left = kubeify_db::custom_hostnames::using_connection(&mut *m.conn(), c.id).await?;
+    if left > 0 {
+        let fix = if c.status == "failed" {
+            "; this connection's token fails its check, so update the token to let Kubeify remove them"
+        } else {
+            "; try again in a minute"
+        };
+        crate::cloudflare::saas::wake();
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "Kubeify is still removing {left} customer domain(s) at Cloudflare through this connection (they are never left there without a record){fix}"
+            )),
+            "customer_domains_remain",
+        ));
+    }
+    // A zone's customer domains setup (fallback origin and its record, the
+    // SSL Full rule) moves to another connection the zone's customer
+    // domains use (the objects are the installation's, not a token's);
+    // otherwise it is one of the objects below.
+    let mut saas_zones = Vec::new();
+    for zone in kubeify_db::custom_hostnames::zones_of_connection(&mut *m.conn(), c.id).await? {
+        match kubeify_db::custom_hostnames::other_zone_connection(&mut *m.conn(), &zone, c.id)
+            .await?
+        {
+            Some(other) => {
+                kubeify_db::custom_hostnames::move_zone(&mut *m.conn(), &zone, other).await?;
+                kubeify_db::cloudflare_dns::move_fallback_names(&mut *m.conn(), &zone, c.id, other)
+                    .await?;
+            }
+            None => {
+                let name = kubeify_db::custom_hostnames::get_zone(&mut *m.conn(), &zone)
+                    .await?
+                    .map_or_else(|| zone.clone(), |z| z.zone_name);
+                saas_zones.push((zone, name));
+            }
+        }
+    }
     let objects = kubeify_db::cloudflare_dns::connection_objects(m.conn(), c.id).await?;
-    if !objects.is_empty() && !leave_at_cloudflare {
+    if (!objects.is_empty() || !saas_zones.is_empty()) && !leave_at_cloudflare {
         let mut parts = Vec::new();
         if !objects.names.is_empty() {
             parts.push(format!("DNS records of {}", short_list(&objects.names)));
@@ -555,6 +604,15 @@ pub(crate) async fn delete(
                 short_list(&objects.certificates)
             ));
         }
+        if !saas_zones.is_empty() {
+            let names: Vec<String> = saas_zones.iter().map(|(_, n)| n.clone()).collect();
+            parts.push(format!(
+                "the customer domains setup (fallback origin, SSL rule) in {}",
+                short_list(&names)
+            ));
+        }
+        crate::cloudflare::dns::changed(state);
+        crate::cloudflare::saas::wake();
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
                 "Kubeify still keeps {} at Cloudflare through this connection. Remove those domains, or turn off DNS management (the records then stay at Cloudflare as yours) and wait a minute for Kubeify to clean up; or disconnect anyway and leave them at Cloudflare",
@@ -562,6 +620,11 @@ pub(crate) async fn delete(
             )),
             "cloudflare_objects",
         ));
+    }
+    // Left at Cloudflare: Kubeify forgets the zones' setup (listed in the
+    // audit entry).
+    for (zone, _) in &saas_zones {
+        kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), zone).await?;
     }
     db::delete_connection(m.conn(), c.id).await?;
     m.commit(
@@ -575,6 +638,7 @@ pub(crate) async fn delete(
                 "released_names": objects.released,
                 "zones": objects.zones,
                 "origin_ca_certificates": objects.certificates,
+                "customer_domain_zones": saas_zones.iter().map(|(_, n)| n).collect::<Vec<_>>(),
             }
         })),
     )
@@ -803,7 +867,7 @@ pub async fn patch(
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains use it, or Kubeify still keeps DNS records, SSL rules or certificates at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`; never overridden), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]

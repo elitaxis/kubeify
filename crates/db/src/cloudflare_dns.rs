@@ -796,6 +796,27 @@ pub async fn connection_objects(
     Ok(out)
 }
 
+/// Hands a zone's customer domains fallback records (`kind = 'fallback'`)
+/// from one connection to another (their zone's setup moved there): the
+/// records are the installation's, found again by their stored IDs.
+pub async fn move_fallback_names(
+    conn: &mut sqlx::PgConnection,
+    zone_id: &str,
+    from: Uuid,
+    to: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE cloudflare_dns_names SET connection_id = $3, updated_at = now()
+           WHERE kind = 'fallback' AND zone_id = $1 AND connection_id = $2"#,
+        zone_id,
+        from,
+        to
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether Kubeify still has objects at Cloudflare for an org's names
 /// (managed names, the org's connections' rules or Origin CA certificates).
 pub async fn org_has_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Result<bool, DbError> {

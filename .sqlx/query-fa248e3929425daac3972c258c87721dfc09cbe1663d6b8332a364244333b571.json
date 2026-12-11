@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at\n           FROM custom_hostnames WHERE id = $1",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                  create_requested_at, create_origin\n           FROM custom_hostnames WHERE resource_id = $1\n           ORDER BY created_at DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -266,6 +266,28 @@
             "name": "activated_at"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "create_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "create_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_origin"
+          }
+        }
       }
     ],
     "parameters": {
@@ -297,8 +319,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "d77f6e24ae692bb00d8bbed33a1172bec7882105de7be8382f4fa14f725a574d"
+  "hash": "fa248e3929425daac3972c258c87721dfc09cbe1663d6b8332a364244333b571"
 }

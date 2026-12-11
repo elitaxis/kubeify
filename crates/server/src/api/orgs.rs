@@ -376,8 +376,12 @@ pub struct DeleteOrgRequest {
 /// are dedicated to it (`reason: dedicated_targets_remain`: an instance
 /// admin releases them first, which runs the release checks and asks for
 /// the host-access acknowledgement), for the last remaining org
-/// (`reason: only_org`), and for the default org unless
-/// `new_default_org_id` names its successor (`reason: default_org`).
+/// (`reason: only_org`), for the default org unless
+/// `new_default_org_id` names its successor (`reason: default_org`), and
+/// while Kubeify is still removing its objects at Cloudflare — DNS
+/// records, SSL rules and certificates for its names, customer domains of
+/// its deleted projects and their zones' setup (`reason:
+/// cloudflare_cleanup`, the detail lists which).
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -385,7 +389,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare (`reason: cloudflare_cleanup`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -499,18 +503,34 @@ pub async fn delete_org(
             "dedicated_targets_remain",
         ));
     }
-    // Kubeify's objects at Cloudflare for its names (records, SSL rules,
-    // client and Origin CA certificates) are removed with the org's
-    // connections' tokens, which go with the org: wait until the
-    // reconciler (woken now) removed them (Opus L2).
-    if kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await? {
+    // Kubeify's objects at Cloudflare for the org (Opus L2): the records,
+    // SSL rules, client and Origin CA certificates for its names, and the
+    // customer domains (n79) of its deleted projects with the zones set up
+    // through its connections. They are removed in the background with
+    // the org's connections' tokens, which go with the org, and the rows
+    // are the only record of what to remove: wait until the reconcilers
+    // (woken now) removed them.
+    let dns_objects = kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await?;
+    let (hostnames, zones) =
+        kubeify_db::custom_hostnames::left_for_org(&mut *m.conn(), org.id).await?;
+    if dns_objects || hostnames > 0 || zones > 0 {
         crate::cloudflare::dns::changed(&state);
+        crate::cloudflare::saas::wake();
+        let mut parts = Vec::new();
+        if dns_objects {
+            parts.push("DNS records, SSL rules and certificates".to_owned());
+        }
+        if hostnames > 0 {
+            parts.push(format!("{hostnames} customer domain(s)"));
+        }
+        if zones > 0 {
+            parts.push(format!("the customer domains setup of {zones} zone(s)"));
+        }
         return Err(crate::auth::with_reason(
-            CoreError::Conflict(
-                "Kubeify is still removing this organization's DNS records, SSL rules and \
-                 certificates at Cloudflare; try again in a minute"
-                    .to_owned(),
-            ),
+            CoreError::Conflict(format!(
+                "Kubeify is still removing this organization's {} at Cloudflare; try again in a minute",
+                parts.join(", ")
+            )),
             "cloudflare_cleanup",
         ));
     }

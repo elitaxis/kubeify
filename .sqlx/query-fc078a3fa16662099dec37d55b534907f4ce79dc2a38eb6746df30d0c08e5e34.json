@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names SET connection_id = $3, updated_at = now()\n           WHERE kind = 'fallback' AND zone_id = $1 AND connection_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc078a3fa16662099dec37d55b534907f4ce79dc2a38eb6746df30d0c08e5e34"
+}

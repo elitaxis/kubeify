@@ -36,7 +36,7 @@ use crate::audit::{AuditEntry, AuditTarget, Mutation};
 use crate::cloudflare::check::{Capability, Grant};
 use crate::cloudflare::client::CfError;
 use crate::cloudflare::connections::zone_of;
-use crate::cloudflare::saas::{self, RegisterError, SetupProblem};
+use crate::cloudflare::saas::{self, RegisterError, Registered, SetupProblem};
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
 use crate::routing::domains;
 use crate::state::AppState;
@@ -302,20 +302,53 @@ async fn load_hostname(
 }
 
 /// The connections the caller may use for the resource's customer domains:
-/// the resource's org's, and the instance's for instance admins.
+/// the resource's org's, and the instance's for instance admins. On an
+/// instance with a single organization (the rule n78 applies to its DNS
+/// names and certificates) the instance's connections also serve that
+/// organization's members for the zones its own connections do not hold.
 async fn usable_connections(
     state: &AppState,
     caller: &Caller,
     r: &Resource,
 ) -> Result<Vec<Connection>, ApiError> {
     let mut out = kubeify_db::cloudflare::list_connections(&state.pool, Some(r.org_id)).await?;
+    let instance = kubeify_db::cloudflare::list_connections(&state.pool, None).await?;
     if caller
         .authorize_instance(InstancePermission::Settings)
         .is_ok()
     {
-        out.extend(kubeify_db::cloudflare::list_connections(&state.pool, None).await?);
+        out.extend(instance);
+    } else if crate::cloudflare::dns::single_org(&state.pool).await? {
+        let own: Vec<String> = out
+            .iter()
+            .flat_map(|c| crate::cloudflare::check::parse_zones(&c.zones))
+            .map(|z| z.id)
+            .filter(|id| !id.is_empty())
+            .collect();
+        for c in instance {
+            let zones = crate::cloudflare::check::parse_zones(&c.zones);
+            if zones
+                .iter()
+                .any(|z| !z.id.is_empty() && !own.contains(&z.id))
+            {
+                out.push(c);
+            }
+        }
     }
     Ok(out)
+}
+
+/// Whether `zone_id` may be used through `c` by this caller (see
+/// [`usable_connections`]: an instance connection serves a single
+/// organization's members only for zones its own connections lack).
+fn zone_usable(c: &Connection, own: &[Connection], zone_id: &str, admin: bool) -> bool {
+    c.org_id.is_some()
+        || admin
+        || !own
+            .iter()
+            .filter(|o| o.org_id.is_some())
+            .flat_map(|o| crate::cloudflare::check::parse_zones(&o.zones))
+            .any(|z| z.id == zone_id)
 }
 
 /// Domains of the resource customer domains can ride on: exact names
@@ -341,11 +374,15 @@ async fn settings_view(
     if can_manage {
         let doms = kubeify_db::routing::list_for_resource(&state.pool, r.id).await?;
         let conns = usable_connections(state, caller, r).await?;
+        let admin = caller
+            .authorize_instance(InstancePermission::Settings)
+            .is_ok();
         for d in origin_candidates(&doms) {
             for c in &conns {
                 if let Some(z) = zone_of(c, &d.hostname)
                     && !z.id.is_empty()
                     && z.name != d.hostname
+                    && zone_usable(c, &conns, &z.id, admin)
                 {
                     candidates.push(CustomerDomainCandidate {
                         connection_id: c.id,
@@ -515,7 +552,12 @@ pub async fn put_settings(
             "not one of this resource's domains (an exact name routed at /)",
         );
     }
-    let zone = conn.and_then(|c| zone_of(c, &origin));
+    let admin = caller
+        .authorize_instance(InstancePermission::Settings)
+        .is_ok();
+    let zone = conn
+        .and_then(|c| zone_of(c, &origin))
+        .filter(|z| conn.is_some_and(|c| zone_usable(c, &conns, &z.id, admin)));
     if conn.is_some() && zone.as_ref().is_none_or(|z| z.id.is_empty()) {
         fields.push(
             "origin_hostname",
@@ -762,11 +804,11 @@ fn cf_error(e: CfError) -> ApiError {
     request_body = CreateCustomHostname,
     responses(
         (status = 201, description = "Created at Cloudflare.", body = CustomHostnameView),
+        (status = 202, description = "Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it: kept as `pending` with `last_error`; Kubeify finds out in the background (adopting only a custom hostname it created).", body = CustomHostnameView),
         (status = 403, description = "Missing custom_hostname:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it, or already has a custom hostname of that name Kubeify did not create (left alone).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid host name.", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "Cloudflare could not be reached; nothing was kept.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create(
@@ -895,9 +937,39 @@ pub async fn create(
     )
     .await?;
     let created = match saas::register(&state, &s, &row).await {
-        Ok(h) => h,
+        Ok(Registered::Created(h)) => *h,
+        Ok(Registered::Conflict) => {
+            // Someone else's custom hostname of that name: left alone, and
+            // nothing of Kubeify's at Cloudflare.
+            db::delete_row(&state.pool, row.id).await?;
+            return Err(CoreError::Conflict(format!(
+                "Cloudflare already has a custom hostname '{name}' that Kubeify did not create (another Kubeify instance's or the zone owner's); remove it in Cloudflare first"
+            ))
+            .into());
+        }
+        Err(e) if e.unclear() => {
+            // Cloudflare may have created it: the row stays (not routed
+            // until Cloudflare's ID is known) and the sync job finds out,
+            // adopting only what Kubeify created.
+            let msg = e.to_string().chars().take(500).collect::<String>();
+            db::record_failure(
+                &state.pool,
+                row.id,
+                &msg,
+                1,
+                time::OffsetDateTime::now_utc()
+                    + state.config.cloudflare.custom_hostnames_poll_interval,
+            )
+            .await?;
+            saas::wake();
+            let h = db::get(&state.pool, row.id).await?.unwrap_or(row);
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(view(&h, Some(&s.origin_hostname))),
+            ));
+        }
         Err(e) => {
-            // Nothing kept: Cloudflare has no such hostname.
+            // Cloudflare refused it: nothing there.
             db::delete_row(&state.pool, row.id).await?;
             return Err(match e {
                 RegisterError::Cf(cf) => cf_error(cf),
@@ -1039,6 +1111,8 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activated_at: None,
+            create_requested_at: None,
+            create_origin: None,
         }
     }
 

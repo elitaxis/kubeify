@@ -578,8 +578,9 @@ pub async fn build_provider(
                 .into_iter()
                 .map(|z| (z.name, z.id))
                 .collect();
+            let marker = kubeify_db::cloudflare_dns::instance_marker(&state.pool).await?;
             return Ok(Arc::new(crate::cloudflare::dns01::CloudflareDns::new(
-                client, zones,
+                client, zones, marker,
             )));
         }
     };

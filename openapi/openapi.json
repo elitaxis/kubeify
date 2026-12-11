@@ -1660,7 +1660,7 @@
             }
           },
           "409": {
-            "description": "Customer domains use it, or Kubeify still keeps DNS records, SSL rules or certificates at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).",
+            "description": "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`; never overridden), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -14025,7 +14025,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), and for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`).",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`), and\nwhile Kubeify is still removing its objects at Cloudflare — DNS\nrecords, SSL rules and certificates for its names, customer domains of\nits deleted projects and their zones' setup (`reason:\ncloudflare_cleanup`, the detail lists which).",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -14064,7 +14064,7 @@
             }
           },
           "409": {
-            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare (`reason: cloudflare_cleanup`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18629,6 +18629,16 @@
               }
             }
           },
+          "202": {
+            "description": "Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it: kept as `pending` with `last_error`; Kubeify finds out in the background (adopting only a custom hostname it created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Missing custom_hostname:manage.",
             "content": {
@@ -18650,7 +18660,7 @@
             }
           },
           "409": {
-            "description": "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it.",
+            "description": "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it, or already has a custom hostname of that name Kubeify did not create (left alone).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18661,16 +18671,6 @@
           },
           "422": {
             "description": "Invalid host name.",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Cloudflare could not be reached; nothing was kept.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -31939,7 +31939,7 @@
           },
           "leave_at_cloudflare": {
             "type": "boolean",
-            "description": "Disconnect even though Kubeify still keeps DNS records,\nconfiguration rules, client certificates or Origin CA certificates\nat Cloudflare through it: they stay there as they are (listed in the\naudit entry), and Kubeify stops changing them."
+            "description": "Disconnect even though Kubeify still keeps DNS records,\nconfiguration rules, client certificates, Origin CA certificates or\na zone's customer domains setup (fallback origin, SSL rule) at\nCloudflare through it: they stay there as they are (listed in the\naudit entry), and Kubeify stops changing them. Never covers custom\nhostnames still being removed (`reason: customer_domains_remain`)."
           }
         },
         "additionalProperties": false
@@ -47565,7 +47565,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`."
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet), `ssl_full_rule` (Kubeify set SSL Full for the zone's\ncustomer domains after a `526`), `tls_failed` (still failing)."
           },
           "message": {
             "type": "string",

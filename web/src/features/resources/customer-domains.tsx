@@ -28,10 +28,28 @@ import { customerInstructions, customerRecords, words } from "./customer-domains
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
-const stateTone: Record<string, Tone> = { pending: "progress", active: "success", failed: "danger", deleting: "idle" }
-const stateLabel: Record<string, string> = { pending: "Validating", active: "Active", failed: "Failed", deleting: "Removing" }
-const setupTone: Record<string, Tone> = { ready: "success", action_required: "warning", error: "danger", off: "idle" }
-const setupLabel: Record<string, string> = { ready: "Ready", action_required: "Needs action", error: "Cloudflare unreachable", off: "Off" }
+const stateTone: Record<string, Tone> = { pending: "progress", active: "success", failed: "danger", deleting: "idle", conflict: "danger" }
+const stateLabel: Record<string, string> = {
+  pending: "Validating",
+  active: "Active",
+  failed: "Failed",
+  deleting: "Removing",
+  conflict: "Taken at Cloudflare",
+}
+const setupTone: Record<string, Tone> = {
+  ready: "success",
+  unverified: "progress",
+  action_required: "warning",
+  error: "danger",
+  off: "idle",
+}
+const setupLabel: Record<string, string> = {
+  ready: "Ready",
+  unverified: "Not verified yet",
+  action_required: "Needs action",
+  error: "Cloudflare unreachable",
+  off: "Off",
+}
 const purposeLabel: Record<string, string> = {
   routing: "Sends the traffic",
   ownership: "Proves the name is theirs before the switch (optional)",
@@ -217,6 +235,8 @@ export function CustomerDomains() {
           onAdded={(h) => {
             setAdding(false)
             setInstructions(h)
+            // 202: Cloudflare's answer was unclear; Kubeify finds out in the background.
+            if (h.last_error) notify.warning(`Kubeify is still confirming ${h.hostname} with Cloudflare`, { description: h.last_error })
             void refresh()
           }}
         />

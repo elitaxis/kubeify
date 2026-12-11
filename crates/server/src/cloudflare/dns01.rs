@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 
-use super::client::{CfError, Client, NewDnsRecord, managed_comment};
+use super::client::{CfError, Client, NewDnsRecord, owned_comment};
 use crate::certs::dns::{DnsError, DnsProvider, TxtRecord, candidate_zones, configured_zone};
 
 /// A connection as a DNS-01 provider.
@@ -13,18 +13,22 @@ pub struct CloudflareDns {
     client: Client,
     /// Zones the connection holds: `(name, id)` (ID empty when not known).
     zones: Vec<(String, String)>,
+    /// This installation's marker (`kubeify_db::cloudflare_dns::instance_marker`),
+    /// carried by the challenge record's comment like every Cloudflare
+    /// object Kubeify creates (the record itself is found by its ID).
+    marker: String,
 }
 
 /// The TXT record body for a challenge.
 #[must_use]
-pub fn record_body(fqdn: &str, value: &str) -> NewDnsRecord {
+pub fn record_body(marker: &str, fqdn: &str, value: &str) -> NewDnsRecord {
     NewDnsRecord {
         record_type: "TXT".into(),
         name: fqdn.to_owned(),
         content: format!("\"{value}\""),
         ttl: 60,
         proxied: None,
-        comment: Some(managed_comment("ACME challenge")),
+        comment: Some(owned_comment(marker, "ACME challenge")),
         tags: Vec::new(),
     }
 }
@@ -38,10 +42,15 @@ fn dns_err(e: CfError) -> DnsError {
 }
 
 impl CloudflareDns {
-    /// A provider for `client` with the connection's zones.
+    /// A provider for `client` with the connection's zones (`marker`:
+    /// this installation's).
     #[must_use]
-    pub const fn new(client: Client, zones: Vec<(String, String)>) -> Self {
-        Self { client, zones }
+    pub const fn new(client: Client, zones: Vec<(String, String)>, marker: String) -> Self {
+        Self {
+            client,
+            zones,
+            marker,
+        }
     }
 
     /// Zone ID and name for `fqdn`.
@@ -75,7 +84,7 @@ impl DnsProvider for CloudflareDns {
         let (zone_id, zone) = self.zone_for(fqdn).await?;
         let rec = self
             .client
-            .create_dns_record(&zone_id, &record_body(fqdn, value))
+            .create_dns_record(&zone_id, &record_body(&self.marker, fqdn, value))
             .await
             .map_err(dns_err)?;
         Ok(TxtRecord {
@@ -114,7 +123,12 @@ mod tests {
 
     #[test]
     fn challenge_record() {
-        let b = serde_json::to_value(record_body("_acme-challenge.a.example.com", "abc")).unwrap();
+        let b = serde_json::to_value(record_body(
+            "abcde12345",
+            "_acme-challenge.a.example.com",
+            "abc",
+        ))
+        .unwrap();
         assert_eq!(b["content"], "\"abc\"");
         assert_eq!(b["type"], "TXT");
         assert_eq!(b["ttl"], 60);
@@ -122,7 +136,7 @@ mod tests {
             b["comment"]
                 .as_str()
                 .unwrap()
-                .starts_with("Managed by Kubeify")
+                .starts_with("Managed by Kubeify abcde12345 ")
         );
         assert!(b.get("proxied").is_none());
     }

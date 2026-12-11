@@ -1197,15 +1197,6 @@ pub struct DnsRecord {
 }
 
 impl DnsRecord {
-    /// Whether some Kubeify installation's comment marks it (any
-    /// installation: use [`DnsRecord::owner`] to tell this one's).
-    #[must_use]
-    pub fn is_kubeify_managed(&self) -> bool {
-        self.comment
-            .as_deref()
-            .is_some_and(|c| c.starts_with(MANAGED_COMMENT_PREFIX))
-    }
-
     /// Who marked it, as seen by the installation with `marker`.
     #[must_use]
     pub fn owner(&self, marker: &str) -> MarkOwner {
@@ -1293,18 +1284,6 @@ pub fn owned_comment(marker: &str, detail: &str) -> String {
     full.chars().take(100).collect()
 }
 
-/// Kubeify's comment without an installation marker (short-lived DNS-01
-/// challenge records, which Kubeify finds by their stored IDs).
-#[must_use]
-pub fn managed_comment(detail: &str) -> String {
-    let full = if detail.is_empty() {
-        MANAGED_COMMENT_PREFIX.to_owned()
-    } else {
-        format!("{MANAGED_COMMENT_PREFIX} ({detail})")
-    };
-    full.chars().take(100).collect()
-}
-
 /// An Origin CA certificate request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewOriginCertificate {
@@ -1388,19 +1367,6 @@ pub struct Rule {
     /// Enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-}
-
-/// Prefix of the `ref` of every rule Kubeify creates.
-pub const RULE_REF_PREFIX: &str = "kubeify_";
-
-impl Rule {
-    /// Whether Kubeify created it.
-    #[must_use]
-    pub fn is_kubeify(&self) -> bool {
-        self.reference
-            .as_deref()
-            .is_some_and(|r| r.starts_with(RULE_REF_PREFIX))
-    }
 }
 
 /// A per-hostname Authenticated Origin Pulls client certificate.
@@ -1681,9 +1647,6 @@ mod tests {
     fn helpers() {
         assert_eq!(seg("abc-123_x.y"), "abc-123_x.y");
         assert_eq!(seg("a/../b?c"), "a%2F..%2Fb%3Fc");
-        let c = managed_comment(&"x".repeat(200));
-        assert_eq!(c.chars().count(), 100);
-        assert!(c.starts_with(MANAGED_COMMENT_PREFIX));
         let ours = owned_comment("abcde12345", "app domain");
         assert_eq!(ours, "Managed by Kubeify abcde12345 (app domain)");
         assert_eq!(
@@ -1715,10 +1678,11 @@ mod tests {
             content: "192.0.2.1".into(),
             proxied: Some(true),
             ttl: Some(1),
-            comment: Some(managed_comment("app web")),
+            comment: Some(owned_comment("abcde12345", "app web")),
             tags: vec![],
         };
-        assert!(rec.is_kubeify_managed());
+        assert_eq!(rec.owner("abcde12345"), MarkOwner::Ours);
+        assert_eq!(rec.owner("zzzzz99999"), MarkOwner::OtherInstance);
         let body = serde_json::to_value(NewDnsRecord {
             record_type: "A".into(),
             name: "a.example.com".into(),
@@ -1742,7 +1706,6 @@ mod tests {
             action_parameters: json!({"ssl": "strict"}),
             enabled: None,
         };
-        assert!(rule.is_kubeify());
         assert_eq!(serde_json::to_value(&rule).unwrap()["ref"], "kubeify_ssl_x");
         let dbg = format!("{:?}", Client::new("https://x", Some("secret-token")));
         assert!(!dbg.contains("secret-token"));

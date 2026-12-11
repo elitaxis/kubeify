@@ -486,7 +486,14 @@ async fn wanted_with(
     // customer domains use. Always proxied: a CNAME to the ingress host
     // name while that is proxied, else the servers' addresses; without
     // route from any server, a CNAME to the origin domain (proxied: the
-    // customer domains' setup requires it).
+    // customer domains' setup requires it). Its name carries this
+    // installation's marker (another installation's fallback record is
+    // never Kubeify's).
+    let marker = if saas_zones.is_empty() {
+        String::new()
+    } else {
+        db::instance_marker(&state.pool).await?
+    };
     for z in &saas_zones {
         let wanted = z.fallback_set || (z.origin_hostname.is_some() && z.fallback_origin.is_none());
         if !wanted {
@@ -505,7 +512,7 @@ async fn wanted_with(
             target(origin, own)
         };
         push(Want {
-            hostname: crate::cloudflare::saas::fallback_name(&z.zone_name),
+            hostname: crate::cloudflare::saas::fallback_name(&marker, &z.zone_name),
             kind: NameKind::Fallback,
             org_id: z.org_id,
             domain_id: None,
@@ -997,6 +1004,7 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             sync_rules(
                 &client,
                 &zone,
+                &marker,
                 &prefix,
                 &want_rules,
                 &rule_hosts_wanted,
@@ -1122,7 +1130,7 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         };
         let mut z = zs.clone();
         let prefix = plan::ssl_rule_prefix(&marker, zs.connection_id);
-        sync_rules(&client, &zone, &prefix, &[], &[], &mut z).await;
+        sync_rules(&client, &zone, &marker, &prefix, &[], &[], &mut z).await;
         super::aop::sync(
             &super::aop::Sync {
                 client: &client,
@@ -1324,6 +1332,7 @@ async fn zone_settings(
 async fn sync_rules(
     client: &Client,
     zone: &ZoneEntry,
+    marker: &str,
     prefix: &str,
     want: &[Rule],
     hosts: &[String],
@@ -1383,20 +1392,15 @@ async fn sync_rules(
         }
         // Another rule that sets the SSL mode after Kubeify's would decide
         // it for Kubeify's names: Kubeify's rules move to the end (only
-        // their position changes).
-        let last_other = all
-            .iter()
-            .rposition(|r| !plan::is_ssl_rule(r, prefix) && plan::sets_ssl(r));
-        if let Some(last) = last_other {
-            let behind: Vec<String> = all
-                .iter()
-                .enumerate()
-                .filter(|(i, r)| *i < last && plan::is_ssl_rule(r, prefix))
-                .filter_map(|(_, r)| r.id.clone())
-                .collect();
-            for id in behind {
-                all = client.move_rule_last(&zone.id, &entry.id, &id).await?.rules;
-            }
+        // their position changes). This installation's other rules (other
+        // connections', customer domains' `ssl: full`) name other hosts.
+        let behind = plan::to_move_last(
+            &all,
+            |r| plan::is_ssl_rule(r, prefix),
+            |r| plan::is_installation_ssl_rule(r, marker) || plan::is_full_rule(r, marker),
+        );
+        for id in behind {
+            all = client.move_rule_last(&zone.id, &entry.id, &id).await?.rules;
         }
         Ok(ours(&all))
     }

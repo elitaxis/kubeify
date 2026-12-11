@@ -256,6 +256,14 @@ pub const CATALOGUE: &[KindInfo] = &[
         Audience::Org,
     ),
     kind(
+        "cloudflare.custom_hostnames_ssl_full",
+        "cloudflare",
+        "Customer domains set to SSL Full",
+        "Cloudflare refused Full (strict) for a customer domain (526), so Kubeify set SSL Full for the zone's customer domains with its own configuration rule.",
+        Severity::Warning,
+        Audience::Org,
+    ),
+    kind(
         "server.offline",
         "server",
         "Server offline",

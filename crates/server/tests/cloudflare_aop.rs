@@ -13,8 +13,12 @@
 //! through. A name in a group of its own (`client_auth_groups`: Kubeify's
 //! per-zone CA for per-hostname Authenticated Origin Pulls) accepts only
 //! the client certificate Kubeify generated for it
-//! (`cloudflare::aop::generate`), not the shared one. The routers, TLS
-//! options and static arguments are the product's own.
+//! (`cloudflare::aop::generate`), not the shared one. A customer domain
+//! on such an origin is in the origin's group with both CAs (the group's
+//! bundle: which certificate Cloudflare presents on the custom origin is
+//! not documented, `routing::origin::client_auth_names`): Kubeify's and
+//! the shared certificate pass, nothing else. The routers, TLS options and
+//! static arguments are the product's own.
 //! Needs Docker; skipped without the CLI.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -242,11 +246,19 @@ async fn proxied_names_require_cloudflares_client_certificate() {
         // The control plane lists a customer domain with its origin
         // (`routing::origin::client_auth_names`).
         client_auth: vec!["proxied.example.com".into(), "store.alice.test".into()],
-        origin_pull_ca: Some(ca),
-        client_auth_groups: vec![kubeify_core::routing::origin::ClientAuthGroup {
-            ca: own.ca_pem.clone(),
-            hosts: vec!["own.example.com".into()],
-        }],
+        origin_pull_ca: Some(ca.clone()),
+        client_auth_groups: vec![
+            kubeify_core::routing::origin::ClientAuthGroup {
+                ca: own.ca_pem.clone(),
+                hosts: vec!["own.example.com".into()],
+            },
+            // An origin of customer domains with Kubeify's own CA: both
+            // CAs for it and its customer names.
+            kubeify_core::routing::origin::ClientAuthGroup {
+                ca: format!("{}{ca}", own.ca_pem),
+                hosts: vec!["ownsaas.example.com".into(), "shop.bob.test".into()],
+            },
+        ],
     };
     cloudflare.validate().unwrap();
     let spec = ServerRouting {
@@ -257,6 +269,10 @@ async fn proxied_names_require_cloudflares_client_certificate() {
             },
             route("dgrey", "grey.example.com"),
             route("down", "own.example.com"),
+            HttpRoute {
+                customer_hosts: vec!["shop.bob.test".into()],
+                ..route("downsaas", "ownsaas.example.com")
+            },
         ],
         mesh: Some(MeshIngress {
             address: a_mesh,
@@ -433,6 +449,31 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     // And it does not open the shared-CA name.
     let own_on_shared = get("proxied.example.com", port, Some(&own_client)).await;
     assert!(own_on_shared.is_err(), "{own_on_shared:?}");
+    // A customer domain on an origin with Kubeify's own CA (custom origin:
+    // SNI the origin's name, Host the customer's): Kubeify's certificate
+    // and Cloudflare's shared one pass, another CA's or none does not.
+    for (who, id) in [("own", &own_client), ("shared", &client)] {
+        let r = get_as("ownsaas.example.com", Some("shop.bob.test"), port, Some(id)).await;
+        assert!(
+            matches!(&r, Ok((200, body)) if body.contains("Host: shop.bob.test")),
+            "customer domain on an own-CA origin with the {who} certificate: {r:?}"
+        );
+    }
+    let r = get_as(
+        "ownsaas.example.com",
+        Some("shop.bob.test"),
+        port,
+        Some(&stranger),
+    )
+    .await;
+    assert!(
+        r.is_err(),
+        "customer domain with another CA's certificate: {r:?}"
+    );
+    let r = get_as("ownsaas.example.com", Some("shop.bob.test"), port, None).await;
+    assert!(r.is_err(), "customer domain without a certificate: {r:?}");
+    assert!(get("shop.bob.test", port, None).await.is_err());
+    assert_eq!(get("shop.bob.test", port, Some(&own_client)).await, Ok(200));
     // Still served for grey names and unknown ones (the catch-all's
     // default options) without a certificate.
     assert_eq!(get("grey.example.com", port, None).await, Ok(200));

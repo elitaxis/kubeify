@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -106,6 +106,13 @@ pub struct Inner {
     pub throttle: u32,
     /// Every request, `METHOD path`.
     pub calls: Vec<String>,
+    /// Custom hostname creates still to "lose" their answer: created, but
+    /// answered with a 500.
+    pub lose_create_answers: u32,
+    /// `/probe/{host}` answers 526 for an active custom hostname whose
+    /// effective SSL mode is Full (strict) (Cloudflare checking the origin
+    /// certificate against the customer's `Host` with a custom origin).
+    pub strict_checks_host: bool,
     next_id: u64,
 }
 
@@ -217,6 +224,27 @@ impl MockCloudflare {
     #[must_use]
     pub fn calls(&self) -> Vec<String> {
         self.inner.lock().unwrap().calls.clone()
+    }
+
+    /// Adds a custom hostname someone else created (`created_at`
+    /// RFC 3339) with `origin` as its custom origin and HTTP validation.
+    pub fn add_custom_hostname(
+        &self,
+        zone: &str,
+        host: &str,
+        origin: &str,
+        created_at: &str,
+    ) -> String {
+        let mut i = self.inner.lock().unwrap();
+        i.next_id += 1;
+        let id = format!("ext-ch{:04}", i.next_id);
+        let h = json!({"id": id, "zone_id": zone, "hostname": host, "status": "active",
+            "ssl": {"id": format!("ssl-{id}"), "status": "active", "method": "http", "type": "dv",
+                    "validation_records": []},
+            "custom_origin_server": origin, "custom_origin_sni": null,
+            "verification_errors": [], "created_at": created_at});
+        i.custom_hostnames.insert(id.clone(), h);
+        id
     }
 
     /// Sets a custom hostname's statuses (`status`, `ssl.status`).
@@ -397,6 +425,7 @@ impl MockCloudflare {
     pub async fn serve(&self) -> String {
         let app = Router::new()
             .route("/ips", get(ips))
+            .route("/probe/{host}", get(probe))
             .fallback(any(dispatch))
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -406,6 +435,51 @@ impl MockCloudflare {
     }
 }
 
+/// An HTTPS request to a customer domain "through Cloudflare": answered
+/// (with `cf-ray`) only for an active custom hostname; `526` when
+/// [`Inner::strict_checks_host`] is set and the effective SSL mode is
+/// strict (the zone's mode, then each `ssl` rule naming the host, in
+/// order); else `200`.
+async fn probe(State(m): State<MockCloudflare>, Path(host): Path<String>) -> Response {
+    let mut i = m.inner.lock().unwrap();
+    i.calls.push(format!("PROBE {host}"));
+    let Some(h) = i
+        .custom_hostnames
+        .values()
+        .find(|h| h["hostname"] == host.as_str() && h["status"] == "active")
+        .cloned()
+    else {
+        return (StatusCode::NOT_FOUND, "not through Cloudflare").into_response();
+    };
+    let zone = h["zone_id"].as_str().unwrap_or_default().to_owned();
+    let mut mode = i
+        .settings
+        .get(&(zone.clone(), "ssl".to_owned()))
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "full".to_owned());
+    if let Some(rs) = i
+        .rulesets
+        .values()
+        .find(|r| r["zone_id"] == zone.as_str() && r["phase"] == "http_config_settings")
+    {
+        for r in rs["rules"].as_array().cloned().unwrap_or_default() {
+            if r["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains(&format!("\"{host}\"")))
+                && let Some(m) = r["action_parameters"]["ssl"].as_str()
+            {
+                mode = m.to_owned();
+            }
+        }
+    }
+    let status = if i.strict_checks_host && mode == "strict" {
+        StatusCode::from_u16(526).unwrap()
+    } else {
+        StatusCode::OK
+    };
+    (status, [("cf-ray", "mock-ray")], "probe").into_response()
+}
+
 async fn ips(State(m): State<MockCloudflare>) -> Response {
     let mut i = m.inner.lock().unwrap();
     i.calls.push("GET /ips".into());
@@ -413,6 +487,12 @@ async fn ips(State(m): State<MockCloudflare>) -> Response {
         Some(v) => ok(v),
         None => err(StatusCode::INTERNAL_SERVER_ERROR, 0, "unavailable"),
     }
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
 }
 
 fn is_ipv4(s: &str) -> bool {
@@ -893,8 +973,12 @@ async fn dispatch(
                                 "validation_records": [{"txt_name": format!("_acme-challenge.{host}"), "txt_value": "tok"}]},
                         "ownership_verification": {"type": "txt", "name": format!("_cf-custom-hostname.{host}"), "value": "own"},
                         "custom_origin_server": body["custom_origin_server"], "custom_origin_sni": body["custom_origin_sni"],
-                        "verification_errors": []});
+                        "verification_errors": [], "created_at": now_rfc3339()});
                     i.custom_hostnames.insert(id, h.clone());
+                    if i.lose_create_answers > 0 {
+                        i.lose_create_answers -= 1;
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, 0, "internal error");
+                    }
                     ok(h)
                 }
                 ("GET", ["custom_hostnames", id]) => match i.custom_hostnames.get(*id) {

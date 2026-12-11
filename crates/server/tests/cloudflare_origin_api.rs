@@ -94,6 +94,10 @@ fn kinds(v: &Value) -> Vec<String> {
 async fn cloudflare_only_settings_documents_and_exposure() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // The test writes the names' evidence itself: the `cloudflare_dns`
+    // leader would look the test names up for real (they resolve to
+    // nothing) and overwrite it.
+    let _held = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
     let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
     let api = Api::new(&s, Some(&owner));
     let org = org.to_string();

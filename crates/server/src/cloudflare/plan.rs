@@ -618,6 +618,51 @@ pub fn sets_ssl(r: &Rule) -> bool {
         && r.action_parameters.get("ssl").is_some()
 }
 
+/// Whether a rule is one of this installation's SSL Full (strict) rules,
+/// through any connection (`kubeify_ssl_<marker>_…`).
+#[must_use]
+pub fn is_installation_ssl_rule(r: &Rule, marker: &str) -> bool {
+    is_ssl_rule(r, &format!("{SSL_RULE_REF}{marker}_"))
+}
+
+/// Whether a rule is one of this installation's `ssl: full` rules for
+/// customer domains (n79, `kubeify_saas_full_<marker>_…`).
+#[must_use]
+pub fn is_full_rule(r: &Rule, marker: &str) -> bool {
+    is_ssl_rule(r, &super::saas::full_rule_ref(marker))
+}
+
+/// The IDs of the rules `ours` matches that sit before the last enabled
+/// rule setting the SSL mode that neither `ours` nor `ignore` matches
+/// (Configuration Rules: a later rule's setting wins). Moved to the end in
+/// this order, they decide the mode for their names again; only their
+/// position changes.
+///
+/// Kubeify's own rules never cover the same names (one connection per
+/// name; customer names are never in strict rules), so the strict rules
+/// ignore every rule of this installation, and the customer domains'
+/// `ssl: full` rules ignore none: the order settles as others' rules, the
+/// strict rules, the `ssl: full` rules, with no move back and forth
+/// between connections or between the two kinds.
+#[must_use]
+pub fn to_move_last(
+    all: &[Rule],
+    ours: impl Fn(&Rule) -> bool,
+    ignore: impl Fn(&Rule) -> bool,
+) -> Vec<String> {
+    let Some(last) = all
+        .iter()
+        .rposition(|r| !ours(r) && !ignore(r) && sets_ssl(r))
+    else {
+        return Vec::new();
+    };
+    all.iter()
+        .take(last)
+        .filter(|r| ours(r))
+        .filter_map(|r| r.id.clone())
+        .collect()
+}
+
 /// The host names the generated names' wildcard (`*.base`) stands for in
 /// an SSL rule: the wildcard itself only when `base` is a name of its own
 /// under the zone (Cloudflare's `wildcard` operator also matches deeper
@@ -1001,7 +1046,7 @@ mod tests {
                 Some(format!("{prefix}{i}").as_str())
             );
             assert_eq!(r.action_parameters, json!({"ssl": "strict"}));
-            assert!(is_ssl_rule(r, &prefix) && r.is_kubeify());
+            assert!(is_ssl_rule(r, &prefix));
             // Opus H1: another installation's (or connection's) rules are
             // never this one's.
             assert!(!is_ssl_rule(r, &ssl_rule_prefix("zzzzz99999", conn)));
@@ -1026,5 +1071,71 @@ mod tests {
         assert_eq!(rule_names("*.example.com", "example.com", &covers), covers);
         assert!(sets_ssl(&rules[0]));
         assert!(same_rule(&rules[0], &rules[0].clone()));
+    }
+
+    /// Sol #11 with n79 (merge): strict rules move behind anyone else's SSL
+    /// rule but not behind this installation's own (another connection's,
+    /// the customer domains' `ssl: full`); the `ssl: full` rules move
+    /// behind every other SSL rule. The settled order needs no move.
+    #[test]
+    fn rule_order_settles() {
+        let rule = |r: &str, ssl: &str, id: &str| Rule {
+            id: Some(id.into()),
+            reference: Some(r.into()),
+            expression: "(http.host in {\"x\"})".into(),
+            description: None,
+            action: "set_config".into(),
+            action_parameters: json!({"ssl": ssl}),
+            enabled: Some(true),
+        };
+        let a = ssl_rule_prefix(MARK, Uuid::from_u128(0x1111_1111 << 96));
+        let b = ssl_rule_prefix(MARK, Uuid::from_u128(0x2222_2222 << 96));
+        let full = super::super::saas::full_rule_ref(MARK);
+        let strict_moves = |all: &[Rule], prefix: &str| {
+            to_move_last(
+                all,
+                |r| is_ssl_rule(r, prefix),
+                |r| is_installation_ssl_rule(r, MARK) || is_full_rule(r, MARK),
+            )
+        };
+        let full_moves = |all: &[Rule]| to_move_last(all, |r| is_full_rule(r, MARK), |_| false);
+        // Two connections' strict rules and the `ssl: full` rule in any
+        // order among themselves: no strict rule moves.
+        let own = vec![
+            rule(&format!("{a}0"), "strict", "a0"),
+            rule(&format!("{full}0"), "full", "f0"),
+            rule(&format!("{b}0"), "strict", "b0"),
+        ];
+        assert!(strict_moves(&own, &a).is_empty());
+        assert!(strict_moves(&own, &b).is_empty());
+        // The `ssl: full` rule goes behind the strict one.
+        assert_eq!(full_moves(&own), ["f0"]);
+        // Someone else's SSL rule (another installation's too) after them:
+        // each kind moves behind it; a rule without `ssl` does not count.
+        let mut all = own;
+        all.push(rule("owner_late", "flexible", "o1"));
+        all.push(rule("kubeify_ssl_zzzzz99999_00000000_0", "strict", "x1"));
+        let mut other = rule("owner_cache", "strict", "o2");
+        other.action_parameters = json!({"cache": true});
+        all.push(other);
+        assert_eq!(strict_moves(&all, &a), ["a0"]);
+        assert_eq!(strict_moves(&all, &b), ["b0"]);
+        assert_eq!(full_moves(&all), ["f0"]);
+        // Settled: others', strict, `ssl: full`.
+        let settled = vec![
+            rule("owner_late", "flexible", "o1"),
+            rule(&format!("{a}0"), "strict", "a0"),
+            rule(&format!("{b}0"), "strict", "b0"),
+            rule(&format!("{full}0"), "full", "f0"),
+        ];
+        assert!(strict_moves(&settled, &a).is_empty());
+        assert!(strict_moves(&settled, &b).is_empty());
+        assert!(full_moves(&settled).is_empty());
+        // A disabled rule decides nothing.
+        let mut off = rule("owner_off", "strict", "o3");
+        off.enabled = Some(false);
+        let mut with_off = settled;
+        with_off.push(off);
+        assert!(full_moves(&with_off).is_empty());
     }
 }
