@@ -1731,3 +1731,74 @@ async fn an_image_update_request_is_invisible_to_the_previous_release() {
         "no longer pending: {open}"
     );
 }
+
+/// Sol R4 L1: a scale that completes while an image update waits for
+/// approval keeps the release, but approving must not put the old count
+/// back: the request goes stale (`replicas_changed`), nothing is queued,
+/// the watch forgets the digest set, and the next check asks again with
+/// the count running then.
+#[tokio::test]
+async fn an_image_update_approved_after_a_scale_does_not_undo_it() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, _server, release, _spec, id, key) =
+        requested_image_update(&s, &o, &db, &org.to_string()).await;
+    let replicas: i32 =
+        sqlx::query_scalar("SELECT replicas FROM deployment_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(replicas, 2);
+    // A completed scale to 4 (a scale keeps the release).
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, image_digest, config,
+                                  config_hash, secrets_ciphertext, replicas, release_id)
+         SELECT gen_random_uuid(), d.org_id, d.project_id, d.environment_id, d.resource_id,
+                d.server_id, 2, 'scale', 'succeeded', now(), d.image, d.image_digest, d.config,
+                d.config_hash, d.secrets_ciphertext, 4, d.id
+         FROM deployments d WHERE d.id = $1",
+    )
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{id}/approve"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "stale", "{decided}");
+    assert_eq!(decided["blocked_code"], "replicas_changed", "{decided}");
+    let (queued, triggered, result, held): (i64, Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM deployments WHERE resource_id = $2 AND state <> 'succeeded'),
+                    (SELECT last_triggered FROM image_update_watches WHERE resource_id = $2),
+                    (SELECT last_result FROM image_update_watches WHERE resource_id = $2),
+                    (SELECT idempotency_key FROM deployment_requests WHERE id = $1)",
+        )
+        .bind(id)
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0, "no deploy of 2 replicas");
+    assert_eq!(triggered, None, "the digest set is released");
+    assert_eq!(result.as_deref(), Some("skipped"));
+    assert_eq!(held, None, "the stale request frees its key");
+    // The next check: a new request, with the 4 replicas running now.
+    let kubeify_server::deploy::ops::Outcome::AwaitingApproval { request, created } =
+        start_image_update(&s, rid, &key).await
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(created);
+    assert_ne!(request.id, id);
+    assert_eq!(request.replicas, 4);
+}

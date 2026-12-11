@@ -183,6 +183,10 @@ pub fn pinned_reference(pin: &ImagePin) -> Option<String> {
 /// The code a skipped image update ends with.
 pub const CONFIGURATION_CHANGED: &str = "configuration_changed";
 
+/// The code of an image update's request skipped because the resource was
+/// scaled while it waited (Sol R4 L1).
+pub const REPLICAS_CHANGED: &str = "replicas_changed";
+
 /// Turns `config`, the snapshot of the release `base` (as it was deployed:
 /// its compose services, built images, environment and settings), into an
 /// image update's: only the checked services pull again, by the checked

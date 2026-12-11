@@ -748,6 +748,23 @@ async fn try_dispatch(
                 m,
             ));
         }
+        // A scale completed while the request waited (it keeps the
+        // release): starting the request would put the old count back (Sol
+        // R4 L1). Stale; the watch's next check asks with the count running
+        // then.
+        let applied = db::applied_replicas(&mut *conn, locked.id)
+            .await
+            .map_err(db_fail)?
+            .unwrap_or(r.replicas);
+        if applied != r.replicas {
+            return Err(Blocked::Stale(
+                crate::deploy::image_updates::REPLICAS_CHANGED,
+                format!(
+                    "skipped: the resource was scaled to {applied} replicas since the image update was checked (it was requested with {}); the next check asks again",
+                    r.replicas
+                ),
+            ));
+        }
     }
     // Approved against another release than the one running now (a deploy
     // or an emergency rollback happened since): approvers did not see this
