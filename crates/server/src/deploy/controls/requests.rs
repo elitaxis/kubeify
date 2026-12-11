@@ -14,6 +14,11 @@
 //!  finds it stopped (`resource_stopped`, an image update's: skipped) → stale
 //! ```
 //!
+//! An image update's request is stored as `pending_guarded` /
+//! `approved_guarded` (read as `pending` / `approved`, Sol R4 K1): states
+//! the previous release's approval endpoint and dispatcher never match, so
+//! during a rolling upgrade only upgraded instances approve or start it.
+//!
 //! A finished request (anything but pending or approved) keeps its metadata
 //! for the audit trail; housekeeping drops its sealed secret bundle.
 //!
@@ -224,6 +229,10 @@ pub async fn create(
             ttl_seconds: settings.request_ttl_seconds,
             pending_exposure: exposure.as_ref(),
             only_if_running: n.only_if_running,
+            // An image update's request (Sol R4 K1): the previous release
+            // neither approves nor starts it (it would pull the tag as it is
+            // by then, not the checked digest).
+            guarded: crate::deploy::image_updates::pins_of(&n.source.config).is_some(),
         },
     )
     .await

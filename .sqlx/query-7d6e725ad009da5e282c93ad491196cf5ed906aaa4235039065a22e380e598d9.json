@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM deployment_requests\n           WHERE resource_id = $1 AND state IN ('pending', 'approved')\n           ORDER BY created_at, id",
+  "query": "SELECT id FROM deployment_requests\n           WHERE state IN ('approved', 'approved_guarded') AND expires_at > now()\n           ORDER BY decided_at NULLS FIRST, created_at LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -17,12 +17,12 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Int8"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "ccf398e679d5af8606cb0e7da7eecd7b7193a8bacd4b6ce241304c9a8acf1f86"
+  "hash": "7d6e725ad009da5e282c93ad491196cf5ed906aaa4235039065a22e380e598d9"
 }
