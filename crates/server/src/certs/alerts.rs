@@ -119,7 +119,9 @@ pub async fn check(
         let overdue = c
             .renew_after
             .is_some_and(|r| r + super::status::RENEWAL_GRACE < now);
-        if c.source == "acme" && !overdue {
+        // Issued ones (ACME, Cloudflare Origin CA) alert only once their
+        // renewal is overdue.
+        if c.source != "custom" && !overdue {
             continue;
         }
         if let Some(t) = threshold_for(days_left(na, now)) {

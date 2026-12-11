@@ -20,3 +20,10 @@ export function certificatesPath(scope: CertScope): string {
 export function providersPath(scope: CertScope): string {
   return scope.kind === "org" ? `/orgs/${scope.orgId}/dns-providers` : "/instance/dns-providers"
 }
+
+// Where a certificate comes from, in a few words.
+export function certSourceLabel(c: { source: string; challenge?: string | null }): string {
+  if (c.source === "custom") return "Uploaded"
+  if (c.source === "origin_ca") return "Cloudflare Origin CA"
+  return c.challenge === "dns-01" ? "ACME, DNS-01" : "ACME, HTTP-01"
+}

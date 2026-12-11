@@ -33,6 +33,7 @@ import { OrgMiddlewares } from "./middlewares"
 import { OrgGeneratedBase } from "./org-generated-base"
 import {
   certificatesPath,
+  certSourceLabel,
   providersPath,
   type AcmeSettings,
   type CertScope,
@@ -88,7 +89,7 @@ export function CertificateTable({ items, label = "Certificates" }: { items: rea
           hideOnNarrow: true,
           cell: (row) => (
             <span className={styles.tags}>
-              {row.source === "custom" ? "Uploaded" : row.challenge === "dns-01" ? "ACME, DNS-01" : "ACME, HTTP-01"}
+              {certSourceLabel(row)}
               {row.auto ? <Tag>Automatic</Tag> : null}
             </span>
           ),

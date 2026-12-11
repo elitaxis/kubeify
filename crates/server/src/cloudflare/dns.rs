@@ -482,13 +482,21 @@ pub struct PassOutcome {
 pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
     let mut out = PassOutcome::default();
     let conns = managing(state).await?;
-    let zones = zone_views(&conns);
-    let wants = wanted(state).await?;
     let existing: BTreeMap<String, DnsName> = db::list_names(&state.pool)
         .await?
         .into_iter()
         .map(|n| (n.hostname.clone(), n))
         .collect();
+    // Nothing to manage and nothing managed: no further queries (most
+    // instances have no Cloudflare connection).
+    if conns.is_empty()
+        && existing.is_empty()
+        && db::list_zone_states(&state.pool).await?.is_empty()
+    {
+        return Ok(out);
+    }
+    let zones = zone_views(&conns);
+    let wants = wanted(state).await?;
     let mut certs_changed = false;
     // 1. What is wanted, per zone.
     struct Item {

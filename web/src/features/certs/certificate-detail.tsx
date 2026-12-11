@@ -23,7 +23,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./certs.module.css"
-import type { Certificate } from "./types"
+import { certSourceLabel, type Certificate } from "./types"
 
 export function CertificateScreen({ id }: { id: string }) {
   const router = useRouter()
@@ -62,13 +62,13 @@ export function CertificateScreen({ id }: { id: string }) {
         meta={
           c ? (
             <>
-              <span>{c.source === "custom" ? "Uploaded" : c.challenge === "dns-01" ? "ACME, DNS-01" : "ACME, HTTP-01"}</span>
+              <span>{certSourceLabel(c)}</span>
               <span>{c.issuer ? `Issued by ${c.issuer}` : "Not issued yet"}</span>
             </>
           ) : undefined
         }
         actions={
-          c && canManage && c.source === "acme" ? (
+          c && canManage && (c.source === "acme" || c.source === "origin_ca") ? (
             <Button onClick={() => void renew()} disabled={renewing || c.state === "issuing"}>
               <RefreshCw aria-hidden="true" />
               {c.chain_pem ? "Renew now" : "Retry now"}
@@ -102,10 +102,10 @@ export function CertificateScreen({ id }: { id: string }) {
                   { term: "Names in the certificate", value: c.sans.length ? <span className="mono">{c.sans.join(", ")}</span> : "—" },
                   { term: "Valid from", value: formatDateTime(c.not_before) || "—" },
                   { term: "Expires", value: formatDateTime(c.not_after) || "—" },
-                  ...(c.source === "acme"
+                  ...(c.source === "acme" || c.source === "origin_ca"
                     ? [
                         { term: "Renewal", value: c.renew_after ? `Due ${formatRelative(c.renew_after)}` : "After the first issue" },
-                        { term: "Validation", value: c.challenge === "dns-01" ? "DNS-01" : "HTTP-01" },
+                        { term: "Validation", value: c.source === "origin_ca" ? "Cloudflare Origin CA (trusted by Cloudflare only)" : c.challenge === "dns-01" ? "DNS-01" : "HTTP-01" },
                         { term: "Key", value: c.key_type.replace("ecdsa_p", "ECDSA P-").replace("rsa", "RSA ") },
                       ]
                     : []),
