@@ -210,7 +210,14 @@ long scan doesn't hold an exclusive lock.
 
 **Add a state/enum value**: states are `TEXT` + `CHECK`, not Postgres enums.
 Widen the `CHECK` in release N; start *writing* the new value only in N+1, so
-release N-1 never reads a value it doesn't understand.
+release N-1 never reads a value it doesn't understand. The exception is a
+state written at once **so that** release N-1 does not match it: automatic
+host update runs wait as `queued_guarded` (n70) and image updates'
+deployment requests as `pending_guarded` / `approved_guarded` (n68), so an
+older instance's scheduler, approval endpoint or dispatcher never starts
+them through a path without their safeguards. Such a migration says what
+the previous release still does with the rows (lists them, at most) and a
+test runs the previous release's statements against one.
 
 **New job kinds**: a job kind is part of the schema contract. Old workers
 ignore kinds they have no handler for (they only claim registered kinds), so
