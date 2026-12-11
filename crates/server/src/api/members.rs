@@ -886,8 +886,8 @@ pub struct CreateInviteRequest {
     #[serde(default)]
     #[schema(minimum = 1, maximum = 720, default = 168)]
     pub expires_in_hours: Option<u32>,
-    /// Email the invite (default true; needs a mail provider and
-    /// `server.public_base_url`).
+    /// Email the invite (default true; needs a mail provider and a public
+    /// URL: the panel domain or `server.public_base_url`).
     #[serde(default = "default_true")]
     pub send_email: bool,
 }
@@ -903,8 +903,8 @@ pub struct CreatedInvite {
     pub invite: InviteView,
     /// The single-use token (`kbi_...`). Never shown again.
     pub token: String,
-    /// Acceptance link (`{public_base_url}/invite#token=...`), when
-    /// `server.public_base_url` is set.
+    /// Acceptance link (`{public URL}/invite#token=...`; the panel domain
+    /// once one is set, else `server.public_base_url`), when there is one.
     pub accept_url: Option<String>,
     /// Whether an invitation email was queued.
     pub email_queued: bool,
@@ -985,10 +985,7 @@ async fn send_invite(
     let (token, hash) = generate_invite_token()?;
     let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(i64::from(hours));
     let accept_url = state
-        .config
-        .server
-        .public_base_url
-        .as_ref()
+        .public_base_url()
         .map(|base| format!("{base}/invite#token={}", token.expose()));
 
     let mut m = Mutation::begin(&state.pool, caller).await?;

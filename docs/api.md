@@ -374,7 +374,10 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
    - `return_to` (default `/`): signed in;
    - `/login/mfa#mfa_token=...&methods=totp,passkey`: read the fragment
      and continue with the second factor as above;
-   - `/login?error=<reason>`: `oauth_denied`, `oauth_invalid_state`,
+   - `/login?error=<reason>`: `oauth_denied` (the provider sent an
+     `error`, e.g. `access_denied` when it refused the user or the user
+     cancelled; the server logs `error` and `error_description` at `warn`
+     and never shows them), `oauth_invalid_state`,
      `oauth_failed`, `provider_unavailable`, `email_missing`,
      `email_not_verified`, `account_exists` (an account with this email
      exists and cannot be linked automatically — its email isn't verified,
@@ -525,7 +528,9 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   [{group, role}]` (`role` up to `admin`; `owner` is refused with `422`).
   A provider with `assume_email_verified` creates new accounts but never
   links to an existing one automatically. The response shows `redirect_uri` to register at the
-  provider and `client_secret_set` (the secret is never returned; omit it
+  provider (`https://<panel domain>/api/v1/auth/oauth/<slug>/callback` once
+  a panel domain is set, else on `server.public_base_url`; a flow keeps the
+  redirect URI it started with) and `client_secret_set` (the secret is never returned; omit it
   on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`. A provider
   whose stored settings (or kind) cannot be read by this release is still
   listed (and returned by `GET`) with `settings_unreadable: true`; its

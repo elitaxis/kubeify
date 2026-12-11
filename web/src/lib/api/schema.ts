@@ -8419,8 +8419,8 @@ export interface components {
              */
             role_id: string;
             /**
-             * @description Email the invite (default true; needs a mail provider and
-             *     `server.public_base_url`).
+             * @description Email the invite (default true; needs a mail provider and a public
+             *     URL: the panel domain or `server.public_base_url`).
              */
             send_email?: boolean;
         };
@@ -8573,8 +8573,8 @@ export interface components {
         /** @description A newly created invite. `token` and `accept_url` are shown only once. */
         CreatedInvite: {
             /**
-             * @description Acceptance link (`{public_base_url}/invite#token=...`), when
-             *     `server.public_base_url` is set.
+             * @description Acceptance link (`{public URL}/invite#token=...`; the panel domain
+             *     once one is set, else `server.public_base_url`), when there is one.
              */
             accept_url?: string | null;
             /** @description Whether an invitation email was queued. */
@@ -14244,8 +14244,9 @@ export interface components {
             /** @description Button label. */
             name: string;
             /**
-             * @description Register this redirect (callback) URI at the provider. Absent
-             *     until `server.public_base_url` is set.
+             * @description Register this redirect (callback) URI at the provider: on the panel
+             *     domain (`https://<panel>/...`) once one is set, else on
+             *     `server.public_base_url`. Absent without either.
              */
             redirect_uri?: string | null;
             /** @description Kind-specific settings (empty when `settings_unreadable`). */
@@ -18733,6 +18734,8 @@ export interface operations {
                 state?: string;
                 /** @description Provider error. */
                 error?: string;
+                /** @description The provider's explanation of the error (logged for administrators, never shown). */
+                error_description?: string;
             };
             header?: never;
             path: {

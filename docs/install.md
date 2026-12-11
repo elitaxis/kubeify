@@ -765,9 +765,24 @@ name with a trusted certificate:
    The port then answers 403 for the dashboard; it keeps carrying the
    agents' join endpoint, and `/api/v1/ready` for `kubeify status`.
 
-Set `server.public_base_url` (re-run `kubeify install --host
-kubeify.example.com`) so emails, OAuth callbacks and GitHub webhooks use the
-panel domain.
+Once a panel domain is saved (not while it is only *pending*), the links
+Kubeify builds use `https://<panel domain>` with no port, whether or not
+the bootstrap port is still open: sign-in provider redirect URIs, invite
+and password-reset links, notification links and GitHub commit-status and
+preview-comment links. Every server instance picks the change up without a
+restart. **Sign-in providers:** register the new redirect URI (shown on
+the provider's settings page) at the provider when you set or change the
+panel domain; sign-ins started before the change still finish on the old
+one. Sign-in from the bootstrap address keeps working only while it has
+the same host name as the panel domain (the browser-binding cookie is per
+host).
+
+GitHub Apps already created keep the webhook URL registered at GitHub
+(built from `server.public_base_url`, the bootstrap URL by default); new
+apps also use `server.public_base_url`. To move webhooks to the panel
+domain, set `server.public_base_url` to it (re-run `kubeify install --host
+kubeify.example.com`) before creating the app, or change the app's webhook
+URL at GitHub.
 
 **Changing the panel domain** while the bootstrap port is disabled: the new
 name does not replace the current one until it works. Saving it keeps it as

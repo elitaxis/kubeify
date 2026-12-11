@@ -785,7 +785,7 @@ pub async fn passkey_options(
 ) -> Result<Json<PasskeyOptions>, ApiError> {
     let rp = passkeys_usable(&state).await?;
     let (rcr, pending) = rp
-        .webauthn
+        .webauthn()
         .start_discoverable_authentication()
         .map_err(|e| CoreError::internal(std::io::Error::other(e.to_string())))?;
     let (token, hash) = tokens::generate(tokens::CHALLENGE)?;
@@ -856,7 +856,7 @@ pub async fn passkey_verify(
     };
     let verified = async {
         let (user_uuid, cred_id) = rp
-            .webauthn
+            .webauthn()
             .identify_discoverable_authentication(&req.credential)
             .ok()?;
         let row = db::get_passkey_by_credential(&state.pool, cred_id)
@@ -867,7 +867,7 @@ pub async fn passkey_verify(
         }
         let mut key: Passkey = pk::decode(&row.credential)?;
         let result = rp
-            .webauthn
+            .webauthn()
             .finish_discoverable_authentication_v2(&req.credential, pending, &key)
             .ok()?;
         let updated = key
@@ -1506,6 +1506,8 @@ pub struct CallbackQuery {
     pub state: Option<String>,
     /// Provider error.
     pub error: Option<String>,
+    /// The provider's explanation of the error (only logged).
+    pub error_description: Option<String>,
 }
 
 fn with_param(path: &str, key: &str, value: &str) -> String {
@@ -1524,6 +1526,7 @@ fn with_param(path: &str, key: &str, value: &str) -> String {
         ("code" = Option<String>, Query, description = "Authorization code."),
         ("state" = Option<String>, Query, description = "Flow state."),
         ("error" = Option<String>, Query, description = "Provider error."),
+        ("error_description" = Option<String>, Query, description = "The provider's explanation of the error (logged for administrators, never shown)."),
     ),
     responses((status = 303, description = "Redirect into the dashboard.")),
 )]
@@ -1540,6 +1543,7 @@ pub async fn oauth_callback(
         code: q.code,
         state: q.state,
         error: q.error,
+        error_description: q.error_description,
         binding_cookie: binding,
     };
     let (back, mode, outcome) =

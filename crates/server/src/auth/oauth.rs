@@ -231,14 +231,14 @@ pub fn secret_context(id: AuthProviderId) -> SecretContext {
     SecretContext::instance(CLIENT_SECRET_PURPOSE).for_object(id)
 }
 
-/// The redirect URI to register at the provider.
+/// The redirect URI to register at the provider: on the panel domain
+/// once one is set, else on `server.public_base_url` (see
+/// [`crate::public_url`]). A started flow keeps the one it was started
+/// with ([`FlowState::redirect_uri`]).
 #[must_use]
 pub fn redirect_uri(state: &AppState, slug: &str) -> Option<String> {
     state
-        .config
-        .server
-        .public_base_url
-        .as_ref()
+        .public_base_url()
         .map(|base| format!("{base}/api/v1/auth/oauth/{slug}/callback"))
 }
 
@@ -569,7 +569,8 @@ async fn get_json_public(client: &reqwest::Client, url: &str) -> Result<Value, S
 
 /// Why the browser was sent back with `?error=`.
 pub mod reasons {
-    /// The provider reported an error or the user cancelled.
+    /// The provider reported an error (it refused the sign-in, or the
+    /// user cancelled it), or sent no authorization code.
     pub const DENIED: &str = "oauth_denied";
     /// Unknown, expired or replayed state, or a different browser.
     pub const INVALID_STATE: &str = "oauth_invalid_state";
@@ -619,6 +620,12 @@ struct FlowState {
     /// The session that started a link flow (it must complete it).
     #[serde(default)]
     link_session: Option<SessionId>,
+    /// The redirect URI sent with the authorization request: the token
+    /// exchange must send the same one (RFC 6749 §4.1.3), even when the
+    /// public URL changed in between (a panel domain set). Absent in
+    /// flows started by an older release (the current one is used).
+    #[serde(default)]
+    redirect_uri: Option<String>,
 }
 
 /// A started flow.
@@ -736,7 +743,7 @@ pub async fn start(
     let redirect = redirect_uri(state, &p.row.slug).ok_or_else(|| {
         ApiError::new(
             ErrorCode::PreconditionFailed,
-            "sign-in providers need Kubeify's public URL; an instance admin sets it by re-running kubeify install with --host and the panel domain",
+            "sign-in providers need Kubeify's public URL: an instance admin sets a panel domain in Settings → Panel and generated domains (or sets server.public_base_url by re-running kubeify install with --host)",
         )
     })?;
     let link_user = link.map(|s| s.user_id);
@@ -757,7 +764,7 @@ pub async fn start(
                 .as_ref()
                 .map(|s| ClientSecret::new(s.expose().to_owned())),
         )
-        .set_redirect_uri(RedirectUrl::new(redirect).map_err(failed)?);
+        .set_redirect_uri(RedirectUrl::new(redirect.clone()).map_err(failed)?);
         let nonce = nonce.clone();
         let mut req = client
             .authorize_url(
@@ -777,7 +784,7 @@ pub async fn start(
         let client = oauth2::basic::BasicClient::new(ClientId::new(p.row.client_id.clone()))
             .set_auth_uri(AuthUrl::new(auth).map_err(failed)?)
             .set_token_uri(TokenUrl::new(token).map_err(failed)?)
-            .set_redirect_uri(RedirectUrl::new(redirect).map_err(failed)?);
+            .set_redirect_uri(RedirectUrl::new(redirect.clone()).map_err(failed)?);
         let default_scopes: &[&str] = match p.kind {
             ProviderKind::Github => &["read:user", "user:email"],
             _ => &["identify", "email"],
@@ -804,6 +811,7 @@ pub async fn start(
         invite_hash: invite_token.map(|t| hex::encode(crate::tenancy::hash_invite_token(t))),
         link_user,
         link_session,
+        redirect_uri: Some(redirect),
     };
     let st = serde_json::to_value(&flow).map_err(CoreError::internal)?;
     db::create_challenge(
@@ -1061,10 +1069,45 @@ pub struct Redirected {
     pub code: Option<String>,
     /// Our state parameter.
     pub state: Option<String>,
-    /// Provider error.
+    /// Provider error (`error`; untrusted).
     pub error: Option<String>,
+    /// The provider's explanation (`error_description`; untrusted, only
+    /// logged).
+    pub error_description: Option<String>,
     /// The browser-binding cookie.
     pub binding_cookie: Option<String>,
+}
+
+/// Longest provider `error` code kept in the log.
+const MAX_PROVIDER_ERROR: usize = 64;
+/// Longest provider `error_description` kept in the log.
+const MAX_PROVIDER_ERROR_DESCRIPTION: usize = 300;
+
+/// Provider-supplied text made safe to log: control characters (line
+/// breaks that could forge log lines, terminal escapes) and bidirectional
+/// or invisible formatting characters dropped, at most `max` characters
+/// (`…` marks a cut).
+#[must_use]
+pub fn untrusted(s: &str, max: usize) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    };
+    let mut out = String::new();
+    for (n, c) in s.chars().filter(|c| !hidden(*c)).enumerate() {
+        if n == max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Handles the provider's redirect. Returns where to send the browser and
@@ -1081,6 +1124,7 @@ pub async fn callback(
         code,
         state: state_param,
         error: provider_error,
+        error_description,
         binding_cookie,
     } = redirected;
     // 1. The flow state: single use, same provider, same browser.
@@ -1145,13 +1189,32 @@ pub async fn callback(
     if !p.row.enabled {
         return Ok((back, mode, Callback::Error(reasons::PROVIDER_UNAVAILABLE)));
     }
-    if provider_error.is_some() {
+    if let Some(error) = &provider_error {
+        // Why the provider refused (for example "the user is not allowed
+        // to use this application") is only in its `error_description`:
+        // logged for the administrator, never shown on the page.
+        tracing::warn!(
+            provider = %slug,
+            error = %untrusted(error, MAX_PROVIDER_ERROR),
+            error_description = %error_description
+                .as_deref()
+                .map(|d| untrusted(d, MAX_PROVIDER_ERROR_DESCRIPTION))
+                .unwrap_or_default(),
+            "the sign-in provider returned an error instead of an authorization code"
+        );
         return Ok((back, mode, Callback::Error(reasons::DENIED)));
     }
     let Some(code) = code else {
+        tracing::warn!(provider = %slug, "the sign-in provider returned no authorization code");
         return Ok((back, mode, Callback::Error(reasons::DENIED)));
     };
-    let Some(redirect) = redirect_uri(state, slug) else {
+    // The redirect URI the flow was started with (the token exchange must
+    // repeat it), else (an older flow) the current one.
+    let Some(redirect) = flow
+        .redirect_uri
+        .clone()
+        .or_else(|| redirect_uri(state, slug))
+    else {
         return Ok((back, mode, Callback::Error(reasons::PROVIDER_UNAVAILABLE)));
     };
 
@@ -1746,6 +1809,18 @@ async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_errors_are_made_safe_to_log() {
+        assert_eq!(untrusted("access_denied", 64), "access_denied");
+        assert_eq!(
+            untrusted("not allowed\r\nFAKE log line\u{1b}[31m\u{202e}x", 300),
+            "not allowedFAKE log line[31mx"
+        );
+        assert_eq!(untrusted("abcdef", 3), "abc…");
+        assert_eq!(untrusted("ééé", 3), "ééé", "counts characters, not bytes");
+        assert_eq!(untrusted(&"x".repeat(10_000), 300).chars().count(), 301);
+    }
 
     #[test]
     fn return_paths_stay_in_the_app() {

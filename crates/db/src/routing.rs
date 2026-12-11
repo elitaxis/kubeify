@@ -515,6 +515,11 @@ pub async fn cluster_node_servers<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Serv
 
 // ------------------------------------------------------------- settings
 
+/// `NOTIFY` channel: the instance routing settings changed (sent by
+/// [`put_settings`], delivered on commit). Every instance re-reads what it
+/// caches from them (the dashboard's public URL follows the panel domain).
+pub const CHANNEL_SETTINGS: &str = "kubeify_routing_settings";
+
 /// Instance routing settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingSettings {
@@ -549,7 +554,7 @@ pub async fn settings<'e>(e: impl PgExecutor<'e>) -> Result<RoutingSettings, DbE
     .await?)
 }
 
-/// Writes the instance settings.
+/// Writes the instance settings (and notifies [`CHANNEL_SETTINGS`]).
 pub async fn put_settings(
     conn: &mut PgConnection,
     s: &RoutingSettings,
@@ -571,9 +576,9 @@ pub async fn put_settings(
         s.route_from_any_server,
         s.ingress_hostname,
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    crate::servers::notify(&mut *conn, CHANNEL_SETTINGS, "changed").await
 }
 
 /// An org's wildcard base override.

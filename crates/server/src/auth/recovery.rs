@@ -7,7 +7,8 @@
 //! (`auth.admin_reset`):
 //!
 //! - issues a single-use password-reset token (1 hour) and prints the link
-//!   (`{public_base_url}/reset-password#token=kbr_...`);
+//!   (`{public URL}/reset-password#token=kbr_...`: the panel domain once
+//!   one is set, else `server.public_base_url`);
 //! - signs the user out everywhere (unless `--keep-sessions`);
 //! - revokes every live API token of the user;
 //! - clears the account's sign-in lockout;
@@ -48,7 +49,8 @@ pub struct ResetOutcome {
     pub user_id: String,
     /// Email.
     pub email: String,
-    /// The reset link (when `server.public_base_url` is set).
+    /// The reset link (on the panel domain once one is set, else on
+    /// `server.public_base_url`; absent without either).
     pub reset_url: Option<String>,
     /// The single-use reset token (for `POST /api/v1/auth/password/reset`).
     pub reset_token: String,
@@ -162,10 +164,8 @@ pub async fn admin_reset(
     )
     .await?;
     tx.commit().await.map_err(DbError::from)?;
-    let reset_url = config
-        .server
-        .public_base_url
-        .as_ref()
+    let reset_url = crate::public_url::read(pool, config)
+        .await
         .map(|base| format!("{base}{}#token={}", paths::RESET_PASSWORD, token.expose()));
     Ok(ResetOutcome {
         user_id: user.id.to_string(),

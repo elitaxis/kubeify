@@ -567,12 +567,7 @@ pub async fn test_channel(
     let creds = channels::open(&state, &c).await.map_err(CoreError::from)?;
     let ev = channels::test_event(c.org_id, &caller.label);
     let delivery = format!("test-{}", Uuid::now_v7());
-    let msg = Message::of(
-        &ev,
-        &delivery,
-        0,
-        state.config.server.public_base_url.as_deref(),
-    );
+    let msg = Message::of(&ev, &delivery, 0, state.public_base_url().as_deref());
     let result = channels::send(&state, &c, &creds, &ev, &msg).await;
     let (ok, message) = match &result {
         Ok(()) => (true, "The receiver accepted the test message.".to_owned()),

@@ -321,7 +321,12 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
       }}
     >
       {view?.redirect_uri ? (
-        <Section id="redirect" title="Redirect URI" description="Register this at the provider as the callback URL." layout="aside">
+        <Section
+          id="redirect"
+          title="Redirect URI"
+          description="Register this at the provider as the callback URL. It uses the panel domain once one is set, so update it at the provider when you set or change the panel domain."
+          layout="aside"
+        >
           <Copyable variant="block" label="redirect URI" value={view.redirect_uri} />
         </Section>
       ) : creating ? (

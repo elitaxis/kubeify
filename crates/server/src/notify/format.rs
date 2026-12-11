@@ -37,7 +37,8 @@ pub struct Message {
 
 impl Message {
     /// Builds the message of `ev` for one delivery. `base` is the
-    /// dashboard's public URL (`server.public_base_url`).
+    /// dashboard's public URL (`AppState::public_base_url`: the panel
+    /// domain once one is set, else `server.public_base_url`).
     #[must_use]
     pub fn of(
         ev: &kubeify_db::notify::StoredEvent,

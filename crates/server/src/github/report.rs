@@ -310,10 +310,7 @@ async fn comment_once(
         ("active", Some(env)) => preview::comment_lines(state, env).await?,
         _ => (Vec::new(), Vec::new()),
     };
-    let dashboard = match (
-        state.config.server.public_base_url.as_deref(),
-        p.environment_id,
-    ) {
+    let dashboard = match (state.public_base_url(), p.environment_id) {
         (Some(b), Some(env)) if p.state == "active" => Some(format!(
             "{}/projects/{}/environments/{env}",
             b.trim_end_matches('/'),

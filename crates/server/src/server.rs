@@ -197,6 +197,11 @@ impl Server {
             mail.clone(),
             agents,
         );
+        // Absolute links use the panel domain once one is set (then kept
+        // current by `public_url::listen`).
+        if let Err(e) = crate::public_url::refresh(&state).await {
+            tracing::warn!(error = %e, "cannot read the panel domain");
+        }
 
         let worker = if config.jobs.enabled {
             let mut registry =
@@ -270,6 +275,10 @@ impl Server {
         )));
         tasks.extend(crate::ops::start(&state, &background));
         tasks.push(tokio::spawn(crate::wake::listen(
+            state.clone(),
+            background.clone(),
+        )));
+        tasks.push(tokio::spawn(crate::public_url::listen(
             state.clone(),
             background.clone(),
         )));

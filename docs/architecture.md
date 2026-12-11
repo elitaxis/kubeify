@@ -3230,7 +3230,8 @@ security events; per-project and per-user subscriptions. Code:
 (info < warning < error < critical), scope (`org_id`, `project_id`,
 `environment_id`, `resource_id`, `server_id`, or `subject_user_id` for
 security events), `actor`, a one-line `title`, `detail`, a dashboard
-`link` (a path; channels turn it into `server.public_base_url` + path),
+`link` (a path; channels turn it into the public URL + path: the panel
+domain once one is set, else `server.public_base_url`),
 `metadata` (passed through the audit redaction, so secret-looking keys
 never leave) and an optional `coalesce_key`. Sources build events with
 the typed constructors in `notify::sources` and call `notify::emit` inside
