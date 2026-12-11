@@ -889,7 +889,10 @@ async fn dns_providers_migrate_into_connections() {
 }
 
 /// The `cloudflare` leader's ranges refresh: stored when valid, refused
-/// when implausible, the built-in list until the first fetch.
+/// when implausible, the built-in list until the first fetch. A changed
+/// list reaches the instance through `NOTIFY kubeify_cloudflare_ips`:
+/// its in-memory copy, the routing documents' Cloudflare section (origin
+/// protection, n77) and the panel's `CF-Connecting-IP` trust follow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ip_ranges_refresh() {
     let m = MockCloudflare::new();
@@ -921,17 +924,95 @@ async fn ip_ranges_refresh() {
         ranges::current(&db.pool).await.source,
         ranges::Source::BuiltIn
     );
-    m.set_ips(&["198.51.100.0/24"], &["2001:db8::/32"]);
+    // Private or documentation space is never Cloudflare's (the same check
+    // routing documents get).
+    m.set_ips(&["198.51.100.0/24"], &["2606:4700::/32"]);
+    assert!(
+        ranges::refresh(s.state())
+            .await
+            .unwrap_err()
+            .contains("special-use")
+    );
+    m.set_ips(&["104.16.0.0/13"], &["fd00::/16"]);
+    assert!(ranges::refresh(s.state()).await.is_err());
+
+    // Behind Cloudflare, with a server whose document carries the ranges.
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"behind_cloudflare": true}),
+        )
+        .await,
+        200,
+    );
+    let server = kubeify_core::ServerId::generate();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, mesh, agent_capabilities)
+         VALUES ($1, 'node-1', 'offline', '{}'::jsonb, '{}')",
+    )
+    .bind(server.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let doc_ranges = || async {
+        let mut conn = s.state().pool.acquire().await.unwrap();
+        kubeify_server::routing::document(s.state(), &mut conn, server)
+            .await
+            .unwrap()
+            .spec
+            .cloudflare
+            .map(|c| c.ranges)
+            .unwrap_or_default()
+    };
+    assert!(doc_ranges().await.contains(&"173.245.48.0/20".to_owned()));
+    let visitor: std::net::IpAddr = "45.83.0.7".parse().unwrap();
+    assert!(
+        !s.state()
+            .cloudflare_trust
+            .ranges()
+            .iter()
+            .any(|n| n.contains(&visitor))
+    );
+
+    m.set_ips(&["45.83.0.0/22"], &["2a0b:4340::/32"]);
     assert!(ranges::refresh(s.state()).await.unwrap());
     assert!(!ranges::refresh(s.state()).await.unwrap(), "unchanged");
     let cur = ranges::current(&db.pool).await;
     assert_eq!(cur.source, ranges::Source::Fetched);
-    assert!(cur.contains(&"198.51.100.7".parse().unwrap()));
+    assert!(cur.contains(&visitor));
     assert!(!cur.contains(&"104.16.0.1".parse().unwrap()));
     assert!(!ranges::refresh_due(s.state()).await);
     let r = expect(&api.get("/api/v1/instance/cloudflare/ip-ranges").await, 200);
     assert_eq!(r["source"], "fetched");
-    assert_eq!(r["ipv4"], json!(["198.51.100.0/24"]));
+    assert_eq!(r["ipv4"], json!(["45.83.0.0/22"]));
+
+    // The NOTIFY reached this instance: its copy, the panel's trust and the
+    // documents follow.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(s.state().cloudflare_ranges.get().contains(&visitor)
+        && s.state()
+            .cloudflare_trust
+            .ranges()
+            .iter()
+            .any(|n| n.contains(&visitor)))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stored change did not reach the instance"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        s.state().cloudflare_ranges.get().source,
+        ranges::Source::Fetched
+    );
+    assert_eq!(doc_ranges().await, ["45.83.0.0/22", "2a0b:4340::/32"]);
+    let v = expect(&api.get("/api/v1/instance/origin").await, 200);
+    assert_eq!(v["ranges_source"], "fetched");
+    assert_eq!(
+        v["cloudflare_ranges"],
+        json!(["45.83.0.0/22", "2a0b:4340::/32"])
+    );
     held.cancel();
     let _ = election.await;
     s.shutdown().await;

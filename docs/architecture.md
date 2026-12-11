@@ -1646,6 +1646,33 @@ basic auth → named middlewares → strip prefix → headers. A route's
 `web`/`websecure` once routed) to the public TCP/UDP set, like Phase 3
 published ports; installs already list 80/443.
 
+**Behind Cloudflare** (n77, `kubeify_core::routing::origin`,
+`routing::origin`, `api::origin`).
+
+```text
+ routing_settings.behind_cloudflare ─┐   routing::origin::cloudflare_ranges (state.cloudflare_ranges:
+ servers.cloudflare_only ────────────┤       the n76 list; NOTIFY kubeify_cloudflare_ips → ranges_changed → kick_all)
+ the document's names (own, forwarded,│
+   panel), proxied? (name_proxied)  ──┴─▶ origin::plan ─▶ ServerRouting.cloudflare
+                                                         { ranges, firewall_only }
+ agent: edge static args  --entrypoints.{web,websecure,meshsecure}.forwardedheaders.trustedips
+        edge routers      d-<id>-tls / -web (… && !ClientIP(cf), strip CF-Connecting-IP …)
+                          d-<id>-tls-cf / -web-cf (… && ClientIP(cf), sanitize X-Forwarded-*,
+                          allowlists/rate limits: ipStrategy.excludedIPs = cf)
+                          f-…-web(-cf), f-…-relay(-cf) the same before the mesh hop
+        firewall plan     reads edge/routing.json + edge/web-ports.json on every refresh
+                          (each EdgeApplyRouting refreshes it): OriginOnly{tcp, v4, v6}
+ server: CloudflareTrust (every instance, 30 s + on save) ─▶ client_ip_behind:
+         CF-Connecting-IP when the trusted proxies' address is Cloudflare's
+```
+
+`document()` builds the section last, from the finished document
+(`origin::served_names`), so a name forwarded from another server counts for
+`auto`; `GET /servers/{id}/origin` and `GET /instance/origin` rebuild the
+documents to report blockers and exposures. The section is omitted when
+unset (`skip_serializing_if`), so documents of instances not behind
+Cloudflare keep their hashes; agents announce `routing_cloudflare_origin`.
+
 **Extension points.** `kubeify_core::routing::traefik` for new middlewares
 (one function, snapshot tests), `ServerRouting` for new per-server sections,
 `routing::sync_server` for new triggers. Kubernetes mode (Phase 6) renders
@@ -2036,8 +2063,18 @@ audit entry each.
 
 **Ranges** (`cloudflare::ranges`). `current(pool)` returns the stored list
 or the built-in one (`kubeify_core::routing::cloudflare_ips`); routing's
-DNS hint classifies proxied names with it. Phase C (origin protection)
-consumes the same function and `NOTIFY kubeify_cloudflare_ips`.
+DNS hint classifies proxied names with it. Every instance keeps it in
+memory (`state.cloudflare_ranges`, a `ranges::Cache`): loaded before the
+background tasks start and by `ranges::listen` on each
+`NOTIFY kubeify_cloudflare_ips` (and after a lost listener connection, when
+one may have been missed). When the addresses changed, the listener calls
+`routing::origin::ranges_changed`: every server's document is re-synced (the
+`cloudflare` section's ranges change its hash, so edges and Cloudflare-only
+firewalls are re-planned) and the panel's `CloudflareTrust` is refreshed.
+Origin protection (n77) reads only this copy (`origin::cloudflare_ranges`).
+Fetched lists and documents pass one check,
+`cloudflare_ips::range_problem` (no range wider than /8 or /16, none in
+private or special-use space).
 
 **Tests.** Unit: error mapping, comments and rules, probe verdicts,
 capability summaries and status, alerts, token-template URLs, range

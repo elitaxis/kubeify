@@ -49,7 +49,7 @@ use zeroize::Zeroizing;
 use super::events;
 use super::{app, preview, source, trigger};
 use crate::error::{ApiError, ApiPath, Problem};
-use crate::http::rate_limit::{KeyedLimiter, bucket, client_ip};
+use crate::http::rate_limit::{KeyedLimiter, bucket, client_ip_behind};
 use crate::state::AppState;
 
 /// Largest delivery accepted (GitHub caps payloads at 25 MB).
@@ -270,10 +270,11 @@ pub async fn receive(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
-    let client = bucket(client_ip(
+    let client = bucket(client_ip_behind(
         peer,
         req.headers(),
         &state.config.server.rate_limit.trusted_proxies,
+        &state.cloudflare_trust,
     ));
     // Per address first: an unauthenticated sender cannot use up the app's
     // budget (that is only counted for signed deliveries, below).

@@ -6,18 +6,27 @@
 //! succeeded.
 //!
 //! A fetched list is accepted only when every entry parses, both families
-//! are present and no range is implausibly wide (shorter than /8 for IPv4
-//! or /16 for IPv6): the list decides who may reach servers whose firewall
+//! are present and every range passes
+//! [`cloudflare_ips::range_problem`] (no wider than /8 for IPv4 or /16 for
+//! IPv6, nothing in private or special-use space): the list decides who may reach servers whose firewall
 //! admits only Cloudflare, so a broken or hostile answer must not open it.
-//! When the stored list changes, `NOTIFY` [`CHANNEL`] tells every instance.
+//! When the stored list changes, `NOTIFY` [`CHANNEL`] tells every instance:
+//! each keeps the list in force in memory ([`Cache`], loaded at start and
+//! by [`listen`] on every notification) and, when it changed, re-syncs its
+//! servers' routing documents (edge trust, Cloudflare-only firewalls) and
+//! its panel's `CF-Connecting-IP` trust
+//! ([`crate::routing::origin::ranges_changed`], decision n77).
 
 use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use kubeify_core::routing::cloudflare_ips;
 use kubeify_db::cloudflare as db;
 use serde::Serialize;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
 use super::client::{CfError, Client, IpList};
@@ -83,8 +92,11 @@ impl Ranges {
 pub async fn current(pool: &sqlx::PgPool) -> Ranges {
     match db::ip_ranges(pool).await {
         Ok(Some(r)) => {
+            // Stored lists were checked when fetched; check again so a
+            // tampered row cannot widen whom the edges trust.
             let mut nets = cloudflare_ips::parse_ranges(&r.ipv4);
             nets.extend(cloudflare_ips::parse_ranges(&r.ipv6));
+            nets.retain(cloudflare_ips::valid_range);
             if nets.is_empty() {
                 Ranges::builtin()
             } else {
@@ -103,6 +115,103 @@ pub async fn current(pool: &sqlx::PgPool) -> Ranges {
     }
 }
 
+/// This instance's copy of the ranges in force ([`current`]), read by
+/// routing documents, firewalls and the panel's client-address logic
+/// without a database round trip. Starts as the built-in list; [`load`]
+/// replaces it.
+#[derive(Debug, Clone)]
+pub struct Cache(Arc<RwLock<Arc<Ranges>>>);
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(Ranges::builtin()))))
+    }
+}
+
+impl Cache {
+    /// The ranges in force.
+    #[must_use]
+    pub fn get(&self) -> Arc<Ranges> {
+        self.0
+            .read()
+            .map_or_else(|p| p.into_inner().clone(), |g| g.clone())
+    }
+
+    /// Replaces the ranges; returns whether the addresses changed.
+    pub fn set(&self, ranges: Ranges) -> bool {
+        let next = Arc::new(ranges);
+        let mut g = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = g.nets != next.nets;
+        *g = next;
+        changed
+    }
+}
+
+/// Reads the stored ranges into this instance's [`Cache`]; returns whether
+/// the addresses changed.
+pub async fn load(state: &AppState) -> bool {
+    state.cloudflare_ranges.set(current(&state.pool).await)
+}
+
+/// Every instance: reloads the [`Cache`] when [`CHANNEL`] is notified (and
+/// after a lost connection, when a notification may have been missed) and
+/// re-syncs routing and the panel's trust when the addresses changed.
+/// Runs until `stop`.
+pub async fn listen(state: AppState, stop: CancellationToken) {
+    let reload = |state: &AppState| {
+        let state = state.clone();
+        async move {
+            if load(&state).await {
+                tracing::info!("Cloudflare's address ranges changed; re-syncing routing");
+                crate::routing::origin::ranges_changed(&state);
+            }
+        }
+    };
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        let connect = async {
+            let mut l = kubeify_db::pool::listener(&state.pool).await?;
+            l.listen(CHANNEL).await?;
+            Ok::<_, sqlx::Error>(l)
+        };
+        let mut l = tokio::select! {
+            () = stop.cancelled() => return,
+            r = connect => match r {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Cloudflare ranges listener: connect failed");
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            },
+        };
+        backoff = Duration::from_millis(500);
+        // Anything stored before this LISTEN took effect.
+        reload(&state).await;
+        loop {
+            let n = tokio::select! {
+                () = stop.cancelled() => return,
+                n = l.try_recv() => n,
+            };
+            match n {
+                // A change, or some may have been missed: read the list.
+                Ok(_) => reload(&state).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Cloudflare ranges listener failed; reconnecting");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Validates a fetched list; returns it normalized (sorted, deduplicated).
 ///
 /// # Errors
@@ -116,15 +225,11 @@ pub fn validate(list: &IpList) -> Result<(Vec<String>, Vec<String>), String> {
                 .trim()
                 .parse()
                 .map_err(|_| format!("'{s}' is not an address range"))?;
-            let (ok_family, min) = match n {
-                IpNet::V4(_) => (v4, 8),
-                IpNet::V6(_) => (!v4, 16),
-            };
-            if !ok_family {
+            if matches!(n, IpNet::V4(_)) != v4 {
                 return Err(format!("'{s}' is in the wrong list"));
             }
-            if n.prefix_len() < min {
-                return Err(format!("'{s}' is implausibly wide"));
+            if let Some(problem) = cloudflare_ips::range_problem(&n) {
+                return Err(format!("'{s}' {problem}"));
             }
             out.push(n.trunc().to_string());
         }
@@ -230,6 +335,17 @@ mod tests {
         assert!(validate(&list(&["104.16.0.0/13"], &[])).is_err());
         assert!(validate(&list(&["nope"], &["2606:4700::/32"])).is_err());
         assert!(validate(&list(&["2606:4700::/32"], &["2606:4700::/32"])).is_err());
+        assert!(validate(&list(&["10.0.0.0/8"], &["2606:4700::/32"])).is_err());
+        assert!(validate(&list(&["104.16.0.0/13"], &["fd00::/16"])).is_err());
+        let cache = Cache::default();
+        assert_eq!(cache.get().source, Source::BuiltIn);
+        assert!(!cache.set(Ranges::builtin()), "same addresses");
+        assert!(cache.set(Ranges {
+            nets: vec!["104.16.0.0/13".parse().unwrap()],
+            source: Source::Fetched,
+            fetched_at: None,
+        }));
+        assert_eq!(cache.get().nets.len(), 1);
         let b = Ranges::builtin();
         assert!(b.contains(&"104.21.14.239".parse().unwrap()));
         assert!(!b.contains(&"192.0.2.1".parse().unwrap()));

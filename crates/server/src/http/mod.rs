@@ -104,6 +104,7 @@ pub fn router(state: AppState) -> Router {
             cfg.rate_limit.trusted_proxies.clone(),
             state.metrics.clone(),
         )
+        .with_cloudflare(state.cloudflare_trust.clone())
     });
 
     let mut root = Router::new()

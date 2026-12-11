@@ -1,16 +1,19 @@
 "use client"
 
+import type { Route } from "next"
+import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FormField, Segmented, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
+import { OriginFindings } from "@/features/shared/origin-findings"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { Server, ServerRouting } from "@/lib/api/types"
+import type { CloudflareOnly, Server, ServerOrigin, ServerRouting } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
 
@@ -26,6 +29,7 @@ export function ServerRoutingSection({ server, canManage }: { server: Server; ca
       ) : routing.data ? (
         <RoutingForm key={routing.data.public_address_override ? (routing.data.public_address ?? "") : ""} serverId={server.id} data={routing.data} />
       ) : null}
+      <CloudflareOnlyBlock serverId={server.id} />
     </Section>
   )
 }
@@ -83,6 +87,69 @@ function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting
           </Button>
         </div>
       </form>
+    </div>
+  )
+}
+
+// Origin protection (decision n77): whether only Cloudflare reaches this server's ports 80 and 443, why not, and
+// what reveals its address anyway.
+function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
+  const key = `/servers/${serverId}/origin`
+  const origin = useApi<ServerOrigin>(key)
+  const [saving, setSaving] = useState(false)
+  if (origin.error) return <LoadError error={origin.error} onRetry={() => origin.reload()} what="origin protection" />
+  if (!origin.data) return null
+  const o = origin.data
+  const change = async (mode: CloudflareOnly) => {
+    setSaving(true)
+    try {
+      const next = await api.put<ServerOrigin>(key, { cloudflare_only: mode })
+      setCached(key, next)
+      notify.success(next.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 stay open to everyone", {
+        description: next.cloudflare_only_active ? "The host firewall is updated within seconds." : next.blockers[0]?.message,
+      })
+    } catch (caught) {
+      notify.error("Couldn’t change it", { description: errorMessage(caught) })
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className={shared.subBlock}>
+      <FormField
+        label="Cloudflare-only firewall"
+        description={
+          <>
+            Ports 80 and 443 accept only Cloudflare’s addresses, so visitors can’t reach this server around Cloudflare. Auto: once the instance is{" "}
+            <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
+              behind Cloudflare
+            </Link>{" "}
+            and every name this server answers is proxied.
+          </>
+        }
+      >
+        <Segmented
+          aria-label="Cloudflare-only firewall"
+          value={o.cloudflare_only}
+          disabled={saving}
+          onValueChange={(v: string | null) => {
+            if (v === "auto" || v === "on" || v === "off") void change(v)
+          }}
+          options={[
+            { value: "auto", label: "Auto" },
+            { value: "on", label: "On", disabled: Boolean(o.on_refused) && o.cloudflare_only !== "on" },
+            { value: "off", label: "Off" },
+          ]}
+        />
+      </FormField>
+      <Status
+        tone={o.cloudflare_only_active ? (o.in_sync ? "success" : "progress") : "idle"}
+        label={o.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 are open to everyone"}
+        detail={o.cloudflare_only_active ? (o.in_sync ? undefined : "Applying.") : o.blockers[0]?.message}
+        live={!o.in_sync}
+      />
+      {o.on_refused ? <p className={shared.muted}>{o.on_refused.message}</p> : null}
+      {o.exposures.length ? <OriginFindings findings={o.exposures} label="What reveals this server’s address" /> : null}
     </div>
   )
 }

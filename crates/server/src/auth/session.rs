@@ -45,7 +45,7 @@ use crate::actor::{Caller, RequestMeta};
 use crate::audit::{self, AuditEntry, AuditTarget};
 use crate::error::ApiError;
 use crate::http::origin;
-use crate::http::rate_limit::client_ip;
+use crate::http::rate_limit::client_ip_behind;
 use crate::mail::Template;
 use crate::state::AppState;
 
@@ -100,10 +100,11 @@ fn peer_ip(req: &Request, state: &AppState) -> Option<IpAddr> {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())?;
-    let ip = client_ip(
+    let ip = client_ip_behind(
         peer,
         req.headers(),
         &state.config.server.rate_limit.trusted_proxies,
+        &state.cloudflare_trust,
     );
     (ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED)).then_some(ip)
 }

@@ -212,6 +212,9 @@ pub struct Layout {
     /// Mesh entrypoints `meshweb`/`meshsecure` (route from any server,
     /// decision n60), published on this mesh address only.
     pub mesh: Option<MeshLayout>,
+    /// Cloudflare's ranges (decision n77): `web`, `websecure` and
+    /// `meshsecure` trust `X-Forwarded-*` from these. Empty: from nobody.
+    pub cloudflare: Vec<String>,
 }
 
 /// The edge's mesh entrypoints.
@@ -253,8 +256,27 @@ impl Layout {
                     m.trusted.join(",")
                 ));
             }
+            // Only behind Cloudflare (no recreation otherwise); a digest
+            // keeps the label short.
+            if !self.cloudflare.is_empty() {
+                use sha2::Digest as _;
+                let d = sha2::Sha256::digest(self.cloudflare.join(",").as_bytes());
+                let tag: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                l.push_str(&format!(";cf={tag}"));
+            }
         }
         l
+    }
+
+    /// Host ports of the edge's own `web`/`websecure` entrypoints (what a
+    /// Cloudflare-only firewall restricts). Not 443 on a control-plane host
+    /// whose installer Traefik owns it (the join endpoint shares it).
+    #[must_use]
+    pub fn web_ports(&self) -> BTreeSet<u16> {
+        if !self.http {
+            return BTreeSet::new();
+        }
+        std::iter::once(self.web).chain(self.websecure).collect()
     }
 
     /// The mesh entrypoints when HTTP is served.
@@ -309,6 +331,19 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
                 "--entrypoints.websecure.proxyprotocol.trustedips={cidr}"
             ));
         }
+        // Behind Cloudflare (n77): its `X-Forwarded-For` is kept, nobody
+        // else's (the routers split requests by source, see
+        // `kubeify_core::routing::traefik`). On a front-door host the
+        // installer's Traefik passes the original address on with PROXY
+        // protocol, so Traefik checks Cloudflare's address there too.
+        if !layout.cloudflare.is_empty() {
+            let cf = layout.cloudflare.join(",");
+            for ep in ["web", "websecure"] {
+                args.push(format!(
+                    "--entrypoints.{ep}.forwardedheaders.trustedips={cf}"
+                ));
+            }
+        }
     }
     if let Some(m) = layout.mesh() {
         // Peers' edges only (the host ports bind to the mesh address):
@@ -337,6 +372,16 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
             args.push(format!(
                 "--entrypoints.{}.proxyprotocol.trustedips={trusted}",
                 render::MESH_WEBSECURE
+            ));
+        }
+        // `meshsecure` sees the original client through PROXY protocol: a
+        // TLS name passed through from a peer was perhaps sent by
+        // Cloudflare (n77).
+        if !layout.cloudflare.is_empty() {
+            args.push(format!(
+                "--entrypoints.{}.forwardedheaders.trustedips={}",
+                render::MESH_WEBSECURE,
+                layout.cloudflare.join(",")
             ));
         }
     }
@@ -489,6 +534,26 @@ fn save_published(edge_dir: &Path, ports: &BTreeSet<(u16, String)>) {
     if let Ok(b) = serde_json::to_vec(&list) {
         let _ = write_atomic(&edge_dir.join("published.json"), &b, 0o600);
     }
+}
+
+fn save_web_ports(edge_dir: &Path, ports: &BTreeSet<u16>) {
+    if let Ok(b) = serde_json::to_vec(ports) {
+        let _ = write_atomic(&edge_dir.join(WEB_PORTS_FILE), &b, 0o600);
+    }
+}
+
+/// State file of [`web_host_ports`].
+const WEB_PORTS_FILE: &str = "web-ports.json";
+
+/// Host ports of the running edge's own `web`/`websecure` entrypoints, as
+/// last applied ([`Layout::web_ports`]): a Cloudflare-only firewall
+/// restricts these, never a port the installer's Traefik publishes.
+#[must_use]
+pub fn web_host_ports(edge_dir: &Path) -> BTreeSet<u16> {
+    std::fs::read(edge_dir.join(WEB_PORTS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 /// Host ports the edge publishes (raw ports from the routes, plus `web`
@@ -1139,6 +1204,11 @@ impl Desired {
                 address: m.address,
                 trusted: m.trusted.clone(),
             }),
+            cloudflare: routing
+                .cloudflare
+                .as_ref()
+                .map(|c| c.ranges.clone())
+                .unwrap_or_default(),
         };
         let local_acme = cp
             .as_ref()
@@ -1732,6 +1802,7 @@ async fn converge(
         if !d.layout.needed() {
             super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
             save_published(edge_dir, &BTreeSet::new());
+            save_web_ports(edge_dir, &BTreeSet::new());
             return Ok(d);
         }
         // Ports the running edge does not hold yet must be free on the
@@ -1760,6 +1831,7 @@ async fn converge(
         confirm_all(docker, &d, &Change::Routing, &d.files(None)).await?;
     }
     save_published(edge_dir, &d.layout.host_ports());
+    save_web_ports(edge_dir, &d.layout.web_ports());
     save_internal(edge_dir, &d);
     Ok(d)
 }
@@ -2179,6 +2251,77 @@ mod tests {
         };
         assert!(off.mesh().is_none());
         assert!(!traefik_args(&off).iter().any(|a| a.contains("mesh")));
+    }
+
+    /// Behind Cloudflare (n77): `web`, `websecure` and `meshsecure` trust
+    /// forwarded headers from Cloudflare's ranges only (`meshweb` keeps
+    /// trusting the peers only); the label changes (the edge is recreated
+    /// once) only when the ranges do; the restricted web ports are the
+    /// edge's own, never the installer Traefik's 443.
+    #[test]
+    fn cloudflare_ranges_are_trusted_on_the_public_entrypoints() {
+        let cf: Vec<String> = kubeify_core::routing::origin::document_ranges(
+            &kubeify_core::routing::cloudflare_ips::builtin_ranges(),
+        );
+        let base = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            mesh: Some(MeshLayout {
+                address: "10.213.128.5".parse().unwrap(),
+                trusted: vec!["10.213.128.1/32".into()],
+            }),
+            ..Layout::default()
+        };
+        let behind = Layout {
+            cloudflare: cf.clone(),
+            ..base.clone()
+        };
+        let args = traefik_args(&behind);
+        let joined = cf.join(",");
+        for ep in ["web", "websecure", "meshsecure"] {
+            let want = format!("--entrypoints.{ep}.forwardedheaders.trustedips={joined}");
+            assert!(args.contains(&want), "{want}: {args:?}");
+        }
+        assert!(args.contains(
+            &"--entrypoints.meshweb.forwardedheaders.trustedips=10.213.128.1/32".to_owned()
+        ));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--entrypoints.meshweb.forwardedheaders")
+                    && a.contains("173.245.48.0"))
+        );
+        assert!(
+            !traefik_args(&base)
+                .iter()
+                .any(|a| a.contains("173.245.48.0"))
+        );
+        assert!(behind.label().starts_with(&base.label()));
+        assert!(behind.label().contains(";cf="));
+        let fewer = Layout {
+            cloudflare: cf[1..].to_vec(),
+            ..base.clone()
+        };
+        assert_ne!(fewer.label(), behind.label());
+        assert_eq!(behind.web_ports(), BTreeSet::from([80, 443]));
+        let front = Layout {
+            websecure: None,
+            ..behind
+        };
+        assert_eq!(front.web_ports(), BTreeSet::from([80]));
+        assert!(
+            Layout {
+                http: false,
+                ..front
+            }
+            .web_ports()
+            .is_empty()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(web_host_ports(dir.path()).is_empty());
+        save_web_ports(dir.path(), &BTreeSet::from([80, 443]));
+        assert_eq!(web_host_ports(dir.path()), BTreeSet::from([80, 443]));
     }
 
     #[test]
@@ -2762,6 +2905,7 @@ mod tests {
                     address: "10.213.128.1".parse().unwrap(),
                     trusted: vec!["10.213.128.1/32".into(), "10.213.128.2/32".into()],
                 }),
+                cloudflare: Vec::new(),
             },
             local_acme: None,
             missing_networks: BTreeSet::new(),

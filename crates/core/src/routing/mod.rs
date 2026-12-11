@@ -22,13 +22,17 @@
 //! - [`forward`]: route from any server — which other servers' names an
 //!   edge forwards over the mesh, and to whom.
 //! - [`cloudflare_ips`]: Cloudflare's edge address ranges (built-in
-//!   fallback of the list the control plane refreshes daily).
+//!   fallback of the list the control plane refreshes daily) and the
+//!   checks every list must pass.
+//! - [`origin`]: origin protection behind Cloudflare (trusted ranges, the
+//!   Cloudflare-only firewall, exposure).
 
 pub mod cloudflare_ips;
 pub mod forward;
 pub mod middleware;
 pub mod model;
 pub mod names;
+pub mod origin;
 pub mod traefik;
 
 pub use middleware::{MiddlewareConfig, MiddlewareKind};

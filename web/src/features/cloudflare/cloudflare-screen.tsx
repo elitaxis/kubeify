@@ -2,6 +2,7 @@
 
 import { ExternalLink, Plus } from "lucide-react"
 import type { Route } from "next"
+import Link from "next/link"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -454,6 +455,13 @@ export function InstanceCloudflareScreen() {
       <SettingsBody>
         <RequireInstanceAdmin>
           <Connections scope={{ kind: "instance" }} canManage />
+          <p className={styles.note}>
+            To hide your servers’ addresses behind Cloudflare’s proxy and let only Cloudflare reach ports 80 and 443, see{" "}
+            <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
+              Panel and generated domains → Cloudflare
+            </Link>
+            .
+          </p>
         </RequireInstanceAdmin>
       </SettingsBody>
     </>

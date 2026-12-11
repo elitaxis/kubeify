@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,\n                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname\n           FROM routing_settings WHERE singleton",
+  "query": "SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,\n                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname,\n                  behind_cloudflare\n           FROM routing_settings WHERE singleton",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "ingress_hostname"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "behind_cloudflare",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "behind_cloudflare"
+          }
+        }
       }
     ],
     "parameters": {
@@ -103,8 +114,9 @@
       false,
       false,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "f0255103b025347fd3b1ae70e672d2885c2f3e4128ded4483920bbd8bc0a398b"
+  "hash": "ded6eb84258fef0cc101a7a5779ae9958bd23f9025a0822730844836416eb98b"
 }

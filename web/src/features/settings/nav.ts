@@ -79,7 +79,7 @@ export const instanceSettings: SubnavGroup = {
     { href: r("/settings/instance/providers"), label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
     { href: r("/settings/instance/orgs"), label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
     { href: r("/settings/instance/network"), label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
-    { href: r("/settings/instance/domains"), label: "Panel and generated domains", keywords: ["panel domain", "bootstrap port", "preview domains", "wildcard", "sslip", "traefik"] },
+    { href: r("/settings/instance/domains"), label: "Panel and generated domains", keywords: ["panel domain", "bootstrap port", "preview domains", "wildcard", "sslip", "traefik", "behind cloudflare", "origin protection", "cloudflare-only firewall", "hide server address"] },
     { href: r("/settings/instance/cloudflare"), label: "Cloudflare", keywords: ["cloudflare", "api token", "panel domain", "zones", "ip ranges"] },
     { href: r("/settings/instance/certificates"), label: "Certificates and ACME", keywords: ["acme", "lets encrypt", "zerossl", "eab", "tls", "panel certificate", "dns providers"] },
     { href: r("/settings/instance/registry"), label: "Registry", keywords: ["images", "garbage collection", "gc"] },

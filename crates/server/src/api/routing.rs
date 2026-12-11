@@ -815,6 +815,13 @@ pub struct RoutingSettingsView {
     /// Kubeify servers). Shown in domain setup instructions and accepted by
     /// DNS checks; Kubeify does not manage its records. Null: not set.
     pub ingress_hostname: Option<String>,
+    /// The instance is behind Cloudflare's proxy (decision n77): the edges
+    /// trust `X-Forwarded-For` from Cloudflare's ranges (allowlists, rate
+    /// limits and apps see the visitor), the panel reads
+    /// `CF-Connecting-IP` from them, and servers whose Cloudflare-only
+    /// firewall is `auto` admit only Cloudflare on 80/443 when every name
+    /// they answer is proxied (`GET /instance/origin`). Off by default.
+    pub behind_cloudflare: bool,
     /// Things to know about the saved settings (for example custom domains
     /// of organizations already one label under a new wildcard base: they
     /// keep their names, and generated names avoid them).
@@ -837,6 +844,7 @@ impl From<db::RoutingSettings> for RoutingSettingsView {
             sslip_suffix: s.sslip_suffix,
             route_from_any_server: s.route_from_any_server,
             ingress_hostname: s.ingress_hostname,
+            behind_cloudflare: s.behind_cloudflare,
             warnings: Vec::new(),
             would_publish: None,
         }
@@ -893,6 +901,9 @@ pub struct RoutingSettingsRequest {
     /// Ingress host name ("" to remove).
     #[serde(default)]
     pub ingress_hostname: Option<String>,
+    /// Behind Cloudflare (n77).
+    #[serde(default)]
+    pub behind_cloudflare: Option<bool>,
     /// Typed panel domain, required to disable the bootstrap port.
     #[serde(default)]
     pub confirm: Option<String>,
@@ -989,6 +1000,9 @@ pub async fn update_routing_settings(
     if let Some(h) = &req.ingress_hostname {
         next.ingress_hostname = name_field("ingress_hostname", h)?;
     }
+    if let Some(b) = req.behind_cloudflare {
+        next.behind_cloudflare = b;
+    }
     if let Some(off) = req.bootstrap_disabled {
         if off && !before.bootstrap_disabled {
             let Some(panel) = next.panel_domain.clone() else {
@@ -1082,9 +1096,17 @@ pub async fn update_routing_settings(
     .await?;
     new.warnings = warnings;
     crate::routing::kick_control_plane(&state);
+    if next.behind_cloudflare != before.behind_cloudflare {
+        // This instance's panel at once; the others within
+        // `origin::TRUST_REFRESH`.
+        if let Err(e) = crate::routing::origin::refresh_trust(&state).await {
+            tracing::warn!(error = %e, "Cloudflare trust");
+        }
+    }
     if next.route_from_any_server != before.route_from_any_server
         || next.panel_domain != before.panel_domain
         || next.panel_domain_pending != before.panel_domain_pending
+        || next.behind_cloudflare != before.behind_cloudflare
     {
         // Every server's forwarding (and the panel's names on them).
         crate::routing::kick_all(&state);

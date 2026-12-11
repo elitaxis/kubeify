@@ -44,7 +44,7 @@ pub const ROLE: &str = "cloudflare";
 /// How often the leader looks for due work.
 const TICK: Duration = Duration::from_secs(300);
 
-/// Starts the leader-elected loop.
+/// Starts the leader-elected loop and this instance's ranges listener.
 #[must_use]
 pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
@@ -56,6 +56,8 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
         })
         .spawn(stop.clone());
     tasks.push(election);
+    // Every instance: follow changes of the stored ranges.
+    tasks.push(tokio::spawn(ranges::listen(state.clone(), stop.clone())));
     let s = state.clone();
     tasks.push(tokio::spawn(kubeify_db::leader::run_singleton(
         leader,

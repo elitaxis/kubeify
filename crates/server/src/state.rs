@@ -51,6 +51,14 @@ pub struct Inner {
     pub ops: crate::ops::Ops,
     /// Kubernetes mode (cluster access, reconciler wake-ups).
     pub k8s: crate::k8s::Kube,
+    /// Cloudflare's ranges while the instance is behind Cloudflare
+    /// (decision n77): the panel reads the visitor from `CF-Connecting-IP`
+    /// on connections from them (`crate::routing::origin`).
+    pub cloudflare_trust: crate::http::rate_limit::CloudflareTrust,
+    /// Cloudflare's address ranges in force (decision n76: the stored,
+    /// daily-fetched list, else the built-in one), kept current by
+    /// `crate::cloudflare::ranges::listen`.
+    pub cloudflare_ranges: crate::cloudflare::ranges::Cache,
     migrations_ok: AtomicBool,
 }
 
@@ -72,7 +80,8 @@ impl AppState {
         mail: MailService,
         agents: Option<AgentHub>,
     ) -> Self {
-        let auth = Auth::new(&config, metrics.clone());
+        let cloudflare_trust = crate::http::rate_limit::CloudflareTrust::default();
+        let auth = Auth::new(&config, metrics.clone(), cloudflare_trust.clone());
         Self(Arc::new(Inner {
             auth,
             config,
@@ -87,6 +96,8 @@ impl AppState {
             agents,
             ops: crate::ops::Ops::new(),
             k8s: crate::k8s::Kube::new(),
+            cloudflare_trust,
+            cloudflare_ranges: crate::cloudflare::ranges::Cache::default(),
             migrations_ok: AtomicBool::new(false),
         }))
     }

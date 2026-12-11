@@ -9415,6 +9415,36 @@
         }
       }
     },
+    "/api/v1/instance/origin": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getInstanceOrigin",
+        "responses": {
+          "200": {
+            "description": "Origin exposure of the instance and of every server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance admins only (settings and servers).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/registry": {
       "get": {
         "tags": [
@@ -23359,6 +23389,128 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/origin": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getServerOrigin",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's Cloudflare-only firewall and what reveals its address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateServerOrigin",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerOriginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; the server's edge and firewall follow in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`on` cannot be set on this server (`reason`: `join_endpoint` — a control-plane host whose join endpoint and mesh relay share port 443; `edge_unknown`; `kubernetes_node`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/servers/{server_id}/ping": {
       "post": {
         "tags": [
@@ -27657,6 +27809,15 @@
             "description": "Zone name."
           }
         }
+      },
+      "CloudflareOnly": {
+        "type": "string",
+        "description": "A server's `cloudflare_only` setting.",
+        "enum": [
+          "auto",
+          "on",
+          "off"
+        ]
       },
       "CloudflarePermission": {
         "type": "object",
@@ -35442,6 +35603,48 @@
         },
         "additionalProperties": false
       },
+      "InstanceOriginView": {
+        "type": "object",
+        "description": "The instance's origin protection.",
+        "required": [
+          "behind_cloudflare",
+          "cloudflare_ranges",
+          "ranges_source",
+          "exposures",
+          "servers"
+        ],
+        "properties": {
+          "behind_cloudflare": {
+            "type": "boolean",
+            "description": "The instance is behind Cloudflare (`PUT /instance/routing`,\n`behind_cloudflare`)."
+          },
+          "cloudflare_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cloudflare's ranges the edges trust and firewalls admit."
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "What reveals the instance (panel domain or ingress host name not\nproxied, sslip.io-style names on)."
+          },
+          "ranges_source": {
+            "$ref": "#/components/schemas/CloudflareRangesSource",
+            "description": "Where they come from: `fetched` (Cloudflare's `/ips`, refreshed\ndaily) or `built_in` (Kubeify's list, until a fetch succeeded)."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerOriginView"
+            },
+            "description": "Every server."
+          }
+        }
+      },
       "InstancePermissionInfo": {
         "type": "object",
         "description": "One instance permission.",
@@ -39356,6 +39559,29 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "OriginFinding": {
+        "type": "object",
+        "description": "One thing that reveals a server's address, or keeps the Cloudflare-only\nfirewall off.",
+        "required": [
+          "kind",
+          "subject",
+          "message"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,\n`web_ports_open`, `join_endpoint`, `firewall_unmanaged`,\n`not_behind_cloudflare`, `turned_off`, `kubernetes_node`,\n`agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,\n`ingress_unproxied`, `sslip_enabled`."
+          },
+          "message": {
+            "type": "string",
+            "description": "In plain words."
+          },
+          "subject": {
+            "type": "string",
+            "description": "What it is about (a host name, `8080/tcp`…; empty for the server)."
           }
         }
       },
@@ -43859,6 +44085,13 @@
         "type": "object",
         "description": "Changes instance routing settings (omitted fields unchanged; an empty\nstring clears a name).",
         "properties": {
+          "behind_cloudflare": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Behind Cloudflare (n77)."
+          },
           "bootstrap_disabled": {
             "type": [
               "boolean",
@@ -43917,9 +44150,14 @@
           "bootstrap_disabled",
           "sslip_enabled",
           "sslip_suffix",
-          "route_from_any_server"
+          "route_from_any_server",
+          "behind_cloudflare"
         ],
         "properties": {
+          "behind_cloudflare": {
+            "type": "boolean",
+            "description": "The instance is behind Cloudflare's proxy (decision n77): the edges\ntrust `X-Forwarded-For` from Cloudflare's ranges (allowlists, rate\nlimits and apps see the visitor), the panel reads\n`CF-Connecting-IP` from them, and servers whose Cloudflare-only\nfirewall is `auto` admit only Cloudflare on 80/443 when every name\nthey answer is proxied (`GET /instance/origin`). Off by default."
+          },
           "bootstrap_disabled": {
             "type": "boolean",
             "description": "The bootstrap port no longer serves the dashboard (it still carries\nthe agents' join endpoint)."
@@ -45050,6 +45288,85 @@
               "null"
             ],
             "description": "Key rotation stage (`prepared`, `committed`) or `null`."
+          }
+        }
+      },
+      "ServerOriginRequest": {
+        "type": "object",
+        "description": "Changes a server's Cloudflare-only firewall setting.",
+        "required": [
+          "cloudflare_only"
+        ],
+        "properties": {
+          "cloudflare_only": {
+            "$ref": "#/components/schemas/CloudflareOnly",
+            "description": "`auto`, `on` or `off`."
+          }
+        }
+      },
+      "ServerOriginView": {
+        "type": "object",
+        "description": "A server's origin protection.",
+        "required": [
+          "server_id",
+          "server_name",
+          "cloudflare_only",
+          "trusts_cloudflare",
+          "cloudflare_only_active",
+          "blockers",
+          "exposures",
+          "in_sync"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "Why it is not active (empty when it is)."
+          },
+          "cloudflare_only": {
+            "$ref": "#/components/schemas/CloudflareOnly",
+            "description": "The setting: `auto` (default: on when the instance is behind\nCloudflare and every name this server answers is proxied), `on`,\n`off`."
+          },
+          "cloudflare_only_active": {
+            "type": "boolean",
+            "description": "Ports 80/443 of the edge accept only Cloudflare's ranges (asked of\nthe agent; it applies it when Kubeify manages the host firewall)."
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "What reveals this server's address."
+          },
+          "in_sync": {
+            "type": "boolean",
+            "description": "The agent confirmed the current routing document (with this\nsetting)."
+          },
+          "on_refused": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OriginFinding",
+                "description": "Why `on` cannot be chosen on this server (a control-plane host whose\njoin endpoint shares port 443, a Kubernetes node), if it cannot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "server_name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "trusts_cloudflare": {
+            "type": "boolean",
+            "description": "The edge reads visitors from Cloudflare's `X-Forwarded-For` (the\ninstance is behind Cloudflare, or the setting is `on`)."
           }
         }
       },

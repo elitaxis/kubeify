@@ -624,6 +624,9 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // Mesh entrypoints, forwarding, named middlewares and backend
         // options in routing documents.
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),
+        // The Cloudflare section of routing documents: router variants for
+        // Cloudflare's ranges and the Cloudflare-only firewall (n77).
+        kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY.to_owned(),
         // `ImageScan` (vulnerability scans of local images), reporting
         // the platform image scanned.
         kubeify_core::vulnscan::CAPABILITY.to_owned(),

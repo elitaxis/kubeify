@@ -917,11 +917,15 @@ keeps its self-signed certificate.
 
 ## Cloudflare
 
-Connect a Cloudflare account once and Kubeify uses it for every zone the
-token can see. Today that means DNS-01 certificates (wildcards) in those
-zones; proxied DNS records, Cloudflare origin certificates, per-host SSL
-rules and customer domains (Cloudflare for SaaS) build on the same
-connection as they arrive.
+Two parts: a **Cloudflare connection** (an API token) that Kubeify uses for
+every zone the token can see, and **origin protection**, which hides your
+servers' addresses behind Cloudflare's proxy. Today the connection gives
+DNS-01 certificates (wildcards) in those zones; proxied DNS records,
+Cloudflare origin certificates, per-host SSL rules and customer domains
+(Cloudflare for SaaS) build on the same connection as they arrive. Origin
+protection works with or without a connection.
+
+### Connecting Cloudflare
 
 **Connect.** *Settings → Cloudflare* (an org's zones; owners and admins,
 `provider:manage`) or *Settings → Instance → Cloudflare* (instance admins;
@@ -963,15 +967,82 @@ zones and permissions. Certificates that named the provider keep using it.
 
 **Cloudflare's addresses.** The control plane fetches Cloudflare's edge
 address ranges (`api.cloudflare.com/client/v4/ips`, no token) once a day
-and falls back to a built-in list; the DNS hints (Domains tab, panel
-domain) use them to recognize proxied names. An air-gapped control plane keeps
-the built-in list. Configuration: `cloudflare.api_url` (default
+and falls back to a built-in list (a fetched list is used only when every
+range is plausible: none wider than /8 or /16, none private). The DNS hints
+(Domains tab, panel domain) use them to recognize proxied names, and
+[origin protection](#origin-protection-hide-the-servers-behind-cloudflare)
+uses them for the edges' trust, the Cloudflare-only firewalls and the
+panel's visitor address; a changed list reaches every server within
+moments. An air-gapped control plane keeps the built-in list. Configuration: `cloudflare.api_url` (default
 `https://api.cloudflare.com/client/v4`; the older
 `certs.cloudflare_api_url` is still read), `cloudflare.check_interval`
 (24h), `cloudflare.ips_refresh_interval` (24h), `cloudflare.max_retries`
 (4; calls refused with 429 are retried with backoff, honouring
 `Retry-After`). Kubeify's daily check costs at most 6 calls per zone (first
 50 zones) of Cloudflare's 1200 calls per 5 minutes.
+
+### Origin protection: hide the servers behind Cloudflare
+
+With Cloudflare's proxy (orange cloud) in front of your names, visitors see
+Cloudflare's addresses, not your servers'. Two things make that hold
+([n77](decisions.md#n77)):
+
+1. **Tell Kubeify the instance is behind Cloudflare.** *Settings → Domains
+   → Behind Cloudflare* (`PUT /api/v1/instance/routing`
+   `{"behind_cloudflare": true}`). Every server's edge then trusts
+   `X-Forwarded-For` from Cloudflare's address ranges only, so IP
+   allowlists, rate limits (a domain's own and named middlewares) and your
+   apps see the visitor, not Cloudflare; a client that does not come from
+   Cloudflare still cannot claim an address. The panel reads the visitor
+   from `CF-Connecting-IP` the same way (sign-in limits, audit log). Each
+   edge is recreated once (≈1 s) when you switch it.
+2. **Let only Cloudflare reach ports 80 and 443.** Each server has a
+   *Cloudflare-only firewall* setting (*Server → Settings → Domains and
+   edge router*, `PUT /api/v1/servers/{id}/origin`): **Auto** (default)
+   turns it on once the instance is behind Cloudflare and every name the
+   server's edge answers is proxied — with route from any server that is
+   every routed name of the instance, plus the panel domain; **On** forces
+   it (visitors of names Cloudflare does not proxy are refused); **Off**
+   keeps 80/443 open. The agent applies it with the host firewall Kubeify
+   manages (nftables, ufw or firewalld): the edge's 80 and 443 accept only
+   Cloudflare's IPv4 and IPv6 ranges. SSH, the mesh, other servers' edges,
+   your containers and every other public port are unaffected. If you
+   manage the firewall yourself, allow only
+   [Cloudflare's ranges](https://www.cloudflare.com/ips/) on 80/443 there.
+
+*Settings → Domains → Origin exposure* (`GET /api/v1/instance/origin`)
+lists what still reveals an address: names Cloudflare does not proxy
+(sslip.io-style names never are), ports published directly, public
+databases' domains (database connections never go through Cloudflare), the
+join endpoint of control-plane hosts, 80/443 still open (and why).
+
+**What your apps receive behind Cloudflare.** `X-Forwarded-For` ends with
+the visitor and then Cloudflare's address (the visitor is the right-most
+entry that is not Cloudflare's); `CF-Connecting-IP` is the visitor (Kubeify
+removes it, and `True-Client-IP`, from requests that do not come from
+Cloudflare, so it can be trusted); `X-Forwarded-Proto` is the visitor's
+scheme. `X-Real-Ip` is the Cloudflare edge that connected, and
+`X-Forwarded-Host`, `-Port` and `-Uri` are not sent on requests from
+Cloudflare (a visitor could have set them): use `Host`.
+
+**Control-plane hosts.** Servers join and relay through the control
+plane's join endpoint directly, never through Cloudflare. With the default
+`--join-port 443` the installer's Traefik owns 443, so 443 there stays open
+to everyone and *On* is refused. To restrict it too, re-run the installer
+with `--join-port 0` (servers then join through the dashboard port) or
+another join port; the edge then owns 443. The join and dashboard ports
+still reveal the host, so put apps that must stay hidden on other servers.
+
+**Limits.** Anyone can send requests from Cloudflare's network (Cloudflare
+Workers) with headers of their choice, so until Authenticated Origin Pulls
+are in place an IP allowlist behind Cloudflare is only as strong as
+Cloudflare's own `X-Forwarded-For`. Kubernetes environments' ingress does
+not trust Cloudflare's headers yet (allowlists there see Cloudflare's
+addresses), and Kubernetes nodes' 80/443 are never restricted. Cloudflare's
+ranges are the ones described under
+[Cloudflare's addresses](#connecting-cloudflare) (published at
+<https://www.cloudflare.com/ips/>); servers whose agent is older than this
+release ignore all of this until upgraded.
 
 ## Connecting GitHub
 

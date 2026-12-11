@@ -2710,6 +2710,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instance/origin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getInstanceOrigin"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/registry": {
         parameters: {
             query?: never;
@@ -6367,6 +6383,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/origin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getServerOrigin"];
+        put: operations["updateServerOrigin"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/servers/{server_id}/ping": {
         parameters: {
             query?: never;
@@ -8039,6 +8071,11 @@ export interface components {
             /** @description Zone name. */
             zone: string;
         };
+        /**
+         * @description A server's `cloudflare_only` setting.
+         * @enum {string}
+         */
+        CloudflareOnly: "auto" | "on" | "off";
         /** @description A permission the token needs. */
         CloudflarePermission: {
             /** @description Capabilities it gives (empty: needed to list zones). */
@@ -11812,6 +11849,28 @@ export interface components {
             /** @description Store new variables as secrets (existing secrets stay secret). */
             secret?: boolean;
         };
+        /** @description The instance's origin protection. */
+        InstanceOriginView: {
+            /**
+             * @description The instance is behind Cloudflare (`PUT /instance/routing`,
+             *     `behind_cloudflare`).
+             */
+            behind_cloudflare: boolean;
+            /** @description Cloudflare's ranges the edges trust and firewalls admit. */
+            cloudflare_ranges: string[];
+            /**
+             * @description What reveals the instance (panel domain or ingress host name not
+             *     proxied, sslip.io-style names on).
+             */
+            exposures: components["schemas"]["OriginFinding"][];
+            /**
+             * @description Where they come from: `fetched` (Cloudflare's `/ips`, refreshed
+             *     daily) or `built_in` (Kubeify's list, until a fetch succeeded).
+             */
+            ranges_source: components["schemas"]["CloudflareRangesSource"];
+            /** @description Every server. */
+            servers: components["schemas"]["ServerOriginView"][];
+        };
         /** @description One instance permission. */
         InstancePermissionInfo: {
             /** @description What it allows. */
@@ -13697,6 +13756,24 @@ export interface components {
             /** @description Wildcard base for this org's generated names (null: the instance's). */
             preview_base_domain?: string | null;
             would_publish?: components["schemas"]["WouldPublish"] | null;
+        };
+        /**
+         * @description One thing that reveals a server's address, or keeps the Cloudflare-only
+         *     firewall off.
+         */
+        OriginFinding: {
+            /**
+             * @description `unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,
+             *     `web_ports_open`, `join_endpoint`, `firewall_unmanaged`,
+             *     `not_behind_cloudflare`, `turned_off`, `kubernetes_node`,
+             *     `agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,
+             *     `ingress_unproxied`, `sslip_enabled`.
+             */
+            kind: string;
+            /** @description In plain words. */
+            message: string;
+            /** @description What it is about (a host name, `8080/tcp`…; empty for the server). */
+            subject: string;
         };
         /**
          * @description What triggered a deployment request.
@@ -15802,6 +15879,8 @@ export interface components {
          *     string clears a name).
          */
         RoutingSettingsRequest: {
+            /** @description Behind Cloudflare (n77). */
+            behind_cloudflare?: boolean | null;
             /**
              * @description Disable the bootstrap port for the dashboard. Needs `confirm` (the
              *     panel domain) and a passing panel check (valid certificate, HTTPS
@@ -15831,6 +15910,15 @@ export interface components {
         };
         /** @description Instance routing settings. */
         RoutingSettingsView: {
+            /**
+             * @description The instance is behind Cloudflare's proxy (decision n77): the edges
+             *     trust `X-Forwarded-For` from Cloudflare's ranges (allowlists, rate
+             *     limits and apps see the visitor), the panel reads
+             *     `CF-Connecting-IP` from them, and servers whose Cloudflare-only
+             *     firewall is `auto` admit only Cloudflare on 80/443 when every name
+             *     they answer is proxied (`GET /instance/origin`). Off by default.
+             */
+            behind_cloudflare: boolean;
             /**
              * @description The bootstrap port no longer serves the dashboard (it still carries
              *     the agents' join endpoint).
@@ -16459,6 +16547,47 @@ export interface components {
             rotation_requested: boolean;
             /** @description Key rotation stage (`prepared`, `committed`) or `null`. */
             rotation_stage?: string | null;
+        };
+        /** @description Changes a server's Cloudflare-only firewall setting. */
+        ServerOriginRequest: {
+            /** @description `auto`, `on` or `off`. */
+            cloudflare_only: components["schemas"]["CloudflareOnly"];
+        };
+        /** @description A server's origin protection. */
+        ServerOriginView: {
+            /** @description Why it is not active (empty when it is). */
+            blockers: components["schemas"]["OriginFinding"][];
+            /**
+             * @description The setting: `auto` (default: on when the instance is behind
+             *     Cloudflare and every name this server answers is proxied), `on`,
+             *     `off`.
+             */
+            cloudflare_only: components["schemas"]["CloudflareOnly"];
+            /**
+             * @description Ports 80/443 of the edge accept only Cloudflare's ranges (asked of
+             *     the agent; it applies it when Kubeify manages the host firewall).
+             */
+            cloudflare_only_active: boolean;
+            /** @description What reveals this server's address. */
+            exposures: components["schemas"]["OriginFinding"][];
+            /**
+             * @description The agent confirmed the current routing document (with this
+             *     setting).
+             */
+            in_sync: boolean;
+            on_refused?: components["schemas"]["OriginFinding"] | null;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /** @description Its name. */
+            server_name: string;
+            /**
+             * @description The edge reads visitors from Cloudflare's `X-Forwarded-For` (the
+             *     instance is behind Cloudflare, or the setting is `on`).
+             */
+            trusts_cloudflare: boolean;
         };
         /** @description A host port on a server and what owns it. */
         ServerPortView: {
@@ -18292,6 +18421,7 @@ export type SchemaCloudflareConnectionView = components['schemas']['CloudflareCo
 export type SchemaCloudflareGrant = components['schemas']['CloudflareGrant'];
 export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges'];
 export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
+export type SchemaCloudflareOnly = components['schemas']['CloudflareOnly'];
 export type SchemaCloudflarePermission = components['schemas']['CloudflarePermission'];
 export type SchemaCloudflareRangesSource = components['schemas']['CloudflareRangesSource'];
 export type SchemaCloudflareTokenTemplate = components['schemas']['CloudflareTokenTemplate'];
@@ -18480,6 +18610,7 @@ export type SchemaImageVulnerabilities = components['schemas']['ImageVulnerabili
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportClusterRequest = components['schemas']['ImportClusterRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
+export type SchemaInstanceOriginView = components['schemas']['InstanceOriginView'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
 export type SchemaInstanceView = components['schemas']['InstanceView'];
@@ -18590,6 +18721,7 @@ export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
 export type SchemaOrgRoutingSettings = components['schemas']['OrgRoutingSettings'];
 export type SchemaOrgRoutingView = components['schemas']['OrgRoutingView'];
+export type SchemaOriginFinding = components['schemas']['OriginFinding'];
 export type SchemaOriginKind = components['schemas']['OriginKind'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPanelCheck = components['schemas']['PanelCheck'];
@@ -18737,6 +18869,8 @@ export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
 export type SchemaServerMaintenancePolicy = components['schemas']['ServerMaintenancePolicy'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
+export type SchemaServerOriginRequest = components['schemas']['ServerOriginRequest'];
+export type SchemaServerOriginView = components['schemas']['ServerOriginView'];
 export type SchemaServerPortView = components['schemas']['ServerPortView'];
 export type SchemaServerPorts = components['schemas']['ServerPorts'];
 export type SchemaServerPurpose = components['schemas']['ServerPurpose'];
@@ -25908,6 +26042,35 @@ export interface operations {
                 };
             };
             /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getInstanceOrigin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Origin exposure of the instance and of every server. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceOriginView"];
+                };
+            };
+            /** @description Instance admins only (settings and servers). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -36219,6 +36382,101 @@ export interface operations {
             };
             /** @description Unknown server. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerOrigin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The server's Cloudflare-only firewall and what reveals its address. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerOriginView"];
+                };
+            };
+            /** @description Missing instance:servers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateServerOrigin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerOriginRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved; the server's edge and firewall follow in the background. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerOriginView"];
+                };
+            };
+            /** @description Missing instance:servers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `on` cannot be set on this server (`reason`: `join_endpoint` — a control-plane host whose join endpoint and mesh relay share port 443; `edge_unknown`; `kubernetes_node`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

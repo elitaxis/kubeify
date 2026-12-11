@@ -197,6 +197,9 @@ impl Server {
             mail.clone(),
             agents,
         );
+        // Cloudflare's ranges before the first routing document is built
+        // (the listener keeps them current from here on).
+        crate::cloudflare::ranges::load(&state).await;
 
         let worker = if config.jobs.enabled {
             let mut registry =

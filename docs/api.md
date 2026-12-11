@@ -1118,11 +1118,13 @@ edge).
 | `GET/PUT/DELETE /middlewares/{id}` | One middleware with `used_by: [{domain_id, hostname, path_prefix, resource_id}]` (domains in the trash are not listed or counted); PUT replaces it (its type is fixed: `422 kind_immutable`; a basic-auth user without a password keeps it) and re-pushes the servers whose domains use it; DELETE `204`, or `409 middleware_in_use` while a domain outside the trash uses it (domains in the trash lose it and come back without it; the audit entry lists them as `detached_from_trash`). Audited `middleware.update` / `middleware.delete`. Non-members get `404`. |
 | `GET/PUT/POST /domains/{id}/middlewares`, `DELETE /domains/{id}/middlewares/{middleware_id}` | A domain's ordered middlewares `[{id, name, kind}]`. PUT `{middlewares: [id…]}` replaces the list; POST `{middleware_id, position?}` attaches one (default last; attaching one already there moves it); DELETE detaches one. At most 10, no duplicates, only the domain's org's (`422 not_found` / `duplicate` / `too_many`), none on a database's domain. [`domain:manage` on the resource]; audited `domain.middlewares.update` (a request that changes nothing is not). They run after the domain's own allowlist, rate limit and basic auth, on the server that runs the app. |
 | `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname}`). |
-| `GET/PUT /instance/routing` | `panel_domain`, `panel_domain_pending`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`, `route_from_any_server` (n60, default `true`: every server's edge forwards every domain to its server over the mesh) and `ingress_hostname` (the name app domains CNAME to; instructions and DNS hints only, `""` clears). PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. While the bootstrap port is closed a new `panel_domain` must pass the same check: otherwise it is saved as `panel_domain_pending` (routed and certified next to the current name) and the PUT answers `412`; sending it again switches once it passes, sending the current name cancels it. `409` when an org routes the new panel domain, covers it with a wildcard or holds it under (or as) its wildcard base, or when an org owns the new `preview_base_domain`, has `*.<base>` or uses it as its base. The view carries `warnings`: after a new wildcard base, the custom names orgs already use one label under it (they keep working; generated names avoid them). |
+| `GET/PUT /instance/routing` | `panel_domain`, `panel_domain_pending`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`, `route_from_any_server` (n60, default `true`: every server's edge forwards every domain to its server over the mesh) `ingress_hostname` (the name app domains CNAME to; instructions and DNS hints only, `""` clears) and `behind_cloudflare` (n77, default `false`: edges trust `X-Forwarded-For` from Cloudflare's ranges and allowlists, rate limits and apps see the visitor; the panel reads `CF-Connecting-IP` from them; servers in `auto` admit only Cloudflare on 80/443 when every name they answer is proxied; changing it recreates every edge once). PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. While the bootstrap port is closed a new `panel_domain` must pass the same check: otherwise it is saved as `panel_domain_pending` (routed and certified next to the current name) and the PUT answers `412`; sending it again switches once it passes, sending the current name cancels it. `409` when an org routes the new panel domain, covers it with a wildcard or holds it under (or as) its wildcard base, or when an org owns the new `preview_base_domain`, has `*.<base>` or uses it as its base. The view carries `warnings`: after a new wildcard base, the custom names orgs already use one label under it (they keep working; generated names avoid them). |
 | `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). `409` when names under the base are used by another org or the instance, or the base (its apex or wildcard) is the instance's base, under it, another org's, or covers the panel domain or the public base URL's host (allowed while the instance has a single org, n63). |
 | `POST /instance/routing/panel-check` | `{panel_domain, dns, certificate, https_ok, instance_ok, ready, message}`: DNS hint against the control-plane hosts, the certificate state (`valid` counts only when delivered to every control-plane Traefik) and `GET https://<panel>[:<deploy.edge_websecure_port>]/api/v1/ready?probe=<nonce>` from the control plane; `instance_ok` when the answer carries the probe's answer only this installation stores (another server reached through the name fails it). `ready` needs the certificate, HTTPS and `instance_ok`. With `instance_ok`, a `mismatch` DNS result becomes `proxied`: a proxy in front of the control plane, confirmed. |
 | `GET/PUT /environments/{id}/routing` | `{auto_domains, base_available}`: with `auto_domains`, every app with a TCP port gets a generated name within seconds of being placed (services only on request; not resources whose generated name was removed). Off for every new environment, whatever base the org has: apps are private until someone generates or adds a domain (n56). Turning it off keeps existing names. `base_available` (read-only, readable by anyone who can read the environment): the org has a wildcard base (its own or the instance's) or sslip.io-style names are on. |
 | `GET/PUT /servers/{id}/routing` | The server's routing state (as in the domain list); PUT `{public_address}` overrides the address used for DNS hints and sslip.io-style names (`null`: detected). |
+| `GET/PUT /servers/{id}/origin` | Decision [n77](decisions.md#n77) [`instance:servers`]: `{server_id, server_name, cloudflare_only, trusts_cloudflare, cloudflare_only_active, blockers, on_refused, exposures, in_sync}`. `cloudflare_only`: `auto` (default; active when the instance is behind Cloudflare, every name the server's edge answers — its domains, the names it forwards, the panel's — is proxied, and its agent applies it), `on`, `off`. `blockers` say why it is not active, `exposures` what reveals the server's address; both are `[{kind, subject, message}]` (kinds: `unproxied_name`, `sslip_name`, `raw_port`, `database_domain`, `web_ports_open`, `join_endpoint`, `firewall_unmanaged`, `not_behind_cloudflare`, `turned_off`, `no_names`, `kubernetes_node`, `agent_too_old`, `no_ranges`, `edge_unknown`). PUT `{cloudflare_only}` (audited `server.origin.update`, pushed to the server); `409` with `reason` `join_endpoint` (a control-plane host whose installer Traefik owns 443: the join endpoint and mesh relay share it; re-run `kubeify install --join-port 0` or another join port), `edge_unknown` (not reported yet) or `kubernetes_node` for `on`. |
+| `GET /instance/origin` | [`instance:settings` and `instance:servers`] `{behind_cloudflare, cloudflare_ranges, ranges_source, exposures, servers: [ServerOriginView]}`: instance exposures are `panel_unproxied`, `ingress_unproxied`, `sslip_enabled`; `ranges_source` is `fetched` (Cloudflare's `/ips`, refreshed daily, see `GET /instance/cloudflare/ip-ranges`) or `built_in` (Kubeify's list, until a fetch succeeded). |
 
 ### Domains screens (Phase 5)
 
@@ -1157,6 +1159,12 @@ Guidance for the UI (design option 01; every action in one place):
 - **Server → Settings → Domains and edge router** (instance admins): the
   edge's state (revision, published ports, front door) and the public
   address override.
+- **Cloudflare origin protection** (n77, instance admins): *Settings →
+  Domains* has the "Behind Cloudflare" switch and the instance's origin
+  exposure list; *Server → Settings → Domains and edge router* has the
+  Cloudflare-only firewall (Auto / On / Off; On disabled with the
+  `on_refused` message), whether it is active and why not, and the
+  server's exposure list.
 
 ### Certificates (Phase 5): routes
 
@@ -1900,6 +1908,8 @@ certificates (`key_mismatch`, `key_invalid`, `certificate_invalid`,
 clusters (`cluster_in_use`, `imported_cluster`, `control_plane_size`,
 `environment_has_resources`, `cluster_not_ready`, `server_in_cluster`),
 host maintenance (`run_active`),
+origin protection (`join_endpoint`, `edge_unknown`, `kubernetes_node` on
+`409` from `PUT /servers/{id}/origin`),
 plus
 the OAuth redirect reasons above. Branch on `code` first, then `reason`.
 
@@ -1919,7 +1929,9 @@ in the server's log lines and trace spans for that request.
 - The client is the TCP peer, or the right-most `X-Forwarded-For` address not
   belonging to a trusted proxy (`server.rate_limit.trusted_proxies`; the
   installer trusts only its internal network, i.e. Traefik). IPv6 clients are
-  grouped by /64.
+  grouped by /64. Behind Cloudflare (`behind_cloudflare`, n77), when that
+  address is one of Cloudflare's, the client is the one in
+  `CF-Connecting-IP` (also for sessions and the audit log).
 - Over the limit: `429` with code `rate_limited` and a `Retry-After` header
   (seconds). Back off for at least that long.
 - Sign-in, sign-up, setup, recovery and OAuth routes have an additional

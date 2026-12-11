@@ -37,7 +37,7 @@ use kubeify_db::tenancy::{self, UserStatus};
 
 use crate::error::ApiError;
 use crate::http::RequestId;
-use crate::http::rate_limit::client_ip;
+use crate::http::rate_limit::client_ip_behind;
 use crate::state::AppState;
 
 /// Request metadata recorded in audit events.
@@ -58,10 +58,11 @@ impl RequestMeta {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
         let ip = peer.map(|p| {
-            client_ip(
+            client_ip_behind(
                 p,
                 &parts.headers,
                 &state.config.server.rate_limit.trusted_proxies,
+                &state.cloudflare_trust,
             )
         });
         let user_agent = parts

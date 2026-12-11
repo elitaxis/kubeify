@@ -1,0 +1,395 @@
+//! Origin protection behind Cloudflare (decision n77): the control plane's
+//! side of `kubeify_core::routing::origin`.
+//!
+//! ```text
+//!  routing_settings.behind_cloudflare ─┐
+//!  servers.cloudflare_only (auto/on/off)├─▶ document(server): ServerRouting.cloudflare
+//!  Cloudflare's ranges (cloudflare_ranges)┘     { ranges, firewall_only }
+//!        │                                     ─▶ agent: edge trusts X-Forwarded-For from
+//!        │                                        the ranges; firewall restricts 80/443
+//!        └─▶ CloudflareTrust (every instance, refreshed every 30 s and on
+//!            change): the panel reads CF-Connecting-IP from them
+//! ```
+//!
+//! The ranges are the Cloudflare connection's stored, daily-fetched list
+//! (decision n76; the built-in one until a fetch succeeded), held in memory
+//! by `crate::cloudflare::ranges::Cache` ([`cloudflare_ranges`]); a change
+//! on any instance reaches every instance's [`ranges_changed`] through
+//! `NOTIFY kubeify_cloudflare_ips`.
+//!
+//! Interim state until managed DNS records (n78) land: "behind Cloudflare"
+//! is the instance setting ([`behind_cloudflare`]), and whether a name is
+//! proxied is derived from it ([`name_proxied`]: every name but
+//! sslip.io-style ones). Each is one function the later phase replaces.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use kubeify_core::routing::ServerRouting;
+use kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY;
+use kubeify_core::routing::origin::{
+    CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, OriginFinding, OriginInputs, OriginPlan,
+    ServedName, document_ranges, interim_proxied,
+};
+use kubeify_core::{Error as CoreError, ServerId};
+use kubeify_db::routing as db;
+use sqlx::PgConnection;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::state::AppState;
+
+/// How often every instance re-reads whether it is behind Cloudflare (the
+/// instance that saved a change updates at once).
+pub const TRUST_REFRESH: Duration = Duration::from_secs(30);
+
+/// Cloudflare's address ranges the control plane uses: whom the edges
+/// trust for `X-Forwarded-For`, whom a Cloudflare-only firewall admits,
+/// whom the panel believes for `CF-Connecting-IP`.
+///
+/// The ranges in force (`crate::cloudflare::ranges::current`: the stored,
+/// daily-fetched list, else the built-in one) as this instance last loaded
+/// them.
+#[must_use]
+pub fn cloudflare_ranges(state: &AppState) -> Vec<IpNet> {
+    state.cloudflare_ranges.get().nets.clone()
+}
+
+/// Cloudflare's ranges changed (a new fetched list; called on every
+/// instance by `crate::cloudflare::ranges::listen`): every server's
+/// document carries them (its hash changes, so every edge and firewall is
+/// re-planned) and this instance's panel trust follows at once.
+pub fn ranges_changed(state: &AppState) {
+    let s = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = refresh_trust(&s).await {
+            tracing::warn!(error = %e, "Cloudflare trust");
+        }
+    });
+    super::kick_all(state);
+}
+
+/// Whether the instance is behind Cloudflare. Today the instance setting;
+/// with managed DNS records (decision n78) also "some name is proxied
+/// through a connected zone".
+#[must_use]
+pub const fn behind_cloudflare(settings: &db::RoutingSettings) -> bool {
+    settings.behind_cloudflare
+}
+
+/// Whether `host` is an sslip.io-style name (it embeds a server address).
+#[must_use]
+pub fn sslip_name(settings: &db::RoutingSettings, host: &str) -> bool {
+    let suffix = settings.sslip_suffix.trim_matches('.');
+    !suffix.is_empty() && host.ends_with(&format!(".{suffix}"))
+}
+
+/// Whether Cloudflare proxies `host` (orange cloud). Interim (n77): every
+/// name while the instance is behind Cloudflare, except sslip.io-style
+/// names; managed DNS records (n78) replace this with the record's own
+/// proxied flag.
+#[must_use]
+pub fn name_proxied(settings: &db::RoutingSettings, host: &str) -> bool {
+    interim_proxied(behind_cloudflare(settings), sslip_name(settings, host))
+}
+
+/// Every HTTP(S) name `spec`'s edge answers: its routes (and www
+/// aliases), the names it forwards (n60) and the control plane's.
+#[must_use]
+pub fn served_names(spec: &ServerRouting, settings: &db::RoutingSettings) -> Vec<ServedName> {
+    let mut names: BTreeSet<String> = spec
+        .routes
+        .iter()
+        .flat_map(kubeify_core::routing::HttpRoute::tls_names)
+        .collect();
+    let f = &spec.forwarding;
+    names.extend(f.tls.iter().map(|t| t.hostname.clone()));
+    names.extend(f.http.iter().chain(&f.relay).map(|h| h.hostname.clone()));
+    if let Some(p) = &f.panel {
+        names.extend(p.names.iter().cloned());
+    }
+    if let Some(cp) = &spec.control_plane {
+        names.extend(cp.panel_domain.iter().cloned());
+        names.extend(cp.panel_pending.iter().cloned());
+        names.extend(cp.keep_sni.iter().cloned());
+    }
+    names
+        .into_iter()
+        .map(|h| ServedName {
+            proxied: name_proxied(settings, &h),
+            sslip: sslip_name(settings, &h),
+            hostname: h,
+        })
+        .collect()
+}
+
+/// A server's origin protection: its setting, what decided, and the
+/// section its routing document carries.
+#[derive(Debug, Clone, Default)]
+pub struct ServerOrigin {
+    /// What [`kubeify_core::routing::origin::plan`] decided from.
+    pub inputs: OriginInputs,
+    /// The decision and the exposure list.
+    pub plan: OriginPlan,
+    /// The document's section (`None`: not behind Cloudflare and not
+    /// forced on).
+    pub section: Option<CloudflareOrigin>,
+}
+
+/// Decides `srv`'s origin protection from its document `spec` (built
+/// without the section) and the database.
+pub async fn server_origin(
+    state: &AppState,
+    conn: &mut PgConnection,
+    srv: &kubeify_db::servers::Server,
+    settings: &db::RoutingSettings,
+    spec: &ServerRouting,
+) -> Result<ServerOrigin, CoreError> {
+    let mode = CloudflareOnly::parse(
+        db::server_cloudflare_only(&mut *conn, srv.id)
+            .await?
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    let ranges = document_ranges(&cloudflare_ranges(state));
+    let ranges_ok =
+        ranges.iter().any(|r| !r.contains(':')) && ranges.iter().any(|r| r.contains(':'));
+    let row = db::server_routing(&mut *conn, srv.id).await?;
+    let deploy = &state.config.deploy;
+    let web_ports = [
+        format!("{}/tcp", deploy.edge_web_port),
+        format!("{}/tcp", deploy.edge_websecure_port),
+    ];
+    let raw_ports: Vec<String> = row
+        .as_ref()
+        .map(|r| {
+            r.published
+                .iter()
+                .filter(|p| !web_ports.contains(p))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let database_domains = db::database_domains_on_server(&mut *conn, srv.id)
+        .await?
+        .into_iter()
+        .map(|(_, _, _, h)| h)
+        .collect();
+    let capable = kubeify_db::servers::with_capability(&mut *conn, CLOUDFLARE_ORIGIN_CAPABILITY)
+        .await?
+        .contains(&srv.id);
+    let kubernetes_node = db::cluster_node_servers(&mut *conn)
+        .await?
+        .contains(&srv.id);
+    let firewall_managed = kubeify_db::mesh::network_status(&mut *conn, srv.id)
+        .await?
+        .and_then(|s| s.firewall_status)
+        .and_then(|v| v["managed"].as_bool());
+    let control_plane = srv.is_control_plane.then(|| ControlPlaneInputs {
+        // Unknown until the agent reported an applied revision: refusing
+        // then is the safe side (the join endpoint may share 443).
+        edge_owns_443: row
+            .as_ref()
+            .filter(|r| r.applied_at.is_some())
+            .map(|r| !r.front_door),
+    });
+    let inputs = OriginInputs {
+        mode,
+        behind_cloudflare: behind_cloudflare(settings),
+        ranges_ok,
+        names: served_names(spec, settings),
+        raw_ports,
+        database_domains,
+        control_plane,
+        kubernetes_node,
+        agent_capable: capable,
+        firewall_managed,
+    };
+    let plan = kubeify_core::routing::origin::plan(&inputs);
+    let section = (inputs.behind_cloudflare || mode == CloudflareOnly::On)
+        .then_some(CloudflareOrigin {
+            ranges,
+            firewall_only: plan.firewall_only,
+        })
+        .filter(|c| c.validate().is_ok());
+    Ok(ServerOrigin {
+        inputs,
+        plan,
+        section,
+    })
+}
+
+/// What reveals the instance (rather than one server): the panel domain
+/// and the ingress host name not proxied, sslip.io-style names on.
+#[must_use]
+pub fn instance_findings(settings: &db::RoutingSettings) -> Vec<OriginFinding> {
+    let mut out = Vec::new();
+    let finding = |kind: &str, subject: &str, message: String| OriginFinding {
+        kind: kind.into(),
+        subject: subject.into(),
+        message,
+    };
+    if let Some(p) = &settings.panel_domain
+        && !name_proxied(settings, p)
+    {
+        out.push(finding(
+            "panel_unproxied",
+            p,
+            format!("the panel domain {p} is not proxied by Cloudflare: it resolves to the control-plane hosts' addresses"),
+        ));
+    }
+    if let Some(h) = &settings.ingress_hostname
+        && !name_proxied(settings, h)
+    {
+        out.push(finding(
+            "ingress_unproxied",
+            h,
+            format!("the ingress host name {h} is not proxied by Cloudflare: its records list the servers' addresses"),
+        ));
+    }
+    if settings.sslip_enabled {
+        out.push(finding(
+            "sslip_enabled",
+            &settings.sslip_suffix,
+            "sslip.io-style names are on: generated names contain the servers' addresses and cannot go through Cloudflare".into(),
+        ));
+    }
+    out
+}
+
+/// Reads whether the instance is behind Cloudflare and sets this
+/// instance's [`crate::http::rate_limit::CloudflareTrust`].
+pub async fn refresh_trust(state: &AppState) -> Result<(), CoreError> {
+    let settings = db::settings(&state.pool).await?;
+    state.cloudflare_trust.set(if behind_cloudflare(&settings) {
+        cloudflare_ranges(state)
+    } else {
+        Vec::new()
+    });
+    Ok(())
+}
+
+/// Keeps this instance's panel trust current (every instance runs it).
+pub fn start(state: &AppState, stop: &CancellationToken) -> JoinHandle<()> {
+    let state = state.clone();
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = refresh_trust(&state).await {
+                tracing::debug!(error = %e, "Cloudflare trust refresh");
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(TRUST_REFRESH) => {}
+            }
+        }
+    })
+}
+
+/// Whether a server's setting may be `on` (see
+/// [`kubeify_core::routing::origin::on_refused`]).
+pub async fn refuse_on(
+    state: &AppState,
+    server: ServerId,
+) -> Result<Option<OriginFinding>, CoreError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let doc = super::document(state, &mut conn, server).await?;
+    Ok(kubeify_core::routing::origin::on_refused(
+        &doc.origin.inputs,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeify_core::routing::model::{
+        ControlPlaneRouting, Forwarding, HttpForward, PanelForward, TlsForward,
+    };
+
+    fn settings(behind: bool) -> db::RoutingSettings {
+        db::RoutingSettings {
+            panel_domain: Some("panel.example.com".into()),
+            panel_domain_pending: None,
+            bootstrap_disabled: false,
+            preview_base_domain: None,
+            sslip_enabled: true,
+            sslip_suffix: "sslip.io".into(),
+            route_from_any_server: true,
+            ingress_hostname: Some("ingress.example.com".into()),
+            behind_cloudflare: behind,
+        }
+    }
+
+    /// Every name the edge answers counts: its own (and aliases), the
+    /// forwarded ones (n60), the panel's; sslip.io-style names are never
+    /// proxied.
+    #[test]
+    fn served_names_cover_routes_forwards_and_the_panel() {
+        let spec = ServerRouting {
+            control_plane: Some(ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                keep_sni: vec!["hooks.example.com".into()],
+                ..ControlPlaneRouting::default()
+            }),
+            forwarding: Forwarding {
+                tls: vec![TlsForward {
+                    hostname: "*.apps.example.com".into(),
+                    peer: "p".into(),
+                    restricted: false,
+                }],
+                http: vec![HttpForward {
+                    hostname: "web.203-0-113-7.sslip.io".into(),
+                    path_prefix: "/".into(),
+                    https_redirect: false,
+                    peer: "p".into(),
+                    restricted: false,
+                }],
+                panel: Some(PanelForward {
+                    names: vec!["panel.example.com".into()],
+                    peers: vec!["p".into()],
+                }),
+                ..Forwarding::default()
+            },
+            ..ServerRouting::default()
+        };
+        let names = served_names(&spec, &settings(true));
+        let hosts: Vec<&str> = names.iter().map(|n| n.hostname.as_str()).collect();
+        assert_eq!(
+            hosts,
+            [
+                "*.apps.example.com",
+                "hooks.example.com",
+                "panel.example.com",
+                "web.203-0-113-7.sslip.io"
+            ]
+        );
+        assert!(names[0].proxied && !names[0].sslip);
+        assert!(!names[3].proxied && names[3].sslip);
+        assert!(
+            served_names(&spec, &settings(false))
+                .iter()
+                .all(|n| !n.proxied)
+        );
+    }
+
+    #[test]
+    fn instance_findings_name_what_reveals_the_servers() {
+        let kinds = |s: &db::RoutingSettings| -> Vec<String> {
+            instance_findings(s).into_iter().map(|f| f.kind).collect()
+        };
+        assert_eq!(
+            kinds(&settings(false)),
+            ["panel_unproxied", "ingress_unproxied", "sslip_enabled"]
+        );
+        assert_eq!(kinds(&settings(true)), ["sslip_enabled"]);
+        let mut s = settings(true);
+        s.panel_domain = Some("x.1-2-3-4.sslip.io".into());
+        s.sslip_enabled = false;
+        assert_eq!(kinds(&s), ["panel_unproxied"]);
+    }
+}
