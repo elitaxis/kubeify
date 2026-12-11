@@ -10,8 +10,11 @@
 //! proxied name's router: Cloudflare connects with the origin's name as SNI
 //! and the customer's as `Host`, and the requirement holds for it too (the
 //! customer name is in `client_auth` with its origin), directly and passed
-//! through. The routers, TLS options and static arguments are the
-//! product's own.
+//! through. A name in a group of its own (`client_auth_groups`: Kubeify's
+//! per-zone CA for per-hostname Authenticated Origin Pulls) accepts only
+//! the client certificate Kubeify generated for it
+//! (`cloudflare::aop::generate`), not the shared one. The routers, TLS
+//! options and static arguments are the product's own.
 //! Needs Docker; skipped without the CLI.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -230,6 +233,9 @@ async fn proxied_names_require_cloudflares_client_certificate() {
 
     let (ca, client) = ca_and_client("Test origin pull CA");
     let (_, stranger) = ca_and_client("Someone else");
+    // Kubeify's own per-zone client certificate (Opus M5).
+    let own = kubeify_server::cloudflare::aop::generate("abcde12345", "example.com").unwrap();
+    let own_client = format!("{}{}", own.leaf_pem, own.key_pem.as_str());
     let cloudflare = CloudflareOrigin {
         ranges: vec!["198.41.128.0/17".into()],
         firewall_only: false,
@@ -237,6 +243,10 @@ async fn proxied_names_require_cloudflares_client_certificate() {
         // (`routing::origin::client_auth_names`).
         client_auth: vec!["proxied.example.com".into(), "store.alice.test".into()],
         origin_pull_ca: Some(ca),
+        client_auth_groups: vec![kubeify_core::routing::origin::ClientAuthGroup {
+            ca: own.ca_pem.clone(),
+            hosts: vec!["own.example.com".into()],
+        }],
     };
     cloudflare.validate().unwrap();
     let spec = ServerRouting {
@@ -246,6 +256,7 @@ async fn proxied_names_require_cloudflares_client_certificate() {
                 ..route("dproxied", "proxied.example.com")
             },
             route("dgrey", "grey.example.com"),
+            route("down", "own.example.com"),
         ],
         mesh: Some(MeshIngress {
             address: a_mesh,
@@ -296,6 +307,7 @@ async fn proxied_names_require_cloudflares_client_certificate() {
         cloudflare: Some(CloudflareOrigin {
             client_auth: Vec::new(),
             origin_pull_ca: None,
+            client_auth_groups: Vec::new(),
             ..cloudflare.clone()
         }),
         ..ServerRouting::default()
@@ -406,6 +418,21 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     let direct = get("store.alice.test", port, None).await;
     assert!(direct.is_err(), "customer name as SNI: {direct:?}");
     assert_eq!(get("store.alice.test", port, Some(&client)).await, Ok(200));
+    // Kubeify's own CA: only its own client certificate passes.
+    assert_eq!(
+        get("own.example.com", port, Some(&own_client)).await,
+        Ok(200),
+        "own name with Kubeify's certificate"
+    );
+    let shared_on_own = get("own.example.com", port, Some(&client)).await;
+    assert!(
+        shared_on_own.is_err(),
+        "own name with the shared certificate: {shared_on_own:?}"
+    );
+    assert!(get("own.example.com", port, None).await.is_err());
+    // And it does not open the shared-CA name.
+    let own_on_shared = get("proxied.example.com", port, Some(&own_client)).await;
+    assert!(own_on_shared.is_err(), "{own_on_shared:?}");
     // Still served for grey names and unknown ones (the catch-all's
     // default options) without a certificate.
     assert_eq!(get("grey.example.com", port, None).await, Ok(200));

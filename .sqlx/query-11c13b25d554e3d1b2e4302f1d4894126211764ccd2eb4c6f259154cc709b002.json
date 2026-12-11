@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH prev AS (SELECT proxied_live FROM cloudflare_dns_names WHERE hostname = $1)\n           UPDATE cloudflare_dns_names\n           SET state = $2, detail = $3, records = $4, proxied_live = $5, conflicts = $6,\n               take_over_ids = CASE WHEN $7 THEN '[]'::jsonb ELSE take_over_ids END,\n               keep_proxied = keep_proxied OR $8,\n               -- An adopted or taken-over proxied record is meant to stay\n               -- proxied from now on (the next pass wants it so too).\n               proxied = proxied OR $8,\n               synced_at = now()\n           WHERE hostname = $1\n           RETURNING (SELECT proxied_live FROM prev) IS DISTINCT FROM $5 AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bool",
+        "Jsonb",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "11c13b25d554e3d1b2e4302f1d4894126211764ccd2eb4c6f259154cc709b002"
+}

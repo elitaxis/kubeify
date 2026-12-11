@@ -4,6 +4,12 @@
 -- provider a previous release created after the expand migration ran is
 -- copied first (same ID, owner, name and sealed token), and the provider
 -- kinds narrow to Route 53 and RFC 2136.
+
+-- The mirror trigger of `20280220120000` (previous release's providers →
+-- connections) must not see the deletion below: it would remove the
+-- connections the providers became. Its own contract migration drops it
+-- too; on a fresh database it does not exist yet.
+DROP TRIGGER IF EXISTS kubeify_cloudflare_provider_mirror ON dns_providers;
 INSERT INTO cloudflare_connections
     (id, org_id, name, token, token_format, zones, status, created_by, created_at, updated_at)
 SELECT p.id, p.org_id,

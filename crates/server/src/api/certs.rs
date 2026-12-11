@@ -2002,7 +2002,7 @@ pub async fn delete_provider(
     ApiJson(req): ApiJson<ConfirmRequest>,
 ) -> Result<StatusCode, ApiError> {
     if let Some(c) = super::cloudflare::load(&state, &caller, id).await? {
-        super::cloudflare::delete(&state, &caller, &c, &req.confirm).await?;
+        super::cloudflare::delete(&state, &caller, &c, &req.confirm, false).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
     let p = load_provider(&state, &caller, id).await?;

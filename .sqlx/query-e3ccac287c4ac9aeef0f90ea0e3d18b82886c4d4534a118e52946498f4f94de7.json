@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH prev AS (SELECT proxied_live FROM cloudflare_dns_names WHERE hostname = $1)\n           UPDATE cloudflare_dns_names\n           SET proxied_live = $2, proxied = $2, synced_at = now()\n           WHERE hostname = $1 AND state = 'released'\n           RETURNING (SELECT proxied_live FROM prev) IS DISTINCT FROM $2 AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e3ccac287c4ac9aeef0f90ea0e3d18b82886c4d4534a118e52946498f4f94de7"
+}

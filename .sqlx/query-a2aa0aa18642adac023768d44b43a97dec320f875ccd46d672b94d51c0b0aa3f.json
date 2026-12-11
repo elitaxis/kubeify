@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname, state, records FROM cloudflare_dns_names\n           WHERE connection_id = $1 ORDER BY hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "records",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "records"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a2aa0aa18642adac023768d44b43a97dec320f875ccd46d672b94d51c0b0aa3f"
+}

@@ -771,6 +771,112 @@ impl Client {
         }
     }
 
+    /// Moves one rule to the end of its ruleset (only its position
+    /// changes).
+    pub async fn move_rule_last(
+        &self,
+        zone_id: &str,
+        ruleset_id: &str,
+        rule_id: &str,
+    ) -> Result<Ruleset, CfError> {
+        self.send(
+            Method::PATCH,
+            &format!(
+                "zones/{}/rulesets/{}/rules/{}",
+                seg(zone_id),
+                seg(ruleset_id),
+                seg(rule_id)
+            ),
+            &json!({ "position": { "after": "" } }),
+        )
+        .await
+    }
+
+    // ------------------------------------- per-hostname origin pull certs
+
+    /// Uploads a client certificate for per-hostname Authenticated Origin
+    /// Pulls (`POST /zones/{id}/origin_tls_client_auth/hostnames/certificates`).
+    pub async fn upload_hostname_client_cert(
+        &self,
+        zone_id: &str,
+        certificate: &str,
+        private_key: &str,
+    ) -> Result<HostnameCert, CfError> {
+        self.send(
+            Method::POST,
+            &format!(
+                "zones/{}/origin_tls_client_auth/hostnames/certificates",
+                seg(zone_id)
+            ),
+            &json!({ "certificate": certificate, "private_key": private_key }),
+        )
+        .await
+    }
+
+    /// The zone's per-hostname client certificates.
+    pub async fn hostname_client_certs(&self, zone_id: &str) -> Result<Vec<HostnameCert>, CfError> {
+        self.list(
+            &format!(
+                "zones/{}/origin_tls_client_auth/hostnames/certificates",
+                seg(zone_id)
+            ),
+            &[],
+            50,
+        )
+        .await
+    }
+
+    /// Deletes a per-hostname client certificate (gone counts as done).
+    pub async fn delete_hostname_client_cert(
+        &self,
+        zone_id: &str,
+        id: &str,
+    ) -> Result<(), CfError> {
+        match self
+            .delete(&format!(
+                "zones/{}/origin_tls_client_auth/hostnames/certificates/{}",
+                seg(zone_id),
+                seg(id)
+            ))
+            .await
+        {
+            Err(CfError::NotFound(_)) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Associates host names with client certificates (`enabled: None`
+    /// removes an association).
+    pub async fn set_hostname_client_auth(
+        &self,
+        zone_id: &str,
+        config: &[HostnameAuthConfig],
+    ) -> Result<Vec<HostnameAuth>, CfError> {
+        self.send(
+            Method::PUT,
+            &format!("zones/{}/origin_tls_client_auth/hostnames", seg(zone_id)),
+            &json!({ "config": config }),
+        )
+        .await
+    }
+
+    /// One host name's association.
+    pub async fn hostname_client_auth(
+        &self,
+        zone_id: &str,
+        hostname: &str,
+    ) -> Result<HostnameAuth, CfError> {
+        self.get(
+            &format!(
+                "zones/{}/origin_tls_client_auth/hostnames/{}",
+                seg(zone_id),
+                seg(hostname)
+            ),
+            &[],
+        )
+        .await
+    }
+
     // ------------------------------------------------------ zone settings
 
     /// One zone setting (`tls_client_auth`, `ssl`, ...).
@@ -1091,12 +1197,63 @@ pub struct DnsRecord {
 }
 
 impl DnsRecord {
-    /// Whether Kubeify's comment marks it.
+    /// Whether some Kubeify installation's comment marks it (any
+    /// installation: use [`DnsRecord::owner`] to tell this one's).
     #[must_use]
     pub fn is_kubeify_managed(&self) -> bool {
         self.comment
             .as_deref()
             .is_some_and(|c| c.starts_with(MANAGED_COMMENT_PREFIX))
+    }
+
+    /// Who marked it, as seen by the installation with `marker`.
+    #[must_use]
+    pub fn owner(&self, marker: &str) -> MarkOwner {
+        comment_owner(self.comment.as_deref(), marker)
+    }
+}
+
+/// Whose marker an object carries, from one installation's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOwner {
+    /// This installation's marker.
+    Ours,
+    /// Another Kubeify installation's marker: never this one's.
+    OtherInstance,
+    /// Kubeify's comment without an installation marker (written before
+    /// markers existed): treated like a record nobody marked.
+    Legacy,
+    /// No Kubeify marker.
+    None,
+}
+
+/// Whether an installation marker looks right (10 lower-case letters or
+/// digits).
+#[must_use]
+pub fn valid_marker(m: &str) -> bool {
+    m.len() == 10
+        && m.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Who marked a record comment (`Managed by Kubeify <marker> (…)`).
+#[must_use]
+pub fn comment_owner(comment: Option<&str>, marker: &str) -> MarkOwner {
+    let Some(rest) = comment.and_then(|c| c.strip_prefix(MANAGED_COMMENT_PREFIX)) else {
+        return MarkOwner::None;
+    };
+    let rest = rest.trim_start();
+    let word = rest.split([' ', '(']).next().unwrap_or_default();
+    if valid_marker(word) {
+        if word == marker {
+            MarkOwner::Ours
+        } else {
+            MarkOwner::OtherInstance
+        }
+    } else if rest.is_empty() || rest.starts_with('(') {
+        MarkOwner::Legacy
+    } else {
+        MarkOwner::None
     }
 }
 
@@ -1123,8 +1280,21 @@ pub struct NewDnsRecord {
     pub tags: Vec<String>,
 }
 
-/// Kubeify's comment for a record it manages, at most 100 characters
-/// (Cloudflare's Free-plan limit).
+/// This installation's comment for a record it manages (`marker`: the
+/// installation's, see `kubeify_db::cloudflare_dns::instance_marker`), at
+/// most 100 characters (Cloudflare's Free-plan limit).
+#[must_use]
+pub fn owned_comment(marker: &str, detail: &str) -> String {
+    let full = if detail.is_empty() {
+        format!("{MANAGED_COMMENT_PREFIX} {marker}")
+    } else {
+        format!("{MANAGED_COMMENT_PREFIX} {marker} ({detail})")
+    };
+    full.chars().take(100).collect()
+}
+
+/// Kubeify's comment without an installation marker (short-lived DNS-01
+/// challenge records, which Kubeify finds by their stored IDs).
 #[must_use]
 pub fn managed_comment(detail: &str) -> String {
     let full = if detail.is_empty() {
@@ -1231,6 +1401,47 @@ impl Rule {
             .as_deref()
             .is_some_and(|r| r.starts_with(RULE_REF_PREFIX))
     }
+}
+
+/// A per-hostname Authenticated Origin Pulls client certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostnameCert {
+    /// ID.
+    pub id: String,
+    /// PEM certificate.
+    #[serde(default)]
+    pub certificate: Option<String>,
+    /// `initializing`, `pending_deployment`, `active`, ...
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// One host name's client certificate association (request).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostnameAuthConfig {
+    /// Host name.
+    pub hostname: String,
+    /// Certificate ID.
+    pub cert_id: String,
+    /// On, off, or `None` to remove the association.
+    pub enabled: Option<bool>,
+}
+
+/// One host name's client certificate association.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostnameAuth {
+    /// Host name.
+    #[serde(default)]
+    pub hostname: String,
+    /// Certificate ID.
+    #[serde(default)]
+    pub cert_id: Option<String>,
+    /// On.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `initializing`, `pending_deployment`, `active`, ...
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 /// A zone setting.
@@ -1473,6 +1684,30 @@ mod tests {
         let c = managed_comment(&"x".repeat(200));
         assert_eq!(c.chars().count(), 100);
         assert!(c.starts_with(MANAGED_COMMENT_PREFIX));
+        let ours = owned_comment("abcde12345", "app domain");
+        assert_eq!(ours, "Managed by Kubeify abcde12345 (app domain)");
+        assert_eq!(
+            owned_comment("abcde12345", &"x".repeat(200))
+                .chars()
+                .count(),
+            100
+        );
+        assert_eq!(comment_owner(Some(&ours), "abcde12345"), MarkOwner::Ours);
+        assert_eq!(
+            comment_owner(Some(&ours), "zzzzz99999"),
+            MarkOwner::OtherInstance
+        );
+        assert_eq!(
+            comment_owner(Some("Managed by Kubeify (app domain)"), "abcde12345"),
+            MarkOwner::Legacy
+        );
+        assert_eq!(
+            comment_owner(Some("Managed by Kubeify"), "abcde12345"),
+            MarkOwner::Legacy
+        );
+        assert_eq!(comment_owner(Some("mine"), "abcde12345"), MarkOwner::None);
+        assert_eq!(comment_owner(None, "abcde12345"), MarkOwner::None);
+        assert!(valid_marker("abcde12345") && !valid_marker("ABCDE12345") && !valid_marker("abc"));
         let rec = DnsRecord {
             id: "1".into(),
             name: "a.example.com".into(),

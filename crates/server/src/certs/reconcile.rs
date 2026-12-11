@@ -208,7 +208,10 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         };
         for (org, host) in acme_now {
             let id = Uuid::now_v7();
-            let wildcard = host.starts_with("*.");
+            // A name meant to be proxied is not published before its
+            // certificate is in place (decision n78): HTTP-01 cannot reach
+            // it, DNS-01 through the zone's connection can.
+            let wildcard = host.starts_with("*.") || proxied.unpublished(&host);
             let c = db::insert_certificate(
                 &mut tx,
                 &db::NewCertificate {

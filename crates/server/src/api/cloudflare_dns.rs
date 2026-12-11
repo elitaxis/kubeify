@@ -28,6 +28,58 @@ use kubeify_core::authz::{InstancePermission, Permission};
 pub struct TakeOverRequest {
     /// The managed name in conflict (a domain's name or its www alias).
     pub hostname: String,
+    /// The IDs of the records shown (`conflicts[].id`). Exactly these are
+    /// taken over, once; records found later at the name are a conflict
+    /// again. Omitted: the records listed now.
+    #[serde(default)]
+    pub record_ids: Option<Vec<String>>,
+}
+
+/// Take over every conflict in one zone of a connection.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareZoneTakeOver)]
+pub struct ZoneTakeOverRequest {
+    /// The zone's name.
+    pub zone: String,
+    /// The names shown (`hostname` of each conflict listed by `GET`): only
+    /// those are taken over, with the records listed for them then.
+    pub hostnames: Vec<String>,
+}
+
+/// The conflicts in a connection's zones.
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = CloudflareZoneConflicts)]
+pub struct ZoneConflicts {
+    /// Names in conflict (with the records Kubeify did not create).
+    pub names: Vec<NameView>,
+}
+
+/// The record IDs to take over: those `ids` the row lists as conflicts
+/// (all of them when `ids` is None). A record not listed any more means
+/// the dashboard showed something else: refused.
+fn approved_ids(n: &db::DnsName, ids: Option<&[String]>) -> Result<serde_json::Value, ApiError> {
+    let listed: Vec<String> = n
+        .conflicts
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ids: Vec<String> = match ids {
+        None => listed.clone(),
+        Some(ids) => ids.to_vec(),
+    };
+    if ids.is_empty() || ids.iter().any(|i| !listed.contains(i)) {
+        return Err(CoreError::Conflict(format!(
+            "the records at {} changed since they were listed; look at them again",
+            n.hostname
+        ))
+        .into());
+    }
+    Ok(json!(ids))
 }
 
 /// Managed records of the instance's own names.
@@ -197,14 +249,17 @@ pub async fn take_over_instance(
     if n.state != "conflict" {
         return Err(not_in_conflict(&host));
     }
+    let ids = approved_ids(&n, req.record_ids.as_deref())?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    db::set_take_over(&mut *m.conn(), &host).await?;
+    if !db::set_take_over(&mut *m.conn(), &host, &ids).await? {
+        return Err(not_in_conflict(&host));
+    }
     m.commit(
         AuditEntry::new(
             "instance.cloudflare_dns.take_over",
             AuditTarget::instance("cloudflare_dns_name", Some(host.clone()), host.clone()),
         )
-        .metadata(json!({"zone": n.zone_name, "records": n.conflicts})),
+        .metadata(json!({"zone": n.zone_name, "records": n.conflicts, "record_ids": ids})),
     )
     .await?;
     crate::cloudflare::dns::changed(&state);
@@ -285,14 +340,17 @@ pub async fn take_over_domain(
     if n.state != "conflict" {
         return Err(not_in_conflict(&host));
     }
+    let ids = approved_ids(&n, req.record_ids.as_deref())?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    db::set_take_over(&mut *m.conn(), &host).await?;
+    if !db::set_take_over(&mut *m.conn(), &host, &ids).await? {
+        return Err(not_in_conflict(&host));
+    }
     m.commit(
         AuditEntry::new(
             "domain.cloudflare.take_over",
             super::routing::domain_audit(&d),
         )
-        .metadata(json!({"hostname": host, "zone": n.zone_name, "records": n.conflicts})),
+        .metadata(json!({"hostname": host, "zone": n.zone_name, "records": n.conflicts, "record_ids": ids})),
     )
     .await?;
     crate::cloudflare::dns::changed(&state);
@@ -305,4 +363,122 @@ pub async fn take_over_domain(
         .map_err(kubeify_db::DbError::from)?;
     crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
+}
+
+/// The names in conflict in a connection's zones (what "Take over all"
+/// would take over; the connection's managers).
+#[utoipa::path(
+    get, path = "/api/v1/cloudflare-connections/{id}/conflicts", tag = "cloudflare", operation_id = "listCloudflareConflicts",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    responses(
+        (status = 200, description = "Names in conflict.", body = ZoneConflicts),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_conflicts(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<ZoneConflicts>, ApiError> {
+    let c = super::cloudflare::load(&state, &caller, id)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_connection",
+            id: id.to_string(),
+        })?;
+    let zones = db::list_zone_states(&state.pool).await?;
+    let names = db::list_names(&state.pool)
+        .await?
+        .iter()
+        .filter(|n| n.connection_id == c.id && n.state == "conflict")
+        .map(|n| name_view(n, &zones))
+        .collect();
+    Ok(Json(ZoneConflicts { names }))
+}
+
+/// Takes over the records Kubeify did not create at the listed names of
+/// one zone (each name's records as listed then, once; audited per name
+/// and for the zone). The connection's managers (`provider:manage`, or
+/// instance admins for an instance connection).
+#[utoipa::path(
+    post, path = "/api/v1/cloudflare-connections/{id}/take-over", tag = "cloudflare", operation_id = "takeOverCloudflareZone",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    request_body = ZoneTakeOverRequest,
+    responses(
+        (status = 200, description = "Taken over; records follow within seconds. The names still in conflict.", body = ZoneConflicts),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A listed name is not in conflict any more, or its records changed.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn take_over_zone(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ZoneTakeOverRequest>,
+) -> Result<Json<ZoneConflicts>, ApiError> {
+    let c = super::cloudflare::load(&state, &caller, id)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_connection",
+            id: id.to_string(),
+        })?;
+    let zone = req.zone.trim().trim_end_matches('.').to_ascii_lowercase();
+    let wanted: Vec<String> = req
+        .hostnames
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return Err(ApiError::invalid_field(
+            "hostnames",
+            "empty",
+            "list the names to take over",
+        ));
+    }
+    let rows: Vec<db::DnsName> = db::list_names(&state.pool)
+        .await?
+        .into_iter()
+        .filter(|n| n.connection_id == c.id && n.zone_name == zone)
+        .collect();
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let mut taken = Vec::new();
+    for h in &wanted {
+        let Some(n) = rows.iter().find(|n| &n.hostname == h) else {
+            return Err(CoreError::NotFound {
+                kind: "cloudflare_dns_name",
+                id: h.clone(),
+            }
+            .into());
+        };
+        if n.state != "conflict" {
+            return Err(not_in_conflict(h));
+        }
+        let ids = approved_ids(n, None)?;
+        if !db::set_take_over(&mut *m.conn(), h, &ids).await? {
+            return Err(not_in_conflict(h));
+        }
+        taken.push(json!({"hostname": h, "records": n.conflicts, "record_ids": ids}));
+    }
+    let target = match c.org_id {
+        Some(o) => AuditTarget::org(o, "cloudflare_connection", c.id, c.name.clone()),
+        None => AuditTarget::instance(
+            "cloudflare_connection",
+            Some(c.id.to_string()),
+            c.name.clone(),
+        ),
+    };
+    m.commit(
+        AuditEntry::new("cloudflare.dns.take_over_zone", target)
+            .metadata(json!({"zone": zone, "names": taken})),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    let zones = db::list_zone_states(&state.pool).await?;
+    let names = db::list_names(&state.pool)
+        .await?
+        .iter()
+        .filter(|n| n.connection_id == c.id && n.state == "conflict")
+        .map(|n| name_view(n, &zones))
+        .collect();
+    Ok(Json(ZoneConflicts { names }))
 }

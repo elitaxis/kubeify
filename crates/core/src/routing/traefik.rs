@@ -777,8 +777,8 @@ pub fn edge_routing_guarded(
     if !tcp.is_empty() {
         out["tcp"] = Value::Object(tcp);
     }
-    if let Some(o) = tls_options {
-        out["tls"] = json!({ "options": { CLOUDFLARE_CLIENT_AUTH: o } });
+    if !tls_options.is_empty() {
+        out["tls"] = json!({ "options": Value::Object(tls_options) });
     }
     out
 }
@@ -802,19 +802,64 @@ fn rule_hosts(rule: &str) -> Vec<&str> {
     out
 }
 
-/// Points every TLS-terminating router whose host names all need
-/// Cloudflare's client certificate at [`CLOUDFLARE_CLIENT_AUTH`], and
-/// returns those options (None: nothing to require). Traefik picks TLS
-/// options by SNI, so every router of such a name (direct, `-cf`,
-/// `-local`, mesh, relay, alias) carries them; a router that mixes such a
-/// name with others keeps the default options (Traefik then serves that
-/// name without the requirement rather than refusing the others).
-fn client_auth_options(spec: &ServerRouting, routers: &mut Map<String, Value>) -> Option<Value> {
-    let cf = spec.cloudflare.as_ref()?;
-    let ca = cf.origin_pull_ca.as_deref()?;
-    if cf.client_auth.is_empty() {
-        return None;
+/// TLS options requiring a client certificate signed by `ca`.
+fn client_auth_option(ca: &str) -> Value {
+    json!({
+        "minVersion": "VersionTLS12",
+        "sniStrict": false,
+        "clientAuth": {
+            "caFiles": [ca],
+            "clientAuthType": "RequireAndVerifyClientCert",
+        },
+    })
+}
+
+/// Points every TLS-terminating router whose host names all need a
+/// Cloudflare client certificate at the TLS options of their CA:
+/// [`CLOUDFLARE_CLIENT_AUTH`] for Cloudflare's shared one (`client_auth`),
+/// `kubeify-cloudflare-aop-<tag>` per group of `client_auth_groups`
+/// (Kubeify's own CA), and returns those options (empty: nothing to
+/// require). Traefik picks TLS options by SNI, so every router of such a
+/// name (direct, `-cf`, `-local`, mesh, relay, alias) carries them; a
+/// router that mixes names of different lists, or such a name with
+/// others, keeps the default options (Traefik then serves those names
+/// without the requirement rather than refusing the others).
+fn client_auth_options(
+    spec: &ServerRouting,
+    routers: &mut Map<String, Value>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(cf) = spec.cloudflare.as_ref() else {
+        return out;
+    };
+    let mut lists: Vec<(String, &str, &[String])> = Vec::new();
+    if let Some(ca) = cf.origin_pull_ca.as_deref()
+        && !cf.client_auth.is_empty()
+    {
+        lists.push((CLOUDFLARE_CLIENT_AUTH.to_owned(), ca, &cf.client_auth));
     }
+    for g in &cf.client_auth_groups {
+        lists.push((
+            format!("{CLOUDFLARE_CLIENT_AUTH}-{}", tag(&[&g.ca])),
+            &g.ca,
+            &g.hosts,
+        ));
+    }
+    for (name, ca, hosts) in &lists {
+        if client_auth_routers(routers, name, hosts).is_some() {
+            out.insert(name.clone(), client_auth_option(ca));
+        }
+    }
+    out
+}
+
+/// Points the TLS-terminating routers whose host names are all in `list`
+/// at the TLS options `name`; `Some` when one was.
+fn client_auth_routers(
+    routers: &mut Map<String, Value>,
+    name: &str,
+    list: &[String],
+) -> Option<()> {
     let mut used = false;
     for r in routers.values_mut() {
         let Some(tls) = r.get("tls").and_then(Value::as_object) else {
@@ -827,21 +872,12 @@ fn client_auth_options(spec: &ServerRouting, routers: &mut Map<String, Value>) -
             continue;
         }
         let hosts = rule_hosts(r["rule"].as_str().unwrap_or_default());
-        if !hosts.is_empty() && hosts.iter().all(|h| cf.client_auth.iter().any(|c| c == h)) {
-            r["tls"] = json!({ "options": CLOUDFLARE_CLIENT_AUTH });
+        if !hosts.is_empty() && hosts.iter().all(|h| list.iter().any(|c| c == h)) {
+            r["tls"] = json!({ "options": name });
             used = true;
         }
     }
-    used.then(|| {
-        json!({
-            "minVersion": "VersionTLS12",
-            "sniStrict": false,
-            "clientAuth": {
-                "caFiles": [ca],
-                "clientAuthType": "RequireAndVerifyClientCert",
-            },
-        })
-    })
+    used.then_some(())
 }
 
 /// `host` with brackets for IPv6.
@@ -2229,7 +2265,46 @@ mod tests {
             firewall_only: false,
             client_auth: Vec::new(),
             origin_pull_ca: None,
+            client_auth_groups: Vec::new(),
         }
+    }
+
+    /// Opus M5: names whose zone presents Kubeify's own client certificate
+    /// get TLS options with that CA only; shared-CA names keep theirs; a
+    /// router mixing both lists keeps the default options.
+    #[test]
+    fn own_ca_groups_get_their_own_tls_options() {
+        let a = route("a", "app.example.com", "/");
+        let b = route("b", "shared.example.com", "/");
+        let mut spec = mesh_spec(vec![a, b]);
+        let own = "-----BEGIN CERTIFICATE-----\nOWN\n-----END CERTIFICATE-----\n".to_owned();
+        let mut c = cloudflare();
+        c.client_auth = vec!["shared.example.com".into()];
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        c.client_auth_groups = vec![crate::routing::origin::ClientAuthGroup {
+            ca: own.clone(),
+            hosts: vec!["app.example.com".into()],
+        }];
+        assert!(c.validate().is_ok());
+        spec.cloudflare = Some(c.clone());
+        let out = edge_routing(&spec, None);
+        let routers = out["http"]["routers"].as_object().unwrap();
+        let own_opt = routers["d-a-tls"]["tls"]["options"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(own_opt.starts_with(CLOUDFLARE_CLIENT_AUTH) && own_opt != CLOUDFLARE_CLIENT_AUTH);
+        assert_eq!(
+            out["tls"]["options"][&own_opt]["clientAuth"]["caFiles"][0],
+            own
+        );
+        assert_eq!(routers["d-b-tls"]["tls"]["options"], CLOUDFLARE_CLIENT_AUTH);
+        // A name in two lists is refused.
+        let mut twice = c;
+        twice.client_auth_groups[0]
+            .hosts
+            .push("shared.example.com".into());
+        assert!(twice.validate().is_err());
     }
 
     /// Authenticated Origin Pulls (n78): every TLS router of a proxied name
@@ -2321,6 +2396,7 @@ mod tests {
         // Unset fields keep earlier documents' serialization (and hash).
         let plain = serde_json::to_value(cloudflare()).unwrap();
         assert!(plain.get("client_auth").is_none() && plain.get("origin_pull_ca").is_none());
+        assert!(plain.get("client_auth_groups").is_none());
     }
 
     /// Behind Cloudflare (n77): requests from Cloudflare's ranges get their

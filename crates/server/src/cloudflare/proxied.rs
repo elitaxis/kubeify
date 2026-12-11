@@ -3,14 +3,17 @@
 //! certificates (Origin CA or Let's Encrypt) read.
 //!
 //! A name is *live* when its managed record is proxied at Cloudflare right
-//! now (last sync), *wanted* when Kubeify means it to be. A wildcard row
-//! (`*.base`) covers the names one label under its base.
+//! now (last sync, or observed for a released name), *wanted* when Kubeify
+//! means it to be. A wildcard row (`*.base`) covers the names one label
+//! under its base. A name Kubeify does not manage is proxied only on
+//! evidence (it resolves only to Cloudflare, [`super::evidence`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use kubeify_db::DbError;
-use kubeify_db::cloudflare_dns::{self as db, DnsName};
+use kubeify_db::cloudflare_dns::{self as db, DnsName, ZoneState};
 use sqlx::PgExecutor;
+use uuid::Uuid;
 
 use crate::certs::select::{Proxy, covers};
 
@@ -31,14 +34,39 @@ pub struct Entry {
     pub org_id: Option<kubeify_core::OrgId>,
     /// The connection managing it.
     pub connection_id: uuid::Uuid,
+    /// Records exist at Cloudflare (a name meant to be proxied is not
+    /// published until its origin is ready, decision n78).
+    pub published: bool,
+}
+
+/// One connection's Authenticated Origin Pulls in a zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZoneAop {
+    /// Global AOP (`tls_client_auth`, Cloudflare's shared certificate) is on.
+    pub global_on: bool,
+    /// Kubeify's own CA bundle for the zone (per-hostname AOP).
+    pub own_ca: Option<String>,
+    /// Per-hostname associations: host → status.
+    pub hosts: BTreeMap<String, String>,
+}
+
+/// A CA the edges trust for a name's client certificate.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AopCa {
+    /// Kubeify's own (PEM bundle).
+    Own(String),
+    /// Cloudflare's shared origin-pull CA.
+    Shared,
 }
 
 /// The managed names, by host name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proxied {
     names: BTreeMap<String, Entry>,
-    /// Zones where Authenticated Origin Pulls are on.
-    aop_zones: BTreeSet<String>,
+    /// Authenticated Origin Pulls per (zone, connection).
+    aop: BTreeMap<(String, Uuid), ZoneAop>,
+    /// Evidence for names Kubeify does not manage (proxied or not).
+    evidence: BTreeMap<String, bool>,
 }
 
 impl Proxied {
@@ -59,18 +87,42 @@ impl Proxied {
                             zone_id: r.zone_id.clone(),
                             org_id: r.org_id,
                             connection_id: r.connection_id,
+                            published: r.records.as_array().is_some_and(|a| !a.is_empty()),
                         },
                     )
                 })
                 .collect(),
-            aop_zones: BTreeSet::new(),
+            aop: BTreeMap::new(),
+            evidence: BTreeMap::new(),
         }
     }
 
-    /// With the zones where Authenticated Origin Pulls are on.
+    /// With the zones' Authenticated Origin Pulls.
     #[must_use]
-    pub fn with_aop(mut self, zones: impl IntoIterator<Item = String>) -> Self {
-        self.aop_zones = zones.into_iter().collect();
+    pub fn with_zones(mut self, zones: &[ZoneState]) -> Self {
+        self.aop = zones
+            .iter()
+            .map(|z| {
+                (
+                    (z.zone_id.clone(), z.connection_id),
+                    ZoneAop {
+                        global_on: z.aop == "on",
+                        own_ca: z.aop_ca.clone(),
+                        hosts: super::aop::host_states(z)
+                            .into_iter()
+                            .map(|(h, (_, st))| (h, st))
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        self
+    }
+
+    /// With the evidence for names Kubeify does not manage.
+    #[must_use]
+    pub fn with_evidence(mut self, e: impl IntoIterator<Item = (String, bool)>) -> Self {
+        self.evidence = e.into_iter().collect();
         self
     }
 
@@ -83,6 +135,36 @@ impl Proxied {
         Ok(Self::from_rows(&db::list_names(e).await?))
     }
 
+    /// Whether `host` counts as proxied for origin protection (the
+    /// firewall's `auto`, the exposure report): a managed name whose record
+    /// is proxied now, or that is meant to be and not published yet (no
+    /// record reveals an address); any other name on evidence.
+    #[must_use]
+    pub fn counts_proxied(&self, host: &str) -> bool {
+        match self.entry(host) {
+            Some(e) => {
+                e.live
+                    || (e.wanted
+                        && !e.published
+                        && matches!(e.state.as_str(), "pending" | "waiting"))
+            }
+            None => self
+                .evidence
+                .get(&host.trim_end_matches('.').to_ascii_lowercase())
+                .copied()
+                .unwrap_or(false),
+        }
+    }
+
+    /// Whether a managed name is meant to be proxied and has no record yet
+    /// (its certificate cannot use HTTP-01: DNS-01 through the
+    /// connection).
+    #[must_use]
+    pub fn unpublished(&self, host: &str) -> bool {
+        self.entry(host)
+            .is_some_and(|e| e.wanted && !e.published && e.state != "released")
+    }
+
     /// Reads the managed names and the zones with Authenticated Origin
     /// Pulls on.
     ///
@@ -91,23 +173,71 @@ impl Proxied {
     /// Database errors.
     pub async fn load_all(conn: &mut sqlx::PgConnection) -> Result<Self, DbError> {
         let names = db::list_names(&mut *conn).await?;
-        let aop = db::list_zone_states(&mut *conn)
+        let zones = db::list_zone_states(&mut *conn).await?;
+        let evidence = db::list_evidence(&mut *conn)
             .await?
             .into_iter()
-            .filter(|z| z.aop == "on")
-            .map(|z| z.zone_id);
-        Ok(Self::from_rows(&names).with_aop(aop))
+            .map(|e| (e.hostname, e.proxied));
+        Ok(Self::from_rows(&names)
+            .with_zones(&zones)
+            .with_evidence(evidence))
     }
 
-    /// Whether the edges must require Cloudflare's client certificate for
-    /// `host`: an exact name Cloudflare proxies (and is meant to) in a zone
-    /// whose Authenticated Origin Pulls are on.
+    /// The CAs the edges must trust for `host`'s client certificate (empty:
+    /// require none). Only exact names Cloudflare proxies through a record
+    /// Kubeify manages (and means to keep proxied): Kubeify's own CA once
+    /// the name's per-hostname association is active; its own and
+    /// Cloudflare's shared CA while the association is being deployed, or
+    /// when the name carries customer domains (`customers`: which
+    /// certificate their requests present is not documented); the shared
+    /// CA alone when Kubeify's own certificate is not in use there and
+    /// global AOP is on.
+    #[must_use]
+    pub fn client_auth_cas(&self, host: &str, customers: bool) -> Vec<AopCa> {
+        if host.starts_with("*.") {
+            return Vec::new();
+        }
+        let Some(e) = self.entry(host) else {
+            return Vec::new();
+        };
+        if !(e.live && e.wanted) || matches!(e.state.as_str(), "conflict" | "released") {
+            return Vec::new();
+        }
+        let Some(z) = self.aop.get(&(e.zone_id.clone(), e.connection_id)) else {
+            return Vec::new();
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let own = z.own_ca.clone().map(AopCa::Own);
+        match (z.hosts.get(&host).map(String::as_str), own) {
+            (Some("active"), Some(own)) if !customers => vec![own],
+            (Some("active" | "initializing" | "pending_deployment"), Some(own)) if z.global_on => {
+                vec![own, AopCa::Shared]
+            }
+            _ if z.global_on => vec![AopCa::Shared],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the edges must require a Cloudflare client certificate for
+    /// `host` ([`Self::client_auth_cas`] without customer domains).
     #[must_use]
     pub fn client_auth(&self, host: &str) -> bool {
-        !host.starts_with("*.")
-            && self
-                .entry(host)
-                .is_some_and(|e| e.live && e.wanted && self.aop_zones.contains(&e.zone_id))
+        !self.client_auth_cas(host, false).is_empty()
+    }
+
+    /// Which client certificate the edges check for `host`: `own`
+    /// (Kubeify's only), `shared` (Cloudflare's shared one accepted), or
+    /// `none`.
+    #[must_use]
+    pub fn aop_kind(&self, host: &str) -> &'static str {
+        let cas = self.client_auth_cas(host, false);
+        if cas.is_empty() {
+            "none"
+        } else if cas.contains(&AopCa::Shared) {
+            "shared"
+        } else {
+            "own"
+        }
     }
 
     /// The Origin CA certificate `host` should have: `(owner, name,
@@ -219,11 +349,33 @@ mod tests {
             records: json!([]),
             proxied_live: live,
             conflicts: json!([]),
-            take_over: false,
+            take_over_ids: json!([]),
+            keep_proxied: false,
             cert_mode: if wanted { "origin_ca" } else { "acme" }.into(),
             synced_at: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn zone(aop: &str, ca: Option<&str>, hosts: serde_json::Value) -> ZoneState {
+        ZoneState {
+            zone_id: "z".into(),
+            connection_id: Uuid::nil(),
+            zone_name: "example.com".into(),
+            aop: aop.into(),
+            aop_detail: None,
+            ssl_mode: None,
+            ruleset_id: None,
+            rules: json!([]),
+            rules_state: "none".into(),
+            rules_detail: None,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            refreshed_at: None,
+            aop_mode: "own".into(),
+            aop_ca: ca.map(str::to_owned),
+            aop_certs: json!([]),
+            aop_hosts: hosts,
         }
     }
 
@@ -243,7 +395,7 @@ mod tests {
         assert!(p.wants_origin_ca("x.example.com"));
         assert!(!Proxied::default().any_live());
         assert!(!p.client_auth("a.example.com"), "AOP off in the zone");
-        let p = p.with_aop(["z".to_owned()]);
+        let p = p.with_zones(&[zone("on", None, json!({}))]);
         assert!(p.client_auth("a.example.com"));
         assert!(!p.client_auth("*.example.com"));
         assert!(!p.client_auth("grey.example.com"));
@@ -255,5 +407,71 @@ mod tests {
             p.origin_name("grey.example.com").as_deref(),
             Some("grey.example.com")
         );
+    }
+
+    /// Opus M5: Kubeify's own CA alone once the association is active;
+    /// both while it deploys or with customer domains; the shared one as
+    /// the fallback.
+    #[test]
+    fn edges_trust_kubeifys_own_ca_once_active() {
+        let rows = [
+            row("a.example.com", true, true),
+            row("b.example.com", true, true),
+            row("c.example.com", true, true),
+        ];
+        let hosts = json!({
+            "a.example.com": {"cert": "1", "status": "active"},
+            "b.example.com": {"cert": "1", "status": "pending_deployment"},
+        });
+        let own = AopCa::Own("CA".into());
+        let p = Proxied::from_rows(&rows).with_zones(&[zone("on", Some("CA"), hosts.clone())]);
+        assert_eq!(
+            p.client_auth_cas("a.example.com", false),
+            std::slice::from_ref(&own)
+        );
+        assert_eq!(p.aop_kind("a.example.com"), "own");
+        assert_eq!(
+            p.client_auth_cas("a.example.com", true),
+            [own.clone(), AopCa::Shared]
+        );
+        assert_eq!(
+            p.client_auth_cas("b.example.com", false),
+            [own.clone(), AopCa::Shared]
+        );
+        assert_eq!(p.client_auth_cas("c.example.com", false), [AopCa::Shared]);
+        assert_eq!(p.aop_kind("c.example.com"), "shared");
+        // Global AOP off: only an active association is required.
+        let p = Proxied::from_rows(&rows).with_zones(&[zone("off", Some("CA"), hosts)]);
+        assert_eq!(p.client_auth_cas("a.example.com", false), [own]);
+        assert!(p.client_auth_cas("a.example.com", true).is_empty());
+        assert!(p.client_auth_cas("b.example.com", false).is_empty());
+        assert!(p.client_auth_cas("c.example.com", false).is_empty());
+        // Conflicts and released names never require it.
+        let mut r = row("a.example.com", true, true);
+        r.state = "released".into();
+        let p = Proxied::from_rows(&[r]).with_zones(&[zone("on", None, json!({}))]);
+        assert!(!p.client_auth("a.example.com"));
+    }
+
+    /// Sol #13, #5: names Kubeify does not manage count as proxied only on
+    /// evidence; a managed name not published yet counts (nothing reveals
+    /// it), a published DNS-only one does not.
+    #[test]
+    fn proxied_for_origin_protection() {
+        let mut waiting = row("new.example.com", false, true);
+        waiting.state = "waiting".into();
+        let mut grey = row("grey.example.com", false, true);
+        grey.state = "waiting".into();
+        grey.records =
+            json!([{"id": "1", "type": "A", "content": "203.0.113.7", "proxied": false}]);
+        let p = Proxied::from_rows(&[waiting, grey]).with_evidence([
+            ("hand.example.org".to_owned(), true),
+            ("direct.example.org".to_owned(), false),
+        ]);
+        assert!(p.counts_proxied("new.example.com") && p.unpublished("new.example.com"));
+        assert!(!p.counts_proxied("grey.example.com") && !p.unpublished("grey.example.com"));
+        assert!(p.counts_proxied("hand.example.org"));
+        assert!(!p.counts_proxied("direct.example.org"));
+        assert!(!p.counts_proxied("unknown.example.org"));
     }
 }

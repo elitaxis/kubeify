@@ -140,6 +140,28 @@ async fn cloudflare_only_settings_documents_and_exposure() {
         !s.state().cloudflare_trust.ranges().is_empty(),
         "this instance's panel trusts Cloudflare at once"
     );
+    // The setting alone is no evidence that a name is proxied (Sol #13):
+    // the edge trusts Cloudflare's headers, the firewall stays open.
+    let cf = document(&s, node).await.cloudflare.unwrap();
+    assert!(!cf.firewall_only);
+    let v = expect(
+        &api.get(&format!("/api/v1/servers/{node}/origin")).await,
+        200,
+    );
+    assert_eq!(kinds(&v["blockers"]), ["unproxied_name"], "{v}");
+    // The names resolve only to Cloudflare (what the evidence lookups
+    // store).
+    for host in ["app.cf-test.net", "old.cf-test.net", "grey.cf-test.net"] {
+        sqlx::query(
+            "INSERT INTO cloudflare_name_evidence (hostname, proxied, resolved, checked_at)
+             VALUES ($1, TRUE, '{104.16.0.1}', now())
+             ON CONFLICT (hostname) DO UPDATE SET proxied = TRUE, checked_at = now()",
+        )
+        .bind(host)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     // Every name proxied, a capable agent: Cloudflare only.
     let doc = document(&s, node).await;
     let cf = doc.cloudflare.clone().unwrap();

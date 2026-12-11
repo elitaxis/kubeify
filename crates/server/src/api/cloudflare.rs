@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::certs::{
     Owner, audit_target, authorize_providers, clean_name, not_found, owner_of, rfc3339, visible,
 };
-use super::common::{ConfirmRequest, check_confirm, load_org};
+use super::common::{check_confirm, load_org};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, Mutation};
 use crate::cloudflare::check::{self, CapabilitySummary, ZoneEntry};
@@ -492,12 +492,40 @@ pub(crate) async fn update(
     Ok(updated)
 }
 
-/// Deletes a connection (type its name to confirm).
+/// Delete a Cloudflare connection.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteConnectionRequest {
+    /// The connection's name, typed to confirm.
+    pub confirm: String,
+    /// Disconnect even though Kubeify still keeps DNS records,
+    /// configuration rules, client certificates or Origin CA certificates
+    /// at Cloudflare through it: they stay there as they are (listed in the
+    /// audit entry), and Kubeify stops changing them.
+    #[serde(default)]
+    pub leave_at_cloudflare: bool,
+}
+
+/// A short list for a message (`a, b, c and 4 more`).
+fn short_list(v: &[String]) -> String {
+    let shown: Vec<&str> = v.iter().take(5).map(String::as_str).collect();
+    if v.len() > 5 {
+        format!("{} and {} more", shown.join(", "), v.len() - 5)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Deletes a connection (type its name to confirm). Refused while Kubeify
+/// keeps objects at Cloudflare through it (`409`, `reason:
+/// cloudflare_objects`), unless `leave_at_cloudflare`: they would be left
+/// there with nothing to clean them up (Opus L2).
 pub(crate) async fn delete(
     state: &AppState,
     caller: &Caller,
     c: &Connection,
     confirm: &str,
+    leave_at_cloudflare: bool,
 ) -> Result<(), ApiError> {
     check_confirm(confirm, &c.name)?;
     let mut m = Mutation::begin(&state.pool, caller).await?;
@@ -509,12 +537,49 @@ pub(crate) async fn delete(
         ))
         .into());
     }
+    let objects = kubeify_db::cloudflare_dns::connection_objects(m.conn(), c.id).await?;
+    if !objects.is_empty() && !leave_at_cloudflare {
+        let mut parts = Vec::new();
+        if !objects.names.is_empty() {
+            parts.push(format!("DNS records of {}", short_list(&objects.names)));
+        }
+        if !objects.zones.is_empty() {
+            parts.push(format!(
+                "SSL rules or origin-pull certificates in {}",
+                short_list(&objects.zones)
+            ));
+        }
+        if !objects.certificates.is_empty() {
+            parts.push(format!(
+                "Origin CA certificates for {}",
+                short_list(&objects.certificates)
+            ));
+        }
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "Kubeify still keeps {} at Cloudflare through this connection. Remove those domains, or turn off DNS management (the records then stay at Cloudflare as yours) and wait a minute for Kubeify to clean up; or disconnect anyway and leave them at Cloudflare",
+                parts.join("; ")
+            )),
+            "cloudflare_objects",
+        ));
+    }
     db::delete_connection(m.conn(), c.id).await?;
-    m.commit(AuditEntry::new(
-        "cloudflare_connection.delete",
-        audit_target(owner_of(c.org_id), KIND, c.id, &c.name),
-    ))
+    m.commit(
+        AuditEntry::new(
+            "cloudflare_connection.delete",
+            audit_target(owner_of(c.org_id), KIND, c.id, &c.name),
+        )
+        .metadata(json!({
+            "left_at_cloudflare": {
+                "dns_records": objects.names,
+                "released_names": objects.released,
+                "zones": objects.zones,
+                "origin_ca_certificates": objects.certificates,
+            }
+        })),
+    )
     .await?;
+    crate::cloudflare::dns::changed(state);
     Ok(())
 }
 
@@ -734,10 +799,11 @@ pub async fn patch(
 #[utoipa::path(
     delete, path = "/api/v1/cloudflare-connections/{id}", tag = "cloudflare", operation_id = "deleteCloudflareConnection",
     params(("id" = Uuid, Path, description = "Connection ID")),
-    request_body = ConfirmRequest,
+    request_body = DeleteConnectionRequest,
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains use it, or Kubeify still keeps DNS records, SSL rules or certificates at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -745,10 +811,10 @@ pub async fn remove(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<ConfirmRequest>,
+    ApiJson(req): ApiJson<DeleteConnectionRequest>,
 ) -> Result<StatusCode, ApiError> {
     let c = load_or_404(&state, &caller, id).await?;
-    delete(&state, &caller, &c, &req.confirm).await?;
+    delete(&state, &caller, &c, &req.confirm, req.leave_at_cloudflare).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

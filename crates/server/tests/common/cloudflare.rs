@@ -93,6 +93,13 @@ pub struct Inner {
     pub custom_hostnames: BTreeMap<String, Value>,
     /// Fallback origin per zone.
     pub fallback: BTreeMap<String, String>,
+    /// Per-hostname origin-pull client certificates by ID (each has
+    /// `zone_id`).
+    pub aop_certs: BTreeMap<String, Value>,
+    /// Per-hostname origin-pull associations by (zone, host).
+    pub aop_hosts: BTreeMap<(String, String), Value>,
+    /// Per-hostname origin-pull uploads are refused (no entitlement).
+    pub aop_refused: bool,
     /// `/ips` answer (`None`: 500).
     pub ips: Option<Value>,
     /// Requests left to answer with 429.
@@ -342,6 +349,36 @@ impl MockCloudflare {
             json!({"id": id, "zone_id": zone, "name": "default", "kind": "zone", "phase": phase, "rules": []})
         });
         set["rules"].as_array_mut().unwrap().push(r);
+    }
+
+    /// Per-hostname origin-pull associations (`hostname`, `cert_id`,
+    /// `enabled`, `status`, `zone_id`).
+    #[must_use]
+    pub fn aop_hosts(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .aop_hosts
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Per-hostname origin-pull client certificates uploaded.
+    #[must_use]
+    pub fn aop_certs(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap()
+            .aop_certs
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Refuses per-hostname origin-pull uploads from now on.
+    pub fn refuse_aop(&self) {
+        self.inner.lock().unwrap().aop_refused = true;
     }
 
     /// Origin CA certificates issued so far.
@@ -678,6 +715,22 @@ async fn dispatch(
                             };
                             if is_delete {
                                 rules.remove(pos);
+                            } else if body.get("position").is_some()
+                                && body.get("expression").is_none()
+                            {
+                                // Only the position changes (`after: ""`: last).
+                                let r = rules.remove(pos);
+                                if body["position"]["after"] == "" {
+                                    rules.push(r);
+                                } else if let Some(n) = body["position"]["index"].as_u64() {
+                                    let at = usize::try_from(n)
+                                        .unwrap()
+                                        .saturating_sub(1)
+                                        .min(rules.len());
+                                    rules.insert(at, r);
+                                } else {
+                                    rules.insert(pos, r);
+                                }
                             } else {
                                 let mut r = body.clone();
                                 r["id"] = json!(rid);
@@ -715,6 +768,76 @@ async fn dispatch(
                     i.settings
                         .insert((zone.clone(), (*s).to_owned()), v.clone());
                     ok(json!({"id": s, "value": v, "editable": true}))
+                }
+                // ---- per-hostname authenticated origin pulls
+                (_, ["origin_tls_client_auth", ..]) if !can(&zone, Perm::Ssl) => denied(),
+                ("POST", ["origin_tls_client_auth", "hostnames", "certificates"]) => {
+                    if i.aop_refused {
+                        return err(
+                            StatusCode::FORBIDDEN,
+                            1414,
+                            "not entitled to per-hostname authenticated origin pulls",
+                        );
+                    }
+                    let pem = body["certificate"].as_str().unwrap_or_default().to_owned();
+                    let key = body["private_key"].as_str().unwrap_or_default();
+                    if !pem.contains("BEGIN CERTIFICATE") || !key.contains("PRIVATE KEY") {
+                        return err(StatusCode::BAD_REQUEST, 1406, "invalid certificate or key");
+                    }
+                    let id = next_id(&mut i, "aopc");
+                    let c =
+                        json!({"id": id, "zone_id": zone, "certificate": pem, "status": "active"});
+                    i.aop_certs.insert(id, c.clone());
+                    ok(c)
+                }
+                ("GET", ["origin_tls_client_auth", "hostnames", "certificates"]) => {
+                    let items: Vec<Value> = i
+                        .aop_certs
+                        .values()
+                        .filter(|c| c["zone_id"] == zone)
+                        .cloned()
+                        .collect();
+                    page(items, &q)
+                }
+                ("DELETE", ["origin_tls_client_auth", "hostnames", "certificates", id]) => {
+                    if i.aop_hosts.values().any(|h| h["cert_id"] == *id) {
+                        return err(StatusCode::BAD_REQUEST, 1410, "certificate in use");
+                    }
+                    match i.aop_certs.remove(*id) {
+                        Some(_) => ok(json!({"id": id})),
+                        None => err(StatusCode::NOT_FOUND, 1404, "certificate not found"),
+                    }
+                }
+                ("PUT", ["origin_tls_client_auth", "hostnames"]) => {
+                    let mut out = Vec::new();
+                    for c in body["config"].as_array().cloned().unwrap_or_default() {
+                        let host = c["hostname"].as_str().unwrap_or_default().to_owned();
+                        let cert = c["cert_id"].as_str().unwrap_or_default().to_owned();
+                        if !i.aop_certs.contains_key(&cert) {
+                            return err(StatusCode::BAD_REQUEST, 1404, "certificate not found");
+                        }
+                        if c["enabled"].is_null() {
+                            i.aop_hosts.remove(&(zone.clone(), host));
+                            continue;
+                        }
+                        let h = json!({"hostname": host, "cert_id": cert, "enabled": c["enabled"],
+                                       "status": "pending_deployment", "zone_id": zone});
+                        i.aop_hosts.insert((zone.clone(), host), h.clone());
+                        out.push(h);
+                    }
+                    ok(json!(out))
+                }
+                ("GET", ["origin_tls_client_auth", "hostnames", host]) => {
+                    match i.aop_hosts.get_mut(&(zone.clone(), (*host).to_owned())) {
+                        Some(h) => {
+                            // Deployed by the time it is read again.
+                            if h["status"] == "pending_deployment" {
+                                h["status"] = json!("active");
+                            }
+                            ok(h.clone())
+                        }
+                        None => err(StatusCode::NOT_FOUND, 1404, "hostname not found"),
+                    }
                 }
                 // ---- custom hostnames
                 (_, ["custom_hostnames", ..]) if !can(&zone, Perm::Ssl) => denied(),

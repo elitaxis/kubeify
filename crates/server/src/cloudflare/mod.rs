@@ -25,15 +25,21 @@
 //! - [`proxied`]: which names Cloudflare proxies (routing and
 //!   certificates read it).
 //! - [`origin_ca`]: Cloudflare Origin CA certificates (n78).
+//! - [`aop`]: Authenticated Origin Pulls with Kubeify's own client
+//!   certificate per host name (n78).
+//! - [`evidence`]: whether names Kubeify does not manage resolve only to
+//!   Cloudflare (the Cloudflare-only firewall's `auto`, n77).
 //! - [`setup`]: the pre-filled "create token" links.
 //! - [`saas`]: customer domains through Cloudflare for SaaS (n79) and
 //!   their sync job.
 
+pub mod aop;
 pub mod check;
 pub mod client;
 pub mod connections;
 pub mod dns;
 pub mod dns01;
+pub mod evidence;
 pub mod origin_ca;
 pub mod plan;
 pub mod proxied;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_name_evidence WHERE NOT (hostname = ANY ($1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c17c119c67b6d9ae3edb3a5b27c242610bf4d6464ef8dbe7e8fc222e45084816"
+}

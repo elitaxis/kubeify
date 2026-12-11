@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname, proxied, resolved, checked_at FROM cloudflare_name_evidence ORDER BY hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_evidence",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_evidence",
+            "name": "proxied"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resolved",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_evidence",
+            "name": "resolved"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_evidence",
+            "name": "checked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d930e1d3343a3156dad26c2cb3e726dc659cf5e734f78d6696ec3d11aa1202b0"
+}

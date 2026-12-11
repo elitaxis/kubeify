@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,\n                  rules_state, rules_detail, updated_at\n           FROM cloudflare_zone_state ORDER BY zone_name",
+  "query": "SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,\n                  rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca,\n                  aop_certs, aop_hosts\n           FROM cloudflare_zone_state ORDER BY zone_name, connection_id",
   "describe": {
     "columns": [
       {
@@ -123,6 +123,61 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 11,
+        "name": "refreshed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "refreshed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "aop_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "aop_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "aop_ca",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "aop_ca"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "aop_certs",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "aop_certs"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "aop_hosts",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "aop_hosts"
+          }
+        }
       }
     ],
     "parameters": {
@@ -139,8 +194,13 @@
       false,
       false,
       true,
+      false,
+      true,
+      false,
+      true,
+      false,
       false
     ]
   },
-  "hash": "6302c5d401e690471a588aa8fdab5db8cf2faf0047dbdd2f5096c019b2686775"
+  "hash": "fbbfae3183697b4aeaaf38f30589761a574d9aef290122947484ef650070a41d"
 }

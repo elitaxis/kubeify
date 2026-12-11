@@ -71,7 +71,7 @@ pub async fn issue(state: &AppState, cert: &Certificate) -> Result<Issued, Issue
     let conn = kubeify_db::cloudflare::get_connection(&state.pool, conn_id)
         .await?
         .ok_or_else(|| IssueError::Config("its Cloudflare connection was removed".into()))?;
-    if conn.org_id != cert.org_id {
+    if conn.org_id != cert.org_id && !instance_may_issue(state, cert, &conn).await? {
         return Err(IssueError::Config(
             "the Cloudflare connection belongs to another owner".into(),
         ));
@@ -118,6 +118,41 @@ pub async fn issue(state: &AppState, cert: &Certificate) -> Result<Issued, Issue
         key_pem: key.pkcs8_pem,
         cloudflare_id: issued.id,
     })
+}
+
+/// Whether an instance connection may issue `cert` for an org's names
+/// (Sol #8): the same eligibility as the DNS planner's — every name is
+/// managed through this connection right now (not released), and the
+/// instance still has a single org or the name is under the instance's
+/// wildcard base. Never an org connection for another owner.
+async fn instance_may_issue(
+    state: &AppState,
+    cert: &Certificate,
+    conn: &kubeify_db::cloudflare::Connection,
+) -> Result<bool, IssueError> {
+    if conn.org_id.is_some() || cert.org_id.is_none() || cert.domains.is_empty() {
+        return Ok(false);
+    }
+    let single = super::dns::single_org(&state.pool).await?;
+    let base = kubeify_db::routing::settings(&state.pool)
+        .await?
+        .preview_base_domain;
+    for d in &cert.domains {
+        let Some(row) = kubeify_db::cloudflare_dns::get_name(&state.pool, d).await? else {
+            return Ok(false);
+        };
+        let under_base = base
+            .as_ref()
+            .is_some_and(|b| crate::certs::acme::under_base(d.trim_start_matches("*."), b));
+        if row.connection_id != conn.id
+            || row.org_id != cert.org_id
+            || row.state == "released"
+            || !(single || under_base)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Revokes `cert`'s current Origin CA certificate at Cloudflare (nothing

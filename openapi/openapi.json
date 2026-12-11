@@ -1639,7 +1639,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfirmRequest"
+                "$ref": "#/components/schemas/DeleteConnectionRequest"
               }
             }
           },
@@ -1651,6 +1651,16 @@
           },
           "404": {
             "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains use it, or Kubeify still keeps DNS records, SSL rules or certificates at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1775,6 +1785,112 @@
           },
           "404": {
             "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/conflicts": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "The names in conflict in a connection's zones (what \"Take over all\"\nwould take over; the connection's managers).",
+        "operationId": "listCloudflareConflicts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Names in conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/take-over": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Takes over the records Kubeify did not create at the listed names of\none zone (each name's records as listed then, once; audited per name\nand for the zone). The connection's managers (`provider:manage`, or\ninstance admins for an instance connection).",
+        "operationId": "takeOverCloudflareZone",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareZoneTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Taken over; records follow within seconds. The names still in conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A listed name is not in conflict any more, or its records changed.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13948,7 +14064,7 @@
             }
           },
           "409": {
-            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare (`reason: cloudflare_cleanup`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -28502,6 +28618,7 @@
           "certificate",
           "ssl_strict_rule",
           "authenticated_origin_pulls",
+          "origin_pull_certificate",
           "records",
           "conflicts"
         ],
@@ -28549,6 +28666,10 @@
             "type": "string",
             "description": "`domain`, `alias`, `database`, `base`, `ingress`, `panel`,\n`panel_pending`, `fallback`."
           },
+          "origin_pull_certificate": {
+            "type": "string",
+            "description": "The client certificate the servers check for it: `own` (Kubeify's,\npresented only by this installation's zones), `shared`\n(Cloudflare's shared one is accepted: any Cloudflare customer can\npresent it), `none`."
+          },
           "proxied": {
             "type": "boolean",
             "description": "Kubeify means the name to be proxied."
@@ -28570,7 +28691,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`pending`, `ok`, `waiting` (an ordering step: SSL rule or\ncertificate first), `conflict` (records Kubeify did not create:\ntake them over), `missing_permission` (the token lacks a\npermission, named in `detail`), `error`."
+            "description": "`pending`, `ok`, `waiting` (an ordering step: SSL rule or\ncertificate first; a name meant to be proxied is not published\nuntil then), `conflict` (records Kubeify did not create: take them\nover), `missing_permission` (the token lacks a permission, named in\n`detail`), `error`, `released` (Kubeify no longer manages the\nrecord: it stays at Cloudflare as it is; observed only)."
           },
           "synced_at": {
             "type": [
@@ -28578,6 +28699,13 @@
               "null"
             ],
             "description": "Last sync with Cloudflare (RFC 3339)."
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A caveat worth showing next to the name (e.g. what the shared\norigin-pull certificate means for IP allowlists and rate limits)."
           },
           "zone": {
             "type": "string",
@@ -28597,6 +28725,13 @@
           "content": {
             "type": "string",
             "description": "Content."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's record ID (what a take-over approves)."
           },
           "proxied": {
             "type": "boolean",
@@ -28793,6 +28928,16 @@
           "hostname": {
             "type": "string",
             "description": "The managed name in conflict (a domain's name or its www alias)."
+          },
+          "record_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The IDs of the records shown (`conflicts[].id`). Exactly these are\ntaken over, once; records found later at the name are a conflict\nagain. Omitted: the records listed now."
           }
         },
         "additionalProperties": false
@@ -28866,6 +29011,22 @@
           }
         }
       },
+      "CloudflareZoneConflicts": {
+        "type": "object",
+        "description": "The conflicts in a connection's zones.",
+        "required": [
+          "names"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "Names in conflict (with the records Kubeify did not create)."
+          }
+        }
+      },
       "CloudflareZoneState": {
         "type": "object",
         "description": "A zone's Cloudflare-side state.",
@@ -28873,13 +29034,14 @@
           "zone",
           "connection_id",
           "authenticated_origin_pulls",
+          "origin_pull_certificate",
           "ssl_rules",
           "ssl_rule_hosts"
         ],
         "properties": {
           "authenticated_origin_pulls": {
             "type": "string",
-            "description": "Authenticated Origin Pulls: `on`, `off`, `denied` (the token lacks\nZone Settings Edit), `error`, `unknown`."
+            "description": "Global Authenticated Origin Pulls (Cloudflare's shared\ncertificate): `on`, `off`, `denied` (the token lacks Zone Settings\nEdit), `error`, `unknown`."
           },
           "authenticated_origin_pulls_detail": {
             "type": [
@@ -28892,6 +29054,10 @@
             "type": "string",
             "format": "uuid",
             "description": "Connection."
+          },
+          "origin_pull_certificate": {
+            "type": "string",
+            "description": "Kubeify's own origin-pull certificate per host name: `own` (in\nuse), `shared` (not possible here: Cloudflare's shared certificate\nis used), `none`."
           },
           "ssl_mode": {
             "type": [
@@ -28923,6 +29089,28 @@
             "description": "Zone."
           }
         }
+      },
+      "CloudflareZoneTakeOver": {
+        "type": "object",
+        "description": "Take over every conflict in one zone of a connection.",
+        "required": [
+          "zone",
+          "hostnames"
+        ],
+        "properties": {
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names shown (`hostname` of each conflict listed by `GET`): only\nthose are taken over, with the records listed for them then."
+          },
+          "zone": {
+            "type": "string",
+            "description": "The zone's name."
+          }
+        },
+        "additionalProperties": false
       },
       "Cluster": {
         "type": "object",
@@ -31734,6 +31922,24 @@
           "confirm": {
             "type": "string",
             "description": "Must equal the cluster's name."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DeleteConnectionRequest": {
+        "type": "object",
+        "description": "Delete a Cloudflare connection.",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The connection's name, typed to confirm."
+          },
+          "leave_at_cloudflare": {
+            "type": "boolean",
+            "description": "Disconnect even though Kubeify still keeps DNS records,\nconfiguration rules, client certificates or Origin CA certificates\nat Cloudflare through it: they stay there as they are (listed in the\naudit entry), and Kubeify stops changing them."
           }
         },
         "additionalProperties": false

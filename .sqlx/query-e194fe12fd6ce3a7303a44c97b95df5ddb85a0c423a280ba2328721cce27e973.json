@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH prev AS (SELECT proxied FROM cloudflare_name_evidence WHERE hostname = $1)\n           INSERT INTO cloudflare_name_evidence (hostname, proxied, resolved, checked_at)\n           VALUES ($1, $2, $3, now())\n           ON CONFLICT (hostname) DO UPDATE\n           SET proxied = $2, resolved = $3, checked_at = now()\n           RETURNING (SELECT proxied FROM prev) IS DISTINCT FROM $2 AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e194fe12fd6ce3a7303a44c97b95df5ddb85a0c423a280ba2328721cce27e973"
+}

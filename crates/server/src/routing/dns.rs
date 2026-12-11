@@ -147,7 +147,7 @@ fn join(ips: &[IpAddr]) -> String {
 }
 
 /// Resolves `name` (5 s at most), sorted and deduplicated.
-async fn resolve(name: &str) -> Vec<IpAddr> {
+pub async fn resolve(name: &str) -> Vec<IpAddr> {
     let lookup = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((name.to_owned(), 443)),

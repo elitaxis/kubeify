@@ -47,6 +47,22 @@ pub struct CloudflareOrigin {
     /// with `client_auth`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_pull_ca: Option<String>,
+    /// Names whose client certificate must chain to a CA bundle of their
+    /// own: Kubeify's per-zone origin-pull CA (per-hostname Authenticated
+    /// Origin Pulls), possibly with Cloudflare's shared one while it is
+    /// being deployed. A name is in at most one group, and never also in
+    /// `client_auth`. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_auth_groups: Vec<ClientAuthGroup>,
+}
+
+/// Names that require a client certificate signed by one CA bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientAuthGroup {
+    /// The CA bundle (PEM).
+    pub ca: String,
+    /// Exact host names.
+    pub hosts: Vec<String>,
 }
 
 /// Most names with Authenticated Origin Pulls in one document.
@@ -140,6 +156,26 @@ impl CloudflareOrigin {
             }
             if !self.origin_pull_ca.as_deref().is_some_and(valid_ca_bundle) {
                 return Err("authenticated origin pulls need a valid CA bundle".into());
+            }
+        }
+        let mut seen: std::collections::BTreeSet<&str> =
+            self.client_auth.iter().map(String::as_str).collect();
+        let mut total = self.client_auth.len();
+        for g in &self.client_auth_groups {
+            if !valid_ca_bundle(&g.ca) {
+                return Err("authenticated origin pulls need a valid CA bundle".into());
+            }
+            total += g.hosts.len();
+            if g.hosts.is_empty() || total > MAX_CLIENT_AUTH {
+                return Err("invalid authenticated origin pull names".into());
+            }
+            for h in &g.hosts {
+                if h.starts_with("*.") || !super::model::valid_stored_hostname(h) {
+                    return Err(format!("invalid authenticated origin pull name {h:?}"));
+                }
+                if !seen.insert(h) {
+                    return Err(format!("{h:?} is in two authenticated origin pull lists"));
+                }
             }
         }
         Ok(())

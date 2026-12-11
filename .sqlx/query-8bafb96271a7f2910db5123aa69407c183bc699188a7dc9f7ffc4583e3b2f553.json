@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over, cert_mode, synced_at, created_at, updated_at\n           FROM cloudflare_dns_names WHERE domain_id = ANY ($1) ORDER BY hostname",
+  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at\n           FROM cloudflare_dns_names ORDER BY hostname",
   "describe": {
     "columns": [
       {
@@ -159,17 +159,28 @@
       },
       {
         "ordinal": 14,
-        "name": "take_over",
-        "type_info": "Bool",
+        "name": "take_over_ids",
+        "type_info": "Jsonb",
         "origin": {
           "Table": {
             "table": "cloudflare_dns_names",
-            "name": "take_over"
+            "name": "take_over_ids"
           }
         }
       },
       {
         "ordinal": 15,
+        "name": "keep_proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "keep_proxied"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
         "name": "cert_mode",
         "type_info": "Text",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "synced_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -214,9 +225,7 @@
       }
     ],
     "parameters": {
-      "Left": [
-        "UuidArray"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -235,10 +244,11 @@
       false,
       false,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "14d48e7f31f6ac8d2d23ae273ef19662fccd1a1256e3c80015c04b89fc37a993"
+  "hash": "8bafb96271a7f2910db5123aa69407c183bc699188a7dc9f7ffc4583e3b2f553"
 }

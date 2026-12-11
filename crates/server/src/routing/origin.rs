@@ -19,14 +19,17 @@
 //!
 //! Which names are proxied comes from the records Kubeify manages
 //! (decision n78, [`crate::cloudflare::proxied::Proxied`]): a managed name
-//! is proxied when its record is proxied at Cloudflare now. The instance
-//! is behind Cloudflare once any managed record is proxied, or when the
-//! instance setting says so ([`behind_cloudflare`]); the setting also
-//! makes names Kubeify does not manage count as proxied (their DNS is
-//! kept at Cloudflare by hand), except sslip.io-style ones
-//! ([`name_proxied`]). Names Cloudflare proxies whose zone has
-//! Authenticated Origin Pulls on require Cloudflare's client certificate
-//! at the edges that terminate them (the section's `client_auth`).
+//! is proxied when its record is proxied at Cloudflare now (or is meant to
+//! be and not published yet). The instance is behind Cloudflare once any
+//! managed record is proxied, or when the instance setting says so
+//! ([`behind_cloudflare`]): the setting decides whose `X-Forwarded-For`
+//! the edges trust, never whether a name counts as proxied. A name Kubeify
+//! does not manage counts as proxied only on evidence (it resolves only to
+//! Cloudflare, `crate::cloudflare::evidence`; [`name_proxied`]). Names
+//! Cloudflare proxies through Kubeify's records require a Cloudflare
+//! client certificate at the edges that terminate them: Kubeify's own CA
+//! per zone (`client_auth_groups`), or Cloudflare's shared one
+//! (`client_auth`, [`client_auth_names`]).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -35,8 +38,8 @@ use ipnet::IpNet;
 use kubeify_core::routing::ServerRouting;
 use kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY;
 use kubeify_core::routing::origin::{
-    CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, OriginFinding, OriginInputs, OriginPlan,
-    ServedName, document_ranges, interim_proxied,
+    ClientAuthGroup, CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, OriginFinding,
+    OriginInputs, OriginPlan, ServedName, document_ranges,
 };
 use kubeify_core::{Error as CoreError, ServerId};
 use kubeify_db::routing as db;
@@ -44,7 +47,7 @@ use sqlx::PgConnection;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::cloudflare::proxied::Proxied;
+use crate::cloudflare::proxied::{AopCa, Proxied};
 use crate::state::AppState;
 
 /// How often every instance re-reads whether it is behind Cloudflare (the
@@ -92,15 +95,16 @@ pub fn sslip_name(settings: &db::RoutingSettings, host: &str) -> bool {
     !suffix.is_empty() && host.ends_with(&format!(".{suffix}"))
 }
 
-/// Whether Cloudflare proxies `host` (orange cloud): a managed record's
-/// state at Cloudflare (n78); for a name Kubeify does not manage, the
-/// instance setting (n77: every name but sslip.io-style ones).
+/// Whether `host` counts as proxied by Cloudflare (orange cloud) for the
+/// firewall's `auto` and the exposure report: a managed record's state at
+/// Cloudflare (n78; a name meant to be proxied and not published yet
+/// counts: no record reveals an address), and for a name Kubeify does not
+/// manage, evidence that it resolves only to Cloudflare. sslip.io-style
+/// names never are. The *Behind Cloudflare* setting does not make names
+/// count (it only decides header trust).
 #[must_use]
 pub fn name_proxied(settings: &db::RoutingSettings, proxied: &Proxied, host: &str) -> bool {
-    if proxied.managed(host) {
-        return proxied.live(host);
-    }
-    interim_proxied(settings.behind_cloudflare, sslip_name(settings, host))
+    !sslip_name(settings, host) && proxied.counts_proxied(host)
 }
 
 /// Every HTTP(S) name `spec`'s edge answers: its routes (and www
@@ -239,7 +243,7 @@ pub async fn server_origin(
         firewall_managed,
     };
     let plan = kubeify_core::routing::origin::plan(&inputs);
-    let client_auth = client_auth_names(state, spec, &proxied);
+    let (client_auth, client_auth_groups) = client_auth_names(state, spec, &proxied);
     let section = (inputs.behind_cloudflare || mode == CloudflareOnly::On)
         .then(|| CloudflareOrigin {
             ranges,
@@ -247,6 +251,7 @@ pub async fn server_origin(
             origin_pull_ca: (!client_auth.is_empty())
                 .then(|| crate::cloudflare::dns::origin_pull_ca(state)),
             client_auth,
+            client_auth_groups,
         })
         .filter(|c| c.validate().is_ok());
     Ok(ServerOrigin {
@@ -257,48 +262,104 @@ pub async fn server_origin(
 }
 
 /// The names `spec`'s edge terminates TLS for (its routes, their www
-/// aliases, the names it relays) whose requests must carry Cloudflare's
-/// client certificate (decision n78; `cloudflare.authenticated_origin_pulls`).
-/// Names passed through to their owner (n60) are not listed: the owner's
-/// edge asks for the certificate end to end.
+/// aliases, the names it relays) whose requests must carry a Cloudflare
+/// client certificate (decision n78; `cloudflare.authenticated_origin_pulls`):
+/// those checked against Cloudflare's shared CA alone (`client_auth`) and
+/// groups per CA bundle (Kubeify's own per-zone CA, with the shared one
+/// while it deploys). Names passed through to their owner (n60) are not
+/// listed: the owner's edge asks for the certificate end to end.
 ///
 /// Customer domains (n79) ride on their origin domain's router (Cloudflare
 /// connects with the origin's name as SNI and the customer's as `Host`);
-/// they are listed with an origin that is, so the router keeps the
-/// requirement (Traefik attaches it only when every `Host` of a router is
-/// listed). Cloudflare presents the same origin-pull certificate for them:
-/// the zone setting covers every proxied name of the zone, custom
-/// hostnames included.
+/// they are listed with an origin that is, in its group, so the router
+/// keeps the requirement (Traefik attaches it only when every `Host` of a
+/// router is listed). Which certificate their requests present is not
+/// documented, so such an origin also accepts Cloudflare's shared one.
 #[must_use]
-pub fn client_auth_names(state: &AppState, spec: &ServerRouting, proxied: &Proxied) -> Vec<String> {
+pub fn client_auth_names(
+    state: &AppState,
+    spec: &ServerRouting,
+    proxied: &Proxied,
+) -> (Vec<String>, Vec<ClientAuthGroup>) {
     if !state.config.cloudflare.authenticated_origin_pulls {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    client_auth_list(spec, |h| proxied.client_auth(h))
+    let shared = crate::cloudflare::dns::origin_pull_ca(state);
+    split_groups(
+        client_auth_list(spec, |h, customers| proxied.client_auth_cas(h, customers)),
+        &shared,
+    )
 }
 
-/// [`client_auth_names`] for a given "requires the certificate" test.
-fn client_auth_list(spec: &ServerRouting, requires: impl Fn(&str) -> bool) -> Vec<String> {
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for r in &spec.routes {
-        let own: Vec<String> = r.tls_names().into_iter().filter(|h| requires(h)).collect();
-        if own.contains(&r.hostname) {
-            names.extend(r.customer_hosts.iter().cloned());
+/// Names by the CAs they require (empty lists left out).
+type ByCas = std::collections::BTreeMap<Vec<AopCa>, BTreeSet<String>>;
+
+/// [`client_auth_names`] for a given test (`requires(host, carries
+/// customer domains)` → the CAs to trust).
+fn client_auth_list(spec: &ServerRouting, requires: impl Fn(&str, bool) -> Vec<AopCa>) -> ByCas {
+    let mut out: ByCas = ByCas::new();
+    let mut add = |cas: Vec<AopCa>, names: &mut dyn Iterator<Item = String>| {
+        if !cas.is_empty() {
+            out.entry(cas).or_default().extend(names);
         }
-        names.extend(own);
+    };
+    for r in &spec.routes {
+        for h in r.tls_names() {
+            let origin = h == r.hostname && !r.customer_hosts.is_empty();
+            let cas = requires(&h, origin);
+            if origin {
+                add(
+                    cas,
+                    &mut std::iter::once(h.clone()).chain(r.customer_hosts.iter().cloned()),
+                );
+            } else {
+                add(cas, &mut std::iter::once(h));
+            }
+        }
     }
     for h in &spec.forwarding.relay {
-        if requires(&h.hostname) {
-            names.insert(h.hostname.clone());
-            names.extend(h.customer_hosts.iter().cloned());
-        }
+        let cas = requires(&h.hostname, !h.customer_hosts.is_empty());
+        add(
+            cas,
+            &mut std::iter::once(h.hostname.clone()).chain(h.customer_hosts.iter().cloned()),
+        );
     }
-    // Past the document's limit a router loses the requirement (its names
-    // are no longer all listed) rather than the whole section failing.
-    names
-        .into_iter()
-        .take(kubeify_core::routing::origin::MAX_CLIENT_AUTH)
-        .collect()
+    out
+}
+
+/// The shared-CA list and the CA-bundle groups. A name required twice
+/// (an alias of one route that is another's name) keeps its first list.
+/// Past the document's limit a router loses the requirement (its names are
+/// no longer all listed) rather than the whole section failing.
+fn split_groups(by: ByCas, shared_ca: &str) -> (Vec<String>, Vec<ClientAuthGroup>) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut budget = kubeify_core::routing::origin::MAX_CLIENT_AUTH;
+    let mut shared = Vec::new();
+    let mut groups = Vec::new();
+    for (cas, names) in by {
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|n| seen.insert(n.clone()))
+            .take(budget)
+            .collect();
+        budget -= names.len();
+        if names.is_empty() {
+            continue;
+        }
+        if cas == [AopCa::Shared] {
+            shared = names;
+            continue;
+        }
+        let ca: String = cas
+            .iter()
+            .map(|c| match c {
+                AopCa::Own(pem) => pem.clone(),
+                AopCa::Shared => shared_ca.to_owned(),
+            })
+            .collect();
+        groups.push(ClientAuthGroup { ca, hosts: names });
+    }
+    (shared, groups)
 }
 
 /// What reveals the instance (rather than one server): the panel domain
@@ -326,7 +387,7 @@ pub fn instance_findings(settings: &db::RoutingSettings, proxied: &Proxied) -> V
         out.push(finding(
             "ingress_unproxied",
             h,
-            format!("the ingress host name {h} is not proxied by Cloudflare: its records list the servers' addresses"),
+            format!("the ingress host name {h} is not proxied by Cloudflare: its records list the servers' addresses. Kubeify's proxied names point at the servers directly, not through it; turn its proxy on to hide them (names outside your Cloudflare account that CNAME to it would then stop working)"),
         ));
     }
     if settings.sslip_enabled {
@@ -442,7 +503,13 @@ mod tests {
             },
             ..ServerRouting::default()
         };
-        let names = served_names(&spec, &settings(true), &Proxied::default());
+        // Names Kubeify does not manage count as proxied on evidence only
+        // (Sol #13), never because of the setting.
+        let evidence = Proxied::default().with_evidence([
+            ("*.apps.example.com".to_owned(), true),
+            ("web.203-0-113-7.sslip.io".to_owned(), true),
+        ]);
+        let names = served_names(&spec, &settings(true), &evidence);
         let hosts: Vec<&str> = names.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(
             hosts,
@@ -495,11 +562,21 @@ mod tests {
             },
             ..ServerRouting::default()
         };
-        let list = client_auth_list(&spec, |h| {
-            h == "shop.example.com" || h == "relay.example.com"
-        });
+        let requires = |h: &str, customers: bool| -> Vec<AopCa> {
+            match h {
+                "shop.example.com" | "relay.example.com" if customers => {
+                    vec![AopCa::Own("OWN".into()), AopCa::Shared]
+                }
+                "shop.example.com" | "relay.example.com" => vec![AopCa::Own("OWN".into())],
+                _ => Vec::new(),
+            }
+        };
+        let (shared, groups) = split_groups(client_auth_list(&spec, requires), "SHARED");
+        assert!(shared.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].ca, "OWNSHARED");
         assert_eq!(
-            list,
+            groups[0].hosts,
             [
                 "api.carol.test",
                 "relay.example.com",
@@ -507,7 +584,19 @@ mod tests {
                 "store.alice.test"
             ]
         );
-        assert!(client_auth_list(&spec, |_| false).is_empty());
+        let (shared, groups) = split_groups(
+            client_auth_list(&spec, |h, _| {
+                if h == "shop.example.com" {
+                    vec![AopCa::Shared]
+                } else {
+                    Vec::new()
+                }
+            }),
+            "SHARED",
+        );
+        assert_eq!(shared, ["shop.example.com", "store.alice.test"]);
+        assert!(groups.is_empty());
+        assert!(client_auth_list(&spec, |_, _| Vec::new()).is_empty());
     }
 
     #[test]
@@ -522,10 +611,15 @@ mod tests {
             kinds(&settings(false)),
             ["panel_unproxied", "ingress_unproxied", "sslip_enabled"]
         );
-        assert_eq!(kinds(&settings(true)), ["sslip_enabled"]);
+        // Sol #13: the setting alone is no evidence.
+        assert_eq!(
+            kinds(&settings(true)),
+            ["panel_unproxied", "ingress_unproxied", "sslip_enabled"]
+        );
         let mut s = settings(true);
         s.panel_domain = Some("x.1-2-3-4.sslip.io".into());
         s.sslip_enabled = false;
+        s.ingress_hostname = None;
         assert_eq!(kinds(&s), ["panel_unproxied"]);
     }
 }

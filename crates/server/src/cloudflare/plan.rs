@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::check::{Capability, Grant, ZoneEntry};
-use super::client::{DnsRecord, NewDnsRecord, Rule, managed_comment};
+use super::client::{DnsRecord, MarkOwner, NewDnsRecord, Rule, owned_comment};
 
 /// What a managed name is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -97,11 +97,16 @@ impl NameKind {
 /// Where a name points.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Target {
-    /// A CNAME target (the ingress host name), used for proxied names in
-    /// its zone.
+    /// A CNAME target for proxied names: the ingress host name only while
+    /// Cloudflare proxies it (a proxied name never CNAMEs to a DNS-only
+    /// name, whose records would list the servers' addresses), or another
+    /// proxied name Kubeify owns (a fallback origin's origin domain).
     pub cname: Option<String>,
     /// The servers' public addresses (A/AAAA).
     pub addresses: Vec<IpAddr>,
+    /// The ingress host name (proxied or not): a record someone made that
+    /// CNAMEs to it already points where Kubeify would (adoption).
+    pub ingress: Option<String>,
 }
 
 /// A name Kubeify wants a record for.
@@ -126,6 +131,13 @@ pub struct Want {
     pub connection: Option<Uuid>,
     /// Where it points.
     pub target: Target,
+    /// Kubeify adopted or took over a proxied record here: `auto` keeps
+    /// the name proxied (never orange to grey by adopting it).
+    pub keep_proxied: bool,
+    /// For a wildcard (`*.base`): the routed names it serves (one label
+    /// under the base), whose certificates must be in place before its
+    /// proxy changes.
+    pub covers: Vec<String>,
 }
 
 /// A zone a connection holds.
@@ -190,6 +202,12 @@ pub fn universal_ssl_covers(host: &str, zone: &str) -> bool {
 #[must_use]
 pub fn proxied(want: &Want, zone: &str) -> (bool, Option<String>) {
     match want.kind {
+        NameKind::Database if want.keep_proxied && want.pref != Some(false) => {
+            return (
+                true,
+                Some("kept proxied as it was when Kubeify took its record over; database connections do not go through Cloudflare's proxy (set the proxy to Off)".into()),
+            );
+        }
         NameKind::Database => {
             return (
                 false,
@@ -204,6 +222,11 @@ pub fn proxied(want: &Want, zone: &str) -> (bool, Option<String>) {
             p,
             (!p).then(|| "the proxy is turned off for this name".to_owned()),
         );
+    }
+    // A record that was proxied when Kubeify adopted or took it over stays
+    // proxied (only an explicit Off turns it grey).
+    if want.keep_proxied {
+        return (true, None);
     }
     if want.kind == NameKind::Ingress {
         return (
@@ -274,28 +297,92 @@ pub fn managed_type(t: &str) -> bool {
 /// What is at a name at Cloudflare, from Kubeify's point of view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
-    /// Kubeify's records (stored IDs, or marked by its comment, or taken
-    /// over).
+    /// Kubeify's records (stored IDs, this installation's marker, approved
+    /// take-over IDs, or adopted).
     pub ours: Vec<DnsRecord>,
     /// A/AAAA/CNAME records Kubeify does not own.
     pub conflicts: Vec<DnsRecord>,
     /// Other records (TXT, MX, ...) exist at the name.
     pub others: bool,
+    /// Records taken over (approved IDs) or adopted this time: their
+    /// proxy state is kept (a proxied one stays proxied).
+    pub acquired: Vec<DnsRecord>,
+    /// The records were adopted (they already pointed where Kubeify would
+    /// point them).
+    pub adopted: bool,
 }
 
-/// Sorts the records found at a name.
+/// What [`classify`] needs to know.
+#[derive(Debug, Clone, Copy)]
+pub struct Ownership<'a> {
+    /// IDs of records Kubeify created or took over (stored).
+    pub stored: &'a BTreeSet<String>,
+    /// IDs an admin approved taking over (one-shot).
+    pub take_over: &'a BTreeSet<String>,
+    /// This installation's marker.
+    pub marker: &'a str,
+    /// Records Kubeify would write at the name (type and content), any
+    /// proxy state: records nobody marked that equal them are adopted.
+    pub adoptable: &'a [Desired],
+}
+
+/// Sorts the records found at a name. Records of another Kubeify
+/// installation are never Kubeify's (conflicts); records nobody marked
+/// (or marked before installation markers existed) are adopted when every
+/// one of them already points where Kubeify would point the name (same
+/// type and content), otherwise they are conflicts until an admin takes
+/// exactly those over.
 #[must_use]
-pub fn classify(found: &[DnsRecord], stored_ids: &BTreeSet<String>, take_over: bool) -> Found {
+pub fn classify(found: &[DnsRecord], own: &Ownership<'_>) -> Found {
     let mut out = Found::default();
     for r in found {
         if !managed_type(&r.record_type) {
             out.others = true;
-        } else if stored_ids.contains(&r.id) || r.is_kubeify_managed() || take_over {
+        } else if own.stored.contains(&r.id) || r.owner(own.marker) == MarkOwner::Ours {
+            out.ours.push(r.clone());
+        } else if own.take_over.contains(&r.id) {
+            out.acquired.push(r.clone());
             out.ours.push(r.clone());
         } else {
             out.conflicts.push(r.clone());
         }
     }
+    let same = |r: &DnsRecord, d: &Desired| {
+        r.record_type == d.record_type
+            && r.content
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(d.content.trim_end_matches('.'))
+    };
+    if !out.conflicts.is_empty()
+        && out.conflicts.iter().all(|r| {
+            matches!(r.owner(own.marker), MarkOwner::None | MarkOwner::Legacy)
+                && own.adoptable.iter().any(|d| same(r, d))
+        })
+    {
+        let adopted = std::mem::take(&mut out.conflicts);
+        out.acquired.extend(adopted.iter().cloned());
+        out.ours.extend(adopted);
+        out.adopted = true;
+    }
+    out
+}
+
+/// The records a name may already have to be adopted: what Kubeify writes
+/// for it proxied or not, and a CNAME to the ingress host name.
+#[must_use]
+pub fn adoptable(want: &Want, others: bool) -> Vec<Desired> {
+    let mut out = records(want, true, others);
+    out.extend(records(want, false, others));
+    if let Some(i) = &want.target.ingress
+        && i != &want.hostname
+    {
+        out.push(Desired {
+            record_type: "CNAME".into(),
+            content: i.clone(),
+        });
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -386,10 +473,10 @@ pub fn changes(
     out
 }
 
-/// The record comment of a kind.
+/// This installation's record comment for a kind.
 #[must_use]
-pub fn comment(kind: NameKind) -> String {
-    managed_comment(kind.label())
+pub fn comment(marker: &str, kind: NameKind) -> String {
+    owned_comment(marker, kind.label())
 }
 
 /// The stored form of records (`[{"id", "type", "content", "proxied"}]`).
@@ -437,8 +524,18 @@ pub fn missing(zone: &ZoneEntry, cap: Capability) -> String {
 
 // ------------------------------------------------------------- SSL rules
 
-/// `ref` prefix of Kubeify's SSL rules.
-pub const SSL_RULE_REF: &str = "kubeify_ssl_strict_";
+/// `ref` prefix of Kubeify's SSL rules (followed by the installation's
+/// marker, the connection and the rule's number).
+pub const SSL_RULE_REF: &str = "kubeify_ssl_";
+
+/// The `ref` prefix of the SSL rules this installation writes through
+/// `connection`: `kubeify_ssl_<marker>_<connection's first 8 hex>_`. Rules
+/// of other installations or connections never match it.
+#[must_use]
+pub fn ssl_rule_prefix(marker: &str, connection: Uuid) -> String {
+    let c = connection.simple().to_string();
+    format!("{SSL_RULE_REF}{marker}_{}_", &c[..8])
+}
 /// Longest expression Kubeify writes (Cloudflare allows 4096 characters).
 pub const MAX_EXPRESSION: usize = 3800;
 /// Description of Kubeify's SSL rules.
@@ -464,12 +561,12 @@ pub fn expression(hosts: &[String]) -> String {
     parts.join(" or ")
 }
 
-/// Kubeify's SSL rules for the proxied names of a zone: as few rules as
-/// fit, each at most [`MAX_EXPRESSION`] long (Cloudflare's Free plan
-/// allows 10 configuration rules per zone, so one rule per name would run
-/// out). `(ref, expression, hosts)`.
+/// Kubeify's SSL rules for the proxied names of a zone (`prefix`: from
+/// [`ssl_rule_prefix`]): as few rules as fit, each at most
+/// [`MAX_EXPRESSION`] long (Cloudflare's Free plan allows 10
+/// configuration rules per zone, so one rule per name would run out).
 #[must_use]
-pub fn ssl_rules(hosts: &[String]) -> Vec<Rule> {
+pub fn ssl_rules(prefix: &str, hosts: &[String]) -> Vec<Rule> {
     let mut sorted: Vec<String> = hosts.to_vec();
     sorted.sort();
     sorted.dedup();
@@ -493,7 +590,7 @@ pub fn ssl_rules(hosts: &[String]) -> Vec<Rule> {
         .enumerate()
         .map(|(i, hs)| Rule {
             id: None,
-            reference: Some(format!("{SSL_RULE_REF}{i}")),
+            reference: Some(format!("{prefix}{i}")),
             expression: expression(hs),
             description: Some(SSL_RULE_DESCRIPTION.into()),
             action: "set_config".into(),
@@ -503,12 +600,38 @@ pub fn ssl_rules(hosts: &[String]) -> Vec<Rule> {
         .collect()
 }
 
-/// Whether a rule is one of Kubeify's SSL rules.
+/// Whether a rule is one of the SSL rules with `prefix` (this
+/// installation's, through one connection).
 #[must_use]
-pub fn is_ssl_rule(r: &Rule) -> bool {
+pub fn is_ssl_rule(r: &Rule, prefix: &str) -> bool {
     r.reference
         .as_deref()
-        .is_some_and(|x| x.starts_with(SSL_RULE_REF))
+        .is_some_and(|x| x.starts_with(prefix))
+}
+
+/// Whether an enabled rule sets the SSL mode (any value): one after
+/// Kubeify's would decide the mode for the names it matches.
+#[must_use]
+pub fn sets_ssl(r: &Rule) -> bool {
+    r.enabled.unwrap_or(true)
+        && r.action == "set_config"
+        && r.action_parameters.get("ssl").is_some()
+}
+
+/// The host names the generated names' wildcard (`*.base`) stands for in
+/// an SSL rule: the wildcard itself only when `base` is a name of its own
+/// under the zone (Cloudflare's `wildcard` operator also matches deeper
+/// names, which then all belong to the instance's base), else the routed
+/// names it covers (`covers`), so other names directly under the zone are
+/// never touched.
+#[must_use]
+pub fn rule_names(wildcard: &str, zone: &str, covers: &[String]) -> Vec<String> {
+    let base = wildcard.trim_start_matches("*.");
+    if base != zone && base.ends_with(&format!(".{zone}")) {
+        vec![wildcard.to_owned()]
+    } else {
+        covers.to_vec()
+    }
 }
 
 /// Whether two rules say the same (ignoring IDs and versions).
@@ -564,9 +687,14 @@ mod tests {
                     "203.0.113.7".parse().unwrap(),
                     "2001:db8::7".parse().unwrap(),
                 ],
+                ingress: Some("ingress.example.com".into()),
             },
+            keep_proxied: false,
+            covers: Vec::new(),
         }
     }
+
+    const MARK: &str = "abcde12345";
 
     #[test]
     fn zones_follow_ownership() {
@@ -649,6 +777,20 @@ mod tests {
         let mut db = want("db.example.com", NameKind::Database, None);
         db.pref = Some(true);
         assert!(!proxied(&db, "example.com").0);
+        // A proxied record Kubeify adopted stays proxied under auto, also
+        // for deeper names, the ingress name and database domains; only
+        // an explicit Off turns it grey.
+        for (host, kind) in [
+            ("a.b.example.com", NameKind::Domain),
+            ("in.example.com", NameKind::Ingress),
+            ("db.example.com", NameKind::Database),
+        ] {
+            let mut k = want(host, kind, None);
+            k.keep_proxied = true;
+            assert!(proxied(&k, "example.com").0, "{host}");
+            k.pref = Some(false);
+            assert!(!proxied(&k, "example.com").0, "{host}");
+        }
         assert!(
             !proxied(
                 &want("in.example.com", NameKind::Ingress, None),
@@ -691,8 +833,21 @@ mod tests {
             content: content.into(),
             proxied: Some(proxied),
             ttl: Some(1),
-            comment: ours.then(|| comment(NameKind::Domain)),
+            comment: ours.then(|| comment(MARK, NameKind::Domain)),
             tags: vec![],
+        }
+    }
+
+    fn own<'a>(
+        stored: &'a BTreeSet<String>,
+        take_over: &'a BTreeSet<String>,
+        adoptable: &'a [Desired],
+    ) -> Ownership<'a> {
+        Ownership {
+            stored,
+            take_over,
+            marker: MARK,
+            adoptable,
         }
     }
 
@@ -705,20 +860,86 @@ mod tests {
             rec("4", "TXT", "v=spf1", false, false),
         ];
         let stored: BTreeSet<String> = ["3".to_owned()].into();
-        let f = classify(&found, &stored, false);
+        let none = BTreeSet::new();
+        let f = classify(&found, &own(&stored, &none, &[]));
         assert_eq!(
             f.ours.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["2", "3"]
         );
         assert_eq!(f.conflicts.len(), 1);
-        assert!(f.others);
-        let t = classify(&found, &BTreeSet::new(), true);
-        assert!(t.conflicts.is_empty() && t.ours.len() == 3);
+        assert!(f.others && !f.adopted);
+        // Take-over is exactly the approved IDs (one-shot, Sol #2): a
+        // record that appears later stays a conflict.
+        let approved: BTreeSet<String> = ["1".to_owned()].into();
+        let mut later = found.clone();
+        later.push(rec("5", "A", "198.51.100.1", false, false));
+        let t = classify(&later, &own(&none, &approved, &[]));
+        assert_eq!(
+            t.conflicts
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "5"]
+        );
+        assert_eq!(t.acquired.len(), 1);
+    }
+
+    /// Opus H1: another Kubeify installation's records are never this
+    /// one's, not even when they point where it would point the name.
+    #[test]
+    fn other_installations_records_are_conflicts() {
+        let mut theirs = rec("1", "A", "203.0.113.7", true, false);
+        theirs.comment = Some(super::super::client::owned_comment(
+            "zzzzz99999",
+            "app domain",
+        ));
+        let want = want("app.example.com", NameKind::Domain, None);
+        let adopt = adoptable(&want, false);
+        let none = BTreeSet::new();
+        let f = classify(std::slice::from_ref(&theirs), &own(&none, &none, &adopt));
+        assert!(f.ours.is_empty() && f.conflicts.len() == 1 && !f.adopted);
+        // Legacy marks (no installation marker) are only adopted like
+        // records nobody marked.
+        let mut legacy = theirs.clone();
+        legacy.comment = Some("Managed by Kubeify (app domain)".into());
+        let f = classify(std::slice::from_ref(&legacy), &own(&none, &none, &adopt));
+        assert!(f.adopted && f.ours.len() == 1);
+        legacy.content = "192.0.2.99".into();
+        let f = classify(&[legacy], &own(&none, &none, &adopt));
+        assert!(!f.adopted && f.conflicts.len() == 1);
+    }
+
+    /// Opus M3: records someone made that already point where Kubeify
+    /// would are adopted (all or nothing), keeping their proxy state.
+    #[test]
+    fn matching_records_are_adopted() {
+        let want = want("app.example.com", NameKind::Domain, None);
+        let adopt = adoptable(&want, false);
+        let none = BTreeSet::new();
+        // A proxied CNAME to the ingress name, or the servers' addresses.
+        for found in [
+            vec![rec("1", "CNAME", "ingress.example.com.", true, false)],
+            vec![
+                rec("1", "A", "203.0.113.7", true, false),
+                rec("2", "AAAA", "2001:DB8::7", true, false),
+            ],
+        ] {
+            let f = classify(&found, &own(&none, &none, &adopt));
+            assert!(f.adopted && f.conflicts.is_empty(), "{found:?}");
+            assert_eq!(f.acquired.len(), found.len());
+        }
+        // One record elsewhere: nothing is adopted.
+        let found = vec![
+            rec("1", "A", "203.0.113.7", true, false),
+            rec("2", "A", "192.0.2.50", true, false),
+        ];
+        let f = classify(&found, &own(&none, &none, &adopt));
+        assert!(!f.adopted && f.conflicts.len() == 2 && f.ours.is_empty());
     }
 
     #[test]
     fn changes_rewrite_in_place_and_delete_before_creating() {
-        let c = comment(NameKind::Domain);
+        let c = comment(MARK, NameKind::Domain);
         let a = Desired {
             record_type: "A".into(),
             content: "203.0.113.7".into(),
@@ -755,7 +976,7 @@ mod tests {
         assert!(
             matches!(&ch[..], [Change::Delete { id }, Change::Create { record }] if id == "1" && record.record_type == "CNAME")
         );
-        // Taken-over records get Kubeify's comment.
+        // Taken-over records get this installation's comment.
         let foreign = vec![rec("9", "A", "203.0.113.7", true, false)];
         let ch = changes("app.example.com", &[a], true, &c, &foreign);
         assert!(
@@ -768,16 +989,23 @@ mod tests {
         let hosts: Vec<String> = (0..300).map(|i| format!("app{i}.example.com")).collect();
         let mut with_wild = hosts.clone();
         with_wild.push("*.example.com".into());
-        let rules = ssl_rules(&with_wild);
+        let conn = Uuid::from_u128(0xfeed_0000_0000_0000_0000_0000_0000_0001);
+        let prefix = ssl_rule_prefix(MARK, conn);
+        assert_eq!(prefix, "kubeify_ssl_abcde12345_feed0000_");
+        let rules = ssl_rules(&prefix, &with_wild);
         assert!(rules.len() > 1 && rules.len() < 10, "{}", rules.len());
         for (i, r) in rules.iter().enumerate() {
             assert!(r.expression.len() <= MAX_EXPRESSION);
             assert_eq!(
                 r.reference.as_deref(),
-                Some(format!("{SSL_RULE_REF}{i}").as_str())
+                Some(format!("{prefix}{i}").as_str())
             );
             assert_eq!(r.action_parameters, json!({"ssl": "strict"}));
-            assert!(is_ssl_rule(r) && r.is_kubeify());
+            assert!(is_ssl_rule(r, &prefix) && r.is_kubeify());
+            // Opus H1: another installation's (or connection's) rules are
+            // never this one's.
+            assert!(!is_ssl_rule(r, &ssl_rule_prefix("zzzzz99999", conn)));
+            assert!(!is_ssl_rule(r, &ssl_rule_prefix(MARK, Uuid::from_u128(7))));
         }
         let all: String = rules.iter().map(|r| r.expression.clone()).collect();
         assert!(
@@ -787,7 +1015,16 @@ mod tests {
             expression(&["a.example.com".into(), "b.example.com".into()]),
             "(http.host in {\"a.example.com\" \"b.example.com\"})"
         );
-        assert!(ssl_rules(&[]).is_empty());
+        assert!(ssl_rules(&prefix, &[]).is_empty());
+        // Sol #9: the wildcard only stands for a base of its own; at the
+        // zone apex the rule lists the routed names it covers.
+        let covers = vec!["a.example.com".to_owned()];
+        assert_eq!(
+            rule_names("*.apps.example.com", "example.com", &covers),
+            ["*.apps.example.com"]
+        );
+        assert_eq!(rule_names("*.example.com", "example.com", &covers), covers);
+        assert!(sets_ssl(&rules[0]));
         assert!(same_rule(&rules[0], &rules[0].clone()));
     }
 }

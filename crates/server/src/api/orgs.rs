@@ -385,7 +385,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare (`reason: cloudflare_cleanup`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -497,6 +497,21 @@ pub async fn delete_org(
                 dedicated.join(", ")
             )),
             "dedicated_targets_remain",
+        ));
+    }
+    // Kubeify's objects at Cloudflare for its names (records, SSL rules,
+    // client and Origin CA certificates) are removed with the org's
+    // connections' tokens, which go with the org: wait until the
+    // reconciler (woken now) removed them (Opus L2).
+    if kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await? {
+        crate::cloudflare::dns::changed(&state);
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(
+                "Kubeify is still removing this organization's DNS records, SSL rules and \
+                 certificates at Cloudflare; try again in a minute"
+                    .to_owned(),
+            ),
+            "cloudflare_cleanup",
         ));
     }
     // Its secrets leave the agent command queue with it: pending commands

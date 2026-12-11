@@ -125,3 +125,135 @@ async fn the_embedded_schema_has_nothing_pending_after_a_full_run() {
         MigrationScope::All
     );
 }
+
+/// Cloudflare connections (n76) during an update (Sol #7, Opus L6): while
+/// the previous release still runs, a Cloudflare DNS provider it creates,
+/// rotates or deletes is mirrored into the connection with the same ID
+/// (never managing DNS); the contract migrations keep the connections and
+/// drop the mirror.
+#[tokio::test]
+async fn previous_release_cloudflare_providers_are_mirrored_until_contract() {
+    let db = TestDatabase::start().await.unwrap();
+    let t = Duration::from_secs(60);
+    migrate::run_with(
+        &db.pool,
+        t,
+        migrate::restrict(migrate::migrator(), MigrationScope::Expand),
+    )
+    .await
+    .unwrap();
+    let conn = |id: uuid::Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Vec<u8>, String, bool, String)>(
+                "SELECT token, token_format, manage_dns, status FROM cloudflare_connections WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Created by the previous release: copied, DNS management off.
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, zones, credentials)
+         VALUES ($1, 'cf', 'cloudflare', '{example.com}', '\\x01')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (token, format, manage, status) = conn(id).await.expect("mirrored");
+    assert_eq!(token, [1]);
+    assert_eq!(format, "dns_provider");
+    assert!(!manage, "a migrated provider never starts managing DNS");
+    assert_eq!(status, "unchecked");
+    // A connection checked since keeps its state until the token changes.
+    sqlx::query(
+        "UPDATE cloudflare_connections SET status = 'ok', token_format = 'token' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE dns_providers SET last_test_ok = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(conn(id).await.unwrap().3, "ok");
+    // Rotated by the previous release: the connection takes the new token.
+    sqlx::query("UPDATE dns_providers SET credentials = '\\x02' WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (token, format, _, status) = conn(id).await.unwrap();
+    assert_eq!(token, [2]);
+    assert_eq!(format, "dns_provider");
+    assert_eq!(status, "unchecked");
+    // Other kinds are not mirrored.
+    let r53 = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, credentials) VALUES ($1, 'r53', 'route53', '\\x03')",
+    )
+    .bind(r53)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(conn(r53).await.is_none());
+    // Deleted by the previous release: gone, unless it manages DNS.
+    sqlx::query("DELETE FROM dns_providers WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(conn(id).await.is_none());
+    let kept = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, credentials) VALUES ($1, 'cf2', 'cloudflare', '\\x04')",
+    )
+    .bind(kept)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE cloudflare_connections SET manage_dns = TRUE WHERE id = $1")
+        .bind(kept)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM dns_providers WHERE id = $1")
+        .bind(kept)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(conn(kept).await.is_some(), "a managing connection stays");
+    // One more provider left for the contract.
+    let last = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, credentials) VALUES ($1, 'cf3', 'cloudflare', '\\x05')",
+    )
+    .bind(last)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Contract: providers go, connections stay, the mirror goes.
+    migrate::run_with(
+        &db.pool,
+        t,
+        migrate::restrict(migrate::migrator(), MigrationScope::All),
+    )
+    .await
+    .unwrap();
+    let (_, _, manage, _) = conn(last).await.expect("kept by the contract");
+    assert!(!manage);
+    let mirror: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_trigger WHERE tgname = 'kubeify_cloudflare_provider_mirror'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(mirror, 0);
+    assert!(migrate::pending(&db.pool).await.unwrap().is_empty());
+}

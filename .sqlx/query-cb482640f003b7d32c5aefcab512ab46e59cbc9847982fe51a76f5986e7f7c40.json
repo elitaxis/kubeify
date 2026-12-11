@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cloudflare_zone_state\n               (zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,\n                rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca, aop_certs,\n                aop_hosts)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13, $14, $15)\n           ON CONFLICT (zone_id, connection_id) DO UPDATE\n           SET zone_name = $3, aop = $4, aop_detail = $5, ssl_mode = $6,\n               ruleset_id = $7, rules = $8, rules_state = $9, rules_detail = $10,\n               updated_at = now(), refreshed_at = $11, aop_mode = $12, aop_ca = $13,\n               aop_certs = $14, aop_hosts = $15",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb482640f003b7d32c5aefcab512ab46e59cbc9847982fe51a76f5986e7f7c40"
+}

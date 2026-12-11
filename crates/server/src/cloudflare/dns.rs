@@ -127,6 +127,14 @@ async fn run(state: AppState, leadership: Leadership) {
         }
         tokio::select! {
             () = leadership.lost() => break,
+            r = super::evidence::refresh(&state) => {
+                if let Err(e) = r {
+                    tracing::warn!(error = %e, "Cloudflare proxy evidence refresh failed");
+                }
+            }
+        }
+        tokio::select! {
+            () = leadership.lost() => break,
             () = wake_notify().notified() => {
                 // Coalesce bursts (a deploy kicks several servers).
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -192,18 +200,23 @@ async fn managing(state: &AppState) -> Result<Vec<Connection>, CoreError> {
         db::list_names(&state.pool)
             .await?
             .into_iter()
-            .filter(|n| n.kind == NameKind::Fallback.as_str())
+            .filter(|n| n.kind == NameKind::Fallback.as_str() && n.state != "released")
             .map(|n| n.connection_id),
     );
     let mut out = Vec::new();
     for id in ids {
-        if let Some(c) = conn_db::get_connection(&state.pool, id).await?
-            && matches!(c.status.as_str(), "ok" | "limited")
-        {
+        if let Some(c) = healthy(state, id).await? {
             out.push(c);
         }
     }
     Ok(out)
+}
+
+/// A connection whose token works (whether or not it manages DNS).
+async fn healthy(state: &AppState, id: Uuid) -> Result<Option<Connection>, CoreError> {
+    Ok(conn_db::get_connection(&state.pool, id)
+        .await?
+        .filter(|c| matches!(c.status.as_str(), "ok" | "limited")))
 }
 
 fn zone_views(conns: &[Connection]) -> Vec<ZoneView> {
@@ -243,7 +256,25 @@ async fn addresses(state: &AppState, servers: &[ServerId]) -> BTreeMap<ServerId,
 }
 
 /// Every name Kubeify wants a record for (zones not picked yet).
+///
+/// # Errors
+///
+/// Database errors.
 pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
+    let existing: BTreeMap<String, DnsName> = db::list_names(&state.pool)
+        .await?
+        .into_iter()
+        .map(|n| (n.hostname.clone(), n))
+        .collect();
+    wanted_with(state, &existing).await
+}
+
+/// [`wanted`] with the stored rows (for what Kubeify adopted and whether
+/// the ingress host name is proxied now).
+async fn wanted_with(
+    state: &AppState,
+    existing: &BTreeMap<String, DnsName>,
+) -> Result<Vec<Want>, CoreError> {
     let mut conn = state
         .pool
         .acquire()
@@ -296,7 +327,17 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
     let ingress_name = settings
         .ingress_hostname
         .clone()
-        .filter(|_| settings.route_from_any_server);
+        .filter(|_| settings.route_from_any_server && ingress_on);
+    // Proxied names CNAME to the ingress host name only while Cloudflare
+    // proxies it (and Kubeify means it to stay so): a DNS-only target's
+    // records would list the servers' addresses (Opus M2). Otherwise they
+    // get the servers' addresses themselves, proxied.
+    let cname = ingress_name.clone().filter(|i| {
+        existing
+            .get(i)
+            .is_some_and(|n| n.proxied_live && n.proxied && n.state != "released")
+    });
+    let keep = |h: &str| existing.get(h).is_some_and(|n| n.keep_proxied);
     let sslip = |h: &str| crate::routing::origin::sslip_name(&settings, h);
     let mut out: Vec<Want> = Vec::new();
     let mut push = |w: Want| {
@@ -304,9 +345,12 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             out.push(w);
         }
     };
-    if let Some(i) = &ingress_name
-        && ingress_on
-    {
+    let target = |cname: Option<String>, addresses: Vec<IpAddr>| Target {
+        cname,
+        addresses,
+        ingress: ingress_name.clone(),
+    };
+    if let Some(i) = &ingress_name {
         push(Want {
             hostname: i.clone(),
             kind: NameKind::Ingress,
@@ -318,10 +362,12 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             target: Target {
                 cname: None,
                 addresses: ingress_addrs.clone(),
+                ingress: None,
             },
+            keep_proxied: keep(i),
+            covers: Vec::new(),
         });
     }
-    let cname = ingress_name.clone().filter(|_| ingress_on);
     let cp_addrs = pick(&control_planes);
     for (kind, name) in [
         (NameKind::Panel, settings.panel_domain.clone()),
@@ -332,6 +378,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
     ] {
         if let Some(n) = name {
             push(Want {
+                keep_proxied: keep(&n),
                 hostname: n,
                 kind,
                 org_id: None,
@@ -339,10 +386,8 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
                 pref: prefs.panel,
                 instance_ok: true,
                 connection: None,
-                target: Target {
-                    cname: None,
-                    addresses: cp_addrs.clone(),
-                },
+                target: target(None, cp_addrs.clone()),
+                covers: Vec::new(),
             });
         }
     }
@@ -351,44 +396,46 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
     // own record pointing at its server).
     let base = settings.preview_base_domain.clone();
     let base_managed = base.is_some() && ingress_on;
+    let directly_under = |h: &str| {
+        base.as_ref().is_some_and(|b| {
+            h.strip_suffix(&format!(".{b}"))
+                .is_some_and(|l| !l.contains('.'))
+        })
+    };
     if let Some(b) = base.as_ref().filter(|_| base_managed) {
+        let wild = format!("*.{b}");
+        let covers: Vec<String> = routed
+            .iter()
+            .filter(|r| !r.database && directly_under(&r.hostname))
+            .map(|r| r.hostname.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         push(Want {
-            hostname: format!("*.{b}"),
+            keep_proxied: keep(&wild),
+            hostname: wild,
             kind: NameKind::Base,
             org_id: None,
             domain_id: None,
             pref: prefs.base,
             instance_ok: true,
             connection: None,
-            target: Target {
-                cname: cname.clone(),
-                addresses: ingress_addrs.clone(),
-            },
+            target: target(cname.clone(), ingress_addrs.clone()),
+            covers,
         });
     }
     for r in &routed {
         let under_base = base
             .as_ref()
             .is_some_and(|b| crate::certs::acme::under_base(&r.hostname, b));
-        let directly_under = base.as_ref().is_some_and(|b| {
-            r.hostname
-                .strip_suffix(&format!(".{b}"))
-                .is_some_and(|l| !l.contains('.'))
-        });
-        if base_managed && directly_under && !r.database {
+        if base_managed && directly_under(&r.hostname) && !r.database {
             continue;
         }
         let own: Vec<IpAddr> = addr.get(&r.server_id).copied().into_iter().collect();
-        let target = if r.database || !ingress_on {
-            Target {
-                cname: None,
-                addresses: own,
-            }
+        let t = if r.database || !ingress_on {
+            target(None, own)
         } else {
-            Target {
-                cname: cname.clone(),
-                addresses: ingress_addrs.clone(),
-            }
+            target(cname.clone(), ingress_addrs.clone())
         };
         let kind = if r.database {
             NameKind::Database
@@ -414,10 +461,13 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             pref,
             instance_ok: under_base || single,
             connection: None,
-            target: target.clone(),
+            target: t.clone(),
+            keep_proxied: keep(&r.hostname),
+            covers: Vec::new(),
         });
         if let Some(a) = alias {
             push(Want {
+                keep_proxied: keep(&a),
                 hostname: a,
                 kind: NameKind::Alias,
                 org_id: Some(r.org_id),
@@ -425,24 +475,25 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
                 pref: r.proxied,
                 instance_ok: under_base || single,
                 connection: None,
-                target,
+                target: t,
+                covers: Vec::new(),
             });
         }
     }
     // Fallback origins of zones used for customer domains (n79): Kubeify's
     // own record while the zone has none of someone else's (and until the
     // one Kubeify set is removed at Cloudflare), through the connection
-    // customer domains use. Always proxied.
+    // customer domains use. Always proxied: a CNAME to the ingress host
+    // name while that is proxied, else the servers' addresses; without
+    // route from any server, a CNAME to the origin domain (proxied: the
+    // customer domains' setup requires it).
     for z in &saas_zones {
         let wanted = z.fallback_set || (z.origin_hostname.is_some() && z.fallback_origin.is_none());
         if !wanted {
             continue;
         }
-        let target = if ingress_on {
-            Target {
-                cname: cname.clone(),
-                addresses: ingress_addrs.clone(),
-            }
+        let t = if ingress_on {
+            target(cname.clone(), ingress_addrs.clone())
         } else {
             let origin = z.origin_hostname.clone();
             let own: Vec<IpAddr> = origin
@@ -451,10 +502,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
                 .and_then(|r| addr.get(&r.server_id).copied())
                 .into_iter()
                 .collect();
-            Target {
-                cname: origin,
-                addresses: own,
-            }
+            target(origin, own)
         };
         push(Want {
             hostname: crate::cloudflare::saas::fallback_name(&z.zone_name),
@@ -464,7 +512,9 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             pref: Some(true),
             instance_ok: false,
             connection: Some(z.connection_id),
-            target,
+            target: t,
+            keep_proxied: false,
+            covers: Vec::new(),
         });
     }
     Ok(out)
@@ -488,19 +538,25 @@ impl CertView {
         })
     }
 
-    /// Whether every Traefik routing `host` confirmed a certificate set
-    /// with a usable certificate covering it that `accept` likes (a name
-    /// nothing routes yet has nothing to wait for).
+    /// Whether every Traefik routing `want`'s name (a wildcard: every
+    /// routed name it covers, Sol #9) confirmed a certificate set with a
+    /// usable certificate covering it that `accept` likes (a name nothing
+    /// routes yet has nothing to wait for).
     async fn delivered(
         &self,
         state: &AppState,
-        host: &str,
+        want: &Want,
         accept: impl Fn(&Certificate) -> bool,
     ) -> Result<bool, kubeify_db::DbError> {
-        if host.starts_with("*.") {
+        let names: Vec<String> = if want.hostname.starts_with("*.") {
+            want.covers.clone()
+        } else {
+            vec![want.hostname.clone()]
+        };
+        if names.is_empty() {
             return Ok(true);
         }
-        let routed = certs_db::routed_hosts_named(&state.pool, &[host.to_owned()]).await?;
+        let routed = certs_db::routed_hosts_named(&state.pool, &names).await?;
         Ok(routed.iter().all(|r| {
             self.dists
                 .iter()
@@ -513,7 +569,7 @@ impl CertView {
                                     && select::usable(c, self.now)
                                     && select::served_names(c)
                                         .iter()
-                                        .any(|p| select::covers(p, host))
+                                        .any(|p| select::covers(p, &r.hostname))
                                     && accept(c)
                             })
                         })
@@ -522,15 +578,21 @@ impl CertView {
     }
 }
 
-/// Whether every server routing `host` serves a routing document that no
-/// longer requires Cloudflare's client certificate for it: the document
-/// as it is now built leaves the name out, it is the one stored (same
-/// hash) and its agent confirmed that revision.
-async fn client_auth_dropped(state: &AppState, host: &str) -> Result<bool, CoreError> {
-    if host.starts_with("*.") {
+/// Whether every server routing `want`'s name (a wildcard: the names it
+/// covers) serves a routing document that no longer requires a Cloudflare
+/// client certificate for it: the document as it is now built leaves the
+/// name out, it is the one stored (same hash) and its agent confirmed that
+/// revision.
+async fn client_auth_dropped(state: &AppState, want: &Want) -> Result<bool, CoreError> {
+    let names: Vec<String> = if want.hostname.starts_with("*.") {
+        want.covers.clone()
+    } else {
+        vec![want.hostname.clone()]
+    };
+    if names.is_empty() {
         return Ok(true);
     }
-    let rows = certs_db::routed_hosts_routing(&state.pool, &[host.to_owned()]).await?;
+    let rows = certs_db::routed_hosts_routing(&state.pool, &names).await?;
     let servers: BTreeSet<ServerId> = rows.iter().map(|r| r.server_id).collect();
     let mut conn = state
         .pool
@@ -539,12 +601,12 @@ async fn client_auth_dropped(state: &AppState, host: &str) -> Result<bool, CoreE
         .map_err(kubeify_db::DbError::from)?;
     for server in servers {
         let doc = crate::routing::document(state, &mut conn, server).await?;
-        if doc
-            .spec
-            .cloudflare
-            .as_ref()
-            .is_some_and(|c| c.client_auth.iter().any(|h| h == host))
-        {
+        if doc.spec.cloudflare.as_ref().is_some_and(|c| {
+            names.iter().any(|n| {
+                c.client_auth.iter().any(|h| h == n)
+                    || c.client_auth_groups.iter().any(|g| g.hosts.contains(n))
+            })
+        }) {
             return Ok(false);
         }
         let Some(row) = kubeify_db::routing::server_routing(&mut *conn, server).await? else {
@@ -564,15 +626,50 @@ pub struct PassOutcome {
     pub synced: usize,
     /// Names whose records were removed.
     pub removed: usize,
-    /// Some name's proxy state at Cloudflare changed.
+    /// Some name's proxy state at Cloudflare changed (or what the edges
+    /// must check for it: Authenticated Origin Pulls).
     pub proxy_changed: bool,
 }
+
+/// A name the pass works on.
+struct Item {
+    want: Want,
+    proxied: bool,
+    why: Option<String>,
+    row: DnsName,
+    changed: bool,
+}
+
+/// Names of one zone, through one connection.
+#[derive(Default)]
+struct Group {
+    items: Vec<Item>,
+    released: Vec<DnsName>,
+}
+
+/// IDs in a stored list (`["id", ...]` or `[{"id": ...}, ...]`).
+fn ids_of(v: &Value) -> BTreeSet<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Zone settings and rules are read again this often while Kubeify
+/// proxies names in the zone (Authenticated Origin Pulls turned off at
+/// Cloudflare, rules edited: Opus L4, Sol #10), else every
+/// [`ZONE_REFRESH`].
+pub const ZONE_REFRESH_ACTIVE: time::Duration = DRIFT_INTERVAL;
 
 /// One reconcile pass.
 ///
 /// # Errors
 ///
 /// Database errors (Cloudflare's answers end up in each name's state).
+#[allow(clippy::too_many_lines)]
 pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
     let mut out = PassOutcome::default();
     let conns = managing(state).await?;
@@ -581,16 +678,20 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         .into_iter()
         .map(|n| (n.hostname.clone(), n))
         .collect();
+    let states: BTreeMap<(String, Uuid), ZoneState> = db::list_zone_states(&state.pool)
+        .await?
+        .into_iter()
+        .map(|z| ((z.zone_id.clone(), z.connection_id), z))
+        .collect();
     // Nothing to manage and nothing managed: no further queries (most
     // instances have no Cloudflare connection).
-    if conns.is_empty()
-        && existing.is_empty()
-        && db::list_zone_states(&state.pool).await?.is_empty()
-    {
+    if conns.is_empty() && existing.is_empty() && states.is_empty() {
         return Ok(out);
     }
+    let marker = db::instance_marker(&state.pool).await?;
     let zones = zone_views(&conns);
-    let wants = wanted(state).await?;
+    let wants = wanted_with(state, &existing).await?;
+    let wanted_hosts: BTreeSet<String> = wants.iter().map(|w| w.hostname.clone()).collect();
     let single = single_org(&state.pool).await?;
     let base = kubeify_db::routing::settings(&state.pool)
         .await?
@@ -601,16 +702,8 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         .map(|z| z.zone_id)
         .collect();
     let mut certs_changed = false;
-    // 1. What is wanted, per zone.
-    struct Item {
-        want: Want,
-        view: ZoneView,
-        proxied: bool,
-        why: Option<String>,
-        row: DnsName,
-        changed: bool,
-    }
-    let mut by_zone: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+    // 1. What is wanted, per zone and connection.
+    let mut groups: BTreeMap<(String, Uuid), Group> = BTreeMap::new();
     let mut kept: BTreeSet<String> = BTreeSet::new();
     for w in wants {
         let Some(view) = plan::pick_zone(&w, &zones).cloned() else {
@@ -654,7 +747,8 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             row.records = prev.records.clone();
             row.proxied_live = prev.proxied_live;
             row.conflicts = prev.conflicts.clone();
-            row.take_over = prev.take_over;
+            row.take_over_ids = prev.take_over_ids.clone();
+            row.keep_proxied = prev.keep_proxied;
             row.synced_at = prev.synced_at;
             row.updated_at = prev.updated_at;
             certs_changed |= prev.cert_mode != cert_mode || changed;
@@ -665,22 +759,68 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             row.state = "pending".into();
             row.records = json!([]);
             row.conflicts = json!([]);
+            row.take_over_ids = json!([]);
             certs_changed = true;
         }
         kept.insert(w.hostname.clone());
-        by_zone.entry(view.zone.id.clone()).or_default().push(Item {
-            want: w,
-            view,
-            proxied,
-            why,
-            row,
-            changed,
-        });
+        groups
+            .entry((view.zone.id.clone(), view.connection_id))
+            .or_default()
+            .items
+            .push(Item {
+                want: w,
+                proxied,
+                why,
+                row,
+                changed,
+            });
     }
-    // 2. Names no longer wanted: their records go (while the connection
-    //    still manages them; otherwise Kubeify just forgets them).
+    // 2. Names not picked this time.
+    let mut released: Vec<DnsName> = Vec::new();
     for (host, row) in &existing {
         if kept.contains(host) {
+            continue;
+        }
+        if row.state == "released" {
+            if wanted_hosts.contains(host) {
+                released.push(row.clone());
+            } else {
+                // Not routed any more: nothing to keep in use for it (its
+                // records stay at Cloudflare as they are).
+                db::delete_name(&state.pool, host).await?;
+                certs_changed = true;
+                out.proxy_changed |= row.proxied_live;
+            }
+            continue;
+        }
+        let fallback = row.kind == NameKind::Fallback.as_str();
+        if wanted_hosts.contains(host) && !row.proxied_live {
+            // Not proxied: nothing to keep in use for it; Kubeify only
+            // forgets it (the records stay; recognised by their IDs or
+            // marker when picked again).
+            db::delete_name(&state.pool, host).await?;
+            certs_changed = true;
+            continue;
+        }
+        if wanted_hosts.contains(host) {
+            // Still routed, but Kubeify lost write authority (the
+            // connection stopped managing DNS, fails its check, no longer
+            // lists the zone, or a second org appeared while an instance
+            // connection held an org's name): the records stay as they are
+            // and the name is only observed, so a proxied name keeps its
+            // Origin CA certificate and HTTPS (Sol #4). Picked again later,
+            // its records are recognised by their stored IDs.
+            let why = if conns.iter().any(|c| c.id == row.connection_id) {
+                "Kubeify no longer manages this record (its connection stopped managing DNS, or another owner's connection must manage it); the record stays at Cloudflare as it is"
+            } else {
+                "Kubeify cannot reach this record's Cloudflare connection; the record stays at Cloudflare as it is"
+            };
+            db::release_name(&state.pool, host, why).await?;
+            certs_changed = true;
+            let mut r = row.clone();
+            r.state = "released".into();
+            r.proxied = r.proxied_live;
+            released.push(r);
             continue;
         }
         // The records go only when the name itself is gone (domain removed,
@@ -691,11 +831,6 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         let zone_listed = conns.iter().any(|c| {
             c.id == row.connection_id && parse_zones(&c.zones).iter().any(|z| z.id == row.zone_id)
         });
-        // Also only forgotten: names of a connection that stopped managing
-        // DNS (fallback origins aside), and an org's names an instance
-        // connection kept while the instance had a single org (a second
-        // org appeared: the org connects its own token, n78).
-        let fallback = row.kind == NameKind::Fallback.as_str();
         let left_single_org = !single
             && row.org_id.is_some()
             && !fallback
@@ -733,61 +868,173 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             }
         }
     }
-    // 3. Per zone: AOP, SSL rules, then the names.
-    let view = CertView::load(state).await?;
+    // Released names: observed (read-only through their connection when it
+    // still works, else by lookup); one Cloudflare no longer proxies is
+    // forgotten.
     let now = OffsetDateTime::now_utc();
-    let states: BTreeMap<String, ZoneState> = db::list_zone_states(&state.pool)
-        .await?
-        .into_iter()
-        .map(|z| (z.zone_id.clone(), z))
-        .collect();
-    for (zone_id, items) in &by_zone {
-        let Some(first) = items.first() else { continue };
-        let Some(c) = conns.iter().find(|c| c.id == first.view.connection_id) else {
+    for row in released {
+        let live = if row.synced_at.is_some_and(|t| t > now - RELEASED_RECHECK) {
+            row.proxied_live
+        } else {
+            let live = observe(state, &row).await;
+            if live {
+                out.proxy_changed |= db::observe_released(&state.pool, &row.hostname, true).await?;
+            } else {
+                db::delete_name(&state.pool, &row.hostname).await?;
+                certs_changed = true;
+                out.proxy_changed |= row.proxied_live;
+            }
+            live
+        };
+        if live {
+            groups
+                .entry((row.zone_id.clone(), row.connection_id))
+                .or_default()
+                .released
+                .push(row);
+        }
+    }
+    // 3. Per zone and connection: zone settings, SSL rules, Authenticated
+    //    Origin Pulls, then the names, each through its own connection
+    //    (Sol #1: one owner's token never writes another owner's names).
+    let view = CertView::load(state).await?;
+    let mut done: BTreeSet<(String, Uuid)> = BTreeSet::new();
+    for ((zone_id, conn_id), group) in &groups {
+        let Some(c) = (match conns.iter().find(|c| c.id == *conn_id) {
+            Some(c) => Some(c.clone()),
+            None => healthy(state, *conn_id).await?,
+        }) else {
             continue;
         };
-        let client = match client_for(state, c).await {
+        let Some(zone) = parse_zones(&c.zones).into_iter().find(|z| z.id == *zone_id) else {
+            continue;
+        };
+        let client = match client_for(state, &c).await {
             Ok(cl) => cl,
             Err(e) => {
                 tracing::warn!(connection = %c.id, error = %e, "cannot open a Cloudflare token");
                 continue;
             }
         };
-        let zone = &first.view.zone;
-        // Fallback origins carry no requests of their own: no SSL rule, and
-        // they alone do not turn Authenticated Origin Pulls on.
-        let proxied_hosts: Vec<String> = items
+        done.insert((zone_id.clone(), *conn_id));
+        let mut zs = states
+            .get(&(zone_id.clone(), *conn_id))
+            .cloned()
+            .unwrap_or_else(|| new_zone_state(zone_id, c.id, &zone.name));
+        zs.zone_name.clone_from(&zone.name);
+        // Names Kubeify proxies (or means to) here; fallback origins carry
+        // no requests of their own (no SSL rule, no client certificate).
+        let proxied_items: Vec<&Item> = group
+            .items
             .iter()
             .filter(|i| i.proxied && i.row.state != "conflict" && i.want.kind != NameKind::Fallback)
-            .map(|i| i.want.hostname.clone())
             .collect();
-        let mut zs = states.get(zone_id).cloned().unwrap_or_else(|| ZoneState {
-            zone_id: zone_id.clone(),
-            connection_id: c.id,
-            zone_name: zone.name.clone(),
-            aop: "unknown".into(),
-            aop_detail: None,
-            ssl_mode: None,
-            ruleset_id: None,
-            rules: json!([]),
-            rules_state: "none".into(),
-            rules_detail: None,
-            updated_at: OffsetDateTime::UNIX_EPOCH,
-        });
-        zs.connection_id = c.id;
-        zs.zone_name.clone_from(&zone.name);
-        let refresh = zs.updated_at < now - ZONE_REFRESH
-            || items.iter().any(|i| i.changed || i.row.state == "pending");
+        // SSL rule names: a name proxied now only once a certificate for it
+        // is in place (the rule makes Cloudflare check it); released names
+        // keep theirs while Cloudflare proxies them (Sol #4).
+        let mut rule_hosts_wanted: Vec<String> = Vec::new();
+        for i in &proxied_items {
+            let names = if i.want.hostname.starts_with("*.") {
+                plan::rule_names(&i.want.hostname, &zone.name, &i.want.covers)
+            } else {
+                vec![i.want.hostname.clone()]
+            };
+            if !i.row.proxied_live || view.delivered(state, &i.want, |_| true).await? {
+                rule_hosts_wanted.extend(names);
+            } else {
+                // Keep what an earlier pass already covered.
+                let had = rule_hosts(&zs);
+                rule_hosts_wanted.extend(names.into_iter().filter(|n| had.contains(n)));
+            }
+        }
+        for r in &group.released {
+            if r.hostname.starts_with("*.") {
+                rule_hosts_wanted.extend(
+                    rule_hosts(&zs)
+                        .into_iter()
+                        .filter(|h| select::covers(&r.hostname, h) || h == &r.hostname),
+                );
+            } else {
+                rule_hosts_wanted.push(r.hostname.clone());
+            }
+        }
+        rule_hosts_wanted.sort();
+        rule_hosts_wanted.dedup();
+        let aop_hosts: Vec<String> = proxied_items
+            .iter()
+            .flat_map(|i| {
+                if i.want.hostname.starts_with("*.") {
+                    i.want.covers.clone()
+                } else {
+                    vec![i.want.hostname.clone()]
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let interval = if proxied_items.is_empty() && group.released.is_empty() {
+            ZONE_REFRESH
+        } else {
+            ZONE_REFRESH_ACTIVE
+        };
+        let refresh = zs.refreshed_at.is_none_or(|t| t < now - interval)
+            || group
+                .items
+                .iter()
+                .any(|i| i.changed || i.row.state == "pending");
+        let aop_before = (
+            zs.aop.clone(),
+            zs.aop_mode.clone(),
+            zs.aop_ca.clone(),
+            zs.aop_hosts.clone(),
+        );
         if refresh || zs.aop == "unknown" {
-            zone_settings(state, &client, zone, !proxied_hosts.is_empty(), &mut zs).await;
+            zone_settings(state, &client, &zone, !proxied_items.is_empty(), &mut zs).await;
         }
-        let want_rules: Vec<Rule> = plan::ssl_rules(&proxied_hosts);
+        let prefix = plan::ssl_rule_prefix(&marker, c.id);
+        let want_rules: Vec<Rule> = plan::ssl_rules(&prefix, &rule_hosts_wanted);
         if refresh || rules_differ(&zs, &want_rules) {
-            sync_rules(&client, zone, &want_rules, &proxied_hosts, &mut zs).await;
+            sync_rules(
+                &client,
+                &zone,
+                &prefix,
+                &want_rules,
+                &rule_hosts_wanted,
+                &mut zs,
+            )
+            .await;
         }
+        let pool = state.pool.clone();
+        super::aop::sync(
+            &super::aop::Sync {
+                client: &client,
+                zone: &zone,
+                marker: &marker,
+                hosts: &aop_hosts,
+                drift: refresh,
+                enabled: state.config.cloudflare.authenticated_origin_pulls,
+            },
+            &mut zs,
+            |z| {
+                let pool = pool.clone();
+                async move {
+                    if let Err(e) = db::put_zone_state(&pool, &z).await {
+                        tracing::warn!(error = %e, "cannot store a zone's client certificates");
+                    }
+                }
+            },
+        )
+        .await;
+        out.proxy_changed |= aop_before
+            != (
+                zs.aop.clone(),
+                zs.aop_mode.clone(),
+                zs.aop_ca.clone(),
+                zs.aop_hosts.clone(),
+            );
         db::put_zone_state(&state.pool, &zs).await?;
         let covered = rule_hosts(&zs);
-        for item in items {
+        for item in &group.items {
             let due = item.changed
                 || match item.row.state.as_str() {
                     "pending" => true,
@@ -804,12 +1051,19 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             if !due {
                 continue;
             }
+            let ssl_covered = if item.want.hostname.starts_with("*.") {
+                let names = plan::rule_names(&item.want.hostname, &zone.name, &item.want.covers);
+                names.iter().all(|n| covered.contains(n))
+            } else {
+                covered.contains(&item.want.hostname)
+            };
             let ctx = NameCtx {
-                zone,
+                zone: &zone,
                 zone_state: &zs,
-                ssl_covered: covered.contains(&item.want.hostname),
+                ssl_covered,
                 proxied: item.proxied,
                 why: item.why.as_deref(),
+                marker: &marker,
             };
             match sync_name(state, &client, &view, &item.want, &item.row, &ctx).await {
                 Ok(changed) => {
@@ -836,23 +1090,60 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             }
         }
     }
-    // 4. Zones Kubeify no longer has names in: its SSL rules go.
-    for (zone_id, zs) in &states {
-        if by_zone.contains_key(zone_id) {
+    // 4. Zones Kubeify no longer has names in (through a connection): its
+    //    SSL rules and client certificates go, through that connection.
+    //    Without a working connection the state stays (the record of what
+    //    is left at Cloudflare) unless nothing is left.
+    for (key, zs) in &states {
+        if done.contains(key) || groups.contains_key(key) {
             continue;
         }
-        if let Some(c) = conns.iter().find(|c| c.id == zs.connection_id)
-            && let Ok(client) = client_for(state, c).await
-            && let Some(zone) = parse_zones(&c.zones).into_iter().find(|z| z.id == *zone_id)
-        {
-            let mut z = zs.clone();
-            sync_rules(&client, &zone, &[], &[], &mut z).await;
-            if z.rules_state == "error" {
-                db::put_zone_state(&state.pool, &z).await?;
-                continue;
+        let empty = zs.rules.as_array().is_none_or(Vec::is_empty)
+            && zs.aop_certs.as_array().is_none_or(Vec::is_empty)
+            && zs
+                .aop_hosts
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty);
+        let c = healthy(state, zs.connection_id).await?;
+        let zone = c.as_ref().and_then(|c| {
+            parse_zones(&c.zones)
+                .into_iter()
+                .find(|z| z.id == zs.zone_id)
+        });
+        let client = match &c {
+            Some(c) => client_for(state, c).await.ok(),
+            None => None,
+        };
+        let (Some(zone), Some(client)) = (zone, client) else {
+            if empty {
+                db::delete_zone_state(&state.pool, &zs.zone_id, zs.connection_id).await?;
             }
+            continue;
+        };
+        let mut z = zs.clone();
+        let prefix = plan::ssl_rule_prefix(&marker, zs.connection_id);
+        sync_rules(&client, &zone, &prefix, &[], &[], &mut z).await;
+        super::aop::sync(
+            &super::aop::Sync {
+                client: &client,
+                zone: &zone,
+                marker: &marker,
+                hosts: &[],
+                drift: false,
+                enabled: state.config.cloudflare.authenticated_origin_pulls,
+            },
+            &mut z,
+            |_| async {},
+        )
+        .await;
+        let clean = z.rules_state != "error"
+            && z.rules.as_array().is_none_or(Vec::is_empty)
+            && z.aop_certs.as_array().is_none_or(Vec::is_empty);
+        if clean {
+            db::delete_zone_state(&state.pool, &zs.zone_id, zs.connection_id).await?;
+        } else {
+            db::put_zone_state(&state.pool, &z).await?;
         }
-        db::delete_zone_state(&state.pool, zone_id).await?;
     }
     if out.proxy_changed {
         crate::routing::kick_all(state);
@@ -866,6 +1157,55 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         certs_db::notify_changed(&mut conn).await?;
     }
     Ok(out)
+}
+
+/// A released name is observed again this often.
+pub const RELEASED_RECHECK: time::Duration = time::Duration::minutes(10);
+
+fn new_zone_state(zone_id: &str, connection: Uuid, name: &str) -> ZoneState {
+    ZoneState {
+        zone_id: zone_id.to_owned(),
+        connection_id: connection,
+        zone_name: name.to_owned(),
+        aop: "unknown".into(),
+        aop_detail: None,
+        ssl_mode: None,
+        ruleset_id: None,
+        rules: json!([]),
+        rules_state: "none".into(),
+        rules_detail: None,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+        refreshed_at: None,
+        aop_mode: "none".into(),
+        aop_ca: None,
+        aop_certs: json!([]),
+        aop_hosts: json!({}),
+    }
+}
+
+/// Whether Cloudflare proxies a released name now: its records read
+/// through its connection while that still works and holds the zone, else
+/// a lookup resolving only to Cloudflare's addresses.
+async fn observe(state: &AppState, row: &DnsName) -> bool {
+    if let Ok(Some(c)) = healthy(state, row.connection_id).await
+        && parse_zones(&c.zones).iter().any(|z| z.id == row.zone_id)
+        && let Ok(client) = client_for(state, &c).await
+    {
+        let filter = DnsRecordFilter {
+            name: Some(row.hostname.clone()),
+            ..DnsRecordFilter::default()
+        };
+        if let Ok(found) = client.dns_records(&row.zone_id, &filter).await {
+            let managed: Vec<_> = found
+                .iter()
+                .filter(|r| plan::managed_type(&r.record_type))
+                .collect();
+            return !managed.is_empty() && managed.iter().all(|r| r.proxied == Some(true));
+        }
+    }
+    let resolved =
+        crate::routing::dns::resolve(&crate::routing::dns::probe_name(&row.hostname)).await;
+    super::evidence::proxied_by(&state.cloudflare_ranges.get(), &resolved)
 }
 
 fn rule_hosts(zs: &ZoneState) -> BTreeSet<String> {
@@ -902,9 +1242,11 @@ fn rules_differ(zs: &ZoneState, want: &[Rule]) -> bool {
     have != wanted
 }
 
-/// Reads the zone's SSL mode and turns Authenticated Origin Pulls on when
-/// Kubeify proxies names there (never off: it is harmless to origins that
-/// do not ask for a client certificate).
+/// Reads the zone's SSL mode and turns global Authenticated Origin Pulls
+/// on when Kubeify proxies names there (never off: it is harmless to
+/// origins that do not ask for a client certificate; it is the fallback
+/// while Kubeify's own certificate deploys or cannot be used). Notes the
+/// time of a successful read (Sol #10).
 async fn zone_settings(
     state: &AppState,
     client: &Client,
@@ -916,26 +1258,29 @@ async fn zone_settings(
         zs.aop = "denied".into();
         zs.aop_detail = Some(plan::missing(zone, Capability::ZoneSettings));
         zs.ssl_mode = None;
+        zs.refreshed_at = Some(OffsetDateTime::now_utc());
         return;
     }
     match client.zone_setting(&zone.id, "ssl").await {
         Ok(s) => zs.ssl_mode = s.value.as_str().map(str::to_owned),
-        Err(e) => tracing::debug!(zone = %zone.name, error = %e, "cannot read the zone's SSL mode"),
+        Err(e) => {
+            tracing::debug!(zone = %zone.name, error = %e, "cannot read the zone's SSL mode");
+            return;
+        }
     }
     if !state.config.cloudflare.authenticated_origin_pulls {
         zs.aop = "off".into();
         zs.aop_detail =
             Some("turned off in the configuration (cloudflare.authenticated_origin_pulls)".into());
+        zs.refreshed_at = Some(OffsetDateTime::now_utc());
         return;
     }
     match client.zone_setting(&zone.id, "tls_client_auth").await {
         Ok(s) if s.value == json!("on") => {
             zs.aop = "on".into();
-            zs.aop_detail = None;
         }
         Ok(_) if !proxied_names => {
             zs.aop = "off".into();
-            zs.aop_detail = None;
         }
         Ok(_) => match client
             .set_zone_setting(&zone.id, "tls_client_auth", &json!("on"))
@@ -943,7 +1288,6 @@ async fn zone_settings(
         {
             Ok(s) if s.value == json!("on") => {
                 zs.aop = "on".into();
-                zs.aop_detail = None;
                 tracing::info!(zone = %zone.name, "turned on Authenticated Origin Pulls");
             }
             Ok(s) => {
@@ -961,18 +1305,26 @@ async fn zone_settings(
             }
         },
         Err(e) => {
+            // Unknown: the edges stop requiring Cloudflare's shared
+            // certificate rather than refusing every visitor.
             zs.aop = "error".into();
             zs.aop_detail = Some(e.to_string());
+            return;
         }
     }
+    zs.refreshed_at = Some(OffsetDateTime::now_utc());
 }
 
-/// Makes Kubeify's SSL rules in the zone's `http_config_settings` entry
-/// point match `want`, one rule at a time; rules others created are never
-/// touched.
+/// Makes this installation's SSL rules (`prefix`, through one connection)
+/// in the zone's `http_config_settings` entry point match `want`, one rule
+/// at a time, and keeps them after every other rule that sets the SSL
+/// mode (Configuration Rules: a later rule's setting wins; Sol #11). Rules
+/// others created (other installations and connections included) are
+/// never changed.
 async fn sync_rules(
     client: &Client,
     zone: &ZoneEntry,
+    prefix: &str,
     want: &[Rule],
     hosts: &[String],
     zs: &mut ZoneState,
@@ -988,6 +1340,12 @@ async fn sync_rules(
         zs.rules = json!([]);
         return;
     }
+    let ours = |rs: &[Rule]| -> Vec<Rule> {
+        rs.iter()
+            .filter(|r| plan::is_ssl_rule(r, prefix))
+            .cloned()
+            .collect()
+    };
     let result: Result<Vec<Rule>, CfError> = async {
         let entry = client.phase_entrypoint(&zone.id, CONFIG_PHASE).await?;
         let Some(entry) = entry else {
@@ -998,34 +1356,49 @@ async fn sync_rules(
                 .create_zone_ruleset(&zone.id, "default", CONFIG_PHASE, want)
                 .await?;
             zs.ruleset_id = Some(rs.id.clone());
-            return Ok(rs.rules.into_iter().filter(plan::is_ssl_rule).collect());
+            return Ok(ours(&rs.rules));
         };
         zs.ruleset_id = Some(entry.id.clone());
-        let mut current: Vec<Rule> = entry.rules.into_iter().filter(plan::is_ssl_rule).collect();
+        let mut all: Vec<Rule> = entry.rules;
         for w in want {
-            match current.iter().find(|r| r.reference == w.reference) {
+            match ours(&all).iter().find(|r| r.reference == w.reference) {
                 Some(r) if plan::same_rule(r, w) => {}
                 Some(r) => {
                     let id = r.id.clone().unwrap_or_default();
-                    let rs = client.update_rule(&zone.id, &entry.id, &id, w).await?;
-                    current = rs.rules.into_iter().filter(plan::is_ssl_rule).collect();
+                    all = client.update_rule(&zone.id, &entry.id, &id, w).await?.rules;
                 }
                 None => {
-                    let rs = client.add_rule(&zone.id, &entry.id, w).await?;
-                    current = rs.rules.into_iter().filter(plan::is_ssl_rule).collect();
+                    all = client.add_rule(&zone.id, &entry.id, w).await?.rules;
                 }
             }
         }
-        let extra: Vec<String> = current
+        let extra: Vec<String> = ours(&all)
             .iter()
             .filter(|r| !want.iter().any(|w| w.reference == r.reference))
             .filter_map(|r| r.id.clone())
             .collect();
         for id in extra {
             client.delete_rule(&zone.id, &entry.id, &id).await?;
-            current.retain(|r| r.id.as_deref() != Some(id.as_str()));
+            all.retain(|r| r.id.as_deref() != Some(id.as_str()));
         }
-        Ok(current)
+        // Another rule that sets the SSL mode after Kubeify's would decide
+        // it for Kubeify's names: Kubeify's rules move to the end (only
+        // their position changes).
+        let last_other = all
+            .iter()
+            .rposition(|r| !plan::is_ssl_rule(r, prefix) && plan::sets_ssl(r));
+        if let Some(last) = last_other {
+            let behind: Vec<String> = all
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| *i < last && plan::is_ssl_rule(r, prefix))
+                .filter_map(|(_, r)| r.id.clone())
+                .collect();
+            for id in behind {
+                all = client.move_rule_last(&zone.id, &entry.id, &id).await?.rules;
+            }
+        }
+        Ok(ours(&all))
     }
     .await;
     match result {
@@ -1069,10 +1442,44 @@ struct NameCtx<'a> {
     ssl_covered: bool,
     proxied: bool,
     why: Option<&'a str>,
+    marker: &'a str,
+}
+
+/// Why a name meant to be proxied cannot turn proxied yet (None: ready).
+async fn not_ready(
+    state: &AppState,
+    view: &CertView,
+    want: &Want,
+    ctx: &NameCtx<'_>,
+) -> Result<Option<String>, CoreError> {
+    // Full (strict) for the name: Kubeify's rule (kept after every other
+    // SSL rule), or the zone's own mode `strict` when Kubeify cannot write
+    // rules (`full` does not check the certificate: Sol #11).
+    let strict_zone =
+        ctx.zone_state.ssl_mode.as_deref() == Some("strict") && ctx.zone_state.rules_state != "ok";
+    if !ctx.ssl_covered && !strict_zone {
+        return Ok(Some(match ctx.zone_state.rules_state.as_str() {
+            "missing_permission" | "error" => format!(
+                "Cloudflare must validate it with SSL Full (strict) first: {}",
+                ctx.zone_state
+                    .rules_detail
+                    .clone()
+                    .unwrap_or_else(|| plan::missing(ctx.zone, Capability::ConfigRules))
+            ),
+            _ => "waiting for Kubeify's SSL Full (strict) rule".into(),
+        }));
+    }
+    if !view.delivered(state, want, |_| true).await? {
+        return Ok(Some(
+            "waiting for its certificate to reach the servers".into(),
+        ));
+    }
+    Ok(None)
 }
 
 /// Syncs one name with Cloudflare. Returns whether its proxy state at
 /// Cloudflare changed.
+#[allow(clippy::too_many_lines)]
 async fn sync_name(
     state: &AppState,
     client: &Client,
@@ -1092,43 +1499,6 @@ async fn sync_name(
         .await?;
         return Ok(false);
     }
-    // Ordering: the proxy goes on once Cloudflare validates the origin
-    // strictly and a certificate is in place, and off once a publicly
-    // trusted certificate is in place and the edges stopped asking for
-    // Cloudflare's client certificate.
-    let mut proxied = ctx.proxied;
-    let mut waiting: Option<String> = None;
-    let live = row.proxied_live;
-    // A fallback origin (n79) is never asked for by name (requests carry
-    // the customer's name): no ordering to wait for.
-    let ordered = want.kind != NameKind::Fallback;
-    if ordered && proxied && !live {
-        let strict_zone = matches!(ctx.zone_state.ssl_mode.as_deref(), Some("strict" | "full"));
-        if !ctx.ssl_covered && !strict_zone {
-            proxied = false;
-            waiting = Some(match ctx.zone_state.rules_state.as_str() {
-                "missing_permission" | "error" => format!(
-                    "stays DNS only until Cloudflare validates it with SSL Full (strict): {}",
-                    ctx.zone_state
-                        .rules_detail
-                        .clone()
-                        .unwrap_or_else(|| plan::missing(ctx.zone, Capability::ConfigRules))
-                ),
-                _ => "waiting for Kubeify's SSL Full (strict) rule".into(),
-            });
-        } else if !view.delivered(state, host, |_| true).await? {
-            proxied = false;
-            waiting = Some("waiting for its certificate to reach the servers before turning Cloudflare's proxy on".into());
-        }
-    } else if ordered && !proxied && live {
-        let trusted = view
-            .delivered(state, host, |c| c.source != select::ORIGIN_CA)
-            .await?;
-        if !trusted || !client_auth_dropped(state, host).await? {
-            proxied = true;
-            waiting = Some("waiting for a Let's Encrypt certificate to reach the servers before turning Cloudflare's proxy off".into());
-        }
-    }
     let found = match client
         .dns_records(
             &ctx.zone.id,
@@ -1142,34 +1512,104 @@ async fn sync_name(
         Ok(f) => f,
         Err(e) => return record_error(state, host, row, &e).await,
     };
+    let others = found.iter().any(|r| !plan::managed_type(&r.record_type));
     let stored = plan::stored_ids(&row.records);
-    let sorted = plan::classify(&found, &stored, row.take_over);
+    let take_over = ids_of(&row.take_over_ids);
+    let adoptable = plan::adoptable(want, others);
+    let sorted = plan::classify(
+        &found,
+        &plan::Ownership {
+            stored: &stored,
+            take_over: &take_over,
+            marker: ctx.marker,
+            adoptable: &adoptable,
+        },
+    );
     if !sorted.conflicts.is_empty() {
         let list: Vec<String> = sorted
             .conflicts
             .iter()
             .map(|r| format!("{} {}", r.record_type, r.content))
             .collect();
-        let live_now =
-            !sorted.ours.is_empty() && sorted.ours.iter().all(|r| r.proxied == Some(true));
+        // What Cloudflare does with the name now, whoever owns the
+        // records (Opus M3: the origin plan and firewall see reality).
+        let all: Vec<_> = sorted.ours.iter().chain(&sorted.conflicts).collect();
+        let observed = !all.is_empty() && all.iter().all(|r| r.proxied == Some(true));
+        let other_install = sorted
+            .conflicts
+            .iter()
+            .any(|r| r.owner(ctx.marker) == super::client::MarkOwner::OtherInstance);
         let changed = db::record_sync(
             &state.pool,
             host,
             &Synced {
                 state: "conflict",
                 detail: Some(&format!(
-                    "{host} already has records Kubeify did not create ({}); take them over to let Kubeify manage the name",
+                    "{host} already has records Kubeify did not create{} ({}); take them over to let Kubeify manage the name",
+                    if other_install { " (another Kubeify installation's among them)" } else { "" },
                     list.join(", ")
                 )),
                 records: &plan::stored(&sorted.ours),
-                proxied_live: live_now,
+                proxied_live: observed,
                 conflicts: &plan::stored(&sorted.conflicts),
+                consume_take_over: false,
+                keep_proxied: false,
             },
         )
         .await?;
         return Ok(changed);
     }
-    let desired = plan::records(want, proxied, sorted.others);
+    // A record taken over or adopted while proxied stays proxied (never
+    // orange to grey by taking it over; only an explicit Off).
+    let keep = sorted.acquired.iter().any(|r| r.proxied == Some(true)) && want.pref != Some(false);
+    if sorted.adopted && !sorted.acquired.is_empty() {
+        tracing::info!(hostname = %host, records = sorted.acquired.len(), "adopted records that already pointed at Kubeify");
+    }
+    let mut proxied = ctx.proxied || keep;
+    let live = !sorted.ours.is_empty() && sorted.ours.iter().all(|r| r.proxied == Some(true));
+    let published = !sorted.ours.is_empty();
+    // Ordering. Turning the proxy on: Cloudflare validates the origin
+    // strictly and a certificate is in place first; until then a name
+    // with no record is not published at all (its servers' addresses
+    // never appear in DNS, Sol #5 / Opus M1), one already DNS only stays
+    // so. Turning it off: a publicly trusted certificate is in place and
+    // the edges stopped asking for Cloudflare's client certificate first.
+    let mut waiting: Option<String> = None;
+    let ordered = want.kind != NameKind::Fallback;
+    if ordered && proxied && !live {
+        if let Some(why) = not_ready(state, view, want, ctx).await? {
+            if !published {
+                let changed = db::record_sync(
+                    &state.pool,
+                    host,
+                    &Synced {
+                        state: "waiting",
+                        detail: Some(&format!(
+                            "not published yet (Kubeify creates its record already proxied, so the servers' addresses never appear in DNS): {why}"
+                        )),
+                        records: &json!([]),
+                        proxied_live: false,
+                        conflicts: &json!([]),
+                        consume_take_over: true,
+                        keep_proxied: keep,
+                    },
+                )
+                .await?;
+                return Ok(changed);
+            }
+            proxied = false;
+            waiting = Some(format!("stays DNS only for now: {why}"));
+        }
+    } else if ordered && !proxied && live {
+        let trusted = view
+            .delivered(state, want, |c| c.source != select::ORIGIN_CA)
+            .await?;
+        if !trusted || !client_auth_dropped(state, want).await? {
+            proxied = true;
+            waiting = Some("waiting for a Let's Encrypt certificate to reach the servers before turning Cloudflare's proxy off".into());
+        }
+    }
+    let desired = plan::records(want, proxied, others);
     if desired.is_empty() {
         // Never remove the last record because no address is known now.
         let changed = db::record_sync(
@@ -1179,14 +1619,16 @@ async fn sync_name(
                 state: "error",
                 detail: Some("no public address of a server is known for this name; set it in the server's routing settings (the current records stay)"),
                 records: &plan::stored(&sorted.ours),
-                proxied_live: live && !sorted.ours.is_empty(),
+                proxied_live: live,
                 conflicts: &json!([]),
+                consume_take_over: true,
+                keep_proxied: keep,
             },
         )
         .await?;
         return Ok(changed);
     }
-    let comment = plan::comment(want.kind);
+    let comment = plan::comment(ctx.marker, want.kind);
     let changes = plan::changes(host, &desired, proxied, &comment, &sorted.ours);
     let mut ours = sorted.ours.clone();
     let mut applied: Vec<Value> = Vec::new();
@@ -1215,7 +1657,7 @@ async fn sync_name(
                 }),
         };
         if let Err(e) = r {
-            audit_changes(state, want, &applied).await;
+            audit_changes(state, want, &applied, &sorted).await;
             let changed = db::record_sync(
                 &state.pool,
                 host,
@@ -1225,13 +1667,15 @@ async fn sync_name(
                     records: &plan::stored(&ours),
                     proxied_live: !ours.is_empty() && ours.iter().all(|o| o.proxied == Some(true)),
                     conflicts: &json!([]),
+                    consume_take_over: true,
+                    keep_proxied: keep,
                 },
             )
             .await?;
             return Ok(changed);
         }
     }
-    audit_changes(state, want, &applied).await;
+    audit_changes(state, want, &applied, &sorted).await;
     let live_now = !ours.is_empty() && ours.iter().all(|o| o.proxied == Some(true));
     let (st, detail) = match waiting {
         Some(w) => ("waiting", Some(w)),
@@ -1246,6 +1690,8 @@ async fn sync_name(
             records: &plan::stored(&ours),
             proxied_live: live_now,
             conflicts: &json!([]),
+            consume_take_over: true,
+            keep_proxied: keep,
         },
     )
     .await?;
@@ -1275,6 +1721,8 @@ async fn record_error(
             records: &row.records,
             proxied_live: row.proxied_live,
             conflicts: &row.conflicts,
+            consume_take_over: false,
+            keep_proxied: false,
         },
     )
     .await?)
@@ -1291,11 +1739,17 @@ fn audit_target(org: Option<OrgId>, host: &str) -> AuditTarget {
     }
 }
 
-/// Audits record changes Kubeify made at Cloudflare (system).
-async fn audit_changes(state: &AppState, want: &Want, applied: &[Value]) {
-    if applied.is_empty() {
+/// Audits record changes Kubeify made at Cloudflare, and records it
+/// adopted or took over (system).
+async fn audit_changes(state: &AppState, want: &Want, applied: &[Value], found: &plan::Found) {
+    if applied.is_empty() && found.acquired.is_empty() {
         return;
     }
+    let acquired: Vec<Value> = found
+        .acquired
+        .iter()
+        .map(|r| json!({"id": r.id, "type": r.record_type, "content": r.content, "proxied": r.proxied}))
+        .collect();
     let r: Result<(), kubeify_db::DbError> = async {
         let mut conn = state.pool.acquire().await?;
         record_system(
@@ -1304,7 +1758,12 @@ async fn audit_changes(state: &AppState, want: &Want, applied: &[Value]) {
                 "cloudflare.dns.sync",
                 audit_target(want.org_id, &want.hostname),
             )
-            .metadata(json!({"kind": want.kind.as_str(), "changes": applied})),
+            .metadata(json!({
+                "kind": want.kind.as_str(),
+                "changes": applied,
+                "adopted": if found.adopted { acquired.clone() } else { Vec::new() },
+                "taken_over": if found.adopted { Vec::new() } else { acquired },
+            })),
         )
         .await
     }
@@ -1409,6 +1868,8 @@ pub async fn org_names_notices(
             instance_ok: false,
             connection: None,
             target: Target::default(),
+            keep_proxied: false,
+            covers: Vec::new(),
         };
         if plan::pick_zone(&want, &zones).is_some() {
             continue;
@@ -1499,6 +1960,8 @@ impl ProxyChoice {
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[schema(as = CloudflareDnsRecord)]
 pub struct RecordView {
+    /// Cloudflare's record ID (what a take-over approves).
+    pub id: Option<String>,
     /// `A`, `AAAA` or `CNAME`.
     #[serde(rename = "type")]
     pub record_type: String,
@@ -1524,9 +1987,11 @@ pub struct NameView {
     /// Connection.
     pub connection_id: Uuid,
     /// `pending`, `ok`, `waiting` (an ordering step: SSL rule or
-    /// certificate first), `conflict` (records Kubeify did not create:
-    /// take them over), `missing_permission` (the token lacks a
-    /// permission, named in `detail`), `error`.
+    /// certificate first; a name meant to be proxied is not published
+    /// until then), `conflict` (records Kubeify did not create: take them
+    /// over), `missing_permission` (the token lacks a permission, named in
+    /// `detail`), `error`, `released` (Kubeify no longer manages the
+    /// record: it stays at Cloudflare as it is; observed only).
     pub state: String,
     /// What is missing or why, in plain words.
     pub detail: Option<String>,
@@ -1542,6 +2007,14 @@ pub struct NameView {
     /// Cloudflare authenticates itself to the servers for it
     /// (Authenticated Origin Pulls on in the zone, name proxied).
     pub authenticated_origin_pulls: bool,
+    /// The client certificate the servers check for it: `own` (Kubeify's,
+    /// presented only by this installation's zones), `shared`
+    /// (Cloudflare's shared one is accepted: any Cloudflare customer can
+    /// present it), `none`.
+    pub origin_pull_certificate: String,
+    /// A caveat worth showing next to the name (e.g. what the shared
+    /// origin-pull certificate means for IP allowlists and rate limits).
+    pub warning: Option<String>,
     /// Records Kubeify owns.
     pub records: Vec<RecordView>,
     /// Records Kubeify did not create at the name (state `conflict`).
@@ -1555,6 +2028,7 @@ fn record_views(v: &Value) -> Vec<RecordView> {
         .map(|a| {
             a.iter()
                 .map(|r| RecordView {
+                    id: r["id"].as_str().map(str::to_owned),
                     record_type: r["type"].as_str().unwrap_or_default().to_owned(),
                     content: r["content"].as_str().unwrap_or_default().to_owned(),
                     proxied: r["proxied"].as_bool().unwrap_or(false),
@@ -1567,7 +2041,25 @@ fn record_views(v: &Value) -> Vec<RecordView> {
 /// The view of a managed name (`zones`: the zones' states).
 #[must_use]
 pub fn name_view(n: &DnsName, zones: &[ZoneState]) -> NameView {
-    let z = zones.iter().find(|z| z.zone_id == n.zone_id);
+    let z = zones
+        .iter()
+        .find(|z| z.zone_id == n.zone_id && z.connection_id == n.connection_id);
+    let p = super::proxied::Proxied::from_rows(std::slice::from_ref(n)).with_zones(zones);
+    let kind = if n.hostname.starts_with("*.") {
+        "none"
+    } else {
+        p.aop_kind(&n.hostname)
+    };
+    let warning = match kind {
+        "shared" => Some(format!(
+            "The servers accept Cloudflare's shared origin-pull certificate for {}: anyone with a Cloudflare account can send requests to the servers' addresses through Cloudflare, so IP allowlists and per-visitor rate limits are only as strong as that.{}",
+            n.hostname,
+            z.and_then(|z| z.aop_detail.clone())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default()
+        )),
+        _ => None,
+    };
     NameView {
         hostname: n.hostname.clone(),
         kind: n.kind.clone(),
@@ -1580,9 +2072,9 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState]) -> NameView {
         proxied_live: n.proxied_live,
         certificate: n.cert_mode.clone(),
         ssl_strict_rule: z.is_some_and(|z| rule_hosts(z).contains(&n.hostname)),
-        authenticated_origin_pulls: n.proxied_live
-            && !n.hostname.starts_with("*.")
-            && z.is_some_and(|z| z.aop == "on"),
+        authenticated_origin_pulls: kind != "none",
+        origin_pull_certificate: kind.to_owned(),
+        warning,
         records: record_views(&n.records),
         conflicts: record_views(&n.conflicts),
         synced_at: n.synced_at.map(crate::api::certs::rfc3339),
@@ -1597,9 +2089,14 @@ pub struct ZoneStateView {
     pub zone: String,
     /// Connection.
     pub connection_id: Uuid,
-    /// Authenticated Origin Pulls: `on`, `off`, `denied` (the token lacks
-    /// Zone Settings Edit), `error`, `unknown`.
+    /// Global Authenticated Origin Pulls (Cloudflare's shared
+    /// certificate): `on`, `off`, `denied` (the token lacks Zone Settings
+    /// Edit), `error`, `unknown`.
     pub authenticated_origin_pulls: String,
+    /// Kubeify's own origin-pull certificate per host name: `own` (in
+    /// use), `shared` (not possible here: Cloudflare's shared certificate
+    /// is used), `none`.
+    pub origin_pull_certificate: String,
     /// Why (not on).
     pub authenticated_origin_pulls_detail: Option<String>,
     /// The zone's own SSL mode, as last read.
@@ -1619,6 +2116,7 @@ pub fn zone_view(z: &ZoneState) -> ZoneStateView {
         zone: z.zone_name.clone(),
         connection_id: z.connection_id,
         authenticated_origin_pulls: z.aop.clone(),
+        origin_pull_certificate: z.aop_mode.clone(),
         authenticated_origin_pulls_detail: z.aop_detail.clone(),
         ssl_mode: z.ssl_mode.clone(),
         ssl_rules: z.rules_state.clone(),
