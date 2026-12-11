@@ -8,6 +8,13 @@
 //! IPv4. Rejections are `429` problem+json `rate_limited` with
 //! `Retry-After`.
 //!
+//! Behind Cloudflare (decision n77, [`CloudflareTrust`]): when that address
+//! is one of Cloudflare's, the client is the visitor Cloudflare names in
+//! `CF-Connecting-IP`. The installer's Traefik never trusts a client's own
+//! `X-Forwarded-For`, so only a connection that really came from
+//! Cloudflare's ranges gets there; anyone else's `CF-Connecting-IP` is
+//! ignored.
+//!
 //! [`RateLimiter`] is reusable: Phase 1 instantiates stricter ones for auth
 //! routes.
 
@@ -41,8 +48,34 @@ struct Inner {
     limiter: DefaultKeyedRateLimiter<IpAddr>,
     clock: DefaultClock,
     trusted: Vec<IpNet>,
+    cloudflare: CloudflareTrust,
     checks: AtomicU64,
     metrics: Arc<Metrics>,
+}
+
+/// Cloudflare's ranges while the instance is behind Cloudflare (empty
+/// otherwise), shared by this instance's request paths and refreshed by
+/// `crate::routing::origin` (decision n77).
+#[derive(Debug, Clone, Default)]
+pub struct CloudflareTrust(Arc<std::sync::RwLock<Arc<Vec<IpNet>>>>);
+
+impl CloudflareTrust {
+    /// The current ranges (empty: not behind Cloudflare).
+    #[must_use]
+    pub fn ranges(&self) -> Arc<Vec<IpNet>> {
+        self.0
+            .read()
+            .map_or_else(|p| p.into_inner().clone(), |g| g.clone())
+    }
+
+    /// Replaces the ranges.
+    pub fn set(&self, ranges: Vec<IpNet>) {
+        let next = Arc::new(ranges);
+        match self.0.write() {
+            Ok(mut g) => *g = next,
+            Err(p) => *p.into_inner() = next,
+        }
+    }
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -91,10 +124,21 @@ impl RateLimiter {
                 limiter: DefaultKeyedRateLimiter::keyed(quota),
                 clock: DefaultClock::default(),
                 trusted,
+                cloudflare: CloudflareTrust::default(),
                 checks: AtomicU64::new(0),
                 metrics,
             }),
         }
+    }
+
+    /// Reads the visitor from `CF-Connecting-IP` behind Cloudflare (see the
+    /// module docs). Call while building, before the limiter is shared.
+    #[must_use]
+    pub fn with_cloudflare(mut self, trust: CloudflareTrust) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.cloudflare = trust;
+        }
+        self
     }
 
     /// Checks one request from `client`. `Err(seconds)` = retry after.
@@ -201,7 +245,12 @@ pub async fn layer(State(limiter): State<RateLimiter>, req: Request, next: Next)
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
-    let client = client_ip(peer, req.headers(), &limiter.inner.trusted);
+    let client = client_ip_behind(
+        peer,
+        req.headers(),
+        &limiter.inner.trusted,
+        &limiter.inner.cloudflare,
+    );
     match limiter.check(client) {
         Ok(()) => next.run(req).await,
         Err(retry_after) => {
@@ -243,6 +292,34 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr
         }
     }
     client
+}
+
+/// [`client_ip`], then behind Cloudflare the visitor in
+/// `CF-Connecting-IP` when that address is Cloudflare's (decision n77).
+#[must_use]
+pub fn client_ip_behind(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trusted: &[IpNet],
+    cloudflare: &CloudflareTrust,
+) -> IpAddr {
+    let client = client_ip(peer, headers, trusted);
+    let ranges = cloudflare.ranges();
+    if ranges.is_empty() || !kubeify_core::routing::origin::contains(&ranges, client) {
+        return client;
+    }
+    cloudflare_visitor(headers).unwrap_or(client)
+}
+
+/// The single address of `CF-Connecting-IP` (none for a missing, repeated
+/// or malformed header).
+fn cloudflare_visitor(headers: &HeaderMap) -> Option<IpAddr> {
+    let mut values = headers.get_all("cf-connecting-ip").iter();
+    let v = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    v.to_str().ok()?.trim().parse::<IpAddr>().ok()
 }
 
 #[cfg(test)]
@@ -292,6 +369,77 @@ mod tests {
         assert_eq!(
             client_ip(ip("127.0.0.1"), &headers(&["6.6.6.6, nope"]), &trusted),
             ip("127.0.0.1")
+        );
+    }
+
+    /// Behind Cloudflare (n77): the visitor in `CF-Connecting-IP` counts
+    /// only when the address the proxy saw is Cloudflare's; a direct
+    /// client's header (or a repeated or malformed one) is ignored.
+    #[test]
+    fn cloudflare_names_the_visitor_only_for_its_own_connections() {
+        let trusted: Vec<IpNet> = vec!["10.99.0.0/24".parse().unwrap()];
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let cf = CloudflareTrust::default();
+        let h = |xff: &str, cf_ip: &[&str]| {
+            let mut h = headers(&[xff]);
+            for v in cf_ip {
+                h.append("cf-connecting-ip", v.parse().unwrap());
+            }
+            h
+        };
+        let traefik = ip("10.99.0.2");
+        // Not behind Cloudflare: the header means nothing.
+        assert_eq!(
+            client_ip_behind(traefik, &h("104.16.0.9", &["198.51.100.7"]), &trusted, &cf),
+            ip("104.16.0.9")
+        );
+        cf.set(kubeify_core::routing::cloudflare_ips::builtin_ranges());
+        // From Cloudflare: the visitor.
+        assert_eq!(
+            client_ip_behind(traefik, &h("104.16.0.9", &["198.51.100.7"]), &trusted, &cf),
+            ip("198.51.100.7")
+        );
+        assert_eq!(
+            client_ip_behind(
+                traefik,
+                &h("2400:cb00::9", &[" 2001:db8::7 "]),
+                &trusted,
+                &cf
+            ),
+            ip("2001:db8::7")
+        );
+        // A direct client claiming a visitor: its own address.
+        assert_eq!(
+            client_ip_behind(traefik, &h("203.0.113.9", &["198.51.100.7"]), &trusted, &cf),
+            ip("203.0.113.9")
+        );
+        // Untrusted peer sending everything: the peer.
+        assert_eq!(
+            client_ip_behind(
+                ip("104.16.0.9"),
+                &h("1.1.1.1", &["198.51.100.7"]),
+                &trusted,
+                &cf
+            ),
+            ip("198.51.100.7"),
+            "a connection straight from Cloudflare (no proxy in between)"
+        );
+        // Missing, repeated or malformed: Cloudflare's address stays.
+        for bad in [
+            &[][..],
+            &["198.51.100.7", "198.51.100.8"][..],
+            &["nope"][..],
+        ] {
+            assert_eq!(
+                client_ip_behind(traefik, &h("104.16.0.9", bad), &trusted, &cf),
+                ip("104.16.0.9"),
+                "{bad:?}"
+            );
+        }
+        cf.set(Vec::new());
+        assert_eq!(
+            client_ip_behind(traefik, &h("104.16.0.9", &["198.51.100.7"]), &trusted, &cf),
+            ip("104.16.0.9")
         );
     }
 

@@ -33,6 +33,7 @@
 
 pub mod dns;
 pub mod domains;
+pub mod origin;
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -366,6 +367,9 @@ pub struct Document {
     pub edge_hosts: Vec<RoutedHost>,
     /// Names the installer's Traefik serves (panel domain).
     pub control_plane_hosts: Vec<RoutedHost>,
+    /// Origin protection behind Cloudflare (decision n77): the decision
+    /// behind [`ServerRouting::cloudflare`] and what reveals the server.
+    pub origin: origin::ServerOrigin,
 }
 
 /// Builds the routing document of `server` from the database.
@@ -463,18 +467,24 @@ pub async fn document(
     } else {
         (None, Forwarding::default())
     };
+    let mut spec = ServerRouting {
+        revision: 0,
+        routes,
+        acme,
+        control_plane,
+        middlewares,
+        mesh,
+        forwarding,
+        cloudflare: None,
+    };
+    // Behind Cloudflare: from every name the edge answers (decision n77).
+    let origin = origin::server_origin(state, conn, &srv, &settings, &spec).await?;
+    spec.cloudflare.clone_from(&origin.section);
     Ok(Document {
-        spec: ServerRouting {
-            revision: 0,
-            routes,
-            acme,
-            control_plane,
-            middlewares,
-            mesh,
-            forwarding,
-        },
+        spec,
         edge_hosts,
         control_plane_hosts,
+        origin,
     })
 }
 
@@ -1390,6 +1400,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
         )),
         tokio::spawn(on_events(state.clone(), stop.clone())),
         tokio::spawn(on_peers_changed(state.clone(), stop.clone())),
+        origin::start(state, stop),
     ]
 }
 

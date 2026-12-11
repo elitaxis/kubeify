@@ -89,34 +89,10 @@ pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> Dns
     }
 }
 
-/// Cloudflare's published edge ranges (<https://www.cloudflare.com/ips/>).
-const CLOUDFLARE: &[&str] = &[
-    "173.245.48.0/20",
-    "103.21.244.0/22",
-    "103.22.200.0/22",
-    "103.31.4.0/22",
-    "141.101.64.0/18",
-    "108.162.192.0/18",
-    "190.93.240.0/20",
-    "188.114.96.0/20",
-    "197.234.240.0/22",
-    "198.41.128.0/17",
-    "162.158.0.0/15",
-    "104.16.0.0/13",
-    "104.24.0.0/14",
-    "172.64.0.0/13",
-    "131.0.72.0/22",
-    "2400:cb00::/32",
-    "2606:4700::/32",
-    "2803:f800::/32",
-    "2405:b500::/32",
-    "2405:8100::/32",
-    "2a06:98c0::/29",
-    "2c0f:f248::/32",
-];
-
+/// Cloudflare's ranges (`kubeify_core::routing::cloudflare_ips`, decision
+/// n77).
 static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> =
-    LazyLock::new(|| CLOUDFLARE.iter().filter_map(|n| n.parse().ok()).collect());
+    LazyLock::new(kubeify_core::routing::cloudflare_ips::builtin_ranges);
 
 fn is_cloudflare(ip: &IpAddr) -> bool {
     CLOUDFLARE_NETS.iter().any(|n| n.contains(ip))
@@ -267,7 +243,11 @@ mod tests {
 
     #[test]
     fn cloudflare_ranges_parse() {
-        assert_eq!(CLOUDFLARE_NETS.len(), CLOUDFLARE.len());
+        use kubeify_core::routing::cloudflare_ips::{CLOUDFLARE_IPV4, CLOUDFLARE_IPV6};
+        assert_eq!(
+            CLOUDFLARE_NETS.len(),
+            CLOUDFLARE_IPV4.len() + CLOUDFLARE_IPV6.len()
+        );
     }
 
     fn ip(s: &str) -> IpAddr {

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE routing_settings SET panel_domain = $1, bootstrap_disabled = $2,\n               preview_base_domain = $3, sslip_enabled = $4, sslip_suffix = $5,\n               updated_at = now(), updated_by = $6, panel_domain_pending = $7,\n               route_from_any_server = $8, ingress_hostname = $9, behind_cloudflare = $10\n           WHERE singleton",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text",
+        "Bool",
+        "Text",
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7e5b26c2c26df7ddfa3c43709f4bd9177a34fb6be0dd4f68d48858519216e520"
+}

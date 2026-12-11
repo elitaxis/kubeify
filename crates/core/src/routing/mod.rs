@@ -21,11 +21,15 @@
 //!   allowlists, headers, rate limits, redirects) attached to domains.
 //! - [`forward`]: route from any server — which other servers' names an
 //!   edge forwards over the mesh, and to whom.
+//! - [`origin`] and [`cloudflare_ips`]: origin protection behind
+//!   Cloudflare (trusted ranges, the Cloudflare-only firewall, exposure).
 
+pub mod cloudflare_ips;
 pub mod forward;
 pub mod middleware;
 pub mod model;
 pub mod names;
+pub mod origin;
 pub mod traefik;
 
 pub use middleware::{MiddlewareConfig, MiddlewareKind};

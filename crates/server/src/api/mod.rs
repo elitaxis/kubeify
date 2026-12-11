@@ -36,6 +36,7 @@ pub mod mesh;
 pub mod middlewares;
 pub mod notifications;
 pub mod orgs;
+pub mod origin;
 pub mod projects;
 pub mod resources;
 pub mod routing;
@@ -708,6 +709,11 @@ fn routing_routes() -> OpenApiRouter<AppState> {
             routing::get_server_routing,
             routing::update_server_routing
         ))
+        .routes(routes!(
+            origin::get_server_origin,
+            origin::update_server_origin
+        ))
+        .routes(routes!(origin::get_instance_origin))
         .routes(routes!(
             middlewares::list_middlewares,
             middlewares::create_middleware

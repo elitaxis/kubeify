@@ -711,6 +711,12 @@ pub enum AcmeTarget {
     },
 }
 
+/// What an agent able to apply a routing document's Cloudflare section
+/// announces (decision n77): Cloudflare-sourced router variants and the
+/// Cloudflare-only host firewall. Earlier agents ignore the section (their
+/// edges keep treating Cloudflare's addresses as the clients).
+pub const CLOUDFLARE_ORIGIN_CAPABILITY: &str = "routing_cloudflare_origin";
+
 /// What an agent able to apply this release's routing documents announces
 /// in its `Hello` capabilities: mesh entrypoints and forwarding (n60),
 /// named middlewares and backend options (n61, n62). Earlier agents ignore
@@ -876,6 +882,13 @@ pub struct ServerRouting {
     /// What this edge forwards to other edges.
     #[serde(default)]
     pub forwarding: Forwarding,
+    /// The instance is behind Cloudflare (decision n77): whom the edge
+    /// trusts for `X-Forwarded-For`, and whether the host firewall admits
+    /// only Cloudflare on 80/443. Left out of the JSON when unset, so
+    /// documents (and their hashes) of instances not behind Cloudflare stay
+    /// as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<super::origin::CloudflareOrigin>,
 }
 
 impl ServerRouting {
@@ -911,6 +924,9 @@ impl ServerRouting {
             return Err("forwarding without a mesh address".into());
         }
         self.forwarding.validate()?;
+        if let Some(cf) = &self.cloudflare {
+            cf.validate()?;
+        }
         if let AcmeTarget::Mesh { urls } = &self.acme
             && !urls.iter().all(|u| valid_mesh_url(u))
         {

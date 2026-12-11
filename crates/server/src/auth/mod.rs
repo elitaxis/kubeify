@@ -140,7 +140,11 @@ pub struct Auth {
 impl Auth {
     /// Builds the authentication state from configuration.
     #[must_use]
-    pub fn new(config: &Config, metrics: Arc<Metrics>) -> Self {
+    pub fn new(
+        config: &Config,
+        metrics: Arc<Metrics>,
+        cloudflare: crate::http::rate_limit::CloudflareTrust,
+    ) -> Self {
         let cfg = &config.auth;
         let (webauthn, passkeys_unavailable) = match passkey::RelyingParty::from_config(config) {
             Ok(rp) => (Some(rp), None),
@@ -156,6 +160,7 @@ impl Auth {
                 config.server.rate_limit.trusted_proxies.clone(),
                 metrics,
             )
+            .with_cloudflare(cloudflare)
         });
         Self {
             hasher: password::PasswordHasher::new(cfg),

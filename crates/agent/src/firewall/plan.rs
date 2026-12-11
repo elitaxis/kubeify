@@ -27,6 +27,12 @@
 //!   anyway); and those bridges never reach the cluster's Service network
 //!   (kube-proxy DNATs `10.43.0.1:443` to the API server on the mesh, past
 //!   the mesh guard's original-destination match);
+//! - **Cloudflare only** (decision n77): when the control plane asks for it,
+//!   the edge's public web ports (80/443, as the edge publishes them;
+//!   never SSH, never the installer Traefik's join port) accept only
+//!   Cloudflare's ranges, in `input` and for Docker-published connections
+//!   in `forward`, with every backend. The mesh interface and Docker's
+//!   bridges are accepted before (peers' edges, local containers);
 //! - **Docker coexistence**: Docker-published container ports are DNATed in
 //!   `prerouting` and never traverse `input`, so a `forward` chain (priority
 //!   before Docker's own chains; a drop in any base chain is final) drops
@@ -189,7 +195,24 @@ pub struct Policy {
     /// Docker workloads and builds never reach them.
     #[serde(default)]
     pub cluster_service_cidrs: BTreeSet<String>,
+    /// Public TCP ports that accept only Cloudflare (decision n77).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_only: Option<OriginOnly>,
 }
+
+/// Public TCP ports restricted to Cloudflare's ranges (decision n77).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginOnly {
+    /// The restricted ports (the edge's own web ports).
+    pub tcp: BTreeSet<u16>,
+    /// IPv4 ranges allowed to reach them.
+    pub v4: Vec<String>,
+    /// IPv6 ranges allowed to reach them.
+    pub v6: Vec<String>,
+}
+
+/// Rule comment of the Cloudflare-only accepts.
+const CLOUDFLARE_COMMENT: &str = "kubeify: web from Cloudflare only";
 
 /// Default port of the managed registry on the mesh.
 pub const DEFAULT_REGISTRY_PORT: u16 = 8447;
@@ -284,7 +307,74 @@ impl Policy {
         // bridges (after the mesh guard).
         let cluster = self.cluster_bridges.clone();
         self.bridges.extend(cluster);
+        // Cloudflare only: public ports that are not SSH, with ranges of
+        // both families (otherwise nothing is restricted: refusing every
+        // IPv6 visitor, or SSH, is never the answer).
+        if let Some(o) = self.origin_only.as_mut() {
+            let keep = |c: &String, v4: bool| {
+                valid_cidr(c) == Some(v4) && kubeify_core::routing::origin::valid_range_str(c)
+            };
+            o.v4.retain(|c| keep(c, true));
+            o.v6.retain(|c| keep(c, false));
+            for l in [&mut o.v4, &mut o.v6] {
+                l.sort();
+                l.dedup();
+            }
+            o.tcp
+                .retain(|p| self.public_tcp.contains(p) && !self.ssh_ports.contains(p));
+        }
+        if self
+            .origin_only
+            .as_ref()
+            .is_some_and(|o| o.tcp.is_empty() || o.v4.is_empty() || o.v6.is_empty())
+        {
+            self.origin_only = None;
+        }
         self
+    }
+
+    /// Public TCP ports open to everyone (the Cloudflare-only ones aside).
+    fn open_tcp(&self) -> BTreeSet<u16> {
+        match &self.origin_only {
+            Some(o) => self.public_tcp.difference(&o.tcp).copied().collect(),
+            None => self.public_tcp.clone(),
+        }
+    }
+
+    /// The `cloudflare4` / `cloudflare6` interval sets.
+    fn origin_sets(&self, out: &mut String) {
+        let Some(o) = &self.origin_only else { return };
+        for (name, ty, elems) in [
+            ("cloudflare4", "ipv4_addr", &o.v4),
+            ("cloudflare6", "ipv6_addr", &o.v6),
+        ] {
+            let _ = writeln!(out, "\tset {name} {{");
+            let _ = writeln!(out, "\t\ttype {ty}");
+            let _ = writeln!(out, "\t\tflags interval");
+            let _ = writeln!(out, "\t\telements = {{ {} }}", elems.join(", "));
+            let _ = writeln!(out, "\t}}");
+        }
+    }
+
+    /// Accepts of the Cloudflare-only ports: `prefix` selects the
+    /// connections (`tcp dport`, or the original destination of DNATed
+    /// ones in `forward`).
+    fn origin_accepts(&self, out: &mut String, forward: bool) {
+        let Some(o) = &self.origin_only else { return };
+        let sel = if forward {
+            format!(
+                "ct status dnat meta l4proto tcp ct original proto-dst {{ {} }}",
+                ports(&o.tcp)
+            )
+        } else {
+            format!("tcp dport {{ {} }}", ports(&o.tcp))
+        };
+        for (fam, set) in [("ip", "cloudflare4"), ("ip6", "cloudflare6")] {
+            let _ = writeln!(
+                out,
+                "\t\t{sel} {fam} saddr @{set} accept comment \"{CLOUDFLARE_COMMENT}\""
+            );
+        }
     }
 
     fn set_of(names: &BTreeSet<String>) -> String {
@@ -446,9 +536,10 @@ impl Policy {
         format!("{{ {} }}", names.join(", "))
     }
 
-    /// TCP ports allowed for Docker-published (DNATed) connections.
+    /// TCP ports allowed for Docker-published (DNATed) connections from
+    /// everyone.
     fn forward_tcp(&self) -> BTreeSet<u16> {
-        self.public_tcp.clone()
+        self.open_tcp()
     }
 
     /// The `forward` chain (Docker-published ports), shared by every backend.
@@ -478,6 +569,7 @@ impl Policy {
                 ports(&tcp)
             );
         }
+        self.origin_accepts(out, true);
         if !self.public_udp.is_empty() {
             let _ = writeln!(
                 out,
@@ -498,6 +590,7 @@ impl Policy {
         let (v4, v6) = split_sources(&self.mesh.wg_sources);
         let mut o = String::new();
         let _ = writeln!(o, "table inet {TABLE} {{");
+        self.origin_sets(&mut o);
         if self.mesh.wg_port.is_some() {
             for (name, ty, elems) in [
                 ("wg_peers4", "ipv4_addr", &v4),
@@ -544,13 +637,15 @@ impl Policy {
             "\t\tiifname {} accept comment \"kubeify: containers to host\"",
             self.bridge_set()
         );
-        if !self.public_tcp.is_empty() {
+        let open = self.open_tcp();
+        if !open.is_empty() {
             let _ = writeln!(
                 o,
                 "\t\ttcp dport {{ {} }} accept comment \"kubeify: public\"",
-                ports(&self.public_tcp)
+                ports(&open)
             );
         }
+        self.origin_accepts(&mut o, false);
         if !self.public_udp.is_empty() {
             let _ = writeln!(
                 o,
@@ -588,6 +683,7 @@ impl Policy {
     pub fn nft_forward_table(&self) -> String {
         let mut o = String::new();
         let _ = writeln!(o, "table inet {TABLE} {{");
+        self.origin_sets(&mut o);
         let mut guard = String::new();
         self.mesh_guard(&mut guard, false);
         self.cluster_guard(&mut guard, false);
@@ -625,13 +721,32 @@ impl Policy {
                 "kubeify: ssh",
             ]));
         }
-        for p in &self.public_tcp {
+        for p in &self.open_tcp() {
             r.push(s(&[
                 "allow",
                 &format!("{p}/tcp"),
                 "comment",
                 "kubeify: public",
             ]));
+        }
+        if let Some(o) = &self.origin_only {
+            for p in &o.tcp {
+                for src in o.v4.iter().chain(&o.v6) {
+                    r.push(s(&[
+                        "allow",
+                        "proto",
+                        "tcp",
+                        "from",
+                        src,
+                        "to",
+                        "any",
+                        "port",
+                        &p.to_string(),
+                        "comment",
+                        CLOUDFLARE_COMMENT,
+                    ]));
+                }
+            }
         }
         for p in &self.public_udp {
             r.push(s(&[
@@ -680,8 +795,19 @@ impl Policy {
         for p in &self.ssh_ports {
             r.push(vec![format!("--add-port={p}/tcp")]);
         }
-        for p in &self.public_tcp {
+        for p in &self.open_tcp() {
             r.push(vec![format!("--add-port={p}/tcp")]);
+        }
+        if let Some(o) = &self.origin_only {
+            for p in &o.tcp {
+                for (fam, list) in [("ipv4", &o.v4), ("ipv6", &o.v6)] {
+                    for src in list {
+                        r.push(vec![format!(
+                            "--add-rich-rule=rule family=\"{fam}\" source address=\"{src}\" port port=\"{p}\" protocol=\"tcp\" accept"
+                        )]);
+                    }
+                }
+            }
         }
         for p in &self.public_udp {
             r.push(vec![format!("--add-port={p}/udp")]);
@@ -1316,6 +1442,177 @@ mod tests {
                  ListenStream=[::]:2203\nListenStream=/run/ssh.sock\nAccept=no\n"
             ),
             [2201, 2202, 2203].into()
+        );
+    }
+
+    fn cloudflare_policy() -> Policy {
+        use kubeify_core::routing::cloudflare_ips::{CLOUDFLARE_IPV4, CLOUDFLARE_IPV6};
+        let mut p = policy();
+        p.mesh.overlay = vec!["10.213.128.0/17".into()];
+        p.workload_bridges = ["br-0123456789ab".to_owned()].into();
+        p.origin_only = Some(OriginOnly {
+            tcp: [80, 443].into(),
+            v4: CLOUDFLARE_IPV4.iter().map(|c| (*c).to_owned()).collect(),
+            v6: CLOUDFLARE_IPV6.iter().map(|c| (*c).to_owned()).collect(),
+        });
+        p.normalized()
+    }
+
+    /// Cloudflare only (n77), nftables: 80/443 leave the "public" set and
+    /// are accepted from Cloudflare's ranges only, in `input` and for
+    /// Docker-published connections in `forward` (the edge's ports are
+    /// DNATed); SSH, the mesh, the bootstrap port and containers are
+    /// accepted as before, ahead of the restriction.
+    #[test]
+    fn cloudflare_only_restricts_the_web_ports_with_nftables() {
+        let p = cloudflare_policy();
+        let t = p.nft_table();
+        assert!(t.contains("\tset cloudflare4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n"));
+        assert!(t.contains("\t\telements = { 103.21.244.0/22, "));
+        assert!(t.contains("\tset cloudflare6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n"));
+        assert!(t.contains("2400:cb00::/32"));
+        let input = &t[t.find("chain input").unwrap()..t.find("chain forward").unwrap()];
+        let forward = &t[t.find("chain forward").unwrap()..];
+        // Everyone: SSH and the bootstrap port; Cloudflare: 80 and 443.
+        assert!(input.contains("tcp dport { 22, 2222 } accept comment \"kubeify: ssh\""));
+        assert!(input.contains("tcp dport { 8443 } accept comment \"kubeify: public\""));
+        assert!(input.contains(
+            "tcp dport { 80, 443 } ip saddr @cloudflare4 accept comment \"kubeify: web from Cloudflare only\""
+        ));
+        assert!(input.contains("tcp dport { 80, 443 } ip6 saddr @cloudflare6 accept"));
+        assert!(!input.contains("tcp dport { 80, 443, 8443 } accept"));
+        assert!(forward.contains(
+            "ct status dnat meta l4proto tcp ct original proto-dst { 8443 } accept comment \"kubeify: public ports\""
+        ));
+        assert!(forward.contains(
+            "ct status dnat meta l4proto tcp ct original proto-dst { 80, 443 } ip saddr @cloudflare4 accept"
+        ));
+        assert!(forward.contains(
+            "ct status dnat meta l4proto tcp ct original proto-dst { 80, 443 } ip6 saddr @cloudflare6 accept"
+        ));
+        // Peers' edges (mesh) and local containers come first; the drop of
+        // other DNATed connections last.
+        for chain in [input, forward] {
+            let cf = chain.find("@cloudflare4").unwrap();
+            assert!(chain.find("iifname \"kubeify0\" accept").unwrap() < cf);
+            assert!(chain.find("\"docker0\" } accept").unwrap() < cf);
+            assert!(chain.find("ssh").is_none_or(|i| i < cf));
+        }
+        assert!(
+            forward.find("@cloudflare6").unwrap()
+                < forward.find("ct status dnat counter drop").unwrap()
+        );
+        // The workloads' mesh guard is untouched.
+        assert!(input.contains("ct original ip daddr 10.213.128.0/17 drop"));
+        // ufw / firewalld: the forward table declares the sets it uses.
+        let ft = p.nft_forward_table();
+        assert!(ft.contains("set cloudflare4") && ft.contains("set cloudflare6"));
+        assert!(ft.contains("proto-dst { 80, 443 } ip saddr @cloudflare4 accept"));
+        assert!(ft.contains("proto-dst { 8443 } accept"));
+        // Without the restriction nothing changes.
+        let open = policy().nft_table();
+        assert!(!open.contains("cloudflare"));
+        assert!(open.contains("tcp dport { 80, 443, 8443 } accept comment \"kubeify: public\""));
+    }
+
+    #[test]
+    fn cloudflare_only_with_ufw_and_firewalld() {
+        let p = cloudflare_policy();
+        let ufw: Vec<String> = p.ufw_rules().iter().map(|r| r.join(" ")).collect();
+        assert!(ufw.contains(&"allow 8443/tcp comment kubeify: public".to_owned()));
+        assert!(ufw.contains(&"allow 22/tcp comment kubeify: ssh".to_owned()));
+        for port in ["80", "443"] {
+            assert!(!ufw.contains(&format!("allow {port}/tcp comment kubeify: public")));
+            for src in ["173.245.48.0/20", "2a06:98c0::/29"] {
+                let want = format!(
+                    "allow proto tcp from {src} to any port {port} comment kubeify: web from Cloudflare only"
+                );
+                assert!(ufw.contains(&want), "{want}");
+            }
+        }
+        assert_eq!(
+            ufw.iter().filter(|r| r.contains("Cloudflare")).count(),
+            2 * (kubeify_core::routing::cloudflare_ips::CLOUDFLARE_IPV4.len()
+                + kubeify_core::routing::cloudflare_ips::CLOUDFLARE_IPV6.len())
+        );
+        let fw: Vec<String> = p.firewalld_rules().iter().map(|r| r.join(" ")).collect();
+        assert!(fw.contains(&"--add-port=8443/tcp".to_owned()));
+        assert!(!fw.contains(&"--add-port=80/tcp".to_owned()));
+        assert!(!fw.contains(&"--add-port=443/tcp".to_owned()));
+        assert!(fw.contains(
+            &"--add-rich-rule=rule family=\"ipv4\" source address=\"104.16.0.0/13\" port port=\"443\" protocol=\"tcp\" accept"
+                .to_owned()
+        ));
+        assert!(fw.contains(
+            &"--add-rich-rule=rule family=\"ipv6\" source address=\"2606:4700::/32\" port port=\"80\" protocol=\"tcp\" accept"
+                .to_owned()
+        ));
+        // Both describe the shared forward table with the restriction.
+        for b in [Backend::Ufw, Backend::Firewalld] {
+            assert!(
+                p.describe(b).contains("ip saddr @cloudflare4 accept"),
+                "{b:?}"
+            );
+        }
+    }
+
+    /// The restriction can never lock anyone out by accident: SSH ports and
+    /// ports that are not public are never restricted, bad or special-use
+    /// ranges are dropped, and without ranges of both families nothing is
+    /// restricted at all.
+    #[test]
+    fn cloudflare_only_never_restricts_ssh_or_trusts_private_ranges() {
+        let mut p = policy();
+        p.ssh_ports = [22, 443].into();
+        p.origin_only = Some(OriginOnly {
+            tcp: [80, 443, 9999].into(),
+            v4: vec![
+                "173.245.48.0/20".into(),
+                "10.0.0.0/8".into(),
+                "0.0.0.0/0".into(),
+                "bad".into(),
+                "173.245.48.0/20".into(),
+            ],
+            v6: vec!["2400:cb00::/32".into(), "fd00::/8".into(), "::/0".into()],
+        });
+        let p = p.normalized();
+        let o = p.origin_only.clone().unwrap();
+        assert_eq!(
+            o.tcp,
+            BTreeSet::from([80]),
+            "SSH (443 here) and non-public 9999 stay out"
+        );
+        assert_eq!(o.v4, ["173.245.48.0/20"]);
+        assert_eq!(o.v6, ["2400:cb00::/32"]);
+        let t = p.nft_table();
+        assert!(t.contains("tcp dport { 22, 443 } accept comment \"kubeify: ssh\""));
+        assert!(!t.contains("10.0.0.0/8") && !t.contains("0.0.0.0/0"));
+        for (v4, v6) in [
+            (vec![], vec!["2400:cb00::/32".to_owned()]),
+            (vec!["173.245.48.0/20".to_owned()], vec![]),
+            (
+                vec!["10.0.0.0/8".to_owned()],
+                vec!["2400:cb00::/32".to_owned()],
+            ),
+        ] {
+            let mut q = policy();
+            q.origin_only = Some(OriginOnly {
+                tcp: [80, 443].into(),
+                v4,
+                v6,
+            });
+            let q = q.normalized();
+            assert!(q.origin_only.is_none());
+            assert!(q.nft_table().contains("tcp dport { 80, 443, 8443 } accept"));
+        }
+        let mut q = policy();
+        q.origin_only = Some(OriginOnly {
+            tcp: [9999].into(),
+            ..o
+        });
+        assert!(
+            q.normalized().origin_only.is_none(),
+            "nothing public to restrict"
         );
     }
 }
