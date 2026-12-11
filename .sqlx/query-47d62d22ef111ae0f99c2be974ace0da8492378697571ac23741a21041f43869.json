@@ -1,0 +1,93 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT z.zone_id, z.zone_name, z.connection_id, c.org_id AS \"org_id: OrgId\",\n                  z.fallback_origin, z.fallback_set,\n                  (SELECT s.origin_hostname FROM customer_domain_settings s\n                   WHERE s.zone_id = z.zone_id\n                   ORDER BY s.created_at, s.resource_id LIMIT 1) AS \"origin_hostname?\"\n           FROM cloudflare_saas_zones z\n           JOIN cloudflare_connections c ON c.id = z.connection_id\n           ORDER BY z.zone_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fallback_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_origin"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "fallback_set",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_set"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "origin_hostname?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "47d62d22ef111ae0f99c2be974ace0da8492378697571ac23741a21041f43869"
+}

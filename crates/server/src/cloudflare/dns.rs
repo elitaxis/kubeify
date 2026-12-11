@@ -26,8 +26,14 @@
 //!
 //! Kubeify never changes or deletes a record it does not own (its stored
 //! IDs, or its comment): another A/AAAA/CNAME record at a name is a
-//! conflict until an admin takes it over (audited, API). Entry points for
-//! Cloudflare for SaaS (n79): [`ensure_record`] and [`remove_record`].
+//! conflict until an admin takes it over (audited, API).
+//!
+//! Cloudflare for SaaS (n79): a zone used for customer domains without a
+//! fallback origin of someone else's gets the proxied record
+//! `kubeify-saas-fallback.<zone>` (`NameKind::Fallback`, through the
+//! connection customer domains use), and the origin domain customer
+//! domains ride on is proxied under `auto`; the setups of such a zone are
+//! re-checked when one of its names changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -48,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::check::{Capability, ZoneEntry, parse_zones};
-use super::client::{CfError, Client, DnsRecord, DnsRecordFilter, Rule};
+use super::client::{CfError, Client, DnsRecordFilter, Rule};
 use super::connections::client_for;
 use super::plan::{self, Change, NameKind, Target, Want, ZoneView};
 use crate::audit::{AuditEntry, AuditTarget, record_system};
@@ -168,10 +174,29 @@ pub fn origin_pull_ca(state: &AppState) -> String {
     v
 }
 
-/// Connections that manage DNS and whose token works.
+/// Connections whose token works and that manage DNS, or that customer
+/// domains use (their zones' fallback origin records, n79; also while
+/// Kubeify's fallback records there are being removed).
 async fn managing(state: &AppState) -> Result<Vec<Connection>, CoreError> {
+    let mut ids: BTreeSet<Uuid> = db::managing_connections(&state.pool)
+        .await?
+        .into_iter()
+        .collect();
+    ids.extend(
+        kubeify_db::custom_hostnames::fallback_zones(&state.pool)
+            .await?
+            .into_iter()
+            .map(|z| z.connection_id),
+    );
+    ids.extend(
+        db::list_names(&state.pool)
+            .await?
+            .into_iter()
+            .filter(|n| n.kind == NameKind::Fallback.as_str())
+            .map(|n| n.connection_id),
+    );
     let mut out = Vec::new();
-    for id in db::managing_connections(&state.pool).await? {
+    for id in ids {
         if let Some(c) = conn_db::get_connection(&state.pool, id).await?
             && matches!(c.status.as_str(), "ok" | "limited")
         {
@@ -189,9 +214,21 @@ fn zone_views(conns: &[Connection]) -> Vec<ZoneView> {
                 connection_id: c.id,
                 org_id: c.org_id,
                 zone: z,
+                manage_dns: c.manage_dns,
             })
         })
         .collect()
+}
+
+/// Whether the instance has at most one org: instance connections then
+/// also manage that org's names (decision n78, like n63's single-org
+/// relaxation).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn single_org<'e>(e: impl sqlx::PgExecutor<'e>) -> Result<bool, kubeify_db::DbError> {
+    Ok(kubeify_db::tenancy::count_orgs(e).await? <= 1)
 }
 
 /// Public addresses of servers (override or observed), by server.
@@ -223,6 +260,12 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
         .collect();
     let control_planes = kubeify_db::routing::control_plane_servers(&mut *conn).await?;
     let routed = db::routed_names(&mut *conn).await?;
+    let single = single_org(&mut *conn).await?;
+    let saas_zones = kubeify_db::custom_hostnames::fallback_zones(&mut *conn).await?;
+    let origins: BTreeSet<String> = kubeify_db::custom_hostnames::origin_hostnames(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
     drop(conn);
     let mut ids: BTreeSet<ServerId> = ingress.peers.keys().copied().collect();
     ids.extend(control_planes.iter().copied());
@@ -271,6 +314,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             domain_id: None,
             pref: prefs.ingress,
             instance_ok: true,
+            connection: None,
             target: Target {
                 cname: None,
                 addresses: ingress_addrs.clone(),
@@ -294,6 +338,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
                 domain_id: None,
                 pref: prefs.panel,
                 instance_ok: true,
+                connection: None,
                 target: Target {
                     cname: None,
                     addresses: cp_addrs.clone(),
@@ -314,6 +359,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             domain_id: None,
             pref: prefs.base,
             instance_ok: true,
+            connection: None,
             target: Target {
                 cname: cname.clone(),
                 addresses: ingress_addrs.clone(),
@@ -352,13 +398,22 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
         let alias = (!r.database)
             .then(|| www_alias(&r.hostname, WwwRedirect::parse(&r.www_redirect)))
             .flatten();
+        // The origin of customer domains (n79) must be proxied: Cloudflare
+        // only sends custom hostnames to a proxied origin. `auto` means on
+        // for it (the API refuses `off` while customer domains use it).
+        let pref = if !r.database && origins.contains(&r.hostname) {
+            r.proxied.or(Some(true))
+        } else {
+            r.proxied
+        };
         push(Want {
             hostname: r.hostname.clone(),
             kind,
             org_id: Some(r.org_id),
             domain_id: Some(r.domain_id),
-            pref: r.proxied,
-            instance_ok: under_base,
+            pref,
+            instance_ok: under_base || single,
+            connection: None,
             target: target.clone(),
         });
         if let Some(a) = alias {
@@ -368,10 +423,49 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
                 org_id: Some(r.org_id),
                 domain_id: Some(r.domain_id),
                 pref: r.proxied,
-                instance_ok: under_base,
+                instance_ok: under_base || single,
+                connection: None,
                 target,
             });
         }
+    }
+    // Fallback origins of zones used for customer domains (n79): Kubeify's
+    // own record while the zone has none of someone else's (and until the
+    // one Kubeify set is removed at Cloudflare), through the connection
+    // customer domains use. Always proxied.
+    for z in &saas_zones {
+        let wanted = z.fallback_set || (z.origin_hostname.is_some() && z.fallback_origin.is_none());
+        if !wanted {
+            continue;
+        }
+        let target = if ingress_on {
+            Target {
+                cname: cname.clone(),
+                addresses: ingress_addrs.clone(),
+            }
+        } else {
+            let origin = z.origin_hostname.clone();
+            let own: Vec<IpAddr> = origin
+                .as_ref()
+                .and_then(|o| routed.iter().find(|r| &r.hostname == o))
+                .and_then(|r| addr.get(&r.server_id).copied())
+                .into_iter()
+                .collect();
+            Target {
+                cname: origin,
+                addresses: own,
+            }
+        };
+        push(Want {
+            hostname: crate::cloudflare::saas::fallback_name(&z.zone_name),
+            kind: NameKind::Fallback,
+            org_id: z.org_id,
+            domain_id: None,
+            pref: Some(true),
+            instance_ok: false,
+            connection: Some(z.connection_id),
+            target,
+        });
     }
     Ok(out)
 }
@@ -497,6 +591,15 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
     }
     let zones = zone_views(&conns);
     let wants = wanted(state).await?;
+    let single = single_org(&state.pool).await?;
+    let base = kubeify_db::routing::settings(&state.pool)
+        .await?
+        .preview_base_domain;
+    let saas_zones: BTreeSet<String> = kubeify_db::custom_hostnames::fallback_zones(&state.pool)
+        .await?
+        .into_iter()
+        .map(|z| z.zone_id)
+        .collect();
     let mut certs_changed = false;
     // 1. What is wanted, per zone.
     struct Item {
@@ -514,7 +617,12 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             continue;
         };
         let (proxied, why) = plan::proxied(&w, &view.zone.name);
-        let cert_mode = if proxied && plan::may(&view.zone, Capability::SslCertificates) {
+        // A fallback origin serves no requests of its own (Host is always
+        // the customer's name), so it never needs a certificate.
+        let cert_mode = if proxied
+            && w.kind != NameKind::Fallback
+            && plan::may(&view.zone, Capability::SslCertificates)
+        {
             "origin_ca"
         } else {
             "acme"
@@ -583,10 +691,23 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         let zone_listed = conns.iter().any(|c| {
             c.id == row.connection_id && parse_zones(&c.zones).iter().any(|z| z.id == row.zone_id)
         });
+        // Also only forgotten: names of a connection that stopped managing
+        // DNS (fallback origins aside), and an org's names an instance
+        // connection kept while the instance had a single org (a second
+        // org appeared: the org connects its own token, n78).
+        let fallback = row.kind == NameKind::Fallback.as_str();
+        let left_single_org = !single
+            && row.org_id.is_some()
+            && !fallback
+            && !base
+                .as_ref()
+                .is_some_and(|b| crate::certs::acme::under_base(&row.hostname, b));
         let Some(c) = conns
             .iter()
             .find(|c| c.id == row.connection_id)
             .filter(|_| zone_listed)
+            .filter(|c| c.manage_dns || fallback)
+            .filter(|c| !(left_single_org && c.org_id.is_none()))
         else {
             db::delete_name(&state.pool, host).await?;
             certs_changed = true;
@@ -633,9 +754,11 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
             }
         };
         let zone = &first.view.zone;
+        // Fallback origins carry no requests of their own: no SSL rule, and
+        // they alone do not turn Authenticated Origin Pulls on.
         let proxied_hosts: Vec<String> = items
             .iter()
-            .filter(|i| i.proxied && i.row.state != "conflict")
+            .filter(|i| i.proxied && i.row.state != "conflict" && i.want.kind != NameKind::Fallback)
             .map(|i| i.want.hostname.clone())
             .collect();
         let mut zs = states.get(zone_id).cloned().unwrap_or_else(|| ZoneState {
@@ -692,6 +815,20 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
                 Ok(changed) => {
                     out.synced += 1;
                     out.proxy_changed |= changed;
+                    // Customer domain setups (n79) wait for the zone's
+                    // fallback origin record and the origin domain's proxy.
+                    if saas_zones.contains(zone_id)
+                        && db::get_name(&state.pool, &item.want.hostname)
+                            .await?
+                            .is_some_and(|n| {
+                                n.state != item.row.state || n.proxied_live != item.row.proxied_live
+                            })
+                        && kubeify_db::custom_hostnames::setups_due_in_zone(&state.pool, zone_id)
+                            .await?
+                            > 0
+                    {
+                        crate::cloudflare::saas::wake();
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(hostname = %item.want.hostname, error = %e, "managed DNS sync failed")
@@ -962,7 +1099,10 @@ async fn sync_name(
     let mut proxied = ctx.proxied;
     let mut waiting: Option<String> = None;
     let live = row.proxied_live;
-    if proxied && !live {
+    // A fallback origin (n79) is never asked for by name (requests carry
+    // the customer's name): no ordering to wait for.
+    let ordered = want.kind != NameKind::Fallback;
+    if ordered && proxied && !live {
         let strict_zone = matches!(ctx.zone_state.ssl_mode.as_deref(), Some("strict" | "full"));
         if !ctx.ssl_covered && !strict_zone {
             proxied = false;
@@ -980,7 +1120,7 @@ async fn sync_name(
             proxied = false;
             waiting = Some("waiting for its certificate to reach the servers before turning Cloudflare's proxy on".into());
         }
-    } else if !proxied && live {
+    } else if ordered && !proxied && live {
         let trusted = view
             .delivered(state, host, |c| c.source != select::ORIGIN_CA)
             .await?;
@@ -1205,101 +1345,92 @@ async fn remove_records(state: &AppState, c: &Connection, row: &DnsName) -> Resu
     Ok(())
 }
 
-// ------------------------------------------- reusable record management
+/// An org's names in zones only the instance's connections hold, while
+/// the instance has several orgs: Kubeify does not manage their records
+/// (instance connections keep an org's names only while the instance has a
+/// single org, n78); the org should connect its own token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgNamesNotice {
+    /// The org.
+    pub org_id: OrgId,
+    /// Its name.
+    pub org_name: String,
+    /// Its names (sorted; at most 20).
+    pub hostnames: Vec<String>,
+    /// How many there are.
+    pub count: usize,
+}
 
-/// Creates or updates a Kubeify-owned record set for `hostname` in
-/// `zone_id` (A/AAAA for addresses, or one CNAME), proxied or not, never
-/// touching records Kubeify does not own (they are returned as conflicts:
-/// nothing is changed then). `owned`: IDs Kubeify stored for the name.
-/// Returns the records Kubeify owns afterwards. For callers outside the
-/// reconciler (Cloudflare for SaaS's fallback origin record, n79).
+/// [`OrgNamesNotice`]s, of every org (`None`) or of one.
 ///
 /// # Errors
 ///
-/// Cloudflare's errors; [`EnsureError::Conflict`] lists foreign records.
-pub async fn ensure_record(
-    client: &Client,
-    zone_id: &str,
-    hostname: &str,
-    target: &Target,
-    proxied: bool,
-    kind: NameKind,
-    owned: &BTreeSet<String>,
-) -> Result<Vec<DnsRecord>, EnsureError> {
-    let found = client
-        .dns_records(
-            zone_id,
-            &DnsRecordFilter {
-                name: Some(hostname.to_owned()),
-                ..DnsRecordFilter::default()
-            },
-        )
-        .await?;
-    let sorted = plan::classify(&found, owned, false);
-    if !sorted.conflicts.is_empty() {
-        return Err(EnsureError::Conflict(sorted.conflicts));
+/// Database errors.
+pub async fn org_names_notices(
+    state: &AppState,
+    only: Option<OrgId>,
+) -> Result<Vec<OrgNamesNotice>, CoreError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    if single_org(&mut *conn).await? {
+        return Ok(Vec::new());
     }
-    let want = Want {
-        hostname: hostname.to_owned(),
-        kind,
-        org_id: None,
-        domain_id: None,
-        pref: Some(proxied),
-        instance_ok: false,
-        target: target.clone(),
-    };
-    let desired = plan::records(&want, proxied, sorted.others);
-    let mut ours = sorted.ours;
-    for ch in plan::changes(
-        hostname,
-        &desired,
-        proxied,
-        &plan::comment(kind),
-        &ours.clone(),
-    ) {
-        match ch {
-            Change::Update { id, record } => {
-                let rec = client.update_dns_record(zone_id, &id, &record).await?;
-                ours.retain(|o| o.id != id);
-                ours.push(rec);
-            }
-            Change::Delete { id } => {
-                client.delete_dns_record(zone_id, &id).await?;
-                ours.retain(|o| o.id != id);
-            }
-            Change::Create { record } => {
-                ours.push(client.create_dns_record(zone_id, &record).await?)
-            }
+    let mut conns: Vec<Connection> = Vec::new();
+    for id in db::managing_connections(&mut *conn).await? {
+        if let Some(c) = conn_db::get_connection(&mut *conn, id).await?
+            && matches!(c.status.as_str(), "ok" | "limited")
+        {
+            conns.push(c);
         }
     }
-    Ok(ours)
-}
-
-/// Deletes the records `owned` (Kubeify's) of a name.
-///
-/// # Errors
-///
-/// Cloudflare's errors (a record already gone counts as removed).
-pub async fn remove_record(
-    client: &Client,
-    zone_id: &str,
-    owned: &BTreeSet<String>,
-) -> Result<(), CfError> {
-    for id in owned {
-        client.delete_dns_record(zone_id, id).await?;
+    let zones = zone_views(&conns);
+    let base = kubeify_db::routing::settings(&mut *conn)
+        .await?
+        .preview_base_domain;
+    let mut by_org: BTreeMap<OrgId, BTreeSet<String>> = BTreeMap::new();
+    for r in db::routed_names(&mut *conn).await? {
+        if r.database
+            || only.is_some_and(|o| o != r.org_id)
+            || base
+                .as_ref()
+                .is_some_and(|b| crate::certs::acme::under_base(&r.hostname, b))
+        {
+            continue;
+        }
+        let mut want = Want {
+            hostname: r.hostname.clone(),
+            kind: NameKind::Domain,
+            org_id: Some(r.org_id),
+            domain_id: Some(r.domain_id),
+            pref: None,
+            instance_ok: false,
+            connection: None,
+            target: Target::default(),
+        };
+        if plan::pick_zone(&want, &zones).is_some() {
+            continue;
+        }
+        want.instance_ok = true;
+        if plan::pick_zone(&want, &zones).is_some() {
+            by_org.entry(r.org_id).or_default().insert(r.hostname);
+        }
     }
-    Ok(())
-}
-
-/// Why [`ensure_record`] did nothing.
-#[derive(Debug, thiserror::Error)]
-pub enum EnsureError {
-    /// Records Kubeify does not own sit at the name.
-    #[error("the name has records Kubeify did not create")]
-    Conflict(Vec<DnsRecord>),
-    /// Cloudflare refused or failed.
-    #[error(transparent)]
-    Cloudflare(#[from] CfError),
+    let mut out = Vec::new();
+    for (org, names) in by_org {
+        let org_name = kubeify_db::tenancy::get_org(&mut *conn, org)
+            .await?
+            .map_or_else(|| org.to_string(), |o| o.name);
+        out.push(OrgNamesNotice {
+            org_id: org,
+            org_name,
+            count: names.len(),
+            hostnames: names.into_iter().take(20).collect(),
+        });
+    }
+    Ok(out)
 }
 
 /// The managed names of `org`'s domains, for the API.

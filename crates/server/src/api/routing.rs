@@ -514,7 +514,7 @@ pub async fn get_domain(
         (status = 200, description = "Updated; the edge is updated in the background.", body = DomainView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The name (and path) is already in use.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name (and path) is already in use, or `cloudflare_proxy: off` on the origin of the resource's customer domains.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -548,6 +548,7 @@ pub async fn update_domain(
         domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
     }
     domains::check_origin_kept(m.conn(), &before, Some((&w.hostname, &w.path_prefix))).await?;
+    domains::check_origin_proxy(m.conn(), &before, proxy).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     let mut old = DomainView::from(&before);

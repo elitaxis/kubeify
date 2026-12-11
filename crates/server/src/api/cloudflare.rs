@@ -121,6 +121,29 @@ pub fn view(c: &Connection) -> CloudflareConnectionView {
 pub struct CloudflareConnectionList {
     /// Items.
     pub items: Vec<CloudflareConnectionView>,
+    /// Organizations' domains in zones only the instance's connections
+    /// hold, while the instance has several organizations: Kubeify does not
+    /// manage their DNS records (an instance connection keeps an org's names
+    /// only while the instance has a single org; decision n78), so the org
+    /// should connect its own token. Instance list: every org; an org's
+    /// list: its own.
+    pub org_names_unmanaged: Vec<CloudflareOrgNamesNotice>,
+}
+
+/// An org's domains no connection manages any more (see
+/// [`CloudflareConnectionList::org_names_unmanaged`]).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CloudflareOrgNamesNotice {
+    /// The org.
+    pub org_id: Uuid,
+    /// Its name.
+    pub org_name: String,
+    /// Some of its domains (at most 20).
+    pub hostnames: Vec<String>,
+    /// How many.
+    pub count: usize,
+    /// What to do, in words.
+    pub message: String,
 }
 
 /// Connect Cloudflare.
@@ -532,8 +555,29 @@ pub async fn token_template(caller: Caller) -> Result<Json<TokenTemplate>, ApiEr
 
 async fn list(state: &AppState, owner: Owner) -> Result<CloudflareConnectionList, ApiError> {
     let rows = db::list_connections(&state.pool, owner.org()).await?;
+    let notices = crate::cloudflare::dns::org_names_notices(state, owner.org()).await?;
     Ok(CloudflareConnectionList {
         items: rows.iter().map(view).collect(),
+        org_names_unmanaged: notices
+            .into_iter()
+            .map(|n| {
+                let message = format!(
+                    "{} of {}'s domains ({}{}) are in zones only the instance's Cloudflare connection holds. Since the instance has several organizations, Kubeify no longer keeps their DNS records, origin certificates and SSL rules through it (the records stay at Cloudflare as they are). Connect {}'s own Cloudflare token under that organization's Settings → Cloudflare.",
+                    n.count,
+                    n.org_name,
+                    n.hostnames.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                    if n.count > 3 { ", …" } else { "" },
+                    n.org_name,
+                );
+                CloudflareOrgNamesNotice {
+                    org_id: n.org_id.as_uuid(),
+                    org_name: n.org_name,
+                    hostnames: n.hostnames,
+                    count: n.count,
+                    message,
+                }
+            })
+            .collect(),
     })
 }
 

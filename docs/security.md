@@ -2447,8 +2447,12 @@ What changes in exposure:
   audited. Every record change is audited as a system entry
   (`cloudflare.dns.sync`, `.remove`). An org's names are managed only with
   that org's connections (the instance's only under the instance's
-  wildcard base), so one org cannot make another's or the instance's
-  token write records. Records are deleted only for names that are gone
+  wildcard base, or while the instance has a single org — then the
+  instance and that org are the same team, as in n63), so one org cannot
+  make another's or the instance's token write records. When a second org
+  appears, Kubeify stops writing an org's names with the instance's token
+  (it forgets them; nothing is deleted) and DNS-01 for that org's
+  certificates stops using instance connections likewise. Records are deleted only for names that are gone
   while their zone is still listed by their connection: a token that
   stops working or a zone listing that comes back empty never removes
   records. Kubeify's configuration rules (`ref kubeify_ssl_strict_*`) are
@@ -2471,7 +2475,9 @@ What changes in exposure:
   it proves the connection comes from Cloudflare, not from this account
   (per-zone certificates are a possible follow-up). Not covered: wildcard
   routes (`HostRegexp` carries no per-host TLS options) and the panel
-  domain (installer's Traefik).
+  domain (installer's Traefik). Customer domains (n79) on a proxied
+  origin need the same certificate (they are listed with their origin; a
+  router is protected only when all its names are).
 - **Named middlewares (n61) and HTTPS backends (n62).** Typed fields only,
   validated in the API and again by the agent; no raw Traefik options and no
   template characters reach a file. A forward-auth address must be an
@@ -2733,13 +2739,21 @@ DNS credentials.
   domain beyond 100). Every change is audited.
 - **Cloudflare objects.** Kubeify only removes what it created: custom
   hostnames of its rows, the fallback origin only while it is still the one
-  Kubeify set, and its fallback record only while it carries Kubeify's
-  marker. Removal is retried until Cloudflare confirms it; deleting an app
+  Kubeify set, and its fallback record through n78's reconciler (its own
+  record IDs or marker; a foreign record at that name is a conflict and is
+  never changed). Switching customer domains on lets the chosen
+  connection write that one record even when it does not manage DNS
+  otherwise. Removal is retried until Cloudflare confirms it; deleting an app
   removes its customer domains there; deleting an org does not (documented
   limit).
 - **Visitors' addresses.** Customer traffic always comes from Cloudflare;
-  the setup check asks for "Behind Cloudflare" (n77) so allowlists and rate
-  limits see the visitor.
+  customer names count as proxied for the Cloudflare-only firewall, and the
+  instance is behind Cloudflare once a managed record (Kubeify's fallback
+  record included) is proxied, else the setup check asks for "Behind
+  Cloudflare" (n77) so allowlists and rate limits see the visitor.
+- **SSL mode.** Kubeify's per-host Full (strict) rules (n78) never cover
+  customer names (their `Host`), and Kubeify never writes a weaker rule for
+  them: they follow the zone's own SSL mode (n79).
 
 ## Cloudflare connections (n76)
 
@@ -2755,7 +2769,8 @@ DNS credentials.
   instance connections need instance admin; another org's connection
   answers `404`. The DNS-01 rule of DNS providers applies: an instance
   connection validates instance certificates and org names only under the
-  instance's wildcard base. Every change is audited; checks are audited as
+  instance's wildcard base — and, while the instance has a single org, that
+  org's names whose zone none of its own sources hold (n78). Every change is audited; checks are audited as
   `cloudflare_connection.check`, alerts as system entries.
 - **Least privilege.** The token needs only zone-level permissions (Zone
   Read, DNS Edit, SSL and Certificates Edit, Config Rules Edit, Zone

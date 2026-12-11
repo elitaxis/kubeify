@@ -967,6 +967,9 @@ token from the connection's menu.
 provider into a connection with the same name, owner, token and zones; no
 action needed. Its first check (within a day, or *Check now*) lists its
 zones and permissions. Certificates that named the provider keep using it.
+Such a connection does not manage DNS records until you say so: its card
+on *Settings → Cloudflare* offers *Let Kubeify manage DNS records for these
+zones* with one click (or the *Manage DNS records* switch).
 
 ### Managed DNS records, origin certificates and per-host SSL
 
@@ -976,7 +979,13 @@ Kubeify within seconds ([n78](decisions.md#n78)): app and compose domains
 ingress host name and, with route from any server, one wildcard record for
 the generated names. An organization's names use its own connections; the
 instance's names (panel domain, ingress host name, generated names'
-wildcard) use instance connections. *Settings → Cloudflare* lists every
+wildcard) use instance connections. While the instance has a **single
+organization**, instance connections also keep that organization's names
+(records, origin certificates, SSL rules, and wildcard certificates by
+DNS-01), so one connection is enough on a one-team install. Once a second
+organization exists, Kubeify stops using the instance connection for
+organizations' names (the records stay as they are) and both Cloudflare
+pages say which organization should connect its own token. *Settings → Cloudflare* lists every
 managed name with its state and records, and each zone's SSL rules and
 authenticated origin pulls; the Domains tab shows the state of each domain
 in its DNS column.
@@ -1133,11 +1142,16 @@ domains itself through the API.
 2. **The app's own domain** (e.g. `shop.example.com`) must be in that zone
    with a **proxied** (orange cloud) record pointing at your servers: it is
    Cloudflare's custom origin for every customer domain, so the app's own
-   certificate keeps serving them.
+   certificate keeps serving them. When Kubeify manages the zone's records
+   it does this itself: the origin domain's *Cloudflare proxy* setting
+   *Automatic* means proxied, and *DNS only* is refused while customer
+   domains use it.
 3. **Switch on**: the app's *Domains* tab → *Customer domains* → pick that
    domain → *Turn on*. Kubeify checks the zone and sets a fallback origin
    when it has none (a proxied `kubeify-saas-fallback.<zone>` record it
-   owns). Anything left for you (Cloudflare for SaaS off, the origin record
+   owns, kept like its other managed records — also through a connection
+   that does not manage your other records; it goes once no app uses the
+   zone). Anything left for you (Cloudflare for SaaS off, the origin record
    missing or grey, the SSL mode Off/Flexible) is listed with a link into
    Cloudflare's dashboard; *Check setup again* after fixing it. Turn on
    *Behind Cloudflare* (above) too, so your app sees visitors' addresses.
@@ -1164,9 +1178,13 @@ apex need a DNS provider with CNAME flattening or ALIAS records; caps
 `cloudflare.custom_hostnames_per_resource` (100) and
 `cloudflare.custom_hostnames_per_org` (1000). Whether Cloudflare's *Full
 (strict)* mode accepts the app's certificate for customer domains is
-unconfirmed (n79): if customers see Cloudflare error 526, set the zone's
-SSL mode to *Full*, or add a configuration rule with SSL *Full* for
-requests whose host is not in your zone.
+unconfirmed (n79), so Kubeify's per-name SSL Full (strict) rules cover the
+app's own names but never customer domains (they follow the zone's SSL
+mode): if customers see Cloudflare error 526, set the zone's SSL mode to
+*Full*, or add a configuration rule with SSL *Full* for requests whose host
+is not in your zone. With Authenticated Origin Pulls on, Cloudflare
+presents its client certificate for customer domains too and the servers
+require it for them like for the origin domain.
 
 ## Connecting GitHub
 

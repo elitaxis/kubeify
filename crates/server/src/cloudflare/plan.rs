@@ -118,8 +118,12 @@ pub struct Want {
     /// Proxy preference (None: automatic).
     pub pref: Option<bool>,
     /// May also use the instance's connections (generated names under the
-    /// instance's wildcard base).
+    /// instance's wildcard base; every org name while the instance has a
+    /// single org).
     pub instance_ok: bool,
+    /// The connection that must hold it (a fallback origin: the connection
+    /// customer domains use, whether or not it manages DNS otherwise).
+    pub connection: Option<Uuid>,
     /// Where it points.
     pub target: Target,
 }
@@ -133,20 +137,34 @@ pub struct ZoneView {
     pub org_id: Option<OrgId>,
     /// The zone with the token's capabilities.
     pub zone: ZoneEntry,
+    /// The connection manages DNS records (`manage_dns`); zones of other
+    /// connections only serve wants that name their connection.
+    pub manage_dns: bool,
 }
 
 /// The zone holding `host` among the zones `want`'s owner may use:
 /// the org's connections first (instance names: the instance's), the
-/// instance's for names under the instance's wildcard base. The longest
-/// zone wins; among equal ones the first connection.
+/// instance's when `want.instance_ok` (names under the instance's wildcard
+/// base, or a single-org instance). Only connections that manage DNS,
+/// unless `want` names its connection. The longest zone wins; among equal
+/// ones the first connection.
 #[must_use]
 pub fn pick_zone<'a>(want: &Want, zones: &'a [ZoneView]) -> Option<&'a ZoneView> {
     let host = want.hostname.trim_start_matches("*.");
-    let holds = |z: &ZoneView| host == z.zone.name || host.ends_with(&format!(".{}", z.zone.name));
+    let holds = |z: &ZoneView| {
+        !z.zone.id.is_empty()
+            && (host == z.zone.name || host.ends_with(&format!(".{}", z.zone.name)))
+    };
+    if let Some(c) = want.connection {
+        return zones
+            .iter()
+            .filter(|z| z.connection_id == c && holds(z))
+            .max_by_key(|z| z.zone.name.len());
+    }
     let best = |owner: Option<OrgId>| {
         zones
             .iter()
-            .filter(|z| z.org_id == owner && holds(z) && !z.zone.id.is_empty())
+            .filter(|z| z.manage_dns && z.org_id == owner && holds(z))
             .max_by_key(|z| z.zone.name.len())
     };
     if want.kind.instance() || want.org_id.is_none() {
@@ -539,6 +557,7 @@ mod tests {
             domain_id: None,
             pref: None,
             instance_ok: false,
+            connection: None,
             target: Target {
                 cname: Some("ingress.example.com".into()),
                 addresses: vec![
@@ -557,12 +576,14 @@ mod tests {
             connection_id: Uuid::from_u128(c),
             org_id: o,
             zone: zone(n, &[]),
+            manage_dns: c != 5,
         };
         let zones = vec![
             zv(1, None, "example.com"),
             zv(2, Some(org), "example.com"),
             zv(3, Some(org), "shop.example.com"),
             zv(4, Some(other), "example.org"),
+            zv(5, Some(other), "example.net"),
         ];
         let pick = |w: &Want| pick_zone(w, &zones).map(|z| z.connection_id.as_u128());
         // The org's own connection, longest zone first.
@@ -593,6 +614,18 @@ mod tests {
         assert_eq!(pick(&want("*.example.com", NameKind::Base, None)), Some(1));
         // `notexample.com` is not under `example.com`.
         assert_eq!(pick(&want("notexample.com", NameKind::Panel, None)), None);
+        // A connection that does not manage DNS holds only names that
+        // name it (a fallback origin, n79).
+        let mut w = want(
+            "kubeify-saas-fallback.example.net",
+            NameKind::Fallback,
+            Some(other),
+        );
+        assert_eq!(pick(&w), None);
+        w.connection = Some(Uuid::from_u128(5));
+        assert_eq!(pick(&w), Some(5));
+        w.connection = Some(Uuid::from_u128(4));
+        assert_eq!(pick(&w), None, "the named connection must hold the zone");
     }
 
     #[test]

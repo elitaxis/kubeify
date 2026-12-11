@@ -308,6 +308,82 @@ pub async fn unused_zones<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<String>, 
     .await?)
 }
 
+/// A zone whose fallback origin the managed DNS reconciler (n78) keeps a
+/// record for: the zone, the connection that set it up and its owner, the
+/// fallback origin as last read, and an origin domain of a resource using
+/// the zone (None: no resource uses it any more).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackZone {
+    /// Zone ID.
+    pub zone_id: String,
+    /// Zone name.
+    pub zone_name: String,
+    /// Connection that set it up.
+    pub connection_id: Uuid,
+    /// The connection's org (None: instance).
+    pub org_id: Option<OrgId>,
+    /// Fallback origin as last read.
+    pub fallback_origin: Option<String>,
+    /// Kubeify set it.
+    pub fallback_set: bool,
+    /// The first origin domain of a resource using the zone.
+    pub origin_hostname: Option<String>,
+}
+
+/// Every zone used for customer domains, for the DNS reconciler.
+pub async fn fallback_zones<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<FallbackZone>, DbError> {
+    Ok(sqlx::query_as!(
+        FallbackZone,
+        r#"SELECT z.zone_id, z.zone_name, z.connection_id, c.org_id AS "org_id: OrgId",
+                  z.fallback_origin, z.fallback_set,
+                  (SELECT s.origin_hostname FROM customer_domain_settings s
+                   WHERE s.zone_id = z.zone_id
+                   ORDER BY s.created_at, s.resource_id LIMIT 1) AS "origin_hostname?"
+           FROM cloudflare_saas_zones z
+           JOIN cloudflare_connections c ON c.id = z.connection_id
+           ORDER BY z.zone_id"#,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// The origin domains customer domains ride on (n79; the reconciler of
+/// n78 keeps them proxied).
+pub async fn origin_hostnames<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT DISTINCT origin_hostname FROM customer_domain_settings ORDER BY origin_hostname"
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Whether some resource's customer domains use `hostname` (any resource)
+/// as their origin.
+pub async fn is_origin<'e>(exec: impl PgExecutor<'e>, hostname: &str) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM customer_domain_settings
+                          WHERE origin_hostname = $1) AS "e!""#,
+        hostname,
+    )
+    .fetch_one(exec)
+    .await?)
+}
+
+/// Makes the setups in a zone due for a check now (something they wait
+/// for changed, e.g. the fallback origin's record).
+pub async fn setups_due_in_zone<'e>(
+    exec: impl PgExecutor<'e>,
+    zone_id: &str,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "UPDATE customer_domain_settings SET checked_at = NULL WHERE zone_id = $1",
+        zone_id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
 /// Forgets a zone.
 pub async fn delete_zone<'e>(exec: impl PgExecutor<'e>, zone_id: &str) -> Result<(), DbError> {
     sqlx::query!(

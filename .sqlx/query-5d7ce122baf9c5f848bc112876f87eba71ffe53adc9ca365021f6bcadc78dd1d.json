@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT origin_hostname FROM customer_domain_settings ORDER BY origin_hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "origin_hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "origin_hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5d7ce122baf9c5f848bc112876f87eba71ffe53adc9ca365021f6bcadc78dd1d"
+}

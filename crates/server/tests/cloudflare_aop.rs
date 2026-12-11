@@ -6,7 +6,11 @@
 //! edge, and the edge's catch-all, keep accepting everyone. Through a
 //! second edge that passes the name's TLS through to its owner over the
 //! mesh (route from any server, n60) the certificate is checked end to end
-//! by the owner. The routers, TLS options and static arguments are the
+//! by the owner. A customer domain (Cloudflare for SaaS, n79) rides on the
+//! proxied name's router: Cloudflare connects with the origin's name as SNI
+//! and the customer's as `Host`, and the requirement holds for it too (the
+//! customer name is in `client_auth` with its origin), directly and passed
+//! through. The routers, TLS options and static arguments are the
 //! product's own.
 //! Needs Docker; skipped without the CLI.
 
@@ -160,20 +164,32 @@ fn ca_and_client(name: &str) -> (String, String) {
 /// (PEM certificate and key) as the client certificate: the status, or the
 /// error.
 async fn get(host: &str, port: u16, identity: Option<&str>) -> Result<u16, String> {
+    get_as(host, None, port, identity).await.map(|(s, _)| s)
+}
+
+/// Like [`get`], with SNI `sni` and the `Host` header `host` (a custom
+/// origin request of Cloudflare for SaaS): the status and the body.
+async fn get_as(
+    sni: &str,
+    host: Option<&str>,
+    port: u16,
+    identity: Option<&str>,
+) -> Result<(u16, String), String> {
     let mut b = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
+        .http1_only()
         .timeout(Duration::from_secs(10))
-        .resolve(host, SocketAddr::from(([127, 0, 0, 1], port)));
+        .resolve(sni, SocketAddr::from(([127, 0, 0, 1], port)));
     if let Some(id) = identity {
         b = b.identity(reqwest::Identity::from_pem(id.as_bytes()).unwrap());
     }
-    b.build()
-        .unwrap()
-        .get(format!("https://{host}:{port}/"))
-        .send()
-        .await
-        .map(|r| r.status().as_u16())
-        .map_err(|e| format!("{e:?}"))
+    let mut req = b.build().unwrap().get(format!("https://{sni}:{port}/"));
+    if let Some(h) = host {
+        req = req.header(reqwest::header::HOST, h);
+    }
+    let r = req.send().await.map_err(|e| format!("{e:?}"))?;
+    let status = r.status().as_u16();
+    Ok((status, r.text().await.unwrap_or_default()))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -217,13 +233,18 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     let cloudflare = CloudflareOrigin {
         ranges: vec!["198.41.128.0/17".into()],
         firewall_only: false,
-        client_auth: vec!["proxied.example.com".into()],
+        // The control plane lists a customer domain with its origin
+        // (`routing::origin::client_auth_names`).
+        client_auth: vec!["proxied.example.com".into(), "store.alice.test".into()],
         origin_pull_ca: Some(ca),
     };
     cloudflare.validate().unwrap();
     let spec = ServerRouting {
         routes: vec![
-            route("dproxied", "proxied.example.com"),
+            HttpRoute {
+                customer_hosts: vec!["store.alice.test".into()],
+                ..route("dproxied", "proxied.example.com")
+            },
             route("dgrey", "grey.example.com"),
         ],
         mesh: Some(MeshIngress {
@@ -245,7 +266,11 @@ async fn proxied_names_require_cloudflares_client_certificate() {
             https_redirect: false,
             www_redirect: WwwRedirect::None,
             restricted: false,
-            customer_hosts: Vec::new(),
+            customer_hosts: if *h == "proxied.example.com" {
+                vec!["store.alice.test".into()]
+            } else {
+                Vec::new()
+            },
         })
         .collect();
     let plan = forward::plan(
@@ -357,6 +382,30 @@ async fn proxied_names_require_cloudflares_client_certificate() {
         wrong.is_err(),
         "proxied name with another CA's certificate: {wrong:?}"
     );
+    // A customer domain through the custom origin (SNI = the origin's
+    // name, Host = the customer's): the app sees the customer's name, only
+    // with Cloudflare's certificate.
+    let customer = get_as(
+        "proxied.example.com",
+        Some("store.alice.test"),
+        port,
+        Some(&client),
+    )
+    .await;
+    assert!(
+        matches!(&customer, Ok((200, body)) if body.contains("Host: store.alice.test")),
+        "customer domain with Cloudflare's certificate: {customer:?}"
+    );
+    let customer_without =
+        get_as("proxied.example.com", Some("store.alice.test"), port, None).await;
+    assert!(
+        customer_without.is_err(),
+        "customer domain without a certificate: {customer_without:?}"
+    );
+    // Its own name as SNI (no custom origin) asks for the certificate too.
+    let direct = get("store.alice.test", port, None).await;
+    assert!(direct.is_err(), "customer name as SNI: {direct:?}");
+    assert_eq!(get("store.alice.test", port, Some(&client)).await, Ok(200));
     // Still served for grey names and unknown ones (the catch-all's
     // default options) without a certificate.
     assert_eq!(get("grey.example.com", port, None).await, Ok(200));
@@ -385,5 +434,24 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     );
     let wrong_b = get("proxied.example.com", port_b, Some(&stranger)).await;
     assert!(wrong_b.is_err(), "{wrong_b:?}");
+    let customer_b = get_as(
+        "proxied.example.com",
+        Some("store.alice.test"),
+        port_b,
+        Some(&client),
+    )
+    .await;
+    assert!(
+        matches!(&customer_b, Ok((200, body)) if body.contains("Host: store.alice.test")),
+        "customer domain passed through: {customer_b:?}"
+    );
+    let customer_b_without = get_as(
+        "proxied.example.com",
+        Some("store.alice.test"),
+        port_b,
+        None,
+    )
+    .await;
+    assert!(customer_b_without.is_err(), "{customer_b_without:?}");
     assert_eq!(get("grey.example.com", port_b, None).await, Ok(200));
 }

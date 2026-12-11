@@ -461,7 +461,7 @@ pub struct CustomHostnameSettingsRequest {
         (status = 200, description = "On; `status`/`problems` say what is missing.", body = CustomHostnameSettingsView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains exist in another zone, or the resource cannot have them (database, Kubernetes).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input (unknown connection, domain not the resource's or not in the zone).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -534,6 +534,18 @@ pub async fn put_settings(
     let (Some(conn), Some(zone)) = (conn, zone) else {
         return Err(CoreError::Conflict("no zone".into()).into());
     };
+    // Cloudflare only sends customer domains to a proxied origin: a domain
+    // whose Cloudflare proxy is switched off (n78) cannot be it.
+    if let Some(d) = origin_candidates(&doms)
+        .iter()
+        .find(|d| d.hostname == origin)
+        && kubeify_db::cloudflare_dns::domain_proxied(&state.pool, d.id).await? == Some(false)
+    {
+        return Err(CoreError::Conflict(format!(
+            "{origin}'s Cloudflare proxy is switched off; set it to Automatic or On first (Cloudflare only sends customer domains to a proxied origin)"
+        ))
+        .into());
+    }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let before = db::get_settings(&mut *m.conn(), r.id).await?;
     if let Some(b) = &before
@@ -585,6 +597,8 @@ pub async fn put_settings(
             .metadata(json!({"resource_id": r.id})),
     )
     .await?;
+    // The origin's record turns proxied under `auto` (n78).
+    crate::cloudflare::dns::changed(&state);
     check_setup_bounded(&state, &s).await;
     saas::kick_resource(&state, r.id).await;
     let s = db::get_settings(&state.pool, r.id).await?;
@@ -625,6 +639,7 @@ pub async fn delete_settings(
     )
     .await?;
     saas::wake();
+    crate::cloudflare::dns::changed(&state);
     saas::kick_resource(&state, r.id).await;
     Ok(StatusCode::NO_CONTENT)
 }

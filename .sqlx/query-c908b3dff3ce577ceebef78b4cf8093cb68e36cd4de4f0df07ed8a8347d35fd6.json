@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE customer_domain_settings SET checked_at = NULL WHERE zone_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c908b3dff3ce577ceebef78b4cf8093cb68e36cd4de4f0df07ed8a8347d35fd6"
+}

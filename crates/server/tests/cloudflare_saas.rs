@@ -198,6 +198,8 @@ async fn customer_domains_end_to_end() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let _held = common::hold_role(&db, saas::ROLE).await;
+    // The managed DNS reconciler (n78) runs when the test says so.
+    let _held_dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
     let s = common::start(
         &db,
         &[
@@ -267,7 +269,9 @@ async fn customer_domains_end_to_end() {
         r.1
     );
 
-    // Switch on: Kubeify sets up the fallback origin by itself.
+    // Switch on: Kubeify sets up the fallback origin by itself — the
+    // managed DNS reconciler (n78) creates its record (through this
+    // connection), then the setup check sets it.
     let v = expect(
         &api.put(
             &settings,
@@ -279,11 +283,30 @@ async fn customer_domains_end_to_end() {
     assert_eq!(v["enabled"], true);
     assert_eq!(v["cname_target"], "shop.example.com");
     assert_eq!(v["status"], "ready", "{v}");
-    // Not behind Cloudflare yet: reported, not blocking.
-    assert!(
-        kinds(&v["problems"]).contains(&"behind_cloudflare_off".to_owned()),
-        "{v}"
+    // Not behind Cloudflare yet: reported, not blocking; the fallback
+    // origin's record is on its way.
+    let k = kinds(&v["problems"]);
+    assert!(k.contains(&"behind_cloudflare_off".to_owned()), "{v}");
+    assert!(k.contains(&"fallback_pending".to_owned()), "{v}");
+    assert!(m.inner.lock().unwrap().fallback.is_empty());
+    kubeify_server::cloudflare::dns::pass(s.state())
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM cloudflare_dns_names WHERE kind = 'fallback' AND proxied_live"
+        )
+        .await,
+        1
     );
+    saas::pass(s.state()).await.unwrap();
+    let v = expect(&api.get(&settings).await, 200);
+    let k = kinds(&v["problems"]);
+    // Set (Cloudflare may still be deploying it), no longer being created.
+    assert!(!v["problems"].to_string().contains("is creating"), "{v}");
+    // A proxied managed record: the instance is behind Cloudflare now.
+    assert!(!k.contains(&"behind_cloudflare_off".to_owned()), "{v}");
     {
         let i = m.inner.lock().unwrap();
         assert_eq!(
@@ -382,6 +405,18 @@ async fn customer_domains_end_to_end() {
         &api.delete(&format!("/api/v1/domains/{shop_dom}"), None)
             .await,
         409,
+    );
+    // Nor may its Cloudflare proxy be switched off (n78 on n79).
+    let r = api
+        .put(
+            &format!("/api/v1/domains/{shop_dom}"),
+            json!({"hostname": "shop.example.com", "cloudflare_proxy": "off"}),
+        )
+        .await;
+    assert!(
+        expect(&r, 409).to_string().contains("customer domains"),
+        "{}",
+        r.1
     );
     expect(
         &api.delete(
@@ -507,10 +542,14 @@ async fn customer_domains_end_to_end() {
         404,
     );
 
-    // Switch off: every customer domain goes, then the zone's setup.
+    // Switch off: every customer domain goes, then the zone's setup (the
+    // fallback origin, then — reconciler — its record).
     expect(&api.delete(&settings, None).await, 204);
     assert!(customer_hosts(&document(&s, node).await, "shop.example.com").is_empty());
     pass(&s).await;
+    kubeify_server::cloudflare::dns::pass(s.state())
+        .await
+        .unwrap();
     {
         let i = m.inner.lock().unwrap();
         assert!(i.custom_hostnames.is_empty());
@@ -583,6 +622,8 @@ async fn setup_reports_manual_steps() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let _held = common::hold_role(&db, saas::ROLE).await;
+    // The managed DNS reconciler (n78) runs when the test says so.
+    let _held_dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
     let s = common::start(
         &db,
         &[

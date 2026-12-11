@@ -485,27 +485,54 @@ pub async fn provider_row_for(
             .await?
             .preview_base_domain
             .is_some_and(|b| under_base(identifier, &b));
+    // While the instance has a single org, the instance's Cloudflare
+    // connections also answer for that org's names (n78, like n63); its own
+    // sources come first. A second org ends that: its names then need the
+    // org's own token.
+    let single_org = cert.org_id.is_some()
+        && !instance_ok
+        && crate::cloudflare::dns::single_org(&state.pool).await?;
+    let instance_connection =
+        |s: &Dns01Source| s.org_id().is_none() && matches!(s, Dns01Source::Connection(_));
     let allowed = |s: &Dns01Source| {
-        (s.org_id().is_none() && instance_ok) || (s.org_id().is_some() && s.org_id() == cert.org_id)
+        (s.org_id().is_none() && (instance_ok || (single_org && instance_connection(s))))
+            || (s.org_id().is_some() && s.org_id() == cert.org_id)
     };
     // The certificate's chosen provider, while it exists and may answer;
     // otherwise the choice by zone (a deleted provider's ID may linger:
-    // the reference has no foreign key since n76).
+    // the reference has no foreign key since n76; an instance connection
+    // chosen while the instance had a single org is chosen again by zone).
     if let Some(id) = cert.dns_provider_id
         && let Some(s) = source_by_id(state, id).await?
     {
         if allowed(&s) {
             return Ok(s);
         }
-        return Err(IssueError::Config(
-            "the certificate's DNS provider may not validate this name".into(),
-        ));
+        if !(cert.org_id.is_some() && instance_connection(&s)) {
+            return Err(IssueError::Config(
+                "the certificate's DNS provider may not validate this name".into(),
+            ));
+        }
     }
     let mut all = sources(state, cert.org_id).await?;
     if cert.org_id.is_some() && instance_ok {
         all.extend(sources(state, None).await?);
     }
-    pick_provider(&fqdn, &all).cloned().ok_or_else(|| {
+    let picked = match pick_provider(&fqdn, &all) {
+        Some(p) => Some(p.clone()),
+        None if single_org => {
+            // Only a connection whose checked zones hold the name (never
+            // the "only source without a zone list" fallback).
+            let instance: Vec<Dns01Source> = sources(state, None)
+                .await?
+                .into_iter()
+                .filter(|s| instance_connection(s) && !s.zones().is_empty())
+                .collect();
+            pick_provider(&fqdn, &instance).cloned()
+        }
+        None => None,
+    };
+    picked.ok_or_else(|| {
         IssueError::Config(format!(
             "no DNS provider for {identifier}: connect Cloudflare (Settings, Cloudflare) or add a DNS provider (Settings, Domains and certificates) holding its zone"
         ))

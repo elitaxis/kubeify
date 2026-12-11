@@ -8197,6 +8197,15 @@ export interface components {
         CloudflareConnectionList: {
             /** @description Items. */
             items: components["schemas"]["CloudflareConnectionView"][];
+            /**
+             * @description Organizations' domains in zones only the instance's connections
+             *     hold, while the instance has several organizations: Kubeify does not
+             *     manage their DNS records (an instance connection keeps an org's names
+             *     only while the instance has a single org; decision n78), so the org
+             *     should connect its own token. Instance list: every org; an org's
+             *     list: its own.
+             */
+            org_names_unmanaged: components["schemas"]["CloudflareOrgNamesNotice"][];
         };
         /** @description A Cloudflare connection (the token is never returned). */
         CloudflareConnectionView: {
@@ -8346,6 +8355,25 @@ export interface components {
          * @enum {string}
          */
         CloudflareOnly: "auto" | "on" | "off";
+        /**
+         * @description An org's domains no connection manages any more (see
+         *     [`CloudflareConnectionList::org_names_unmanaged`]).
+         */
+        CloudflareOrgNamesNotice: {
+            /** @description How many. */
+            count: number;
+            /** @description Some of its domains (at most 20). */
+            hostnames: string[];
+            /** @description What to do, in words. */
+            message: string;
+            /**
+             * Format: uuid
+             * @description The org.
+             */
+            org_id: string;
+            /** @description Its name. */
+            org_name: string;
+        };
         /** @description A permission the token needs. */
         CloudflarePermission: {
             /** @description Capabilities it gives (empty: needed to list zones). */
@@ -17394,7 +17422,9 @@ export interface components {
             blocking: boolean;
             /**
              * @description `saas_not_enabled`, `token_permission`, `origin_record_missing`,
-             *     `origin_not_proxied`, `fallback_origin`, `fallback_pending`,
+             *     `origin_not_proxied`, `origin_pending` (Kubeify is turning the
+             *     managed origin record's proxy on), `fallback_origin`,
+             *     `fallback_pending`,
              *     `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`.
              */
             kind: string;
@@ -18996,6 +19026,7 @@ export type SchemaCloudflareGrant = components['schemas']['CloudflareGrant'];
 export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges'];
 export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
 export type SchemaCloudflareOnly = components['schemas']['CloudflareOnly'];
+export type SchemaCloudflareOrgNamesNotice = components['schemas']['CloudflareOrgNamesNotice'];
 export type SchemaCloudflarePermission = components['schemas']['CloudflarePermission'];
 export type SchemaCloudflareProxyChoice = components['schemas']['CloudflareProxyChoice'];
 export type SchemaCloudflareRangesSource = components['schemas']['CloudflareRangesSource'];
@@ -23179,7 +23210,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The name (and path) is already in use. */
+            /** @description The name (and path) is already in use, or `cloudflare_proxy: off` on the origin of the resource's customer domains. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -33670,7 +33701,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Customer domains exist in another zone, or the resource cannot have them (database, Kubernetes). */
+            /** @description Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off. */
             409: {
                 headers: {
                     [name: string]: unknown;

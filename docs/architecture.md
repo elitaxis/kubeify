@@ -2131,10 +2131,27 @@ and `certs::status`. `kubeify_core::routing::traefik::client_auth_options`
 turns the section's `client_auth` into Traefik TLS options by router rule
 host names.
 
-**Reuse.** `cloudflare::dns::ensure_record` / `remove_record` manage a
-Kubeify-owned record set outside the reconciler (Cloudflare for SaaS's
-fallback origin, n79); `wanted` is where a name the reconciler keeps is
-added.
+**Connections and owners.** `plan::pick_zone` chooses among connections
+that manage DNS (`ZoneView.manage_dns`): an org's names by its own, the
+instance's by the instance's, and an org's names by the instance's too
+under the instance's wildcard base or while the instance has a single org
+(`dns::single_org`, `Want.instance_ok`). A want may name its connection
+(`Want.connection`: a fallback origin, through the connection customer
+domains use, managing DNS or not). Names no longer wanted lose their
+records only when their connection still manages DNS and lists the zone,
+and not when an org's name was kept by an instance connection that may no
+longer keep it (a second org): those are forgotten.
+`dns::org_names_notices` lists the org names in that position for the
+connection lists (`org_names_unmanaged`).
+
+**Cloudflare for SaaS (n79).** `wanted` adds `NameKind::Fallback`
+(`kubeify-saas-fallback.<zone>`, always proxied, no SSL rule, no
+certificate, no ordering) for each `cloudflare_saas_zones` row that has no
+fallback origin of someone else's (`custom_hostnames::fallback_zones`),
+and forces `auto` to proxied for domains that are customer domains'
+origins. A sync that changes a name in such a zone makes the zone's setups
+due (`custom_hostnames::setups_due_in_zone`) and wakes the `cloudflare_saas`
+job.
 
 **Tests.** Unit: zone choice by owner, Universal SSL coverage and the
 proxy default, records (CNAME vs addresses), classification of foreign
@@ -2147,12 +2164,18 @@ Origin CA certificate, ordering of the proxy, `client_auth` in the
 document, behind-Cloudflare and the DNS hint, conflict and take-over,
 a DNS-only token, leaving the proxy (Let's Encrypt ordered, waits),
 removal and revocation, `manage_dns`, deep names, instance names through
-the instance connection only, a zone listing that comes back empty.
+the instance connection only, a zone listing that comes back empty, an
+org's names through the instance connection while it is the only org and
+forgotten (records kept, notice listed) once a second org exists.
 Against the pinned edge Traefik (`tests/cloudflare_aop.rs`, Docker): a
 proxied name answers only with a client certificate from the origin-pull CA
 (inline in the TLS options), a grey name and unknown names on the same edge
 answer everyone, and through a second edge passing the name through over
-the mesh (n60) the owner checks the certificate end to end.
+the mesh (n60) the owner checks the certificate end to end; a customer
+domain riding on the proxied name's router (SNI the origin, `Host` the
+customer's) needs the certificate the same way, directly and passed
+through.
+
 ## Customer domains: Cloudflare for SaaS (n79)
 
 ```text
@@ -2188,7 +2211,9 @@ the mesh (n60) the owner checks the certificate end to end.
   relays). Both fields are skipped in JSON when empty. Changes kick the
   resource's server and `peers_changed` (every server's forwarding may
   carry them). The origin protection planner (n77) counts customer names
-  as proxied.
+  as proxied, and `routing::origin::client_auth_names` lists them with an
+  origin that requires Cloudflare's client certificate (n78), so the
+  router keeps its TLS options.
 - **Lifecycle** (`cloudflare::saas`). Create: row committed under the
   hostname locks, then `POST custom_hostnames` in the request (failure
   removes the row); the answer's records and statuses are stored
@@ -2198,8 +2223,17 @@ the mesh (n60) the owner checks the certificate end to end.
   Cloudflare (retry with backoff), disables settings of deleted resources,
   re-checks setups (10 min while action is needed, daily when ready) and
   cleans up zones nothing uses (`delete_fallback_origin` only while it is
-  Kubeify's; `ensure_owned_record` / `remove_owned_record` only touch
-  records carrying n76's marker — a stand-in for n78's managed records).
+  Kubeify's, then the zone row; the managed DNS reconciler removes the
+  record).
+- **Fallback origin** (`saas::ensure_fallback`). One of someone else's is
+  used and never touched. Without one, the zone row says so; n78's
+  reconciler then keeps the proxied record `kubeify-saas-fallback.<zone>`
+  (CNAME to the ingress host name, else the origin domain) through the
+  settings' connection, and the next setup check (made due by the
+  reconciler) sets it once the record is proxied.
+- **Origin domain.** When Kubeify manages its record (state ok, waiting,
+  pending), the setup check reads that state (`origin_pending` while the
+  proxy is being turned on); otherwise Cloudflare's records.
 
 ## Kubernetes access contract (Phase 6, shared)
 

@@ -41,7 +41,6 @@ use utoipa::ToSchema;
 use super::check::{self, Grant};
 use super::client::{
     CfError, Client, CustomHostname, DnsRecordFilter, NewCustomHostname, NewCustomHostnameSsl,
-    NewDnsRecord, managed_comment,
 };
 use super::connections;
 use crate::audit::{AuditEntry, AuditTarget, record_system};
@@ -53,6 +52,12 @@ pub const ROLE: &str = "cloudflare_saas";
 const TICK: Duration = Duration::from_secs(10);
 /// Label of the fallback origin record Kubeify creates in a zone.
 pub const FALLBACK_LABEL: &str = "kubeify-saas-fallback";
+
+/// The name of Kubeify's fallback origin record in `zone`.
+#[must_use]
+pub fn fallback_name(zone: &str) -> String {
+    format!("{FALLBACK_LABEL}.{zone}")
+}
 /// Poll interval of an active customer domain (certificate problems).
 const ACTIVE_POLL: Duration = Duration::from_secs(12 * 3600);
 /// Poll interval of a failed one Cloudflare may still revive.
@@ -84,7 +89,9 @@ pub fn wake() {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SetupProblem {
     /// `saas_not_enabled`, `token_permission`, `origin_record_missing`,
-    /// `origin_not_proxied`, `fallback_origin`, `fallback_pending`,
+    /// `origin_not_proxied`, `origin_pending` (Kubeify is turning the
+    /// managed origin record's proxy on), `fallback_origin`,
+    /// `fallback_pending`,
     /// `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`.
     pub kind: String,
     /// What to do, in words.
@@ -247,8 +254,46 @@ async fn inspect_setup(
             return Ok((out, false));
         }
     }
-    // The custom origin must be a proxied record in the zone.
-    match client
+    // The custom origin must be a proxied record in the zone. When Kubeify
+    // controls its record (n78), it keeps it proxied (forced under `auto`)
+    // and says why not yet; otherwise (not managed, or records Kubeify did
+    // not create, a missing permission, an error) Cloudflare's records are
+    // read.
+    let managed = kubeify_db::cloudflare_dns::get_name(&state.pool, &s.origin_hostname)
+        .await?
+        .filter(|n| {
+            n.zone_id == s.zone_id && matches!(n.state.as_str(), "ok" | "waiting" | "pending")
+        });
+    if let Some(n) = &managed {
+        if !n.proxied_live {
+            let detail = n.detail.clone().unwrap_or_default();
+            let p = match n.state.as_str() {
+                _ if !n.proxied => SetupProblem::new(
+                    "origin_not_proxied",
+                    true,
+                    format!(
+                        "{}'s Cloudflare proxy is switched off on its domain; set it to Automatic or On: Cloudflare only sends customer domains to a proxied origin",
+                        s.origin_hostname
+                    ),
+                ),
+                _ => SetupProblem::new(
+                    "origin_pending",
+                    false,
+                    format!(
+                        "Kubeify is turning Cloudflare's proxy on for {}{}; customer domains reach the app once it is proxied",
+                        s.origin_hostname,
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({detail})")
+                        }
+                    ),
+                ),
+            };
+            out.push(p.url(dns_page.clone()));
+        }
+    } else {
+        match client
         .dns_records(
             &s.zone_id,
             &DnsRecordFilter {
@@ -306,6 +351,7 @@ async fn inspect_setup(
             ),
         )),
     }
+    }
     if let Some(p) = ensure_fallback(state, &client, &c, s, &dns_page).await? {
         out.push(p);
     }
@@ -334,16 +380,18 @@ async fn inspect_setup(
         out.push(SetupProblem::new(
             "behind_cloudflare_off",
             false,
-            "Customer domains always come through Cloudflare: turn on Settings → Routing → \"Behind Cloudflare\" so apps, allowlists and rate limits see visitors' addresses instead of Cloudflare's.",
+            "Customer domains always come through Cloudflare, but no name Kubeify manages is proxied yet: let Kubeify manage the origin domain's DNS record (Settings → Cloudflare), or turn on Settings → Routing → \"Behind Cloudflare\", so apps, allowlists and rate limits see visitors' addresses instead of Cloudflare's.",
         ));
     }
     Ok((out, false))
 }
 
 /// Makes sure the zone has a fallback origin (Cloudflare needs one for
-/// custom hostnames): an existing one is kept; otherwise Kubeify creates a
-/// proxied record `kubeify-saas-fallback.<zone>` and sets it. Returns a
-/// problem when that is not possible or not active yet.
+/// custom hostnames): an existing one is kept (someone else's is never
+/// touched); otherwise the managed DNS reconciler (n78) keeps the proxied
+/// record `kubeify-saas-fallback.<zone>` (this zone row asks for it) and
+/// Kubeify sets it as the fallback origin once the record is proxied.
+/// Returns a problem when that is not possible or not done yet.
 async fn ensure_fallback(
     state: &AppState,
     client: &Client,
@@ -373,7 +421,11 @@ async fn ensure_fallback(
     };
     let problem = if let Some(f) = current {
         let origin = f.origin.clone().unwrap_or_default();
-        if zone.fallback_origin.as_deref() != Some(origin.as_str()) {
+        if origin == fallback_name(&s.zone_name) {
+            // Kubeify's own record (set earlier, or by hand to it): the
+            // reconciler keeps the record while it is the fallback origin.
+            zone.fallback_set = true;
+        } else if zone.fallback_origin.as_deref() != Some(origin.as_str()) {
             // Someone else set (or changed) it: not Kubeify's to remove.
             zone.fallback_set = false;
         }
@@ -402,56 +454,43 @@ async fn ensure_fallback(
             )),
         }
     } else {
-        let name = format!("{FALLBACK_LABEL}.{}", s.zone_name);
-        let routing = kubeify_db::routing::settings(&state.pool).await?;
-        // The ingress host name when there is one (stable), else the
-        // resource's own domain: every edge answers both (n60), and
-        // customer domains Kubeify creates never use the fallback (they
-        // name a custom origin).
-        let target = routing
-            .ingress_hostname
-            .clone()
-            .filter(|h| h != &name)
-            .unwrap_or_else(|| s.origin_hostname.clone());
-        match ensure_owned_record(
-            client,
-            &s.zone_id,
-            &name,
-            "CNAME",
-            &target,
-            "customer domains fallback origin",
-        )
-        .await
-        {
-            Ok(record_id) => {
-                zone.fallback_record_id = record_id.or(zone.fallback_record_id.take());
-                match client.set_fallback_origin(&s.zone_id, &name).await {
-                    Ok(f) => {
-                        zone.fallback_origin = Some(name.clone());
-                        zone.fallback_set = true;
-                        zone.fallback_status.clone_from(&f.status);
-                        (f.status.as_deref() != Some("active")).then(|| {
-                            SetupProblem::new(
-                                "fallback_pending",
-                                false,
-                                format!(
-                                    "Kubeify set {name} as {}'s fallback origin; Cloudflare is deploying it (usually a few minutes)",
-                                    s.zone_name
-                                ),
-                            )
-                        })
-                    }
-                    Err(e) => Some(SetupProblem::new(
-                        "fallback_origin",
-                        true,
-                        format!(
-                            "cannot set {name} as {}'s fallback origin: {e}",
-                            s.zone_name
-                        ),
-                    )),
+        let name = fallback_name(&s.zone_name);
+        // None at Cloudflare: the reconciler wants Kubeify's record while
+        // this row says the zone has no fallback origin.
+        zone.fallback_origin = None;
+        zone.fallback_set = false;
+        zone.fallback_record_id = None;
+        zone.fallback_status = None;
+        let row = kubeify_db::cloudflare_dns::get_name(&state.pool, &name)
+            .await?
+            .filter(|n| n.zone_id == s.zone_id);
+        match row {
+            Some(n) if n.proxied_live => match client.set_fallback_origin(&s.zone_id, &name).await {
+                Ok(f) => {
+                    zone.fallback_origin = Some(name.clone());
+                    zone.fallback_set = true;
+                    zone.fallback_status.clone_from(&f.status);
+                    (f.status.as_deref() != Some("active")).then(|| {
+                        SetupProblem::new(
+                            "fallback_pending",
+                            false,
+                            format!(
+                                "Kubeify set {name} as {}'s fallback origin; Cloudflare is deploying it (usually a few minutes)",
+                                s.zone_name
+                            ),
+                        )
+                    })
                 }
-            }
-            Err(OwnedRecordError::NotOwned) => Some(
+                Err(e) => Some(SetupProblem::new(
+                    "fallback_origin",
+                    !transient(&e),
+                    format!(
+                        "cannot set {name} as {}'s fallback origin: {e}",
+                        s.zone_name
+                    ),
+                )),
+            },
+            Some(n) if n.state == "conflict" => Some(
                 SetupProblem::new(
                     "fallback_origin",
                     true,
@@ -461,118 +500,34 @@ async fn ensure_fallback(
                 )
                 .url(dns_page.to_owned()),
             ),
-            Err(OwnedRecordError::Cf(e)) => Some(
+            Some(n) if matches!(n.state.as_str(), "missing_permission" | "error") => Some(
                 SetupProblem::new(
                     "fallback_origin",
                     true,
                     format!(
-                        "{} has no fallback origin and Kubeify cannot create one ({e}). Give the token Zone → DNS → Edit, or create a proxied record yourself and set it as the fallback origin under SSL/TLS → Custom Hostnames.",
-                        s.zone_name
+                        "{} has no fallback origin and Kubeify cannot create {name}: {}. Give the token Zone → DNS → Edit, or create a proxied record yourself and set it as the fallback origin under SSL/TLS → Custom Hostnames.",
+                        s.zone_name,
+                        n.detail.as_deref().unwrap_or("Cloudflare refused it")
                     ),
                 )
                 .url(dns_page.to_owned()),
             ),
+            _ => Some(SetupProblem::new(
+                "fallback_pending",
+                false,
+                format!(
+                    "{} has no fallback origin: Kubeify is creating the proxied record {name} and sets it as the fallback origin next",
+                    s.zone_name
+                ),
+            )),
         }
     };
     if known.as_ref() != Some(&zone) {
         db::upsert_zone(&state.pool, &zone).await?;
+        // The fallback origin record follows this row (n78's reconciler).
+        super::dns::changed(state);
     }
     Ok(problem)
-}
-
-// ------------------------------------------- Kubeify-owned DNS records
-//
-// A small self-contained helper until n78's managed DNS records land:
-// creates or updates a record Kubeify owns (marked with
-// `client::managed_comment`, decision n76) and never touches one it does
-// not own. n78's reusable function replaces it.
-
-/// Why [`ensure_owned_record`] did not write.
-#[derive(Debug)]
-pub enum OwnedRecordError {
-    /// A record of that name exists and Kubeify does not own it.
-    NotOwned,
-    /// Cloudflare refused or failed.
-    Cf(CfError),
-}
-
-/// Creates (or brings back in line) a proxied record Kubeify owns.
-/// Returns its ID (None: nothing to change and no ID known).
-///
-/// # Errors
-///
-/// [`OwnedRecordError`].
-pub async fn ensure_owned_record(
-    client: &Client,
-    zone_id: &str,
-    name: &str,
-    record_type: &str,
-    content: &str,
-    detail: &str,
-) -> Result<Option<String>, OwnedRecordError> {
-    let existing = client
-        .dns_records(
-            zone_id,
-            &DnsRecordFilter {
-                name: Some(name.to_owned()),
-                ..DnsRecordFilter::default()
-            },
-        )
-        .await
-        .map_err(OwnedRecordError::Cf)?;
-    let want = NewDnsRecord {
-        record_type: record_type.to_owned(),
-        name: name.to_owned(),
-        content: content.to_owned(),
-        ttl: 1,
-        proxied: Some(true),
-        comment: Some(managed_comment(detail)),
-        tags: Vec::new(),
-    };
-    if let Some(r) = existing.first() {
-        if !r.is_kubeify_managed() {
-            return Err(OwnedRecordError::NotOwned);
-        }
-        if r.record_type == record_type && r.content == content && r.proxied == Some(true) {
-            return Ok(Some(r.id.clone()));
-        }
-        return client
-            .update_dns_record(zone_id, &r.id, &want)
-            .await
-            .map(|r| Some(r.id))
-            .map_err(OwnedRecordError::Cf);
-    }
-    client
-        .create_dns_record(zone_id, &want)
-        .await
-        .map(|r| Some(r.id))
-        .map_err(OwnedRecordError::Cf)
-}
-
-/// Removes a record Kubeify created (only when it still carries Kubeify's
-/// marker).
-async fn remove_owned_record(client: &Client, zone_id: &str, name: &str, id: &str) {
-    match client
-        .dns_records(
-            zone_id,
-            &DnsRecordFilter {
-                name: Some(name.to_owned()),
-                ..DnsRecordFilter::default()
-            },
-        )
-        .await
-    {
-        Ok(list) => {
-            if list.iter().any(|r| r.id == id && r.is_kubeify_managed())
-                && let Err(e) = client.delete_dns_record(zone_id, id).await
-            {
-                tracing::warn!(zone = zone_id, error = %e, "cannot remove Kubeify's fallback origin record");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(zone = zone_id, error = %e, "cannot look up Kubeify's fallback origin record");
-        }
-    }
 }
 
 // ============================================================ hostnames
@@ -1144,8 +1099,8 @@ pub async fn pass(state: &AppState) -> Result<(), CoreError> {
     cleanup_zones(state).await
 }
 
-/// Zones no resource and no customer domain uses any more: Kubeify's
-/// fallback origin and its record go.
+/// Zones no resource and no customer domain uses any more: the fallback
+/// origin Kubeify set goes, then (through the reconciler) its record.
 async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
     for zone_id in db::unused_zones(&state.pool).await? {
         let Some(z) = db::get_zone(&state.pool, &zone_id).await? else {
@@ -1175,10 +1130,10 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
                 }
             }
         }
-        if let (Some(id), Some(name)) = (&z.fallback_record_id, &z.fallback_origin) {
-            remove_owned_record(&client, &zone_id, name, id).await;
-        }
+        // Kubeify's fallback record goes with the zone row (the managed DNS
+        // reconciler removes records no longer wanted).
         db::delete_zone(&state.pool, &zone_id).await?;
+        super::dns::changed(state);
     }
     Ok(())
 }

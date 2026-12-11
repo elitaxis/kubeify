@@ -4885,7 +4885,7 @@
             }
           },
           "409": {
-            "description": "The name (and path) is already in use.",
+            "description": "The name (and path) is already in use, or `cloudflare_proxy: off` on the origin of the resource's customer domains.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18668,7 +18668,7 @@
             }
           },
           "409": {
-            "description": "Customer domains exist in another zone, or the resource cannot have them (database, Kubernetes).",
+            "description": "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -28350,7 +28350,8 @@
         "type": "object",
         "description": "Connections.",
         "required": [
-          "items"
+          "items",
+          "org_names_unmanaged"
         ],
         "properties": {
           "items": {
@@ -28359,6 +28360,13 @@
               "$ref": "#/components/schemas/CloudflareConnectionView"
             },
             "description": "Items."
+          },
+          "org_names_unmanaged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareOrgNamesNotice"
+            },
+            "description": "Organizations' domains in zones only the instance's connections\nhold, while the instance has several organizations: Kubeify does not\nmanage their DNS records (an instance connection keeps an org's names\nonly while the instance has a single org; decision n78), so the org\nshould connect its own token. Instance list: every org; an org's\nlist: its own."
           }
         }
       },
@@ -28693,6 +28701,44 @@
           "on",
           "off"
         ]
+      },
+      "CloudflareOrgNamesNotice": {
+        "type": "object",
+        "description": "An org's domains no connection manages any more (see\n[`CloudflareConnectionList::org_names_unmanaged`]).",
+        "required": [
+          "org_id",
+          "org_name",
+          "hostnames",
+          "count",
+          "message"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Some of its domains (at most 20)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in words."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org."
+          },
+          "org_name": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
       },
       "CloudflarePermission": {
         "type": "object",
@@ -47313,7 +47359,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `fallback_origin`, `fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`."
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`."
           },
           "message": {
             "type": "string",

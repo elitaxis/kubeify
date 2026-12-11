@@ -3284,7 +3284,28 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the org's, else the instance's. A connection manages DNS when
     `manage_dns` is on: new connections yes; connections migrated from a
     Cloudflare DNS provider (and ones created through the DNS provider API)
-    no, so an upgrade never creates records nobody asked for.
+    no, so an upgrade never creates records nobody asked for. Settings →
+    Cloudflare shows such a connection a prompt, *Let Kubeify manage DNS
+    records for these zones*, whose one click is the audited `PATCH
+    /cloudflare-connections/{id} {manage_dns: true}` ("Not now" hides it in
+    that browser).
+  - **A single org uses the instance's connection** (owner's call while
+    merging n79, like n63's single-org relaxation): while the instance has
+    one org, an org's names may also go through instance connections (its
+    own connections first): DNS records, Origin CA certificates, SSL rules
+    (they follow the managed row's connection), and DNS-01 for its
+    certificates (`certs::acme::provider_row_for`: instance *Cloudflare
+    connections* only, not instance DNS providers, and only when the org's
+    own sources hold no zone for the name). When a second org appears,
+    Kubeify stops: the reconciler *forgets* those rows (records stay at
+    Cloudflare as they are; never deleted for this reason), a certificate
+    that named the instance connection picks its DNS-01 source by zone
+    again, and both connection lists (`org_names_unmanaged`, instance: every
+    org; an org: its own) and the Settings → Cloudflare pages say which
+    org's names need the org's own token. Once the org connects one, its
+    rows come back under its connection and Kubeify's records are adopted
+    by their comment (no duplicates). Names under the instance's wildcard
+    base keep the instance connection either way.
   - **Targets.** The ingress host name: A/AAAA of the forwarding servers'
     public addresses (online ones; all known ones when none is online;
     with no address known the current records stay: the last record is
@@ -3406,12 +3427,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     /domains/{id}/dns` (and the panel check's DNS part) from the managed
     record (`ok`, or `proxied` when Cloudflare proxies it) instead of a
     lookup.
-  - **For Cloudflare for SaaS (n79).** `cloudflare::dns::ensure_record` /
-    `remove_record` create and remove a Kubeify-owned record set (A/AAAA
-    or CNAME, proxied or not) without touching foreign records;
-    `NameKind::Fallback` is the kind of a zone's fallback origin (always
-    proxied). A name the reconciler should keep belongs in
-    `cloudflare::dns::wanted`.
+  - **For Cloudflare for SaaS (n79).** `NameKind::Fallback` is a zone's
+    fallback origin record (always proxied, no SSL rule, no certificate,
+    no ordering: requests never carry its name); `wanted` adds it for zones
+    customer domains use (see n79), through the connection they use
+    (`Want.connection`), even when that connection does not manage DNS
+    otherwise. The origin domain of customer domains resolves `auto` to
+    proxied. (The interim `ensure_record` / `remove_record` helpers went
+    when n79 was wired to the reconciler.)
   - *Verified against Cloudflare's public docs* (2026-12-11): the
     `http_config_settings` phase and `set_config` `ssl` values (`off`,
     `flexible`, `full`, `strict`, `origin_pull`); single-rule add
@@ -3426,8 +3449,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     documented behaviour).
 - <a id="n79"></a>**2026-12-11, spec §6 (routing, certificates): customer
   domains through Cloudflare for SaaS** (Cloudflare integration, phase D;
-  builds on [n76](#n76), [n77](#n77) and [n60](#n60); phase B, n78, runs
-  in parallel). The owner's scenario: an app on Kubeify (`shop`, at
+  builds on [n76](#n76), [n77](#n77) and [n60](#n60); built in parallel
+  with phase B, [n78](#n78), and wired to it when merged — see "Wiring to
+  n78" below). The owner's scenario: an app on Kubeify (`shop`, at
   `shop.example.com`) lets *its customers* bring their domains — Alice adds
   `store.alice.com CNAME shop.example.com`, Cloudflare issues the
   customer-facing certificate, and requests reach the app with
@@ -3524,19 +3548,18 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     while something is missing, daily when ready) reports, each with
     `blocking` and Cloudflare's dashboard link where useful:
     `saas_not_enabled`, `token_permission` (SSL and Certificates → Edit),
-    `origin_record_missing` / `origin_not_proxied` (the custom origin must
-    be proxied; n78 creates that record, until then the owner does),
+    `origin_record_missing` / `origin_not_proxied` / `origin_pending` (the
+    custom origin must be proxied; see "Wiring to n78"),
     `fallback_origin`, `fallback_pending`, `ssl_mode`,
     `behind_cloudflare_off` (non-blocking: visitors' addresses, n77). A
     zone without a fallback origin gets one: Kubeify creates the proxied
     record `kubeify-saas-fallback.<zone>` (CNAME to the ingress host name,
-    else the origin domain; marked `Managed by Kubeify…` like n76's
-    records, never overwriting a record it does not own) and sets it. A
+    else the origin domain; kept by n78's reconciler, never overwriting a
+    record it does not own) and sets it once the record is proxied. A
     fallback origin someone else set is used and left alone. When no
     resource and no customer domain uses the zone any more, Kubeify removes
-    the fallback origin it set (only if still the one it set) and its
-    record. The helper (`saas::ensure_owned_record`) is self-contained so
-    n78's managed-record function can replace it.
+    the fallback origin it set (only if still the one it set), then the
+    reconciler its record.
   - **Customer domains.** `POST /resources/{id}/custom-hostnames
     {hostname, certificate_validation: http | txt}` (`custom_hostname:manage`):
     exact names only (wildcards need Enterprise), not in the app's own zone
@@ -3591,6 +3614,62 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     Customers at a zone apex need a DNS provider with CNAME flattening or
     ALIAS (apex proxying is Enterprise). Deleting an org removes its rows
     without removing the custom hostnames at Cloudflare.
+  - **Wiring to n78** (when the phases were merged).
+    - *Fallback origin record*: no helper of its own any more. A
+      `cloudflare_saas_zones` row with no fallback origin (or with the one
+      Kubeify set, until it is removed at Cloudflare) makes n78's
+      reconciler want `kubeify-saas-fallback.<zone>` (`NameKind::Fallback`)
+      through the settings' connection — also when that connection does not
+      manage DNS otherwise: switching customer domains on asks for exactly
+      that record. The setup check reports `fallback_pending` until the
+      record is proxied, then sets it; the reconciler makes the zone's
+      setups due whenever one of its names changes. A fallback origin of
+      someone else's is never touched (a fallback origin naming Kubeify's
+      record counts as Kubeify's); unused zones lose Kubeify's fallback
+      origin, then the record (the reconciler removes rows no longer
+      wanted). `cloudflare_saas_zones.fallback_record_id` is no longer
+      written (the managed row holds the record IDs).
+    - *Origin domain proxied*: when a connection manages the origin
+      domain's record, `auto` means proxied for it (Cloudflare only sends
+      custom hostnames to a proxied origin, even below one label where
+      `auto` otherwise stays DNS only), `PUT /domains/{id}` refuses
+      `cloudflare_proxy: off` on it with `409` while customer domains use
+      it, and switching customer domains on refuses an origin whose proxy
+      is switched off (`409`). The setup check reads the managed state
+      (`origin_pending`, non-blocking, while n78's ordering turns the proxy
+      on; `origin_not_proxied` when it is switched off). Unmanaged zones —
+      and managed names in `conflict`, `missing_permission` or `error` —
+      keep the direct look at Cloudflare's records.
+    - *Authenticated Origin Pulls*: `routing::origin::client_auth_names`
+      lists a route's customer names with its origin when the origin
+      requires Cloudflare's client certificate (also for relays), so the
+      router keeps the TLS options (Traefik attaches them only when every
+      `Host` of the router is listed). Cloudflare presents the same
+      certificate for them: global AOP covers every proxied host name of
+      the zone, custom hostnames of a SaaS zone included (Cloudflare's
+      "Global authenticated origin pulls" page, read 2026-12-11). Traefik
+      picks options by SNI, so a direct connection with a customer name as
+      SNI needs the certificate too. `tests/cloudflare_aop.rs` checks a
+      customer name through the origin's SNI with and without the
+      certificate, directly and passed through (n60).
+    - *Behind Cloudflare*: customer names count as proxied in the
+      origin-protection plan (they only arrive through Cloudflare), and the
+      setup's `behind_cloudflare_off` reads n78's real state
+      (`behind_cloudflare(settings, Proxied)`: some managed record proxied
+      now — Kubeify's fallback record counts — or the instance setting), not
+      n77's interim setting alone.
+    - *Per-host SSL Full (strict) — not for customer names.* n78's rules
+      (`http.host in {…}`) cover the app's own names only; customer
+      requests carry `Host` = the customer's name, so they follow the
+      zone's SSL mode. Adding them to the strict rule would make Kubeify
+      the cause of a `526` if Cloudflare validates against `Host` (the
+      open question above); writing an `ssl: full` rule for them would
+      silently lower a zone the owner set to Full (strict). Kubeify does
+      neither: the zone's own mode decides, Off and Flexible are reported
+      by the setup check, and the remedy for a `526` stays the owner's
+      (zone mode Full, or a rule for hosts outside the zone). The origin
+      domain's own requests keep Kubeify's strict rule, so n78's ordering
+      (proxy on only once Cloudflare validates strictly) is unchanged.
   - *Only a real account can confirm*: that a zone without Cloudflare for
     SaaS answers the custom-hostname read with an entitlement error (the
     mock follows n76's probe), the exact create answer for `http`

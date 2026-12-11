@@ -261,19 +261,44 @@ pub async fn server_origin(
 /// client certificate (decision n78; `cloudflare.authenticated_origin_pulls`).
 /// Names passed through to their owner (n60) are not listed: the owner's
 /// edge asks for the certificate end to end.
+///
+/// Customer domains (n79) ride on their origin domain's router (Cloudflare
+/// connects with the origin's name as SNI and the customer's as `Host`);
+/// they are listed with an origin that is, so the router keeps the
+/// requirement (Traefik attaches it only when every `Host` of a router is
+/// listed). Cloudflare presents the same origin-pull certificate for them:
+/// the zone setting covers every proxied name of the zone, custom
+/// hostnames included.
 #[must_use]
 pub fn client_auth_names(state: &AppState, spec: &ServerRouting, proxied: &Proxied) -> Vec<String> {
     if !state.config.cloudflare.authenticated_origin_pulls {
         return Vec::new();
     }
-    let names: BTreeSet<String> = spec
-        .routes
-        .iter()
-        .flat_map(kubeify_core::routing::HttpRoute::tls_names)
-        .chain(spec.forwarding.relay.iter().map(|h| h.hostname.clone()))
-        .filter(|h| proxied.client_auth(h))
-        .collect();
-    names.into_iter().collect()
+    client_auth_list(spec, |h| proxied.client_auth(h))
+}
+
+/// [`client_auth_names`] for a given "requires the certificate" test.
+fn client_auth_list(spec: &ServerRouting, requires: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for r in &spec.routes {
+        let own: Vec<String> = r.tls_names().into_iter().filter(|h| requires(h)).collect();
+        if own.contains(&r.hostname) {
+            names.extend(r.customer_hosts.iter().cloned());
+        }
+        names.extend(own);
+    }
+    for h in &spec.forwarding.relay {
+        if requires(&h.hostname) {
+            names.insert(h.hostname.clone());
+            names.extend(h.customer_hosts.iter().cloned());
+        }
+    }
+    // Past the document's limit a router loses the requirement (its names
+    // are no longer all listed) rather than the whole section failing.
+    names
+        .into_iter()
+        .take(kubeify_core::routing::origin::MAX_CLIENT_AUTH)
+        .collect()
 }
 
 /// What reveals the instance (rather than one server): the panel domain
@@ -435,6 +460,54 @@ mod tests {
                 .iter()
                 .all(|n| !n.proxied)
         );
+    }
+
+    /// Customer domains keep their origin router's client certificate
+    /// requirement (n79 on n78): listed with an origin that requires it.
+    #[test]
+    fn customer_domains_follow_their_origin_into_client_auth() {
+        use kubeify_core::routing::model::HttpRoute;
+        let route = |host: &str, customers: &[&str]| -> HttpRoute {
+            serde_json::from_value(serde_json::json!({
+                "id": host, "key": host, "hostname": host, "path_prefix": "/",
+                "strip_prefix": false, "target_port": 80, "https_redirect": true,
+                "www_redirect": "none", "request_headers": {}, "response_headers": {},
+                "basic_auth": [], "ip_allowlist": [], "rate_limit": null,
+                "customer_hosts": customers,
+            }))
+            .unwrap()
+        };
+        let spec = ServerRouting {
+            routes: vec![
+                route("shop.example.com", &["store.alice.test"]),
+                route("grey.example.com", &["store.bob.test"]),
+            ],
+            forwarding: Forwarding {
+                relay: vec![HttpForward {
+                    hostname: "relay.example.com".into(),
+                    path_prefix: "/api".into(),
+                    https_redirect: true,
+                    peer: "p".into(),
+                    restricted: false,
+                    customer_hosts: vec!["api.carol.test".into()],
+                }],
+                ..Forwarding::default()
+            },
+            ..ServerRouting::default()
+        };
+        let list = client_auth_list(&spec, |h| {
+            h == "shop.example.com" || h == "relay.example.com"
+        });
+        assert_eq!(
+            list,
+            [
+                "api.carol.test",
+                "relay.example.com",
+                "shop.example.com",
+                "store.alice.test"
+            ]
+        );
+        assert!(client_auth_list(&spec, |_| false).is_empty());
     }
 
     #[test]

@@ -1039,6 +1039,25 @@ pub async fn check_origin_kept(
     Ok(())
 }
 
+/// Customer domains (n79) need their origin proxied by Cloudflare: its
+/// proxy cannot be switched off (`cloudflare_proxy: off`) while they use it.
+pub async fn check_origin_proxy(
+    conn: &mut PgConnection,
+    d: &db::Domain,
+    proxy: Option<crate::cloudflare::dns::ProxyChoice>,
+) -> Result<(), CoreError> {
+    if proxy == Some(crate::cloudflare::dns::ProxyChoice::Off)
+        && kubeify_db::custom_hostnames::origin_users(&mut *conn, d.resource_id, &d.hostname)
+            .await?
+    {
+        return Err(CoreError::Conflict(format!(
+            "'{}' is the origin of this resource's customer domains, and Cloudflare only sends them to a proxied origin; switch customer domains off or move them to another domain before turning its proxy off",
+            d.hostname
+        )));
+    }
+    Ok(())
+}
+
 /// Instance-wide conflicts of `w` for domain `id` of `org` (locks the names
 /// for the rest of the transaction).
 pub async fn check_conflicts(

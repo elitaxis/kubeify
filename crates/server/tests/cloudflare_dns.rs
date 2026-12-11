@@ -673,3 +673,141 @@ async fn management_switch_deep_names_and_instance_names() {
     .unwrap();
     assert_eq!(n, 1);
 }
+
+/// While the instance has a single org, the instance's connection also
+/// keeps that org's names; once a second org exists Kubeify forgets them
+/// (the records stay) and both connection lists say the org should connect
+/// its own token (n78).
+#[tokio::test]
+async fn single_org_names_through_the_instance_connection() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("inst-tok", None, &[(&zone, &ALL_PERMS)]);
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_DNS_INTERVAL", "1s"),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &api.post(
+            "/api/v1/instance/cloudflare-connections",
+            json!({"api_token": "inst-tok"}),
+        )
+        .await,
+        201,
+    );
+    let res = app(&api, &org, "web", node).await;
+    // A deep name stays DNS only (no SSL rule or certificate to wait for).
+    let d = expect(
+        &api.post(
+            &format!("/api/v1/resources/{res}/domains"),
+            json!({"hostname": "a.deep.kbtest.net"}),
+        )
+        .await,
+        201,
+    );
+    let did = d["id"].as_str().unwrap().to_owned();
+    let v = wait_for("the org's name through the instance connection", || async {
+        let v = domain_view(&api, &did).await;
+        (cf_name(&v, "a.deep.kbtest.net")?["state"] == "ok").then_some(v)
+    })
+    .await;
+    assert!(cf_name(&v, "a.deep.kbtest.net").unwrap()["connection_id"].is_string());
+    let before = m.records_named("a.deep.kbtest.net");
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["content"], "203.0.113.10");
+    let list = expect(
+        &api.get("/api/v1/instance/cloudflare-connections").await,
+        200,
+    );
+    assert!(
+        list["org_names_unmanaged"].as_array().unwrap().is_empty(),
+        "{list}"
+    );
+
+    // A second org: the name is forgotten, its record kept, and the lists
+    // say so.
+    expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    wait_for("the name to be forgotten", || async {
+        domain_view(&api, &did).await["cloudflare"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    assert_eq!(m.records_named("a.deep.kbtest.net"), before);
+    let list = expect(
+        &api.get("/api/v1/instance/cloudflare-connections").await,
+        200,
+    );
+    let notices = list["org_names_unmanaged"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{list}");
+    assert_eq!(notices[0]["org_id"], org.as_str());
+    assert_eq!(notices[0]["hostnames"], json!(["a.deep.kbtest.net"]));
+    assert!(
+        notices[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("own Cloudflare token")
+    );
+    let own = expect(
+        &api.get(&format!("/api/v1/orgs/{org}/cloudflare-connections"))
+            .await,
+        200,
+    );
+    assert_eq!(
+        own["org_names_unmanaged"].as_array().unwrap().len(),
+        1,
+        "{own}"
+    );
+    // The org connects its own token: managed again, the same record
+    // adopted (no duplicate), and the notice goes.
+    m.token("org-tok", None, &[(&zone, &ALL_PERMS)]);
+    expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "org-tok"}),
+        )
+        .await,
+        201,
+    );
+    wait_for("the name managed by the org's connection", || async {
+        let v = domain_view(&api, &did).await;
+        (cf_name(&v, "a.deep.kbtest.net")?["state"] == "ok").then_some(())
+    })
+    .await;
+    let after = m.records_named("a.deep.kbtest.net");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["id"], before[0]["id"]);
+    let own = expect(
+        &api.get(&format!("/api/v1/orgs/{org}/cloudflare-connections"))
+            .await,
+        200,
+    );
+    assert!(own["org_names_unmanaged"].as_array().unwrap().is_empty());
+    s.shutdown().await;
+}
