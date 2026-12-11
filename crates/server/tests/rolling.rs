@@ -624,6 +624,17 @@ async fn every_replacement_keeps_a_healthy_replica() {
     .unwrap();
     assert_eq!(pinned.as_deref(), Some(latest.as_str()));
     assert_eq!(audited.as_deref(), Some(latest.as_str()));
+    // Off again: the stack below moves the same tag, and this watch's
+    // scheduled check (due 30 s after it was turned on) would rightly roll
+    // that move out here too, racing the rollback further down.
+    expect(
+        &api.put(
+            &format!("/api/v1/resources/{rid}/image-updates"),
+            json!({"enabled": false, "interval_minutes": 60}),
+        )
+        .await,
+        200,
+    );
 
     // A compose stack watching `web`'s tag, with a second service pinned by
     // digest (A). Its saved, undeployed settings now pin the second service
