@@ -18734,6 +18734,8 @@ export interface operations {
                 state?: string;
                 /** @description Provider error. */
                 error?: string;
+                /** @description The provider's explanation of the error (logged for administrators, never shown). */
+                error_description?: string;
             };
             header?: never;
             path: {

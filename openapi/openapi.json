@@ -315,6 +315,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "description": "The provider's explanation of the error (logged for administrators, never shown).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

@@ -1506,6 +1506,8 @@ pub struct CallbackQuery {
     pub state: Option<String>,
     /// Provider error.
     pub error: Option<String>,
+    /// The provider's explanation of the error (only logged).
+    pub error_description: Option<String>,
 }
 
 fn with_param(path: &str, key: &str, value: &str) -> String {
@@ -1524,6 +1526,7 @@ fn with_param(path: &str, key: &str, value: &str) -> String {
         ("code" = Option<String>, Query, description = "Authorization code."),
         ("state" = Option<String>, Query, description = "Flow state."),
         ("error" = Option<String>, Query, description = "Provider error."),
+        ("error_description" = Option<String>, Query, description = "The provider's explanation of the error (logged for administrators, never shown)."),
     ),
     responses((status = 303, description = "Redirect into the dashboard.")),
 )]
@@ -1540,6 +1543,7 @@ pub async fn oauth_callback(
         code: q.code,
         state: q.state,
         error: q.error,
+        error_description: q.error_description,
         binding_cookie: binding,
     };
     let (back, mode, outcome) =

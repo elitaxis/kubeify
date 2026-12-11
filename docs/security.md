@@ -1182,8 +1182,12 @@ decides. Everything below produces that identity.
   callback URL replayed in another browser fails. The redirect URI (on
   the panel domain once one is set) is stored with the flow, so the token
   exchange repeats the one the authorization request sent even if the
-  panel domain changed in between. ID tokens are verified by
-  `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
+  panel domain changed in between. A provider `error` /
+  `error_description` (once the flow state checks out) is logged at
+  `warn` with the provider slug (control and bidi characters removed,
+  length capped) and never reflected into the page: the dashboard only
+  says the provider refused or cancelled the sign-in. ID tokens are
+  verified by `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
   RS/PS/ES/EdDSA algorithms). Provider URLs must be `https` (`http` only to
   loopback); the provider HTTP client follows no redirects and reads at
   most 1 MiB. Discovery is done by hand so that the endpoints a discovery
