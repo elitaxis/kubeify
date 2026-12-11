@@ -2947,7 +2947,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     batch; a result is stored when its database is as new or newer
     (results of an unknown database age never replace dated ones), and an
     ignored one changes nothing but its server's target state (logged).
-    Announcements (below) follow only a stored result. Images no current
+    Announcements (below) follow only a stored result; an ignored scan
+    still links its image to the stored results, so a resource on that
+    server that was not told of the stored findings is told of them then
+    (Sol R5: otherwise a server that ran the image later, with a lagging
+    database, never announced it to its resources). Images no current
     release runs are deleted 30 days after their last scan (a rollback
     target scanned again on deploy), and results nothing points at with
     them, so the tables follow what runs, not history.

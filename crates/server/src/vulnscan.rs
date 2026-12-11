@@ -528,8 +528,11 @@ impl<'a> Stored<'a> {
 /// and database build time `meta`) and announces its findings, only when
 /// its results were stored: a result made with an older vulnerability
 /// database than the stored one is ignored (Sol R4 L6), neither replacing
-/// the summary nor announcing or clearing anything. Returns whether it was
-/// stored.
+/// the summary nor clearing anything. The image is linked to the stored
+/// results either way, so resources that run it hear of the stored
+/// results' findings (Sol R5: a server that scans an image another server
+/// scanned first with a newer database; each resource is told once).
+/// Returns whether it was stored.
 ///
 /// # Errors
 ///
@@ -558,8 +561,28 @@ pub async fn store_ok(
             %server,
             "kept the stored scan results: this scan used an older vulnerability database"
         );
+        announce_stored(state, &x.platform_digest).await;
     }
     Ok(accepted)
+}
+
+/// Announces the stored results of `scan_key` to the resources that run
+/// it and were not told yet (never clears anything: the stored results
+/// did that when they were stored).
+async fn announce_stored(state: &AppState, scan_key: &str) {
+    let stored = match db::stored_summary(&state.pool, scan_key).await {
+        Ok(Some(v)) => serde_json::from_value::<Summary>(v),
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, scan_key, "cannot read the stored scan results");
+            return;
+        }
+    };
+    match stored {
+        Ok(s) if s.fixable.critical_high() > 0 => announce(state, scan_key, &s).await,
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, scan_key, "unreadable stored scan summary"),
+    }
 }
 
 async fn store(
