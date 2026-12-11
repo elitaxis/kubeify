@@ -610,20 +610,21 @@ pub async fn dispatch(
                                 .metadata(json!({"code": code, "message": m})),
                         )
                         .await?;
+                        // An image update that never ran: its watch may
+                        // start the same digests again (Sol R3 F1), released
+                        // with the request's end (Sol R4 L2).
+                        if crate::deploy::image_updates::pins_of(&r.config).is_some() {
+                            let key = crate::deploy::image_updates::key_of(&r.config);
+                            crate::deploy::image_updates::skip_in(
+                                &mut tx,
+                                r.resource_id,
+                                &m,
+                                key.as_deref(),
+                            )
+                            .await?;
+                        }
                     }
                     tx.commit().await.map_err(kubeify_db::DbError::from)?;
-                    // An image update that never ran: its watch may start
-                    // the same digests again (Sol R3 F1).
-                    if crate::deploy::image_updates::pins_of(&r.config).is_some() {
-                        let key = crate::deploy::image_updates::key_of(&r.config);
-                        crate::deploy::image_updates::skipped(
-                            state,
-                            r.resource_id,
-                            &m,
-                            key.as_deref(),
-                        )
-                        .await;
-                    }
                     return Ok(None);
                 }
                 Blocked::Wait(c, m) => (c.to_owned(), m, false),

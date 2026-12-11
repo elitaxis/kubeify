@@ -1802,3 +1802,84 @@ async fn an_image_update_approved_after_a_scale_does_not_undo_it() {
     assert_ne!(request.id, id);
     assert_eq!(request.replicas, 4);
 }
+
+/// Sol R4 L2: the retry path. A deployment an earlier attempt ended as
+/// skipped (`configuration_changed`) but whose digest set it never freed
+/// (the attempt died in between, before the skip and the end shared a
+/// transaction): the job's retry, finding the deployment finished, frees
+/// it instead of exiting with the digest set stuck as rolled out.
+#[tokio::test]
+async fn a_retried_image_update_job_frees_a_skipped_digest_set() {
+    use kubeify_core::DeploymentId;
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::deploy::ImageUpdateDeployJob;
+    use kubeify_server::deploy::image_updates::request_key;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    let release = insert_release(&db, rid, server, 1, &spec, 2).await;
+    let key = format!("={}", format_args!("sha256:{}", "e".repeat(64)));
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result, last_triggered)
+         SELECT id, org_id, true, 'update_found', $2 FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .bind(&key)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // What the crashed attempt left: the deployment ended, the key held.
+    let skipped = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, config, config_hash,
+                                  secrets_ciphertext, replicas, idempotency_key, error_code,
+                                  error_message)
+         SELECT $1, d.org_id, d.project_id, d.environment_id, d.resource_id, d.server_id, 2,
+                'deploy', 'cancelled', now(), d.image,
+                d.config || jsonb_build_object('image_update',
+                    jsonb_build_object('base', d.id, 'key', $3::text, 'pins', '[]'::jsonb)),
+                'x', d.secrets_ciphertext, 2, $4, 'configuration_changed', 'skipped: …'
+         FROM deployments d WHERE d.id = $2",
+    )
+    .bind(skipped)
+    .bind(release)
+    .bind(&key)
+    .bind(request_key(&key))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    s.state()
+        .queue
+        .enqueue(
+            &ImageUpdateDeployJob {
+                deployment_id: DeploymentId::from_uuid(skipped),
+            },
+            EnqueueOptions::new(),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        "the retry to free the digest set",
+        Duration::from_secs(30),
+        || {
+            let pool = db.pool.clone();
+            async move {
+                let (triggered, held): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT (SELECT last_triggered FROM image_update_watches WHERE resource_id = $1),
+                        (SELECT idempotency_key FROM deployments WHERE id = $2)",
+            )
+            .bind(rid)
+            .bind(skipped)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+                triggered.is_none() && held.is_none()
+            }
+        },
+    )
+    .await;
+}

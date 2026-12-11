@@ -156,6 +156,26 @@ async fn finish(
     stages: &mut Value,
     end: End,
 ) -> Result<(), JobError> {
+    finish_with(state, d, stages, end, None).await
+}
+
+/// An image update's deployment skipped before it ran: what its watch
+/// records, and the key it releases ([`super::image_updates::skip_in`]).
+struct Skip<'a> {
+    message: &'a str,
+    key: Option<&'a str>,
+}
+
+/// [`finish`]; with `skip`, the watch records the skip and frees the digest
+/// set in the transaction that ends the deployment (Sol R4 L2): only when
+/// this call ended it (the exact attempt), and never one without the other.
+async fn finish_with(
+    state: &AppState,
+    d: &Deployment,
+    stages: &mut Value,
+    end: End,
+    skip: Option<Skip<'_>>,
+) -> Result<(), JobError> {
     match end.state {
         DeploymentState::Succeeded => {
             set_stage(stages, Stage::RollOut, StageState::Succeeded, None);
@@ -219,6 +239,9 @@ async fn finish(
             end.kept_previous,
         ) {
             crate::notify::emit(&mut tx, ev).await?;
+        }
+        if let Some(s) = &skip {
+            super::image_updates::skip_in(&mut tx, d.resource_id, s.message, s.key).await?;
         }
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
@@ -714,11 +737,12 @@ impl DeployHandler {
                 super::image_updates::still_current(state, &resource, &d.config, pins).await?;
             if let Err(m) = current {
                 let end = End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
-                let done = finish(state, &d, &mut stages, end).await;
-                // After the deployment ended (see `image_updates::check`).
                 let key = super::image_updates::key_of(&d.config);
-                super::image_updates::skipped(state, resource.id, &m, key.as_deref()).await;
-                return done;
+                let skip = Skip {
+                    message: &m,
+                    key: key.as_deref(),
+                };
+                return finish_with(state, &d, &mut stages, end, Some(skip)).await;
             }
             if d.image_digest.is_none() && d.config["compose"]["services"].is_array() {
                 let pinned = super::build::repin_compose(
@@ -1009,6 +1033,24 @@ impl DeployHandler {
             return Ok(());
         };
         if d.state()?.is_terminal() {
+            // A retry after the deployment ended. An image update skipped
+            // by an earlier attempt that died before freeing its digest set
+            // (possible before the skip and the end shared a transaction,
+            // Sol R4 L2): free it now.
+            if d.error_code.as_deref() == Some(super::image_updates::CONFIGURATION_CHANGED)
+                && d.idempotency_key.is_some()
+                && let Some(key) = super::image_updates::key_of(&d.config)
+                && d.idempotency_key.as_deref()
+                    == Some(super::image_updates::request_key(&key).as_str())
+            {
+                kubeify_db::image_updates::release(
+                    &self.state.pool,
+                    d.resource_id,
+                    &key,
+                    &super::image_updates::request_key(&key),
+                )
+                .await?;
+            }
             return Ok(());
         }
         let mut stages = d.stages.clone();

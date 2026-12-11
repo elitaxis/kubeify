@@ -333,8 +333,33 @@ pub async fn check_current(
 /// never rolled out, so a later check that finds it again (once the
 /// release runs the watched tags again) starts another update.
 pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Option<&str>) {
-    let r = watches::record(
-        &state.pool,
+    let done = async {
+        let mut tx = state.pool.begin().await?;
+        skip_in(&mut tx, id, message, key).await?;
+        tx.commit().await?;
+        Ok::<_, DbError>(())
+    }
+    .await;
+    if let Err(e) = done {
+        tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
+    }
+}
+
+/// [`skipped`] in `conn`'s transaction: called in the transaction that
+/// ends the deployment or request (Sol R4 L2), so a crash between the two
+/// cannot leave the digest set marked as rolled out.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn skip_in(
+    conn: &mut sqlx::PgConnection,
+    id: ResourceId,
+    message: &str,
+    key: Option<&str>,
+) -> Result<(), DbError> {
+    watches::record(
+        &mut *conn,
         id,
         &CheckResult {
             result: "skipped",
@@ -344,15 +369,11 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Optio
             deployment: None,
         },
     )
-    .await;
-    if let Err(e) = r {
-        tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
+    .await?;
+    if let Some(k) = key {
+        watches::release(&mut *conn, id, k, &request_key(k)).await?;
     }
-    if let Some(k) = key
-        && let Err(e) = watches::release(&state.pool, id, k, &request_key(k)).await
-    {
-        tracing::warn!(resource = %id, error = %e, "cannot release a skipped image update");
-    }
+    Ok(())
 }
 
 /// The idempotency key of the deployment (or request) an image update of
@@ -1018,6 +1039,19 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             if let Some(dep) = d.0
                 && let Some(x) = db::get_deployment(&state.pool, dep).await?
                 && x.error_code.as_deref() == Some(CONFIGURATION_CHANGED)
+            {
+                skipped(
+                    state,
+                    id,
+                    x.error_message.as_deref().unwrap_or_default(),
+                    Some(&fingerprint),
+                )
+                .await;
+            }
+            // Likewise a request that went stale before this was recorded.
+            if let Some(req) = d.1
+                && let Some(x) = kubeify_db::deploy_controls::get_request(&state.pool, req).await?
+                && x.state == "stale"
             {
                 skipped(
                     state,
