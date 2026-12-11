@@ -3,6 +3,8 @@ import type { components } from "@/lib/api/schema"
 type Schemas = components["schemas"]
 
 export type CloudflareConnection = Schemas["CloudflareConnectionView"]
+export type CloudflareConnectionList = Schemas["CloudflareConnectionList"]
+export type OrgNamesNotice = Schemas["CloudflareOrgNamesNotice"]
 export type CloudflareZone = Schemas["CloudflareZone"]
 export type CapabilitySummary = Schemas["CloudflareCapabilitySummary"]
 export type Capability = Schemas["CloudflareCapability"]

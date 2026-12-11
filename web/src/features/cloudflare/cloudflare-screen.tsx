@@ -34,9 +34,11 @@ import {
   connectionsPath,
   type CapabilitySummary,
   type CloudflareConnection,
+  type CloudflareConnectionList,
   type CloudflareScope,
   type CloudflareZone,
   type Grant,
+  type OrgNamesNotice,
   type TokenTemplate,
 } from "./types"
 
@@ -303,6 +305,81 @@ function ManageDnsSwitch({ scope, connection, canManage }: { scope: CloudflareSc
   )
 }
 
+// Connections that don't manage DNS (carried over from a Cloudflare DNS provider, or created through the DNS provider API):
+// one click lets Kubeify keep the records. "Not now" hides it in this browser only.
+function dismissKey(id: string): string {
+  return `kubeify.cloudflare.manage-dns-prompt.${id}`
+}
+
+function readDismissed(id: string): boolean {
+  try {
+    return window.localStorage.getItem(dismissKey(id)) === "1"
+  } catch {
+    return false
+  }
+}
+
+function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connection: CloudflareConnection }) {
+  const [saving, setSaving] = useState(false)
+  const [dismissed, setDismissed] = useState(() => readDismissed(connection.id))
+  if (dismissed) return null
+  const enable = async () => {
+    setSaving(true)
+    try {
+      await api.patch(connectionPath(connection.id), { manage_dns: true })
+      await invalidate(connectionsPath(scope))
+      notify.success("Kubeify manages DNS records now", { description: `Records in ${connection.name}’s zones are created within a minute.` })
+    } catch (caught) {
+      notify.error("Couldn’t turn it on", { description: errorMessage(caught) })
+    } finally {
+      setSaving(false)
+    }
+  }
+  const dismiss = () => {
+    try {
+      window.localStorage.setItem(dismissKey(connection.id), "1")
+    } catch {
+      // Private windows: hidden until the page reloads.
+    }
+    setDismissed(true)
+  }
+  return (
+    <Notice
+      tone="pending"
+      title="Let Kubeify manage DNS records for these zones"
+      action={
+        <span className={styles.actions}>
+          <Button size="sm" variant="primary" onClick={() => void enable()} disabled={saving}>
+            {saving ? "Turning on…" : "Manage DNS records"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={dismiss} disabled={saving}>
+            Not now
+          </Button>
+        </span>
+      }
+    >
+      Kubeify then creates and updates your domains’ records in these zones itself: proxied through Cloudflare where it can, with a Cloudflare origin certificate
+      and SSL Full (strict) per name. Records Kubeify didn’t create are never changed without your say.
+    </Notice>
+  )
+}
+
+// Organizations' domains Kubeify no longer manages through the instance's connection (the instance has several orgs now).
+function OrgNamesNotices({ scope, notices }: { scope: CloudflareScope; notices: OrgNamesNotice[] }) {
+  if (notices.length === 0) return null
+  return (
+    <>
+      {notices.map((n) => (
+        <Notice key={n.org_id} tone="warning" title={scope.kind === "org" ? "Connect your own Cloudflare token" : `${n.org_name} needs its own Cloudflare token`}>
+          {scope.kind === "org"
+            ? `${n.count === 1 ? "Your domain" : `${n.count} of your domains`} (${n.hostnames.slice(0, 3).join(", ")}${n.count > 3 ? ", …" : ""}) ${n.count === 1 ? "is" : "are"} in Cloudflare zones only the instance’s connection holds. Since this instance has several organizations, Kubeify no longer keeps those records through it; they stay at Cloudflare as they are. Connect a token for those zones here.`
+            : n.message}
+        </Notice>
+      ))}
+    </>
+  )
+}
+
 function ConnectionView({ scope, connection, canManage }: { scope: CloudflareScope; connection: CloudflareConnection; canManage: boolean }) {
   const [checking, setChecking] = useState(false)
   const [dialog, setDialog] = useState<"token" | "rename" | "delete" | null>(null)
@@ -354,9 +431,9 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
         {c.migrated_from_dns_provider ? (
           <Notice title="Carried over from your Cloudflare DNS provider">
             Its token and zones moved here; certificates that used it keep working. Check it once to see its zones and permissions.
-            {c.manage_dns ? null : " Turn on “Manage DNS records” to let Kubeify keep your domains’ records."}
           </Notice>
         ) : null}
+        {canManage && !c.manage_dns && c.status !== "failed" ? <ManageDnsPrompt scope={scope} connection={c} /> : null}
         <ManageDnsSwitch scope={scope} connection={c} canManage={canManage} />
         <DetailList
           label={`About ${c.name}`}
@@ -421,11 +498,12 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
 }
 
 function Connections({ scope, canManage }: { scope: CloudflareScope; canManage: boolean }) {
-  const list = useApi<{ items: CloudflareConnection[] }>(connectionsPath(scope))
+  const list = useApi<CloudflareConnectionList>(connectionsPath(scope))
   const [connecting, setConnecting] = useState(false)
   const items = list.data?.items ?? []
   return (
     <>
+      <OrgNamesNotices scope={scope} notices={list.data?.org_names_unmanaged ?? []} />
       {list.error && !list.data ? (
         <LoadError error={list.error} onRetry={() => list.reload()} what="Cloudflare connections" />
       ) : !list.data ? (
@@ -489,6 +567,10 @@ export function InstanceCloudflareScreen() {
       <SettingsBody>
         <RequireInstanceAdmin>
           <Connections scope={{ kind: "instance" }} canManage />
+          <p className={styles.note}>
+            While this instance has a single organization, these connections also keep that organization’s domains (records, origin certificates, SSL rules and
+            wildcard certificates). Once a second organization exists, each organization connects its own token.
+          </p>
           <p className={styles.note}>
             To hide your servers’ addresses behind Cloudflare’s proxy and let only Cloudflare reach ports 80 and 443, see{" "}
             <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
