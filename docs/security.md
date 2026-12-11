@@ -2437,45 +2437,69 @@ What changes in exposure:
   against real Traefik. Residual risk: anyone can reach the origin from
   Cloudflare's network (Workers) with headers of their choice; an
   allowlist behind Cloudflare is only as strong as Cloudflare's own
-  `X-Forwarded-For` (Authenticated Origin Pulls, below, prove the
-  connection is Cloudflare's, not whose request it carries).
+  `X-Forwarded-For` (Authenticated Origin Pulls with Kubeify's own
+  certificate, below, prove the connection comes from this installation's
+  zones; with Cloudflare's shared certificate only that it comes from
+  Cloudflare, and the name says so). The *Behind Cloudflare* setting only
+  decides this header trust: the Cloudflare-only firewall's `auto` needs
+  each served name to be proxied through a record Kubeify manages, or to
+  resolve only to Cloudflare's addresses (looked up every 10 minutes), so a
+  DNS-only site never loses its direct visitors because of the setting.
 - **Managed Cloudflare records, origin certificates and origin pulls
-  (n78).** Kubeify changes only DNS records it created (stored IDs and its
-  `Managed by Kubeify` comment, A/AAAA/CNAME only); another record at a
-  name blocks the name (`conflict`) until someone with `domain:manage` (an
-  org's name) or instance settings (the instance's) takes it over,
-  audited. Every record change is audited as a system entry
-  (`cloudflare.dns.sync`, `.remove`). An org's names are managed only with
-  that org's connections (the instance's only under the instance's
-  wildcard base, or while the instance has a single org — then the
-  instance and that org are the same team, as in n63), so one org cannot
-  make another's or the instance's token write records. When a second org
-  appears, Kubeify stops writing an org's names with the instance's token
-  (it forgets them; nothing is deleted) and DNS-01 for that org's
-  certificates stops using instance connections likewise. Records are deleted only for names that are gone
-  while their zone is still listed by their connection: a token that
-  stops working or a zone listing that comes back empty never removes
-  records. Kubeify's configuration rules (`ref kubeify_ssl_strict_*`) are
-  changed one at a time through the rule endpoints; other rules in the
-  `http_config_settings` entry point and the zone's own SSL mode are never
-  touched. Origin CA private keys are generated on the control plane and
-  sealed with the owner's data key like every certificate key; Cloudflare
-  only receives the CSR; certificates no proxied name needs are revoked.
-  An Origin CA certificate is only trusted by Cloudflare, so it never
-  serves a name that is not proxied (a DNS only name, or one leaving the
-  proxy, gets Let's Encrypt first). Authenticated Origin Pulls: the zone's
-  global `tls_client_auth` is turned on, and each edge requires a client
-  certificate signed by Cloudflare's origin-pull CA
-  (`origin-pull.cloudflare.net`, built in, `cloudflare.origin_pull_ca_file`
-  to replace it) for the names it terminates that Cloudflare proxies, by
-  SNI: a direct connection to such a name (bypassing Cloudflare) fails the
-  TLS handshake, while grey-cloud names on the same edge, passthrough to
-  their owner (which checks end to end) and the panel are unaffected.
-  Cloudflare's global certificate is shared by every Cloudflare customer:
-  it proves the connection comes from Cloudflare, not from this account
-  (per-zone certificates are a possible follow-up). Not covered: wildcard
-  routes (`HostRegexp` carries no per-host TLS options) and the panel
-  domain (installer's Traefik). Customer domains (n79) on a proxied
+  (n78).** Kubeify changes only Cloudflare objects this installation
+  created: DNS records (stored IDs, or its comment `Managed by Kubeify
+  <installation marker>`, A/AAAA/CNAME only), configuration rules (`ref
+  kubeify_ssl_<marker>_<connection>_…`), per-hostname origin-pull
+  certificates (stored IDs). Objects of another Kubeify installation are
+  someone else's. A record nobody marked is adopted only when it already
+  points where Kubeify would point the name (same type and content; its
+  proxy is kept), otherwise it blocks the name (`conflict`) until someone
+  with `domain:manage` (an org's name), instance settings (the instance's)
+  or the connection's managers (bulk, per zone) take over exactly the
+  records shown, once (audited; a record added later is a conflict again).
+  Every record change, adoption and take-over is audited
+  (`cloudflare.dns.sync`, `.remove`, `.take_over_zone`). An org's names are
+  managed only with that org's connections (the instance's only under the
+  instance's wildcard base, or while the instance has a single org — then
+  the instance and that org are the same team, as in n63), and each name
+  is written with the connection chosen for it; zone-wide objects (SSL
+  rules, origin-pull certificates) are kept per connection for its own
+  names, so one org's token never writes another's names. When Kubeify
+  loses write authority over a name (a second org appears, the connection
+  stops managing DNS or fails) it releases it: nothing is changed or
+  deleted at Cloudflare, it only watches whether Cloudflare still proxies
+  the name so its Origin CA certificate keeps serving it. Records are
+  deleted only for names that are gone while their zone is still listed by
+  their connection: a token that stops working or a zone listing that comes
+  back empty never removes records. A connection that still holds such
+  objects is deleted only with `leave_at_cloudflare` (audited list), and an
+  org only once they are gone. Rules are changed one at a time through the
+  rule endpoints and kept after any other rule that sets the SSL mode;
+  other rules and the zone's own SSL mode are never touched. A name meant
+  to be proxied is never published DNS only: its record is created
+  proxied once the rule and its certificate are in place. Origin CA
+  private keys are generated on the control plane and sealed with the
+  owner's data key like every certificate key; Cloudflare only receives the
+  CSR; an instance connection issues for an org's name only under the same
+  rule as DNS; certificates no proxied name needs are revoked, never while
+  a proxied record (also a released one) still uses them. An Origin CA
+  certificate is only trusted by Cloudflare, so it never serves a name that
+  is not proxied (a DNS only name, or one leaving the proxy, gets Let's
+  Encrypt first). Authenticated Origin Pulls: per zone and connection
+  Kubeify generates a CA and a client certificate (private keys never
+  stored), uploads the certificate for per-hostname AOP and associates its
+  proxied names; each edge then requires, by SNI, a client certificate from
+  that CA for those names (also Cloudflare's shared `origin-pull.cloudflare.net`
+  one while an association deploys, or for an origin with customer
+  domains). A direct connection to such a name, or one through another
+  Cloudflare account's zone, fails the TLS handshake; grey-cloud names on
+  the same edge, passthrough to their owner (which checks end to end) and
+  the panel are unaffected. Where the upload is not possible Kubeify falls
+  back to global AOP (`tls_client_auth`) with the shared certificate, which
+  every Cloudflare customer's zone presents, and the name warns that IP
+  allowlists and rate limits are only as strong as that. Not covered:
+  wildcard routes (`HostRegexp` carries no per-host TLS options) and the
+  panel domain (installer's Traefik). Customer domains (n79) on a proxied
   origin need the same certificate (they are listed with their origin; a
   router is protected only when all its names are).
 - **Named middlewares (n61) and HTTPS backends (n62).** Typed fields only,

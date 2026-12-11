@@ -996,42 +996,79 @@ in its DNS column.
   (`a.b.example.com`) stay DNS only, since proxying them needs Cloudflare's
   Advanced Certificate Manager; choose *Proxied* in the domain's dialog if
   you have it. Database domains are always DNS only. The ingress host name
-  is DNS only unless you choose otherwise (*Settings → Cloudflare*, instance):
-  names outside your Cloudflare account may point at it.
-- **What a proxied name gets.** Its record points at your servers (a CNAME
-  to the ingress host name in the same zone, otherwise their addresses), a
-  **Cloudflare Origin CA certificate** (the key never leaves Kubeify;
-  15-year validity by default, renewed and revoked automatically), and
-  **SSL Full (strict) for that name only**: Kubeify adds its own
-  configuration rules (`kubeify_ssl_strict_…`) and never changes the zone's
-  SSL mode or rules someone else made. The record turns orange only after
-  the rule and the certificate are in place, so the name never answers with
-  an error in between.
-- **Authenticated origin pulls.** Kubeify turns on Cloudflare's
-  authenticated origin pulls for zones with proxied names, and your servers
-  then accept HTTPS connections for those names only from Cloudflare (it
-  presents a client certificate only Cloudflare has). Names that are not
-  proxied, on the same server, are unaffected. Turn it off with
-  `cloudflare.authenticated_origin_pulls = false`; the CA Kubeify checks
-  against is Cloudflare's `origin-pull.cloudflare.net` (built in, valid until
-  November 2029; `cloudflare.origin_pull_ca_file` replaces it).
+  is DNS only unless you choose otherwise (*Settings → Cloudflare*, instance;
+  or *Proxy it* in the origin exposure list): names outside your Cloudflare
+  account may point at it, and proxying it breaks those.
+- **What a proxied name gets.** Its record points at your servers (their
+  addresses, proxied; a CNAME to the ingress host name only while that one
+  is proxied too, so no proxied name ever leads to a DNS-only record that
+  lists the servers), a **Cloudflare Origin CA certificate** (the key never
+  leaves Kubeify; 15-year validity by default, renewed and revoked
+  automatically), and **SSL Full (strict) for that name only**: Kubeify
+  adds its own configuration rules (`kubeify_ssl_<installation>_<connection>_…`),
+  keeps them after any other rule that sets the SSL mode (a later rule
+  would win for its names; only Kubeify's rules move), and never changes
+  the zone's SSL mode or rules someone else made.
+- **Never published DNS only first.** A name meant to be proxied gets no
+  record at all until its rule and certificate are in place (the domain
+  says "Not published yet" and why); then Kubeify creates it already
+  proxied, so your servers' addresses never appear in DNS (DNS history
+  services keep what they once saw). A name that is already DNS only stays
+  so until it can turn orange.
+- **Authenticated origin pulls.** For proxied names Kubeify uploads a
+  client certificate of its own per zone (a CA it generates; the private
+  keys are not kept) and has Cloudflare present it for exactly those names
+  (per-hostname authenticated origin pulls; other names of the zone are
+  untouched). Your servers then accept HTTPS connections for them only from
+  *your* zones: Cloudflare's shared origin-pull certificate, which every
+  Cloudflare customer's zones present, no longer passes. While it deploys
+  (and for names with customer domains) both are accepted. Where the upload
+  is not possible (no *SSL and Certificates Edit*, or Cloudflare refuses it)
+  Kubeify falls back to the shared certificate (global authenticated origin
+  pulls, `origin-pull.cloudflare.net`, built in until November 2029,
+  `cloudflare.origin_pull_ca_file` replaces it) and the name warns that IP
+  allowlists and per-visitor rate limits are then only as strong as that.
+  Turn it all off with `cloudflare.authenticated_origin_pulls = false`.
+  Kubeify re-reads the zone every 30 minutes while it proxies names there
+  (a setting switched off at Cloudflare is turned on again, and the
+  servers stop asking for a certificate Cloudflare stopped sending).
 - **Turning the proxy off** for a name (*DNS only* in its dialog) first gets
   it a Let's Encrypt certificate and stops requiring Cloudflare's client
   certificate, then turns the cloud grey; the name says "Turning the proxy
   off" meanwhile.
-- **Records Kubeify didn't create.** If a name already has an A, AAAA or
-  CNAME record you made, Kubeify leaves it alone and the domain shows
-  "Records Kubeify didn't create" with *Take over records* (audited): then
-  Kubeify rewrites them to point at your servers. Kubeify never touches
-  other records (TXT, MX, …) or other names.
+- **Records already there.** When you connect Cloudflare to an existing
+  installation, records you made that already point where Kubeify would
+  point the name (same type and content: your servers' addresses, or a
+  CNAME to the ingress host name) are adopted without asking and keep their
+  proxy (an orange record never turns grey; only *DNS only* on the domain
+  does that). Any other A, AAAA or CNAME record is left alone and the
+  domain shows "Records Kubeify didn't create" with *Take over records*:
+  exactly the records shown are rewritten, once — a record added at the
+  name later is a conflict again. *Take over all in <zone>* (Settings →
+  Cloudflare) does that for every listed conflict of a zone (audited). A
+  record another Kubeify installation manages (its comment names that
+  installation) is never Kubeify's: two installations can share a zone.
+  Kubeify never touches other records (TXT, MX, …) or other names.
 - **Removing a domain** removes Kubeify's records for it. Turning off
-  *Manage DNS records* on a connection (or disconnecting it) keeps every
-  record as it is; Kubeify just stops updating them.
+  *Manage DNS records* on a connection keeps every record as it is; Kubeify
+  stops changing them but keeps watching whether Cloudflare proxies them
+  (*Not managed*), so a proxied name keeps its Origin CA certificate and
+  SSL rule and HTTPS keeps working. Disconnecting a connection through which
+  Kubeify still keeps records, SSL rules or certificates at Cloudflare is
+  refused with a list of them; *Disconnect anyway* leaves them there (listed
+  in the audit log). An organization is deleted only after Kubeify removed
+  its records, rules and certificates at Cloudflare (a minute after its
+  projects).
+- **Each name through its owner's token.** Records are written only with
+  the connection that holds the name for its owner; a zone shared by two
+  organizations' connections gets each one's SSL rules separately.
 - **Missing permissions** are named on each domain: without *DNS Edit*
   nothing is created; without *SSL and Certificates Edit* names get Let's
-  Encrypt certificates; without *Config Rules Edit* names stay DNS only
-  (unless the zone's own SSL mode is already Full or Full (strict)); without
-  *Zone Settings Edit* there are no authenticated origin pulls.
+  Encrypt certificates (through DNS-01 while not published yet) and the
+  shared origin-pull certificate; without *Config Rules Edit* a name meant
+  to be proxied is not published (unless the zone's own SSL mode is already
+  Full (strict)); without *Zone Settings Edit* there is no global
+  authenticated origin pull fallback.
 - **Upgrading from a Cloudflare DNS provider**: the migrated connection does
   not manage records until you turn on *Manage DNS records* on it, so the
   upgrade itself changes nothing in your zones.
@@ -1067,8 +1104,7 @@ Cloudflare's addresses, not your servers'. Two things make that hold
    it manages through a connection is proxied (see above). If you keep your
    DNS at Cloudflare yourself, turn on *Settings → Domains → Behind
    Cloudflare* (`PUT /api/v1/instance/routing` `{"behind_cloudflare":
-   true}`): every name Kubeify does not manage then counts as proxied.
-   Every server's edge then trusts
+   true}`). Every server's edge then trusts
    `X-Forwarded-For` from Cloudflare's address ranges only, so IP
    allowlists, rate limits (a domain's own and named middlewares) and your
    apps see the visitor, not Cloudflare; a client that does not come from
@@ -1080,7 +1116,12 @@ Cloudflare's addresses, not your servers'. Two things make that hold
    edge router*, `PUT /api/v1/servers/{id}/origin`): **Auto** (default)
    turns it on once the instance is behind Cloudflare and every name the
    server's edge answers is proxied — with route from any server that is
-   every routed name of the instance, plus the panel domain; **On** forces
+   every routed name of the instance, plus the panel domain. A name counts
+   as proxied when Kubeify manages its record and Cloudflare proxies it (or
+   it is meant to be and not published yet), or, for a name you manage
+   yourself, when it resolves only to Cloudflare's addresses (looked up
+   every 10 minutes); the *Behind Cloudflare* switch alone never makes a
+   name count, so a DNS-only site of yours keeps its direct visitors; **On** forces
    it (visitors of names Cloudflare does not proxy are refused); **Off**
    keeps 80/443 open. The agent applies it with the host firewall Kubeify
    manages (nftables, ufw or firewalld): the edge's 80 and 443 accept only
