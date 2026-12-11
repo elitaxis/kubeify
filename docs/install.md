@@ -863,16 +863,16 @@ validates against an edge that is still starting (no failed validation, no
 offline, or applying its routing keeps failing), the order goes out anyway.
 
 **Wildcards and DNS-01.** `*.example.com` (and any name you choose to
-validate through DNS) needs a **DNS provider** for the zone: *Settings →
-Certificates → DNS providers* (org, `provider:manage`) or *Settings →
-Instance → Certificates* (instance-wide, e.g. for a generated-names base).
-Give it the zones it holds; Kubeify picks the provider by zone, adds the
-`_acme-challenge` TXT record, waits until every authoritative name server
-answers it, and removes it afterwards. *Test connection* checks the
-credentials.
+validate through DNS) needs a **Cloudflare connection** or a **DNS
+provider** for the zone. For Cloudflare, connect it under *Settings →
+Cloudflare* (see [Cloudflare](#cloudflare) below); its zones are found for
+you. Other providers: *Settings → Certificates → DNS providers* (org,
+`provider:manage`) or *Settings → Instance → Certificates* (instance-wide,
+e.g. for a generated-names base); give each the zones it holds. Kubeify
+picks the connection or provider by zone, adds the `_acme-challenge` TXT
+record, waits until every authoritative name server answers it, and
+removes it afterwards. *Test connection* checks the credentials.
 
-- **Cloudflare**: an API token with *Zone → DNS → Edit* (and *Zone → Zone →
-  Read*) on the zones.
 - **Amazon Route 53**: an access key with
   `route53:ChangeResourceRecordSets`, `route53:ListResourceRecordSets` and
   `route53:GetChange` on the hosted zone (plus
@@ -914,6 +914,64 @@ days (Activity; notifications arrive in Phase 9).
 (HTTP-01 through the control-plane host's port 80) and is delivered to the
 installer's Traefik; *Check panel domain* waits for it. The bootstrap port
 keeps its self-signed certificate.
+
+## Cloudflare
+
+Connect a Cloudflare account once and Kubeify uses it for every zone the
+token can see. Today that means DNS-01 certificates (wildcards) in those
+zones; proxied DNS records, Cloudflare origin certificates, per-host SSL
+rules and customer domains (Cloudflare for SaaS) build on the same
+connection as they arrive.
+
+**Connect.** *Settings → Cloudflare* (an org's zones; owners and admins,
+`provider:manage`) or *Settings → Instance → Cloudflare* (instance admins;
+the panel domain and the instance's wildcard base). *Connect Cloudflare* →
+*Create token in Cloudflare* opens Cloudflare's "create API token" form
+with the permissions filled in:
+
+| Permission | What it unlocks |
+|---|---|
+| Zone → Zone → Read | Finding the zones |
+| Zone → DNS → Edit | DNS-01 certificates; DNS records Kubeify manages |
+| Zone → SSL and Certificates → Edit | Cloudflare Origin CA certificates; customer domains |
+| Zone → Config Rules → Edit (**add by hand**: Cloudflare's form has no pre-fill for it) | SSL "Full (strict)" per host name, leaving the zone's own SSL mode alone |
+| Zone → Zone Settings → Edit | Authenticated origin pulls |
+
+Under *Zone Resources* pick *All zones* or the zones Kubeify may manage,
+create the token, and paste it into Kubeify. It is checked right away
+(a token Cloudflare refuses is not saved), encrypted, and never shown
+again. An account-owned token (Cloudflare → *Manage account → API tokens*)
+works the same and outlives the person who made it; if Kubeify cannot find
+its account, give the account ID too.
+
+**What Kubeify sees.** The page lists the accounts and zones the token
+sees and, per zone, what it may do — checked without changing anything
+(Kubeify sends deliberately invalid requests that Cloudflare refuses
+either for a missing permission or for their content). A capability
+missing on a zone says which permission to add; *Customer domains* also
+needs Cloudflare for SaaS enabled on the zone and is otherwise "not
+available", which is fine. Connections are checked again every day and
+with *Check now*; when Cloudflare refuses the token (deleted, disabled,
+expired) or it expires within 14 days you get one notification
+(`cloudflare.connection_failing`, `cloudflare.token_expiring`); replace the
+token from the connection's menu.
+
+**From a Cloudflare DNS provider.** Upgrading turns every Cloudflare DNS
+provider into a connection with the same name, owner, token and zones; no
+action needed. Its first check (within a day, or *Check now*) lists its
+zones and permissions. Certificates that named the provider keep using it.
+
+**Cloudflare's addresses.** The control plane fetches Cloudflare's edge
+address ranges (`api.cloudflare.com/client/v4/ips`, no token) once a day
+and falls back to a built-in list; the DNS hints (Domains tab, panel
+domain) use them to recognize proxied names. An air-gapped control plane keeps
+the built-in list. Configuration: `cloudflare.api_url` (default
+`https://api.cloudflare.com/client/v4`; the older
+`certs.cloudflare_api_url` is still read), `cloudflare.check_interval`
+(24h), `cloudflare.ips_refresh_interval` (24h), `cloudflare.max_retries`
+(4; calls refused with 429 are retried with backoff, honouring
+`Retry-After`). Kubeify's daily check costs at most 6 calls per zone (first
+50 zones) of Cloudflare's 1200 calls per 5 minutes.
 
 ## Connecting GitHub
 

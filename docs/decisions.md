@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n74`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n76`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -32,7 +32,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n67](#n67) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
 | Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
-| Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
+| Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 goes through a Cloudflare connection, Route 53 or RFC 2136. | D12, [n18](#n18), [n40](#n40), [n76](#n76) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
 | Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
@@ -3064,3 +3064,77 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   second policy switch in the dashboard: the policy stays the one place an
   admin turns scanning on and off. The agent's scanner test removes a
   database volume it created unless `KUBEIFY_TEST_KEEP_VULNDB=1`.
+- <a id="n76"></a>**2026-12-11, spec §6 (certificates, routing) / D12: Cloudflare
+  connections replace the Cloudflare DNS provider.** First phase (A) of the
+  Cloudflare integration the owner asked for (proxied origins, origin
+  certificates, Cloudflare for SaaS; later notes n77–n79). (1) *One object*:
+  a **Cloudflare connection** holds one API token, owned by an org
+  (`provider:manage`) or the instance (instance admins), like DNS providers.
+  The token is verified before it is stored (Cloudflare refusing it is a
+  `422`; Cloudflare unreachable stores it with status `error`), sealed with
+  the owner's data key, write-only, and the same token cannot be connected
+  twice for one owner (Cloudflare's token ID). User-owned and account-owned
+  tokens both work: `/user/tokens/verify` first, then
+  `/accounts/{id}/tokens/verify` for the accounts the token lists (or an
+  account ID given with it). (2) *What a token may do* is checked per zone
+  without changing anything, because Cloudflare does not tell a token its
+  permissions without "API Tokens Read" (which Kubeify does not want): one
+  deliberately invalid edit per capability (DNS records, Origin CA, config
+  rules, zone settings, custom hostnames, plus a read for custom hostnames
+  to see Cloudflare for SaaS is off), relying on Cloudflare checking the
+  token's permission before the body (`403`, Origin CA's `1010` for a zone
+  it cannot access) — a validation error means permitted. `ok` = every
+  capability but custom hostnames on every zone. Re-checked daily (leader
+  `cloudflare`, `cloudflare.check_interval`) and on demand; a dashboard
+  check stops probing after 15 s (requests answer within 30 s) and a
+  background check finishes; at most 6 calls per zone for the first 50
+  zones, against Cloudflare's 1200 calls per 5 minutes. Notifications once
+  per state: `cloudflare.connection_failing`, `cloudflare.token_expiring`
+  (14 days). (3) *Migration*: Cloudflare DNS providers become connections
+  with the same ID (expand: copied, the foreign keys of
+  `certificates.dns_provider_id` / `acme_dns_records.provider_id` to
+  `dns_providers` dropped so either object can be named, old rows ignored
+  by this release and still used by a previous one during an update;
+  contract: late copies, rows deleted, kinds narrowed). The migrated token
+  stays sealed in the provider's format until its first good check
+  reseals it. DNS-01 picks a provider or connection by zone (a
+  connection's zones are those its token sees); a dangling reference falls
+  back to that choice. The DNS provider API keeps working: Cloudflare
+  entries are listed as connections (`cloudflare_connection_id`), adding a
+  `cloudflare` provider creates a connection (its `zones` used only while
+  Cloudflare lists none), and get/patch/delete/test act on the connection.
+  `cloudflare.api_url` replaces `certs.cloudflare_api_url` (still read,
+  with a warning). (4) *Seamless linking*: the "create token" link uses
+  Cloudflare's documented template URL parameters (`permissionGroupKeys`
+  with short keys `zone` read, `dns`, `ssl_and_certificates`,
+  `zone_settings` edit; `accountId=*`, `zoneId=all`, `name`; and the
+  account-token form `?to=/:account/api-tokens`). Config Rules has no
+  documented short key and unknown keys are dropped silently, so the page
+  lists it to add by hand. (5) *Client* for later phases: token
+  verification, accounts, zones, DNS records (Kubeify's marker is the
+  comment `Managed by Kubeify…`: tags need a paid plan and comments are
+  limited to 100 characters on Free), Origin CA (`POST /certificates` with
+  an API token holding SSL and Certificates Edit; validity 7…5475 days),
+  rulesets (`http_config_settings` entry point, single-rule add/update/
+  delete; Kubeify rules carry a `ref` starting `kubeify_`; `set_config`
+  with `ssl: "strict"`), zone settings (`tls_client_auth`), custom
+  hostnames and the fallback origin, `/ips`; paginated, size-capped,
+  retrying `429` with `Retry-After`. (6) *Address ranges*: fetched from
+  `/ips` daily, accepted only when every entry parses, both families are
+  present and nothing is wider than /8 (v4) or /16 (v6), kept on failure;
+  the built-in fallback moved to `kubeify_core::routing::cloudflare_ips`
+  (shared with Phase C, origin protection). *Verified against Cloudflare's
+  public docs*: token template URLs and short keys; account token verify
+  path and response; `/ips` shape; Origin CA create (token auth, request
+  types, validity values); config rules phase and the `ssl` setting values;
+  fallback origin and custom hostname shapes; DNS record fields, list
+  filters (`comment.startswith`, `name.exact`), comment limits and tag
+  availability per plan; the global rate limit and `Retry-After`. *Not
+  verifiable without an account* (the mock follows the documented
+  behaviour): that `/user/tokens/verify` refuses account tokens, that an
+  account token can list its account, and that permissions are checked
+  before request bodies (if Cloudflare validated a body first, a missing
+  permission would show as granted and the feature using it would fail
+  later with Cloudflare's own error; 5xx and other unexpected answers are
+  `unknown`). The owner may want to run the connect flow once against a
+  real account before Phase B relies on it.

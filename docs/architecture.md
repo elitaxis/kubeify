@@ -121,8 +121,9 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
 | `clusters`, `kube_access` | **Phase 6**: Kubernetes clusters (provisioned k3s, imports, nodes, upgrades, Kubeify's cluster installs, the `clusters` health leader) and the one way to a `kube::Client` (see [Kubernetes clusters](#kubernetes-clusters-phase-6-clusters-half)) |
-| `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Cloudflare/Route 53/RFC 2136 with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
+| `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Route 53/RFC 2136 and Cloudflare connections, with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
+| `cloudflare` | **n76**: Cloudflare connections (one API token per org or instance): the API client (`client`: token verification, accounts, zones, DNS records, Origin CA, rulesets, zone settings, custom hostnames, `/ips`), the per-zone capability check (`check`), sealing, daily re-checks and alerts (`connections`, `cloudflare` leader), DNS-01 through a connection (`dns01`), Cloudflare's address ranges (`ranges`), the "create token" links (`setup`). See [Cloudflare connections](#cloudflare-connections-n76) |
 | `routing` | **Phase 5**: domains, redirects, middlewares, generated and preview names, the per-server routing documents for each edge |
 | `github` | **Phase 4**: GitHub Apps (manifest flow), installations, webhooks, auto-deploys, pull request previews, commit statuses |
 | `k8s` | **Phase 6**: the Kubernetes renderer, server-side apply, override patches, the reconciler |
@@ -1871,9 +1872,11 @@ token from the org's budget (`acme_order_budget`, a token bucket of
 under an advisory lock; scheduled renewals of issued certificates never
 take one). Then:
 new order → per pending authorization: HTTP-01 stores the token in
-Postgres and marks the challenge ready; DNS-01 picks the DNS provider (the
-certificate's, else the owner's — then the instance's — provider whose
-zones hold `_acme-challenge.<name>`, longest match), adds the TXT record
+Postgres and marks the challenge ready; DNS-01 picks the DNS provider or
+Cloudflare connection (the certificate's, else the owner's — then the
+instance's — provider or connection whose zones hold
+`_acme-challenge.<name>`, longest match; a connection's zones are the
+zones its token sees), adds the TXT record
 (remembered in `acme_dns_records` until it is removed, so a record a
 crashed process left behind is removed by the leader after 30 minutes),
 waits until every authoritative name server of the zone answers it
@@ -1938,8 +1941,9 @@ default certificate for the bootstrap port.
 ACME settings), `certs.acme_ca_file`, `certs.dns_resolvers`,
 `certs.propagation_timeout`, `certs.reconcile_interval`,
 `certs.org_orders_per_hour` and `certs.org_orders_burst` (the per-org order
-budget), `certs.cloudflare_api_url` and `certs.route53_endpoint` (tests and
-other partitions).
+budget), `certs.route53_endpoint` (tests and other partitions); the
+Cloudflare API URL is `cloudflare.api_url` (n76; `certs.cloudflare_api_url`
+is read as an alias).
 
 **Tests.** Unit: CSR and key generation, PEM validation (mismatched key,
 expired, not yet valid, uncovered names, broken and reordered chains,
@@ -1951,12 +1955,101 @@ Postgres): uploads, write-only secrets, permissions, ACME settings, routed
 names → orders → failure reasons → backoff, desired sets, the responder.
 End to end (`tests/certs_e2e.rs`): Pebble and `pebble-challtestsrv`, a real
 Traefik, the in-process agent: HTTP-01 through Traefik to the responder,
-DNS-01 wildcard through a Cloudflare provider pointed at a mock API that
-writes into challtestsrv, distribution, TLS handshakes verified against
+DNS-01 wildcard through a Cloudflare connection (created through the DNS
+provider API) pointed at a mock API that writes into challtestsrv, distribution, TLS handshakes verified against
 Pebble's root, renewal with redistribution, removal on unroute; and RFC
 2136 against a real BIND (TSIG-signed add and remove of one value among
 several, the propagation check, a wrong key refused, the provider's Test
 action).
+
+## Cloudflare connections (n76)
+
+```text
+ Settings → Cloudflare                       Cloudflare API v4
+   paste token ──▶ verify (user, else account token) ──▶ /user/tokens/verify,
+                   accounts, zones                        /accounts/{id}/tokens/verify,
+                   probe capabilities per zone            /accounts, /zones, probes
+                        │
+                        ▼
+   cloudflare_connections (token sealed, accounts, zones with
+   capability results, status, last check, alerts sent)
+        │                    │                         │
+        ▼                    ▼                         ▼
+   DNS-01 (certs::acme   leader `cloudflare`:       later phases: managed DNS
+   Dns01Source)          daily re-check, alerts,    records, Origin CA, per-host
+                         /ips → cloudflare_ip_ranges SSL rules, custom hostnames
+```
+
+**Data** (`20280201120000_cloudflare_connections.sql`):
+`cloudflare_connections` (org or instance, name unique per owner; `token`
+sealed with the owner's data key and `token_format` — `token`, or
+`dns_provider` for a token migrated as the provider's credentials JSON;
+what the last check found: token ID, kind, status, expiry, `accounts`,
+`zones` with a capability verdict per zone; `status` `unchecked` / `ok` /
+`limited` / `failed` / `error`; `alerted`: notifications sent for the
+current state) and `cloudflare_ip_ranges` (one row: the last good `/ips`
+list, its etag, when it was fetched and changed, the last attempt's error).
+
+**Migration.** The expand migration copies every Cloudflare DNS provider
+into a connection with the same ID, owner, name, sealed credentials and
+zones, and drops the foreign keys from `certificates.dns_provider_id` and
+`acme_dns_records.provider_id` to `dns_providers` (they now name either; a
+delete clears certificates' references in the same transaction, the sweep
+forgets records whose provider is gone, and a dangling reference falls back
+to the choice by zone). This release ignores Cloudflare rows left in
+`dns_providers`, so a previous release still running during an update keeps
+using them. The contract migration (`…120001`) copies any provider a
+previous release created meanwhile (renaming on a clash), deletes the
+Cloudflare provider rows and narrows the kinds to Route 53 and RFC 2136.
+The first successful check of a migrated connection reseals its token in
+the connection's own format.
+
+**Client** (`cloudflare::client`). One `reqwest` client without redirects
+(30 s timeout); every answer is read with `outbound::read_capped` (8 MiB);
+page-numbered lists stop at `total_pages` and refuse more than 20 000
+items; `429` (always) and `5xx`/network errors (GET, PUT, DELETE) are
+retried `cloudflare.max_retries` times with exponential backoff and jitter,
+honouring `Retry-After` up to 60 s; errors map to `Auth` (401 or a token
+code), `Forbidden`, `NotFound`, `Conflict`, `Invalid`, `RateLimited`,
+`Server`, `Network`, `TooLarge`, `Decode`, carrying Cloudflare's codes and
+messages, never the token. Kubeify-owned objects are marked: DNS records by
+a comment starting `Managed by Kubeify` (tags need a paid plan; comments fit
+100 characters on Free), rules by a `ref` starting `kubeify_`.
+
+**Capability check** (`cloudflare::check`). Per zone (first 50, four zones
+at a time) one deliberately invalid edit request per capability — DNS
+records, Origin CA certificates, configuration rules, zone settings,
+custom hostnames (plus a read for custom hostnames, to tell "Cloudflare for
+SaaS off" apart) — classified `granted` (validation error), `denied` (403,
+or Origin CA's zone-access error 1010), `unavailable`, `unknown`. The
+connection is `ok` when every capability but custom hostnames is granted on
+every zone, else `limited`. A check from the dashboard stops probing after
+15 s and lets a background check finish.
+
+**Leader `cloudflare`** (every 5 min): refreshes the ranges when
+`cloudflare.ips_refresh_interval` passed (an hour after a failure), and
+re-checks up to 10 connections not checked within
+`cloudflare.check_interval`. Notifications (once per state, cleared when it
+passes): `cloudflare.connection_failing` (token refused, disabled or
+expired) and `cloudflare.token_expiring` (within 14 days), with a system
+audit entry each.
+
+**Ranges** (`cloudflare::ranges`). `current(pool)` returns the stored list
+or the built-in one (`kubeify_core::routing::cloudflare_ips`); routing's
+DNS hint classifies proxied names with it. Phase C (origin protection)
+consumes the same function and `NOTIFY kubeify_cloudflare_ips`.
+
+**Tests.** Unit: error mapping, comments and rules, probe verdicts,
+capability summaries and status, alerts, token-template URLs, range
+validation, config alias. Integration (`tests/cloudflare.rs`, with the
+stateful mock in `tests/common/cloudflare.rs`, real Postgres): every
+client call later phases use (pagination over 121 zones, 429 retries and
+give-up, size cap, error variants), connecting user and account tokens,
+refused and duplicate tokens, per-zone capabilities (and that probes
+change nothing), write-only and sealed tokens, permissions, audit, failing
+and expiring alerts (once each), the DNS provider API bridge, DNS-01
+through a connection, both migration halves and resealing, the ranges
+refresh.
 
 ## Kubernetes access contract (Phase 6, shared)
 

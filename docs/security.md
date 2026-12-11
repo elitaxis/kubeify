@@ -2548,7 +2548,8 @@ DNS credentials.
   directory's host; audited `acme_account.forget`): the next order
   registers a new account with a new key; the old one stays registered at
   the CA, unused.
-- **DNS provider credentials** (Cloudflare token, AWS keys, TSIG secret):
+- **DNS provider credentials** (AWS keys, TSIG secret; Cloudflare tokens
+  are Cloudflare connections since n76, below, with the same rules):
   encrypted with the owner's data key, write-only (the API returns only
   which fields are set), never logged; errors are reported without URLs.
   Managing an org's providers needs `provider:manage`; instance providers
@@ -2556,15 +2557,15 @@ DNS credentials.
   and org certificates only for names under the instance's wildcard base
   (generated and preview names); every other org name uses the org's own
   providers or HTTP-01, so an org cannot make the instance's DNS
-  credentials prove names it picks. Use least privilege: a Cloudflare token limited to
-  `Zone:DNS:Edit` on the zones, an IAM policy limited to
+  credentials prove names it picks. Use least privilege: an IAM policy limited to
   `route53:ChangeResourceRecordSets`/`ListResourceRecordSets`/`GetChange` on
   the hosted zone (plus `ListHostedZonesByName` without a configured zone
   ID), a TSIG key allowed to update only `_acme-challenge` names. Route 53
   can assume a role (STS, 15-minute credentials) instead of using the keys
   directly. Records are removed after every validation, successful or not.
 - **SSRF.** Cloudflare and Route 53 endpoints are fixed by configuration
-  (answers read up to 4 MiB). An org's RFC 2136 server may not be a
+  (`cloudflare.api_url`, `certs.route53_endpoint`; answers read up to
+  8 MiB for Cloudflare, 4 MiB for Route 53). An org's RFC 2136 server may not be a
   loopback, link-local or metadata address (NAT64 forms included), the
   mesh, the control plane's Docker networks or the control-plane host's
   own addresses; if those networks cannot be loaded the provider is
@@ -2618,6 +2619,48 @@ DNS credentials.
   `architecture.md`), before outages (spec §10). A routed name whose first
   order failed three times raises one `certificate.issue_failed`
   notification (until it is issued).
+
+## Cloudflare connections (n76)
+
+- **The token** is pasted once, verified with Cloudflare before anything
+  is stored (a refused token is not saved), encrypted with the owner's data
+  key (context `cloudflare_connection.token`, bound to the connection's
+  ID), write-only (no response, log or audit entry contains it; the
+  client's `Debug` redacts it) and erased when the connection is deleted.
+  A token migrated from a Cloudflare DNS provider stays sealed in the
+  provider's format (context `dns_provider.credentials`, same ID) until its
+  first successful check reseals it; replacing the token reseals at once.
+- **Who.** An org's connections need `provider:manage` to see or change;
+  instance connections need instance admin; another org's connection
+  answers `404`. The DNS-01 rule of DNS providers applies: an instance
+  connection validates instance certificates and org names only under the
+  instance's wildcard base. Every change is audited; checks are audited as
+  `cloudflare_connection.check`, alerts as system entries.
+- **Least privilege.** The token needs only zone-level permissions (Zone
+  Read, DNS Edit, SSL and Certificates Edit, Config Rules Edit, Zone
+  Settings Edit), on the zones Kubeify should manage; Kubeify never asks
+  for account-level or "API Tokens" permissions. Missing permissions only
+  disable the features that need them (shown per zone).
+- **Checks change nothing.** Capabilities are probed with requests
+  Cloudflare must refuse — an `A` record whose content is not an address,
+  an Origin CA request whose CSR is not one, a ruleset whose expression
+  does not parse, a zone setting value that does not exist, an empty custom
+  hostname — so a token's permission shows as `403` versus a validation
+  error. Should Cloudflare ever accept one, Kubeify deletes what it
+  created and logs it. DNS records Kubeify creates carry the comment
+  `Managed by Kubeify…`; later phases never touch records or rules without
+  Kubeify's marker.
+- **Bounded calls.** Answers are read up to 8 MiB, lists up to 20 000
+  items (more is an error, never a silent cut); `429` and temporary
+  failures of repeatable requests are retried a few times with backoff,
+  honouring `Retry-After` up to 60 s. The client follows no redirects.
+- **Cloudflare's address ranges** come from `GET /ips` (no token) and are
+  accepted only when every entry parses, both families are present and no
+  range is wider than /8 (IPv4) or /16 (IPv6): the list decides who may
+  reach servers whose firewall admits only Cloudflare, so a broken or
+  hostile answer must not open it. A failed or refused fetch keeps the last
+  good list (or the built-in one); a change raises `NOTIFY
+  kubeify_cloudflare_ips` for every instance.
 
 ## Kubernetes workloads (Phase 6)
 

@@ -1176,13 +1176,76 @@ them.
 | `POST /certificates/{id}/renew` | Renew now / retry now (ACME). `202`; `409` for uploads or while an order runs; `429 rate_limited` within a minute of the last change or request (failed first orders included), or after three requests in 24 hours. A new order (first issuance, or forced) also takes a token from the organization's order budget (`certs.org_orders_*`); without one it waits and the status `reason` says so. |
 | `POST /instance/acme/account/forget` | Instance admins: `{"confirm": "<directory host>"}` forgets the ACME account at the directory in force; the next order registers a new one (new key). `200` with the ACME settings view; `409` when none is registered; `422` wrong confirmation. Audited `acme_account.forget`. |
 | `GET /orgs/{org}/certificates/status?hostnames=a,b`, `GET /instance/certificates/status?hostnames=…` | Per name: `state` (`valid`, `expiring`, `issuing`, `failed`, `pending`, `none`), `certificate` (`id`, `name`, `source`, `issuer`, `not_after`, `instance`), `reason` (also on `pending` when an order waits: "no HTTP-01 challenge path from server …", the organization's order budget), `next_attempt_at`, `deliveries` (`server_id`, `target`, `applied`, `error`). |
-| `GET /dns-providers/kinds` | Provider kinds and their fields (`config` or write-only `credentials`). |
-| `GET`/`POST /orgs/{org}/dns-providers`, `GET`/`POST /instance/dns-providers` | List; add `{name, kind, zones, config, credentials}` (`409` for a duplicate name; `422 provider_invalid`, `address_not_allowed` for an org's RFC 2136 server on a refused address). Views carry `credentials_set` (field names only) and the last test result. |
-| `GET`/`PATCH`/`DELETE /dns-providers/{id}` | Detail; change (`credentials` replaced only when given); delete with `{"confirm": "<name>"}`. |
-| `POST /dns-providers/{id}/test` | Checks the credentials (Cloudflare/Route 53 list zones; RFC 2136 adds and removes a `_kubeify-test` TXT record in the first zone) → `{ok, message}`, also stored on the provider. |
+| `GET /dns-providers/kinds` | Provider kinds and their fields (`config` or write-only `credentials`). `cloudflare` is still listed: adding one creates a Cloudflare connection. |
+| `GET`/`POST /orgs/{org}/dns-providers`, `GET`/`POST /instance/dns-providers` | List; add `{name, kind, zones, config, credentials}` (`409` for a duplicate name; `422 provider_invalid`, `address_not_allowed` for an org's RFC 2136 server on a refused address). Views carry `credentials_set` (field names only) and the last test result. **Since n76** the list also holds the owner's Cloudflare connections as `kind: "cloudflare"` entries with `cloudflare_connection_id` set (= `id`), `zones` the zones the token sees and `last_test_*` from the connection's check. Adding `kind: "cloudflare"` creates a connection (the token is verified: `422 token_refused` when Cloudflare refuses it; `zones` are used only while Cloudflare has listed none). |
+| `GET`/`PATCH`/`DELETE /dns-providers/{id}` | Detail; change (`credentials` replaced only when given); delete with `{"confirm": "<name>"}`. On a `cloudflare` entry these act on the connection: `PATCH` changes `name` and `credentials.api_token` (verified) and ignores `zones`/`config`. |
+| `POST /dns-providers/{id}/test` | Checks the credentials (Route 53 lists zones; RFC 2136 adds and removes a `_kubeify-test` TXT record in the first zone; a `cloudflare` entry runs the connection's check) → `{ok, message}`, also stored on the provider. |
 
 Unauthenticated, outside `/api`: `GET /.well-known/acme-challenge/{token}`
 (the HTTP-01 responder; `text/plain` key authorization or `404`).
+
+A certificate's `dns_provider_id` names a DNS provider or a Cloudflare
+connection (one ID space: a connection migrated from a Cloudflare DNS
+provider keeps its ID). Without one, DNS-01 picks by zone among the owner's
+DNS providers and connections (a connection's zones are the zones its token
+sees).
+
+### Cloudflare (n76): routes
+
+Tag `cloudflare`. A connection holds one Cloudflare API token, owned by an
+org (`provider:manage`) or the instance (instance admins). The token is
+write-only: verified when given, sealed with the owner's data key, never
+returned. Every change is audited (`cloudflare_connection.create`,
+`.update`, `.delete`, `.check`; system entries `.failing`,
+`.token_expiring`).
+
+| Method and path | What |
+|---|---|
+| `GET /cloudflare/token-template` | Any signed-in user: `{user_token_url, account_token_url, permissions: [{label, capabilities, prefilled}]}`. The URLs open Cloudflare's "create API token" form with Zone Read, DNS Edit, SSL and Certificates Edit and Zone Settings Edit filled in (Cloudflare's documented template parameters); *Config Rules → Edit* has no documented short key and is listed with `prefilled: false`. |
+| `GET`/`POST /orgs/{org}/cloudflare-connections`, `GET`/`POST /instance/cloudflare-connections` | List; connect `{api_token, name?, account_id?}`. The token is checked before anything is stored: `422 token_refused` (field `api_token`) when Cloudflare refuses it, `409` when the same token (Cloudflare's token ID) is already connected for this owner or the name is taken. `name` defaults to the token's account name when it sees exactly one, else `Cloudflare`. `account_id` helps verify an account-owned token Kubeify cannot place through `/accounts`. When Cloudflare cannot be reached the connection is stored with status `error` and checked again later. `201` with the view. |
+| `GET`/`PATCH`/`DELETE /cloudflare-connections/{id}` | Detail; `PATCH {name?, api_token?, account_id?}` (a new token is verified like on connect); delete with `{"confirm": "<name>"}` (certificates that named it fall back to the choice by zone). Members of another org get `404`. |
+| `POST /cloudflare-connections/{id}/check` | Checks now; returns the view. Probing stops after ~15 s (the panel answers within 30 s); zones left show `unknown` ("not checked yet") and a background check finishes them. |
+| `GET /instance/cloudflare/ip-ranges` | Instance admins: Cloudflare's edge ranges in force: `{source: "fetched" \| "built_in", ipv4, ipv6, fetched_at, last_attempt_at, last_error}`. |
+
+The view (`CloudflareConnectionView`): `status` — `unchecked` (migrated,
+not checked yet), `ok` (every capability except customer domains on every
+zone), `limited` (the token works; something is missing, `status_message`
+says what when it is not per zone), `failed` (Cloudflare refuses the token:
+invalid, disabled or expired), `error` (the check could not complete) —;
+`token_kind` (`user`/`account`), `token_status`, `token_expires_at`;
+`accounts` `[{id, name}]`; `zones` `[{id, name, status, account_id,
+account_name, plan, capabilities: {<capability>: {grant, detail}}}]` with
+`grant` `granted` / `denied` / `unavailable` (the zone does not offer it,
+e.g. Cloudflare for SaaS off) / `unknown`; `capabilities` — one summary per
+capability (`dns_records`, `ssl_certificates`, `config_rules`,
+`zone_settings`, `custom_hostnames`) with `label`, `permission` (as
+Cloudflare's form names it), `unlocks`, `status` (`granted`, `partial`,
+`denied`, `unavailable`, `unknown`), `granted_zones` and `missing_zones`;
+`migrated_from_dns_provider`; `last_check_at`, `last_ok_at`.
+
+Notifications (group `cloudflare`): `cloudflare.connection_failing` once
+when a check finds the token refused (again only after it worked in
+between), `cloudflare.token_expiring` once per expiry date when the token
+expires within 14 days.
+
+### Cloudflare screens (n76)
+
+- **Settings → Cloudflare** (`/settings/cloudflare`, `provider:manage`) and
+  **Settings → Instance → Cloudflare** (`/settings/instance/cloudflare`):
+  an empty state with *Connect Cloudflare*; the dialog's step 1 is *Create
+  token in Cloudflare* (opens the pre-filled form in a new tab; a link for
+  an account-owned token) with the permission list, the one to add by hand
+  marked; step 2 the token (password field), an optional name and, behind
+  a link, the account ID. Each connection is a section: status, last check,
+  token owner and expiry, accounts and zone count; a table of capabilities
+  (what each unlocks, allowed on all / some / no zones, the permission to
+  add); a zones table with a dot per capability. *Check now*, and a menu
+  with Replace token / Rename / Disconnect (typed name). A migrated
+  connection says so; a failing one shows Cloudflare's message.
+- The DNS providers table shows Cloudflare entries as "Cloudflare
+  connection" with *Test connection* and *Manage in Cloudflare settings*;
+  *Add DNS provider* no longer offers Cloudflare and links to the
+  Cloudflare page.
 
 ### Certificates screens (Phase 5)
 
