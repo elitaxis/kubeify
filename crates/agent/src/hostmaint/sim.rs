@@ -59,7 +59,46 @@ pub struct SimState {
     /// Another program holds the package manager's lock.
     #[serde(default)]
     pub lock_busy: bool,
+    /// Install-only packages (dnf; name → (`installonly_limit`, installed
+    /// versions)): installing one adds a version and prunes the oldest
+    /// past the limit; `installed` does not list them.
+    #[serde(default)]
+    pub installonly: BTreeMap<String, (usize, BTreeSet<String>)>,
+    /// dpkg states other than `ii ` (name → `db:Status-Abbrev`: `hi ` held,
+    /// `iU ` unpacked, `iF ` half-configured).
+    #[serde(default)]
+    pub status: BTreeMap<String, String>,
+    /// Restoring this package (apt `--allow-downgrades`) unpacks the
+    /// version, then its configuration fails (left half-configured).
+    #[serde(default)]
+    pub fail_restore: Option<String>,
+    /// Changes another program makes right before the agent gets the
+    /// package lock, one entry per lock taken (name → version; empty:
+    /// removed).
+    #[serde(default)]
+    pub on_lock: Vec<BTreeMap<String, String>>,
+    /// Packages downloaded into the package manager's cache (`name=ver`).
+    #[serde(default)]
+    pub cached: BTreeSet<String>,
 }
+
+/// One package change of a simulated transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op {
+    /// To this version (installed, upgraded or downgraded).
+    Set(String),
+    /// Removed.
+    Remove,
+    /// An install-only package: this version added.
+    Add(String),
+    /// An install-only package: this version removed.
+    Drop(String),
+}
+
+type Rows = Vec<(String, Op)>;
+
+/// A package command's items: (remove, spec).
+type Items<'a> = Vec<(bool, &'a str)>;
 
 /// The simulated architecture of every package.
 const SIM_ARCH: [&str; 2] = ["amd64", "x86_64"];
@@ -246,25 +285,74 @@ impl SimHost {
         Ok(r)
     }
 
+    /// Adds an install-only package (dnf) with its versions, limit and
+    /// candidate.
+    #[must_use]
+    pub fn with_installonly(
+        self,
+        name: &str,
+        limit: usize,
+        versions: &[&str],
+        candidate: Option<&str>,
+    ) -> Self {
+        self.edit(|f| {
+            let set: BTreeSet<String> = versions.iter().map(|v| (*v).to_owned()).collect();
+            f.repo.entry(name.into()).or_default().extend(set.clone());
+            f.installonly.insert(name.into(), (limit, set));
+            if let Some(c) = candidate {
+                f.candidates
+                    .insert(name.into(), (c.into(), "security".into()));
+                f.repo.entry(name.into()).or_default().insert(c.into());
+            }
+        });
+        self
+    }
+
+    /// Installed versions of an install-only package.
+    #[must_use]
+    pub fn versions(&self, name: &str) -> Vec<String> {
+        self.snapshot()
+            .installonly
+            .get(name)
+            .map(|(_, s)| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The installed version (an install-only package: its newest).
+    fn current(f: &SimState, n: &str) -> Option<String> {
+        f.installed.get(n).cloned().or_else(|| {
+            f.installonly.get(n).and_then(|(_, s)| {
+                s.iter()
+                    .max_by(|a, b| kubeify_core::hostmaint::version::compare_rpm(a, b))
+                    .cloned()
+            })
+        })
+    }
+
+    fn clean(f: &SimState, n: &str) -> bool {
+        f.status
+            .get(n)
+            .is_none_or(|s| s.starts_with("ii") || s.starts_with("hi"))
+    }
+
     fn run_sync(f: &mut SimState, cmd: &Cmd) -> Output {
         let line = cmd.argv.join(" ");
         f.calls.push(line.clone());
-        // dnf options that change nothing here.
-        let argv: Vec<&str> = cmd
+        if cmd
             .argv
             .iter()
-            .map(String::as_str)
-            .filter(|a| !a.starts_with("--setopt="))
-            .collect();
-        if argv.contains(&"dist-upgrade") || argv.contains(&"full-upgrade") {
+            .any(|a| a == "dist-upgrade" || a == "full-upgrade")
+        {
             return out(99, String::new(), "refused: full upgrades are never run");
         }
+        let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
         let arch = SIM_ARCH[usize::from(f.manager == "dnf")];
         match argv.as_slice() {
             ["dpkg-query", "-W", fmt] if fmt.contains("${Architecture}") => {
                 let mut s = String::new();
                 for (n, v) in &f.installed {
-                    s.push_str(&format!("{n}\t{arch}\t{v}\tii \n"));
+                    let st = f.status.get(n).map_or("ii ", String::as_str);
+                    s.push_str(&format!("{n}\t{arch}\t{v}\t{st}\n"));
                 }
                 out(0, s, "")
             }
@@ -273,14 +361,31 @@ impl SimHost {
                 for (n, v) in &f.installed {
                     s.push_str(&format!("{n}\t{arch}\t0:{v}\n"));
                 }
+                for (n, (_, vs)) in &f.installonly {
+                    for v in vs {
+                        s.push_str(&format!("{n}\t{arch}\t0:{v}\n"));
+                    }
+                }
                 out(0, s, "")
             }
             ["dpkg", "--print-architecture"] => out(0, format!("{arch}\n"), ""),
+            ["dpkg", "--audit"] => {
+                let mut s = String::new();
+                for (n, st) in &f.status {
+                    if !(st.starts_with("ii") || st.starts_with("hi")) {
+                        s.push_str(&format!(
+                            "The following packages are only half configured:\n {n}\n"
+                        ));
+                    }
+                }
+                out(0, s, "")
+            }
             ["dpkg-query", _, _, "--", names @ ..] => {
                 let mut s = String::new();
                 for n in names {
                     if let Some(v) = f.installed.get(*n) {
-                        s.push_str(&format!("{n}\t{v}\tii \n"));
+                        let st = f.status.get(*n).map_or("ii ", String::as_str);
+                        s.push_str(&format!("{n}\t{v}\t{st}\n"));
                     }
                 }
                 out(0, s, "")
@@ -288,6 +393,12 @@ impl SimHost {
             ["rpm", "-q", "--qf", _, "--", names @ ..] => {
                 let mut s = String::new();
                 for n in names {
+                    if let Some((_, vs)) = f.installonly.get(*n) {
+                        for v in vs {
+                            s.push_str(&format!("{n}\t0:{v}\n"));
+                        }
+                        continue;
+                    }
                     match f.installed.get(*n) {
                         Some(v) => s.push_str(&format!("{n}\t0:{v}\n")),
                         None => s.push_str(&format!("package {n} is not installed\n")),
@@ -308,7 +419,7 @@ impl SimHost {
             ["dnf", "-q", "check-update"] => {
                 let mut s = String::new();
                 for (n, (c, repo)) in &f.candidates {
-                    if f.installed.get(n) != Some(c) {
+                    if Self::current(f, n).as_ref() != Some(c) {
                         s.push_str(&format!("{n}.x86_64   {c}   {repo}\n"));
                     }
                 }
@@ -349,57 +460,95 @@ impl SimHost {
                 out(0, String::new(), "")
             }
             ["dnf", "-q", "download", "--destdir", dir, spec] => {
-                let spec = spec.strip_suffix(".x86_64").unwrap_or(spec);
-                let found = f
-                    .installed
-                    .iter()
-                    .find(|(n, v)| {
-                        spec == format!("{n}-{v}") && f.repo.get(*n).is_some_and(|r| r.contains(*v))
-                    })
-                    .map(|(n, v)| (n.clone(), v.clone()));
-                let Some((n, v)) = found else {
+                let (n, v) = Self::spec(f, spec, true);
+                let installed = f.installed.get(&n) == Some(&v)
+                    || f.installonly.get(&n).is_some_and(|(_, s)| s.contains(&v));
+                if !installed || !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
                     return out(1, String::new(), "No package available");
-                };
+                }
                 f.files
                     .insert(Path::new(dir).join(format!("{n}-{v}.x86_64.rpm")), v);
                 out(0, String::new(), "")
             }
-            _ if argv.first() == Some(&"apt-get")
-                && argv.get(1) == Some(&"-s")
-                && argv.contains(&"install") =>
-            {
-                Self::simulate(f, &argv, false)
-            }
-            ["dnf", "--assumeno", "upgrade" | "install" | "downgrade", ..] => {
-                Self::simulate(f, &argv, true)
-            }
-            ["dnf", "--assumeno", "remove", specs @ ..] => {
-                let mut text = String::from("Dependencies resolved.\nRemoving:\n");
-                for spec in specs {
-                    let (n, v) = Self::spec(f, spec, true);
-                    text.push_str(&format!(" {n}   x86_64   {v}   @System   1 M\n"));
+            ["apt-get", ..] if argv.contains(&"install") => {
+                let items: Items<'_> = Self::specs(&argv)
+                    .into_iter()
+                    .map(|s| match s.strip_suffix('-') {
+                        Some(n) if !s.contains('=') => (true, n),
+                        _ => (false, s),
+                    })
+                    .collect();
+                if argv.contains(&"-s") {
+                    let rows = Self::plan(f, &items, &argv, false, false);
+                    return Self::simulate(f, &rows, false, &argv);
                 }
-                text.push_str("\nTransaction Summary\n");
-                out(1, text, "Operation aborted.\n")
+                Self::apt_install(f, &argv, &items)
             }
-            ["dnf", "-y", "remove", specs @ ..] => {
-                for spec in specs {
-                    let (n, _) = Self::spec(f, spec, true);
-                    f.installed.remove(&n);
-                }
-                out(0, String::new(), "")
-            }
-            _ if argv.first() == Some(&"apt-get") && argv.contains(&"install") => {
-                Self::apt_install(f, &argv)
-            }
-            [
-                "dnf",
-                "-y",
-                verb @ ("upgrade" | "install" | "downgrade"),
-                ..,
-            ] => Self::dnf_install(f, verb, &argv),
+            ["dnf", ..] => Self::dnf_cmd(f, &argv),
             _ => out(127, String::new(), &format!("unexpected command: {line}")),
         }
+    }
+
+    /// A dnf package command: `install` / `upgrade` / `downgrade` /
+    /// `remove`, `do --action=…`, `shell FILE`; with `--assumeno` it is
+    /// shown and answered "no".
+    fn dnf_cmd(f: &mut SimState, argv: &[&str]) -> Output {
+        let line = argv.join(" ");
+        let words: Vec<&str> = argv
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        let Some((verb, rest)) = words.split_first() else {
+            return out(127, String::new(), &format!("unexpected command: {line}"));
+        };
+        let mut items: Items<'_> = Vec::new();
+        let script;
+        match *verb {
+            "install" | "upgrade" | "downgrade" => {
+                items.extend(rest.iter().map(|s| (false, *s)));
+            }
+            "remove" => items.extend(rest.iter().map(|s| (true, *s))),
+            "do" => {
+                let mut remove = false;
+                for a in argv.iter().skip_while(|a| **a != "do").skip(1) {
+                    match *a {
+                        "--action=install" => remove = false,
+                        "--action=remove" => remove = true,
+                        a if a.starts_with('-') => {}
+                        a => items.push((remove, a)),
+                    }
+                }
+            }
+            "shell" => {
+                let Some(text) = rest.first().and_then(|p| f.files.get(Path::new(p))) else {
+                    return out(1, String::new(), "Error: Cannot open the script");
+                };
+                script = text.clone();
+                for l in script.lines() {
+                    let mut w = l.split_whitespace();
+                    match w.next() {
+                        Some("install") => items.extend(w.map(|s| (false, s))),
+                        Some("remove") => items.extend(w.map(|s| (true, s))),
+                        _ => {}
+                    }
+                }
+            }
+            _ => return out(127, String::new(), &format!("unexpected command: {line}")),
+        }
+        let shell = *verb == "shell";
+        if argv.contains(&"--assumeno") {
+            let rows = Self::plan(f, &items, argv, true, false);
+            let mut o = Self::simulate(f, &rows, true, argv);
+            // dnf 4's shell answers "no" with exit status 0.
+            if shell && o.code == Some(1) {
+                o.code = Some(0);
+                o.stderr = "Error: Operation aborted.\n".into();
+            }
+            return o;
+        }
+        Self::dnf_apply(f, argv, &items)
     }
 
     /// The package and version a spec names (`NAME=VER`, dnf
@@ -409,11 +558,16 @@ impl SimHost {
             let n = n.split_once(':').map_or(n, |(n, _)| n);
             return (n.to_owned(), v.to_owned());
         }
-        if f.installed.contains_key(spec) || f.candidates.contains_key(spec) {
+        let spec = spec.split_once(':').map_or(spec, |(n, _)| n);
+        if f.installed.contains_key(spec)
+            || f.candidates.contains_key(spec)
+            || f.installonly.contains_key(spec)
+        {
             let c = f
                 .candidates
                 .get(spec)
                 .map(|c| c.0.clone())
+                .or_else(|| f.installed.get(spec).cloned())
                 .unwrap_or_default();
             return (spec.to_owned(), c);
         }
@@ -455,39 +609,66 @@ impl SimHost {
         Some((name, v))
     }
 
-    /// The specs after the verb of a package command.
+    /// The specs after the verb of an apt-get command.
     fn specs<'a>(argv: &[&'a str]) -> Vec<&'a str> {
         argv.iter()
-            .skip_while(|a| !matches!(**a, "install" | "upgrade" | "downgrade" | "remove"))
+            .skip_while(|a| **a != "install")
             .skip(1)
             .filter(|a| !a.starts_with('-'))
             .copied()
             .collect()
     }
 
-    /// What a command changes: (name, version; `None`: removed).
-    fn plan(f: &SimState, argv: &[&str], dnf: bool, real: bool) -> Vec<(String, Option<String>)> {
-        let mut rows: Vec<(String, Option<String>)> = Vec::new();
-        let push = |rows: &mut Vec<(String, Option<String>)>, n: String, v: Option<String>| {
-            if f.installed.get(&n) != v.as_ref() && !rows.iter().any(|r| r.0 == n) {
-                rows.push((n, v));
+    /// What a command changes. `real`: the install itself (it also does
+    /// what the repository changed since the simulation: hidden
+    /// dependencies and removals).
+    #[allow(clippy::too_many_lines)]
+    fn plan(f: &SimState, items: &[(bool, &str)], argv: &[&str], dnf: bool, real: bool) -> Rows {
+        let mut rows = Rows::new();
+        let push = |rows: &mut Rows, n: String, op: Op| {
+            let noop = match &op {
+                Op::Set(v) => f.installed.get(&n) == Some(v) && Self::clean(f, &n),
+                Op::Remove => !f.installed.contains_key(&n),
+                Op::Add(v) => f.installonly.get(&n).is_some_and(|(_, s)| s.contains(v)),
+                Op::Drop(v) => !f.installonly.get(&n).is_some_and(|(_, s)| s.contains(v)),
+            };
+            if !noop && !rows.contains(&(n.clone(), op.clone())) {
+                rows.push((n, op));
             }
         };
-        for spec in Self::specs(argv) {
+        let restore = argv.contains(&"--allow-downgrades")
+            || argv.contains(&"downgrade")
+            || argv.contains(&"shell")
+            || argv.contains(&"do");
+        for (remove, spec) in items {
             if spec.starts_with('/') {
                 if let Some((n, v)) = Self::file_spec(f, spec) {
-                    push(&mut rows, n, Some(v));
+                    let op = if f.installonly.contains_key(&n) {
+                        Op::Add(v)
+                    } else {
+                        Op::Set(v)
+                    };
+                    push(&mut rows, n, op);
                 }
                 continue;
             }
-            if !dnf && let Some(n) = spec.strip_suffix('-').filter(|s| !s.contains('=')) {
-                let n = n.split_once(':').map_or(n, |(n, _)| n);
-                push(&mut rows, n.to_owned(), None);
+            if *remove {
+                let (n, v) = Self::spec(f, spec, dnf);
+                let op = if f.installonly.contains_key(&n) {
+                    Op::Drop(v)
+                } else {
+                    Op::Remove
+                };
+                push(&mut rows, n, op);
                 continue;
             }
             let (name, version) = Self::spec(f, spec, dnf);
-            push(&mut rows, name.clone(), Some(version));
-            if argv.contains(&"--allow-downgrades") || argv.contains(&"downgrade") {
+            if f.installonly.contains_key(&name) {
+                push(&mut rows, name, Op::Add(version));
+                continue;
+            }
+            push(&mut rows, name.clone(), Op::Set(version));
+            if restore {
                 continue;
             }
             // Removals first: a failing dependency leaves them done.
@@ -497,7 +678,7 @@ impl SimHost {
             }
             for d in gone {
                 if f.installed.contains_key(&d) {
-                    push(&mut rows, d, None);
+                    push(&mut rows, d, Op::Remove);
                 }
             }
             let mut deps = f.depends.get(&name).cloned().unwrap_or_default();
@@ -507,106 +688,185 @@ impl SimHost {
             for d in deps {
                 let cand = f.candidates.get(&d).map(|c| c.0.clone());
                 if let Some(c) = cand {
-                    push(&mut rows, d, Some(c));
+                    push(&mut rows, d, Op::Set(c));
+                }
+            }
+        }
+        // dnf prunes install-only packages past their limit (not with
+        // `installonly_limit=0`, which a restore sets).
+        if !argv.contains(&"--setopt=installonly_limit=0") {
+            for (n, (limit, vs)) in &f.installonly {
+                let added = rows
+                    .iter()
+                    .filter(|(r, op)| r == n && matches!(op, Op::Add(_)))
+                    .count();
+                if added == 0 || *limit == 0 {
+                    continue;
+                }
+                let mut keep: Vec<String> = vs.iter().cloned().collect();
+                keep.sort_by(|a, b| kubeify_core::hostmaint::version::compare_rpm(a, b));
+                while keep.len() + added > *limit && !keep.is_empty() {
+                    let old = keep.remove(0);
+                    rows.push((n.clone(), Op::Drop(old)));
                 }
             }
         }
         rows
     }
 
-    /// A simulated transaction: the named packages and their dependencies
-    /// and removals that are not in that state already (apt with its
-    /// summary line, dnf as a transaction table answered "no").
-    fn simulate(f: &SimState, argv: &[&str], dnf: bool) -> Output {
-        let rows = Self::plan(f, argv, dnf, false);
+    /// A simulated transaction (apt with its summary line and `Conf` rows,
+    /// dnf as a transaction table answered "no").
+    fn simulate(f: &SimState, rows: &Rows, dnf: bool, argv: &[&str]) -> Output {
+        let cmp = |a: &str, b: &str| {
+            if dnf {
+                kubeify_core::hostmaint::version::compare_rpm(a, b)
+            } else {
+                kubeify_core::hostmaint::version::compare_deb(a, b)
+            }
+        };
         let mut text = String::new();
         if dnf {
             if rows.is_empty() {
                 return out(0, "Dependencies resolved.\nNothing to do.\n".into(), "");
             }
             text.push_str("Dependencies resolved.\n Package  Arch  Version  Repository  Size\n");
-            let down = argv.contains(&"downgrade");
-            let title = |n: &String, v: &Option<String>| match v {
-                None => "Removing:",
-                Some(_) if !f.installed.contains_key(n) => "Installing dependencies:",
-                Some(_) if down => "Downgrading:",
-                Some(_) => "Upgrading:",
+            let title = |n: &String, op: &Op| match op {
+                Op::Remove | Op::Drop(_) => "Removing:",
+                Op::Add(_) => "Installing:",
+                Op::Set(v) => match f.installed.get(n) {
+                    None => "Installing dependencies:",
+                    Some(cur) if cmp(v, cur).is_lt() => "Downgrading:",
+                    Some(_) => "Upgrading:",
+                },
             };
             for section in [
+                "Installing:",
                 "Upgrading:",
                 "Downgrading:",
                 "Installing dependencies:",
                 "Removing:",
             ] {
-                let list: Vec<&(String, Option<String>)> = rows
+                let list: Vec<&(String, Op)> = rows
                     .iter()
-                    .filter(|(n, v)| title(n, v) == section)
+                    .filter(|(n, op)| title(n, op) == section)
                     .collect();
                 if list.is_empty() {
                     continue;
                 }
                 text.push_str(section);
                 text.push('\n');
-                for (n, v) in list {
-                    let v = v
-                        .clone()
-                        .unwrap_or_else(|| f.installed.get(n).cloned().unwrap_or_default());
+                for (n, op) in list {
+                    let v = match op {
+                        Op::Set(v) | Op::Add(v) | Op::Drop(v) => v.clone(),
+                        Op::Remove => f.installed.get(n).cloned().unwrap_or_default(),
+                    };
                     text.push_str(&format!(" {n}   x86_64   {v}   sim   1 M\n"));
                 }
             }
             text.push_str("\nTransaction Summary\n");
             return out(1, text, "Operation aborted.\n");
         }
-        let removed = rows.iter().filter(|r| r.1.is_none()).count();
-        let new = rows
+        let _ = argv;
+        let removed = rows.iter().filter(|r| r.1 == Op::Remove).count();
+        let sets: Vec<(&String, &String)> = rows
             .iter()
-            .filter(|(n, v)| v.is_some() && !f.installed.contains_key(n))
-            .count();
-        let down = rows
-            .iter()
-            .filter(|(n, v)| {
-                v.as_ref().zip(f.installed.get(n)).is_some_and(|(v, cur)| {
-                    kubeify_core::hostmaint::version::compare_deb(v, cur).is_lt()
-                })
+            .filter_map(|(n, op)| match op {
+                Op::Set(v) => Some((n, v)),
+                _ => None,
             })
+            .collect();
+        let new = sets
+            .iter()
+            .filter(|(n, _)| !f.installed.contains_key(*n))
+            .count();
+        let down = sets
+            .iter()
+            .filter(|(n, v)| f.installed.get(*n).is_some_and(|cur| cmp(v, cur).is_lt()))
             .count();
         text.push_str(&format!(
             "{} upgraded, {new} newly installed, {down} downgraded, {removed} to remove and 0 not upgraded.\n",
-            rows.len() - new - removed - down
+            sets.len() - new - down
         ));
-        for (n, v) in &rows {
-            match (f.installed.get(n), v) {
-                (Some(cur), None) => text.push_str(&format!("Remv {n} [{cur}]\n")),
-                (Some(cur), Some(v)) => {
+        for (n, op) in rows {
+            match (f.installed.get(n), op) {
+                (Some(cur), Op::Remove) => text.push_str(&format!("Remv {n} [{cur}]\n")),
+                (Some(cur), Op::Set(v)) => {
                     text.push_str(&format!("Inst {n} [{cur}] ({v} Sim:13/stable [amd64])\n"));
                 }
-                (None, Some(v)) => {
-                    text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n"))
+                (None, Op::Set(v)) => {
+                    text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n"));
                 }
-                (None, None) => {}
+                _ => {}
+            }
+        }
+        for (n, v) in &sets {
+            text.push_str(&format!("Conf {n} ({v} Sim:13/stable [amd64])\n"));
+        }
+        // apt also configures what an earlier run left unpacked.
+        for (n, st) in &f.status {
+            if matches!(st.chars().nth(1), Some('U' | 'F')) && !rows.iter().any(|(r, _)| r == n) {
+                let v = f.installed.get(n).cloned().unwrap_or_default();
+                text.push_str(&format!("Conf {n} ({v} Sim:13/stable [amd64])\n"));
             }
         }
         out(0, text, "")
     }
 
-    fn apt_install(f: &mut SimState, argv: &[&str]) -> Output {
+    fn in_files(f: &SimState, argv: &[&str], n: &str, v: &str) -> bool {
+        argv.iter().any(|s| {
+            s.starts_with('/') && Self::file_spec(f, s).is_some_and(|(fnm, fv)| fnm == n && fv == v)
+        })
+    }
+
+    fn apt_install(f: &mut SimState, argv: &[&str], items: &[(bool, &str)]) -> Output {
         let allow_down = argv.contains(&"--allow-downgrades");
-        let rows = Self::plan(f, argv, false, true);
-        if argv.contains(&"--no-remove") && rows.iter().any(|r| r.1.is_none()) {
+        let rows = Self::plan(f, items, argv, false, true);
+        if argv.contains(&"--download-only") {
+            for (n, op) in &rows {
+                if let Op::Set(v) = op {
+                    if !f.repo.get(n).is_some_and(|r| r.contains(v)) {
+                        return out(
+                            100,
+                            String::new(),
+                            &format!("E: Version '{v}' for '{n}' was not found"),
+                        );
+                    }
+                    f.cached.insert(format!("{n}={v}"));
+                }
+            }
+            return out(0, String::new(), "");
+        }
+        if argv.contains(&"--no-remove") && rows.iter().any(|r| r.1 == Op::Remove) {
             return out(
                 100,
                 String::new(),
                 "E: Packages need to be removed but remove is disabled.",
             );
         }
-        for (n, v) in rows {
-            let Some(v) = v else {
-                f.installed.remove(&n);
-                continue;
+        if argv.contains(&"--no-download")
+            && rows
+                .iter()
+                .any(|(n, op)| matches!(op, Op::Set(v) if !f.cached.contains(&format!("{n}={v}"))))
+        {
+            return out(
+                100,
+                String::new(),
+                "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            );
+        }
+        for (n, op) in rows {
+            let v = match op {
+                Op::Set(v) => v,
+                _ => {
+                    f.installed.remove(&n);
+                    f.status.remove(&n);
+                    continue;
+                }
             };
             if f.fail_install.as_deref() == Some(n.as_str()) && !allow_down {
-                // Half-done: the version changed, then a maintainer script failed.
-                f.installed.insert(n, v);
+                // Half-done: unpacked, then a maintainer script failed.
+                f.installed.insert(n.clone(), v);
+                f.status.insert(n, "iF ".into());
                 return out(
                     100,
                     String::new(),
@@ -621,35 +881,86 @@ impl SimHost {
                     "E: Packages were downgraded and -y was used without --allow-downgrades.",
                 );
             }
-            let from_file = Self::specs(argv).iter().any(|s| {
-                s.starts_with('/') && Self::file_spec(f, s).is_some_and(|(fnm, _)| fnm == n)
-            });
-            if !from_file && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
+            if !Self::in_files(f, argv, &n, &v) && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
                 return out(100, String::new(), "E: Version not found");
             }
-            f.installed.insert(n, v);
+            if f.fail_restore.as_deref() == Some(n.as_str()) && allow_down {
+                f.installed.insert(n.clone(), v);
+                f.status.insert(n, "iF ".into());
+                return out(
+                    100,
+                    String::new(),
+                    "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+                );
+            }
+            f.installed.insert(n.clone(), v);
+            if f.status.get(&n).is_some_and(|s| !s.starts_with("hi")) {
+                f.status.remove(&n);
+            }
         }
         out(0, "Setting up ...\n".into(), "")
     }
 
-    fn dnf_install(f: &mut SimState, verb: &str, argv: &[&str]) -> Output {
-        let rows = Self::plan(f, argv, true, verb != "downgrade");
-        for (n, v) in rows {
-            let Some(v) = v else {
-                f.installed.remove(&n);
-                continue;
-            };
-            let from_file = Self::specs(argv).iter().any(|s| {
-                s.starts_with('/') && Self::file_spec(f, s).is_some_and(|(fnm, _)| fnm == n)
+    fn dnf_apply(f: &mut SimState, argv: &[&str], items: &[(bool, &str)]) -> Output {
+        let rows = Self::plan(f, items, argv, true, true);
+        let restore =
+            argv.contains(&"shell") || argv.contains(&"do") || argv.contains(&"downgrade");
+        if argv.contains(&"--downloadonly") {
+            for (n, op) in &rows {
+                if let Op::Set(v) | Op::Add(v) = op {
+                    if !f.repo.get(n).is_some_and(|r| r.contains(v)) {
+                        return out(1, String::new(), "Error: No match for argument");
+                    }
+                    f.cached.insert(format!("{n}={v}"));
+                }
+            }
+            return out(0, String::new(), "");
+        }
+        if argv.contains(&"-C")
+            && let Some((n, _)) = rows.iter().find(|(n, op)| {
+                matches!(op, Op::Set(v) | Op::Add(v) if !f.cached.contains(&format!("{n}={v}")))
+            })
+        {
+            return out(
+                1,
+                String::new(),
+                &format!("Cannot download the \"{n}\" package, cacheonly option is activated."),
+            );
+        }
+        // rpm runs the whole transaction; a failing scriptlet is reported
+        // after it.
+        let fail = !restore
+            && rows.iter().any(|(n, op)| {
+                matches!(op, Op::Set(_) | Op::Add(_)) && f.fail_install.as_deref() == Some(n)
             });
-            if !from_file && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
+        for (n, op) in rows {
+            let v = match op {
+                Op::Remove => {
+                    f.installed.remove(&n);
+                    continue;
+                }
+                Op::Drop(v) => {
+                    if let Some((_, s)) = f.installonly.get_mut(&n) {
+                        s.remove(&v);
+                    }
+                    continue;
+                }
+                Op::Set(v) | Op::Add(v) => v,
+            };
+            if !Self::in_files(f, argv, &n, &v) && !f.repo.get(&n).is_some_and(|r| r.contains(&v)) {
                 return out(1, String::new(), "Error: No match for argument");
             }
-            if f.fail_install.as_deref() == Some(n.as_str()) && verb != "downgrade" {
-                f.installed.insert(n, v);
-                return out(1, String::new(), "Error: Transaction failed");
+            match f.installonly.get_mut(&n) {
+                Some((_, s)) => {
+                    s.insert(v);
+                }
+                None => {
+                    f.installed.insert(n, v);
+                }
             }
-            f.installed.insert(n, v);
+        }
+        if fail {
+            return out(1, String::new(), "Error: Transaction failed");
         }
         out(0, String::new(), "")
     }
@@ -700,12 +1011,30 @@ impl Host for SimHost {
         .unwrap_or_default()
     }
 
+    fn write(&self, path: &Path, contents: &str) -> Result<(), String> {
+        self.sync(true, |s| {
+            s.files.insert(path.to_path_buf(), contents.to_owned());
+        })
+    }
+
     async fn lock_packages(
         &self,
         apt: bool,
         _wait: std::time::Duration,
     ) -> Result<Option<super::host::PkgLock>, String> {
         let busy = self.sync(true, |s| {
+            // Another program changed packages before the agent got it.
+            if !s.on_lock.is_empty() {
+                for (n, v) in s.on_lock.remove(0) {
+                    s.calls.push(format!("(another program) {n} {v}"));
+                    if v.is_empty() {
+                        s.installed.remove(&n);
+                    } else {
+                        s.repo.entry(n.clone()).or_default().insert(v.clone());
+                        s.installed.insert(n, v);
+                    }
+                }
+            }
             s.calls.push(if s.lock_busy {
                 "lock packages (busy)".into()
             } else {

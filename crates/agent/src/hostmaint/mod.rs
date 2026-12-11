@@ -4,17 +4,21 @@
 //! `HostReboot`) and the Docker prune.
 //!
 //! ```text
-//!  apply:  resolve the transaction (refuse a runtime change or a removal /
-//!          drain for a runtime change) → snapshot every installed package
-//!          (name + arch) → save package files of the versions it replaces
-//!          or removes (a removal needs one) → take the package manager's
-//!          lock → drain prerequisites, cancellation, [write deadline] →
+//!  apply:  snapshot every installed package (name + arch → versions) →
+//!          resolve the transaction (refuse a downgrade, a runtime change or
+//!          a removal / drain for a runtime change) → save package files of
+//!          the versions it replaces or removes (a removal needs one) →
+//!          download the packages into the cache → take the package
+//!          manager's lock → dpkg not interrupted? → the installed packages
+//!          still the snapshot? (no: unlock, resolve again, up to 3 times)
+//!          → drain prerequisites, cancellation, [write deadline] →
 //!          write_started → drain (stop apps, then databases) → install
-//!          exactly the resolved transaction → nothing else changed? →
-//!          Docker answers? → start (databases, then apps) and wait healthy
-//!          failure → put every changed package back (version, reinstall,
-//!          remove) → verify the packages match the snapshot → Docker →
-//!          start again
+//!          exactly the resolved transaction from the cache → nothing else
+//!          changed? → Docker answers? → start (databases, then apps) and
+//!          wait healthy
+//!          failure → put every changed version back in one transaction
+//!          (version, reinstall, remove) → verify the version sets match the
+//!          snapshot → Docker → start again
 //!  rollback (control plane): the same restore and verification for the
 //!          state it names
 //! ```
@@ -43,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use self::host::{Host, PkgLock, SystemHost};
-use self::pkg::{Change, Manager, PkgKey, Snapshot, Target};
+use self::pkg::{Action, Change, Delta, Manager, PkgKey, Snapshot, Target, Want, Wants};
 use crate::docker::{Report, RuntimeError, stage};
 
 /// Packages whose installed version is always reported.
@@ -76,43 +80,131 @@ const START_WAIT: Duration = Duration::from_secs(180);
 /// Saved rollback state of a run (`saved.json`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
-    /// `name:arch` → (version, file): the first-seen (original) version
-    /// only — a resumed apply of the same run never replaces it with the
-    /// version it already installed.
+    /// An earlier agent's saved files (`name:arch` → (version, file));
+    /// read, never written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     packages: BTreeMap<String, (String, PathBuf)>,
+    /// Saved package files, per package, architecture and version (the
+    /// first saved file of each: a resumed apply never replaces it).
+    #[serde(default)]
+    files: Vec<SavedFile>,
     /// Per forward apply (its sorted target names): what was installed
-    /// before its first attempt, so a resumed apply reports and restores
-    /// against the originals.
+    /// when the attempt that changed the host took the lock, so a resumed
+    /// apply reports and restores against the originals.
     #[serde(default)]
     scopes: BTreeMap<String, Scope>,
 }
 
-/// The state before one forward apply's first attempt.
+/// A saved package file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedFile {
+    name: String,
+    arch: String,
+    version: String,
+    file: PathBuf,
+}
+
+/// The state before one forward apply changed the host.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Scope {
-    /// Every installed package (`name:arch` → version).
+    /// An earlier agent's snapshot (`name:arch` → version); read only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     before: BTreeMap<String, String>,
+    /// Every installed package (`name:arch` → versions).
+    #[serde(default)]
+    installed: BTreeMap<String, BTreeSet<String>>,
     /// Names its transaction touches (a resumed apply reports changes of
     /// these only).
     watched: BTreeSet<String>,
 }
 
+impl Scope {
+    fn new(snap: &Snapshot, watched: &BTreeSet<String>) -> Self {
+        Self {
+            before: BTreeMap::new(),
+            installed: snap.iter().map(|(k, v)| (k.label(), v.clone())).collect(),
+            watched: watched.clone(),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        if self.installed.is_empty() {
+            self.before
+                .iter()
+                .filter_map(|(l, v)| Some((PkgKey::parse(l)?, BTreeSet::from([v.clone()]))))
+                .collect()
+        } else {
+            self.installed
+                .iter()
+                .filter_map(|(l, v)| Some((PkgKey::parse(l)?, v.clone())))
+                .collect()
+        }
+    }
+}
+
 impl Saved {
     /// The saved file of `key` at `version` (an empty architecture: any).
     fn file(&self, key: &PkgKey, version: &str) -> Option<&PathBuf> {
-        self.packages.iter().find_map(|(label, (v, f))| {
-            let k = PkgKey::parse(label)?;
-            (v == version && key.matches(&k.name, &k.arch)).then_some(f)
-        })
+        let version = pkg::bare(version);
+        self.files
+            .iter()
+            .find(|f| f.version == version && key.matches(&f.name, &f.arch))
+            .map(|f| &f.file)
+            .or_else(|| {
+                self.packages.iter().find_map(|(label, (v, f))| {
+                    let k = PkgKey::parse(label)?;
+                    (v == version && key.matches(&k.name, &k.arch)).then_some(f)
+                })
+            })
     }
 
-    /// Saved files for restoring `want`.
-    fn files_for(&self, want: &BTreeMap<PkgKey, Option<String>>) -> BTreeMap<PkgKey, PathBuf> {
-        want.iter()
-            .filter_map(|(k, v)| Some((k.clone(), self.file(k, v.as_deref()?)?.clone())))
-            .collect()
+    /// Records a saved file (the first one of a version is kept).
+    fn add(&mut self, key: &PkgKey, version: &str, file: PathBuf) {
+        if self.file(key, version).is_none() {
+            self.files.push(SavedFile {
+                name: key.name.clone(),
+                arch: key.arch.clone(),
+                version: version.to_owned(),
+                file,
+            });
+        }
+    }
+
+    /// Saved files for restoring `want` (per package and version).
+    fn files_for(&self, want: &Wants) -> BTreeMap<(PkgKey, String), PathBuf> {
+        let mut out = BTreeMap::new();
+        for (k, ws) in want {
+            for w in ws {
+                if let Want::Exactly(v) | Want::Has(v) = w
+                    && let Some(f) = self.file(k, v)
+                {
+                    out.insert((k.clone(), pkg::bare(v).to_owned()), f.clone());
+                }
+            }
+        }
+        out
     }
 }
+
+/// What a forward update was resolved to (one attempt).
+#[derive(Debug)]
+struct Plan {
+    /// The transaction.
+    touched: Vec<Change>,
+    /// Resources drained around it.
+    drain_ids: Vec<String>,
+    /// Whether Docker is checked afterwards.
+    verify_docker: bool,
+    /// Versions it removes (explicitly, also an install-only version
+    /// pruned, or obsoleted by another package).
+    removals: Vec<(PkgKey, String)>,
+    /// Names it touches, the named ones and the runtime packages.
+    watched: BTreeSet<String>,
+}
+
+/// How often a forward update is resolved again because the installed
+/// packages changed before it took the lock (Sol R4 K2).
+const ATTEMPTS: usize = 3;
 
 /// How long the package manager's lock is waited for without a deadline.
 const LOCK_WAIT: Duration = Duration::from_secs(300);
@@ -412,22 +504,27 @@ impl HostMaint {
 
     /// Puts `want` back and verifies it (Sol R3 B2): `rolled_back` only
     /// when every package is in its previous state, else
-    /// `rollback_incomplete` lists the ones that are not.
+    /// `rollback_incomplete` lists the ones that are not. Not attempted
+    /// while dpkg's journal says an earlier dpkg run was interrupted (apt's
+    /// own check is off under the agent's lock, Sol R4 K4).
+    #[allow(clippy::too_many_arguments)]
     async fn put_back(
         &self,
         m: Manager,
         lock: &PkgLock,
-        want: &BTreeMap<PkgKey, Option<String>>,
+        dir: &Path,
+        want: &Wants,
         saved: &Saved,
         log: &(dyn Fn(String) + Send + Sync),
         result: &mut pb::HostUpdateApplied,
     ) {
+        let host = self.host.as_ref();
         let files = saved.files_for(want);
-        let err = m
-            .restore(self.host.as_ref(), lock, want, &files, log)
-            .await
-            .err();
-        let missing = match m.snapshot(self.host.as_ref()).await {
+        let err = match m.interrupted(host, false).await {
+            Ok(Some(why)) => Some(format!("not attempted: {why}")),
+            _ => m.restore(host, lock, dir, want, &files, log).await.err(),
+        };
+        let missing = match m.snapshot(host).await {
             Ok(now) => pkg::mismatches(want, &now),
             Err(e) => want
                 .keys()
@@ -444,11 +541,15 @@ impl HostMaint {
             log(format!(
                 "restored: {}",
                 want.iter()
-                    .map(|(k, v)| format!(
+                    .flat_map(|(k, ws)| ws.iter().map(move |w| format!(
                         "{} {}",
                         k.display(),
-                        v.as_deref().unwrap_or("(removed)")
-                    ))
+                        match w {
+                            Want::Exactly(v) | Want::Has(v) => v.clone(),
+                            Want::Lacks(v) => format!("without {v}"),
+                            Want::Absent => "(removed)".into(),
+                        }
+                    )))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -460,6 +561,206 @@ impl HostMaint {
             );
             log(result.rollback_error.clone());
             result.rollback_incomplete = missing;
+        }
+    }
+
+    /// Resolves a forward update and checks it against the command's
+    /// rules (before any change).
+    async fn plan(
+        m: Manager,
+        host: &dyn Host,
+        cmd: &pb::HostUpdateApply,
+        targets: &[Target],
+        names: &[String],
+        log: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<Plan, RuntimeError> {
+        // What the transaction really changes (Sol R1 #2, R2 #3): a quiet
+        // item can pull the Docker Engine or container runtime in as a
+        // dependency, which restarts workloads. Refused for an automatic
+        // run without the Docker opt-in; otherwise those workloads drain.
+        // The update installs exactly this transaction afterwards.
+        let touched = m.resolve(host, targets, false).await.map_err(|e| {
+            RuntimeError::new(
+                "transaction_unresolved",
+                format!(
+                    "cannot tell which packages this update changes ({e}); nothing was changed"
+                ),
+            )
+        })?;
+        let down: Vec<&str> = touched
+            .iter()
+            .filter(|c| c.action == Action::Downgrade)
+            .map(|c| c.name.as_str())
+            .collect();
+        if !down.is_empty() {
+            return Err(RuntimeError::new(
+                "transaction_unexpected",
+                format!(
+                    "this update would downgrade {}; nothing was changed",
+                    down.join(", ")
+                ),
+            ));
+        }
+        // apt `Conf` rows (Sol R4 K4): dpkg configures only what the
+        // transaction installs; any other package is one left unpacked or
+        // half-configured, which this update does not touch.
+        let configures: Vec<String> = touched
+            .iter()
+            .filter(|c| c.action == Action::Configure)
+            .filter(|c| {
+                !touched.iter().any(|i| {
+                    i.installs() && PkgKey::new(&i.name, &i.arch).matches(&c.name, &c.arch)
+                })
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        if !configures.is_empty() {
+            return Err(RuntimeError::new(
+                "transaction_unexpected",
+                format!(
+                    "this update would also configure {}, which it does not install (left unpacked or half-configured earlier; run `dpkg --configure -a` on the server); nothing was changed",
+                    configures.join(", ")
+                ),
+            ));
+        }
+        let mut drain_ids: Vec<String> = cmd.drain_resource_ids.clone();
+        let mut verify_docker = cmd.verify_docker;
+        let mut runtime =
+            kubeify_core::hostmaint::packages::runtime_packages(touched.iter().map(|c| &c.name));
+        runtime.sort();
+        runtime.dedup();
+        if !runtime.is_empty() {
+            if cmd.refuse_runtime_changes {
+                return Err(RuntimeError::new(
+                    "runtime_change_refused",
+                    format!(
+                        "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
+                        runtime.join(", ")
+                    ),
+                ));
+            }
+            // Pulled in as a dependency (a Docker item names them and
+            // brings its own drain).
+            let pulled = runtime.iter().any(|n| !names.contains(n));
+            if drain_ids.is_empty() && pulled {
+                log(format!(
+                    "the update also changes {}: workloads on this server stop and start again around it",
+                    runtime.join(", ")
+                ));
+                drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
+                verify_docker = true;
+            }
+        }
+        let removals = removed_packages(&touched);
+        // An automatic run removes nothing, except an older version of an
+        // install-only package (a kernel) that dnf prunes past
+        // `installonly_limit` (Sol R4 K3); like any removal it needs a
+        // saved package file.
+        let refused: Vec<(PkgKey, String)> = removals
+            .iter()
+            .filter(|(k, _)| !pruned(&touched, k))
+            .cloned()
+            .collect();
+        if !refused.is_empty() && cmd.refuse_removals {
+            return Err(RuntimeError::new(
+                "removal_refused",
+                format!(
+                    "this update would remove {}; automatic updates never remove packages, so a person decides. Nothing was changed.",
+                    show_versions(&refused)
+                ),
+            ));
+        }
+        let mut watched: BTreeSet<String> = touched.iter().map(|c| c.name.clone()).collect();
+        watched.extend(names.iter().cloned());
+        watched.extend(runtime.iter().cloned());
+        Ok(Plan {
+            touched,
+            drain_ids,
+            verify_docker,
+            removals,
+            watched,
+        })
+    }
+
+    /// Saves package files of what `plan` replaces or removes (from
+    /// `base`, the state before), for a rollback; then checks that every
+    /// removed version can come back.
+    async fn save_for(
+        &self,
+        m: Manager,
+        plan: &Plan,
+        base: &Snapshot,
+        dir: &Path,
+        saved: &mut Saved,
+        log: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(), RuntimeError> {
+        let host = self.host.as_ref();
+        // A package with one version: that one (the update replaces it).
+        // With several (install-only, kernels): the ones it removes only,
+        // the others stay.
+        let mut want: BTreeSet<(PkgKey, String)> = BTreeSet::new();
+        for (k, vs) in base.iter().filter(|(k, _)| plan.watched.contains(&k.name)) {
+            if vs.len() == 1 {
+                want.extend(vs.iter().map(|v| (k.clone(), v.clone())));
+            }
+        }
+        for (k, v) in &plan.removals {
+            for x in pkg::versions_of(base, k) {
+                if v.is_empty() || pkg::bare(&x) == v {
+                    let key = base
+                        .keys()
+                        .find(|b| k.matches(&b.name, &b.arch) && base[*b].contains(&x))
+                        .cloned()
+                        .unwrap_or_else(|| k.clone());
+                    want.insert((key, x));
+                }
+            }
+        }
+        // Not a cleanly installed version, or saved already.
+        want.retain(|(k, v)| !v.contains(" [") && saved.file(k, v).is_none());
+        let native = m.native_arch(host).await;
+        for ((key, v), file) in m.save(host, dir, &want, &native, log).await {
+            saved.add(&key, &v, file);
+        }
+        self.store_saved(dir, saved);
+        // A removed version can only come back from its saved file (Sol R3
+        // B2): without one the update does not start.
+        if plan.removals.is_empty() {
+            return Ok(());
+        }
+        let unrestorable: Vec<(PkgKey, String)> = plan
+            .removals
+            .iter()
+            .filter(|(k, v)| {
+                let have = pkg::versions_of(base, k);
+                have.is_empty()
+                    || have.iter().any(|x| {
+                        (v.is_empty() || pkg::bare(x) == v)
+                            && saved.file(k, x).is_none_or(|f| !host.exists(f))
+                    })
+            })
+            .cloned()
+            .collect();
+        if !unrestorable.is_empty() {
+            return Err(RuntimeError::new(
+                "removal_unrestorable",
+                format!(
+                    "this update would remove {}, whose installed version could not be saved for a rollback; nothing was changed. Update it by hand if the removal is intended.",
+                    show_versions(&unrestorable)
+                ),
+            ));
+        }
+        log(format!(
+            "the update removes {} (saved for a rollback)",
+            show_versions(&plan.removals)
+        ));
+        Ok(())
+    }
+
+    fn store_saved(&self, dir: &Path, saved: &Saved) {
+        if let Ok(json) = serde_json::to_vec_pretty(saved) {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("saved.json"), json);
         }
     }
 
@@ -518,222 +819,181 @@ impl HostMaint {
                 result,
             );
         }
-
-        // 0. What the transaction really changes (Sol R1 #2, R2 #3): a
-        // quiet item can pull the Docker Engine or container runtime in as
-        // a dependency, which restarts workloads. Refused for an automatic
-        // run without the Docker opt-in; otherwise those workloads drain.
-        // The update installs exactly this transaction afterwards.
-        let touched = match m.resolve(host, &targets, false).await {
-            Ok(t) => t,
-            Err(e) => {
-                return failed(
-                    "transaction_unresolved",
-                    format!(
-                        "cannot tell which packages this update changes ({e}); nothing was changed"
-                    ),
-                    result,
-                );
-            }
-        };
-        let down: Vec<&str> = touched
-            .iter()
-            .filter(|c| c.action == pkg::Action::Downgrade)
-            .map(|c| c.name.as_str())
-            .collect();
-        if !down.is_empty() {
-            return failed(
-                "transaction_unexpected",
-                format!(
-                    "this update would downgrade {}; nothing was changed",
-                    down.join(", ")
-                ),
-                result,
-            );
-        }
-        let mut drain_ids: Vec<String> = cmd.drain_resource_ids.clone();
-        let mut verify_docker = cmd.verify_docker;
-        let mut runtime =
-            kubeify_core::hostmaint::packages::runtime_packages(touched.iter().map(|c| &c.name));
-        runtime.sort();
-        runtime.dedup();
-        if !runtime.is_empty() {
-            if cmd.refuse_runtime_changes {
-                return failed(
-                    "runtime_change_refused",
-                    format!(
-                        "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
-                        runtime.join(", ")
-                    ),
-                    result,
-                );
-            }
-            // Pulled in as a dependency (a Docker item names them and
-            // brings its own drain).
-            let pulled = runtime.iter().any(|n| !names.contains(n));
-            if drain_ids.is_empty() && pulled {
-                log(format!(
-                    "the update also changes {}: workloads on this server stop and start again around it",
-                    runtime.join(", ")
-                ));
-                drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
-                verify_docker = true;
-            }
-        }
-        // Packages the transaction removes (a `replacing` row of a package
-        // it also installs is its old version, not a removal).
-        let removals = removed_packages(&touched);
-        if !removals.is_empty() && cmd.refuse_removals {
-            return failed(
-                "removal_refused",
-                format!(
-                    "this update would remove {}; automatic updates never remove packages, so a person decides. Nothing was changed.",
-                    removals
-                        .iter()
-                        .map(PkgKey::display)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                result,
-            );
-        }
-
-        // 1. The installed packages, and package files of the versions the
-        // transaction replaces or removes, for a rollback.
-        let current = match m.snapshot(host).await {
-            Ok(s) => s,
-            Err(e) => {
-                return failed(
-                    "packages_unreadable",
-                    format!("cannot list the installed packages ({e}); nothing was changed"),
-                    result,
-                );
-            }
-        };
-        if cancel.is_cancelled() {
-            return failed("cancelled", "cancelled before any change".into(), result);
-        }
         self.prune_saved();
         let dir = self.run_dir(&cmd.run_id);
         let mut saved = self.load_saved(&cmd.run_id);
         let mut sorted = names.clone();
         sorted.sort();
         let scope_key = sorted.join(",");
-        let mut watched: BTreeSet<String> = touched.iter().map(|c| c.name.clone()).collect();
-        watched.extend(names.iter().cloned());
-        watched.extend(runtime.iter().cloned());
         // A resumed apply (the control plane was interrupted after its
-        // first attempt began) keeps the first attempt's state.
+        // first attempt began writing) keeps that attempt's state.
         let resumed = saved.scopes.get(&scope_key).cloned();
-        let before: Snapshot = match &resumed {
-            Some(sc) => {
-                watched.extend(sc.watched.iter().cloned());
-                sc.before
-                    .iter()
-                    .filter_map(|(l, v)| Some((PkgKey::parse(l)?, v.clone())))
-                    .collect()
+
+        // Resolve, save and download, then take the lock and check under
+        // it that nothing changed since the transaction was resolved (Sol
+        // R4 K2: an unattended upgrade in between would otherwise be taken
+        // for part of this update and undone by its rollback). Changed:
+        // release the lock and resolve again, a bounded number of times.
+        let mut attempt = 0;
+        let (plan, lock, current) = loop {
+            attempt += 1;
+            // 0. The state the transaction is resolved against.
+            let current = match m.snapshot(host).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return failed(
+                        "packages_unreadable",
+                        format!("cannot list the installed packages ({e}); nothing was changed"),
+                        result,
+                    );
+                }
+            };
+            let plan = match Self::plan(m, host, cmd, &targets, &names, &log).await {
+                Ok(p) => p,
+                Err(e) => return failed(e.code, e.message, result),
+            };
+            if cancel.is_cancelled() {
+                return failed("cancelled", "cancelled before any change".into(), result);
             }
-            None => current.clone(),
-        };
-        saved.scopes.insert(
-            scope_key,
-            Scope {
-                before: before.iter().map(|(k, v)| (k.label(), v.clone())).collect(),
-                watched: watched.clone(),
-            },
-        );
-        stage(
-            report,
-            5,
-            "saving",
-            "saving the installed versions for a rollback",
-        );
-        let unsaved: BTreeMap<PkgKey, String> = before
-            .iter()
-            .filter(|(k, v)| watched.contains(&k.name) && saved.file(k, v).is_none())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let native = m.native_arch(host).await;
-        let files = m.save(host, &dir, &unsaved, &native, &log).await;
-        for (key, file) in files {
-            if let Some(v) = unsaved.get(&key) {
-                saved
-                    .packages
-                    .entry(key.label())
-                    .or_insert((v.clone(), file));
+            // 1. Package files of the versions it replaces or removes.
+            stage(
+                report,
+                5,
+                "saving",
+                "saving the installed versions for a rollback",
+            );
+            let base = resumed
+                .as_ref()
+                .map_or_else(|| current.clone(), Scope::snapshot);
+            if let Err(e) = self.save_for(m, &plan, &base, &dir, &mut saved, &log).await {
+                return failed(e.code, e.message, result);
             }
-        }
-        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("saved.json"), json);
-        }
-        // A removed package can only come back from its saved file (Sol R3
-        // B2): without one the update does not start.
-        if !removals.is_empty() {
-            let unrestorable: Vec<String> = removals
-                .iter()
-                .filter(|k| {
-                    pkg::state_of(&before, k)
-                        .is_none_or(|v| saved.file(k, v).is_none_or(|f| !host.exists(f)))
-                })
+
+            // Nothing to install (a step done already): no write, no
+            // drain; the changes against the first attempt's state are
+            // still reported.
+            if plan.touched.is_empty() {
+                log("nothing to install: the packages are at the requested versions".into());
+                let mut watched = plan.watched.clone();
+                if let Some(sc) = &resumed {
+                    watched.extend(sc.watched.iter().cloned());
+                }
+                let changed = restrict(pkg::diff(&base, &current), &watched);
+                result.changes = change_list(&changed, &saved, host);
+                let running = crate::facts::kernel_release();
+                result.reboot_required = m.reboot_state(host, &running).await.0;
+                result.health = Some(self.health(docker, &[], Duration::ZERO).await);
+                stage(report, 100, "done", "");
+                return ApplyOutcome {
+                    error: None,
+                    result,
+                };
+            }
+
+            // 2. The packages, into the package manager's cache (Sol R4
+            // P1): after the deadline check the install only reads them.
+            stage(report, 10, "downloading", &names.join(", "));
+            if let Err(e) = m.download(host, &plan.touched, &log).await {
+                return failed(
+                    "download_failed",
+                    format!("downloading the packages failed ({e}); nothing was changed"),
+                    result,
+                );
+            }
+
+            // 3. The package manager's lock; under it dpkg's state and the
+            // installed packages are checked.
+            let lock = match self.take_lock(m, deadline).await {
+                Ok(l) => l,
+                Err(e) => return failed(e.code, e.message, result),
+            };
+            match m.interrupted(host, true).await {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    return failed(
+                        "dpkg_interrupted",
+                        format!("{why}; nothing was changed"),
+                        result,
+                    );
+                }
+                Err(e) => {
+                    return failed(
+                        "packages_unreadable",
+                        format!("cannot check dpkg's state ({e}); nothing was changed"),
+                        result,
+                    );
+                }
+            }
+            let locked = match m.snapshot(host).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return failed(
+                        "packages_unreadable",
+                        format!("cannot list the installed packages ({e}); nothing was changed"),
+                        result,
+                    );
+                }
+            };
+            if locked == current {
+                break (plan, lock, locked);
+            }
+            drop(lock);
+            let moved: Vec<String> = pkg::diff(&current, &locked)
+                .keys()
+                .take(8)
                 .map(PkgKey::display)
                 .collect();
-            if !unrestorable.is_empty() {
+            if attempt >= ATTEMPTS {
                 return failed(
-                    "removal_unrestorable",
+                    "state_changed",
                     format!(
-                        "this update would remove {}, whose installed version could not be saved for a rollback; nothing was changed. Update it by hand if the removal is intended.",
-                        unrestorable.join(", ")
+                        "the installed packages kept changing while this update was prepared ({}; another program installs packages); nothing was changed",
+                        moved.join(", ")
                     ),
                     result,
                 );
             }
             log(format!(
-                "the update removes {} (saved for a rollback)",
-                removals
-                    .iter()
-                    .map(PkgKey::display)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "the installed packages changed while this update was prepared ({}); resolving it again",
+                moved.join(", ")
             ));
-        }
-
-        // Nothing to install (a step done already): no write, no drain;
-        // the changes against the first attempt's state are still reported.
-        if touched.is_empty() {
-            log("nothing to install: the packages are at the requested versions".into());
-            let changed = restrict(pkg::diff(&before, &current), &watched);
-            result.changes = change_list(&changed, &saved, host);
-            let running = crate::facts::kernel_release();
-            result.reboot_required = m.reboot_state(host, &running).await.0;
-            result.health = Some(self.health(docker, &[], Duration::ZERO).await);
-            stage(report, 100, "done", "");
-            return ApplyOutcome {
-                error: None,
-                result,
-            };
-        }
-
-        // 2. The package manager's lock, then the last checks, then the
-        // first write: the write deadline (the maintenance window's end,
-        // Sol R2 #2) bounds the start of the actual change, after any wait
-        // for the lock (Sol R3 P1).
-        let lock = match self.take_lock(m, deadline).await {
-            Ok(l) => l,
-            Err(e) => return failed(e.code, e.message, result),
         };
+        let Plan {
+            touched,
+            drain_ids,
+            mut verify_docker,
+            removals,
+            mut watched,
+        } = plan;
+        // The state the rollback restores: this attempt's, under the lock
+        // (a resumed apply: its first writing attempt's).
+        let before: Snapshot = match &resumed {
+            Some(sc) => {
+                watched.extend(sc.watched.iter().cloned());
+                sc.snapshot()
+            }
+            None => current.clone(),
+        };
+
+        // 4. The last checks, then the first write: the write deadline
+        // (the maintenance window's end, Sol R2 #2) bounds the start of the
+        // actual change, after any wait for the lock (Sol R3 P1).
         if let Err(e) = Self::begin_write(docker, !drain_ids.is_empty(), deadline, report, cancel) {
             return failed(e.code, e.message, result);
         }
+        saved
+            .scopes
+            .insert(scope_key, Scope::new(&before, &watched));
+        self.store_saved(&dir, &saved);
 
-        // 3. Drain.
+        // 5. Drain.
         let drain = !drain_ids.is_empty();
         let start_order = match Self::drain(docker, &drain_ids, report, &log, &mut result).await {
             Ok(o) => o,
             Err(e) => return failed(e.code, e.message, result),
         };
 
-        // 4. Install exactly the resolved transaction.
+        // 6. Install exactly the resolved transaction, from the cache.
         stage(report, 30, "installing", &names.join(", "));
         let mut failure: Option<RuntimeError> = m
             .install_resolved(host, &lock, &touched, &log)
@@ -762,68 +1022,18 @@ impl HostMaint {
                 d
             }
         });
-        // `watched`: the transaction's packages, the named ones and the
-        // runtime packages it was allowed to change.
-        let unexpected: Vec<&PkgKey> = changed
-            .keys()
-            .filter(|k| !watched.contains(&k.name))
-            .collect();
-        if !unexpected.is_empty() {
-            let list = |ks: &[&PkgKey]| {
-                ks.iter()
-                    .map(|k| k.display())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let rt: Vec<&PkgKey> = unexpected
-                .iter()
-                .copied()
-                .filter(|k| {
-                    !kubeify_core::hostmaint::packages::runtime_packages([&k.name]).is_empty()
-                })
-                .collect();
-            let gone: Vec<&PkgKey> = unexpected
-                .iter()
-                .copied()
-                .filter(|k| matches!(changed.get(*k), Some((Some(_), None))))
-                .collect();
-            let (code, msg) = if !rt.is_empty() {
+        if let Some((code, msg)) =
+            unexpected(&changed, &watched, &removals, cmd.refuse_runtime_changes)
+        {
+            if code == "runtime_changed" {
                 verify_docker = true;
-                (
-                    "runtime_changed",
-                    format!(
-                        "the package manager also changed {} (the Docker Engine or container runtime), which {}",
-                        list(&rt),
-                        if cmd.refuse_runtime_changes {
-                            "this update may not change"
-                        } else {
-                            "the checked transaction did not include"
-                        }
-                    ),
-                )
-            } else if !gone.is_empty() {
-                (
-                    "removal_unexpected",
-                    format!(
-                        "the package manager also removed {}, which the checked transaction did not include",
-                        list(&gone)
-                    ),
-                )
-            } else {
-                (
-                    "transaction_changed",
-                    format!(
-                        "the package manager also changed {}, which the checked transaction did not include",
-                        list(&unexpected)
-                    ),
-                )
-            };
+            }
             log(msg.clone());
             failure = Some(RuntimeError::new(code, msg));
         }
         result.changes = change_list(&changed, &saved, host);
 
-        // 5. Docker answers again, workloads come back healthy.
+        // 7. Docker answers again, workloads come back healthy.
         if let Some(p) = self
             .verify(
                 docker,
@@ -839,7 +1049,7 @@ impl HostMaint {
             failure = Some(p);
         }
 
-        // 6. Roll back: every changed package to its state before.
+        // 8. Roll back: every changed package to its state before.
         if let Some(err) = &failure
             && cmd.rollback_on_failure
             && (!changed.is_empty() || after.is_none())
@@ -855,11 +1065,8 @@ impl HostMaint {
                 result.rollback_error =
                     "the installed packages cannot be listed, so nothing could be restored".into();
             } else {
-                let want: BTreeMap<PkgKey, Option<String>> = changed
-                    .iter()
-                    .map(|(k, (b, _))| (k.clone(), b.clone()))
-                    .collect();
-                self.put_back(m, &lock, &want, &saved, &log, &mut result)
+                let want = pkg::wants_of(&changed);
+                self.put_back(m, &lock, &dir, &want, &saved, &log, &mut result)
                     .await;
             }
             // Whatever happened, bring the workloads back.
@@ -899,31 +1106,33 @@ impl HostMaint {
         let log = log_fn(report);
         let host = self.host.as_ref();
         let mut result = pb::HostUpdateApplied::default();
-        let want: BTreeMap<PkgKey, Option<String>> = if cmd.restore.is_empty() {
+        let mut want: Wants = BTreeMap::new();
+        if cmd.restore.is_empty() {
             // An older control plane: by name, to the named versions.
-            cmd.packages
-                .iter()
-                .filter(|t| !t.version.is_empty())
-                .map(|t| (PkgKey::new(&t.name, ""), Some(t.version.clone())))
-                .collect()
+            for t in cmd.packages.iter().filter(|t| !t.version.is_empty()) {
+                want.entry(PkgKey::new(&t.name, ""))
+                    .or_default()
+                    .push(Want::Exactly(t.version.clone()));
+            }
         } else {
-            cmd.restore
-                .iter()
-                .map(|p| {
-                    (
-                        PkgKey::new(&p.name, &p.arch),
-                        (!p.version.is_empty()).then(|| p.version.clone()),
-                    )
-                })
-                .collect()
-        };
+            for p in &cmd.restore {
+                want.entry(PkgKey::new(&p.name, &p.arch))
+                    .or_default()
+                    .push(pkg::want_of(&p.version, &p.updated_version));
+            }
+        }
         if want.is_empty() {
             return failed("invalid_command", "no packages named".into(), result);
         }
-        if let Some((bad, _)) = want.iter().find(|(k, v)| {
+        if let Some((bad, _)) = want.iter().find(|(k, ws)| {
             !pkg::valid_name(&k.name)
                 || (!k.arch.is_empty() && !pkg::valid_name(&k.arch))
-                || v.as_deref().is_some_and(|v| !pkg::valid_version(v))
+                || ws.iter().any(|w| match w {
+                    Want::Exactly(v) | Want::Has(v) | Want::Lacks(v) => {
+                        !pkg::valid_version(pkg::bare(v))
+                    }
+                    Want::Absent => false,
+                })
         }) {
             return failed(
                 "invalid_command",
@@ -966,6 +1175,13 @@ impl HostMaint {
             Ok(l) => l,
             Err(e) => return failed(e.code, e.message, result),
         };
+        if let Ok(Some(why)) = m.interrupted(host, false).await {
+            return failed(
+                "dpkg_interrupted",
+                format!("{why}; nothing was changed"),
+                result,
+            );
+        }
         if let Err(e) = Self::begin_write(docker, !drain_ids.is_empty(), deadline, report, cancel) {
             return failed(e.code, e.message, result);
         }
@@ -981,7 +1197,8 @@ impl HostMaint {
             "restoring the previous versions",
         );
         let saved = self.load_saved(&cmd.run_id);
-        self.put_back(m, &lock, &want, &saved, &log, &mut result)
+        let dir = self.run_dir(&cmd.run_id);
+        self.put_back(m, &lock, &dir, &want, &saved, &log, &mut result)
             .await;
         if let Ok(after) = m.snapshot(host).await {
             let names: BTreeSet<String> = want.keys().map(|k| k.name.clone()).collect();
@@ -1365,54 +1582,158 @@ fn failed(code: &'static str, msg: String, result: pb::HostUpdateApplied) -> App
     }
 }
 
-/// Packages a transaction removes: `Remove` rows of names it does not also
-/// install (dnf lists an upgraded package's old version as `replacing`).
-fn removed_packages(tx: &[Change]) -> Vec<PkgKey> {
-    let mut out: Vec<PkgKey> = tx
+/// Versions a transaction removes (Sol R4 K3): `Remove` rows (also an
+/// install-only version dnf prunes past `installonly_limit`), and
+/// `replacing` rows of a package the transaction does not also install
+/// (obsoleted by another; a `replacing` row of a package it installs is
+/// that package's old version, an upgrade).
+fn removed_packages(tx: &[Change]) -> Vec<(PkgKey, String)> {
+    let mut out: Vec<(PkgKey, String)> = tx
         .iter()
-        .filter(|c| c.action == pkg::Action::Remove)
-        .filter(|c| {
-            !tx.iter().any(|i| {
+        .filter(|c| match c.action {
+            Action::Remove => true,
+            Action::Replaced => !tx.iter().any(|i| {
                 i.installs()
                     && i.name == c.name
                     && (i.arch == c.arch || c.arch.is_empty() || i.arch.is_empty())
-            })
+            }),
+            _ => false,
         })
-        .map(|c| PkgKey::new(&c.name, &c.arch))
+        .map(|c| (PkgKey::new(&c.name, &c.arch), c.previous.clone()))
         .collect();
     out.sort();
     out.dedup();
     out
 }
 
+/// Whether removing a version of `key` is dnf pruning an install-only
+/// package: the transaction installs another version of the same package
+/// and architecture (a `Removing` row beside an `Installing` row).
+fn pruned(tx: &[Change], key: &PkgKey) -> bool {
+    tx.iter().any(|i| {
+        i.action == Action::Install
+            && i.name == key.name
+            && !key.arch.is_empty()
+            && i.arch == key.arch
+    }) && tx
+        .iter()
+        .any(|r| r.action == Action::Remove && r.name == key.name && r.arch == key.arch)
+}
+
+/// `name:arch version, …` for messages.
+fn show_versions(list: &[(PkgKey, String)]) -> String {
+    list.iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k.display()
+            } else {
+                format!("{} {v}", k.display())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What the committed transaction did beyond the resolved one (`None`:
+/// nothing): a runtime package changed outside it, a version removed that
+/// it did not remove (also an install-only version pruned), or any other
+/// package changed.
+fn unexpected(
+    changed: &BTreeMap<PkgKey, Delta>,
+    watched: &BTreeSet<String>,
+    removals: &[(PkgKey, String)],
+    refuse_runtime: bool,
+) -> Option<(&'static str, String)> {
+    let list = |ks: &[String]| ks.join(", ");
+    let outside: Vec<&PkgKey> = changed
+        .keys()
+        .filter(|k| !watched.contains(&k.name))
+        .collect();
+    let rt: Vec<String> = outside
+        .iter()
+        .filter(|k| !kubeify_core::hostmaint::packages::runtime_packages([&k.name]).is_empty())
+        .map(|k| k.display())
+        .collect();
+    if !rt.is_empty() {
+        return Some((
+            "runtime_changed",
+            format!(
+                "the package manager also changed {} (the Docker Engine or container runtime), which {}",
+                list(&rt),
+                if refuse_runtime {
+                    "this update may not change"
+                } else {
+                    "the checked transaction did not include"
+                }
+            ),
+        ));
+    }
+    let planned = |k: &PkgKey, v: &str| {
+        removals
+            .iter()
+            .any(|(rk, rv)| rk.matches(&k.name, &k.arch) && (rv.is_empty() || rv == pkg::bare(v)))
+    };
+    let gone: Vec<String> = changed
+        .iter()
+        .filter(|(_, d)| d.removes())
+        .flat_map(|(k, d)| {
+            d.before
+                .difference(&d.after)
+                .filter(|v| !planned(k, v))
+                .map(|v| format!("{} {}", k.display(), pkg::bare(v)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !gone.is_empty() {
+        return Some((
+            "removal_unexpected",
+            format!(
+                "the package manager also removed {}, which the checked transaction did not include",
+                list(&gone)
+            ),
+        ));
+    }
+    if !outside.is_empty() {
+        let names: Vec<String> = outside.iter().map(|k| k.display()).collect();
+        return Some((
+            "transaction_changed",
+            format!(
+                "the package manager also changed {}, which the checked transaction did not include",
+                list(&names)
+            ),
+        ));
+    }
+    None
+}
+
 /// The part of a diff about packages named in `names`.
-fn restrict(
-    d: BTreeMap<PkgKey, (Option<String>, Option<String>)>,
-    names: &BTreeSet<String>,
-) -> BTreeMap<PkgKey, (Option<String>, Option<String>)> {
+fn restrict(d: BTreeMap<PkgKey, Delta>, names: &BTreeSet<String>) -> BTreeMap<PkgKey, Delta> {
     d.into_iter()
         .filter(|(k, _)| names.contains(&k.name))
         .collect()
 }
 
 /// The reported changes: per package and architecture, from (empty: newly
-/// installed) → to (empty: removed).
+/// installed) → to (empty: removed); an install-only package one row per
+/// version added or removed.
 fn change_list(
-    changed: &BTreeMap<PkgKey, (Option<String>, Option<String>)>,
+    changed: &BTreeMap<PkgKey, Delta>,
     saved: &Saved,
     host: &dyn Host,
 ) -> Vec<pb::PackageChange> {
     changed
         .iter()
-        .map(|(k, (from, to))| pb::PackageChange {
-            name: k.name.clone(),
-            arch: k.arch.clone(),
-            from_version: from.clone().unwrap_or_default(),
-            to_version: to.clone().unwrap_or_default(),
-            rollback_available: from
-                .as_deref()
-                .and_then(|v| saved.file(k, v))
-                .is_some_and(|f| host.exists(f)),
+        .flat_map(|(k, d)| {
+            d.rows()
+                .into_iter()
+                .map(move |(from, to)| pb::PackageChange {
+                    name: k.name.clone(),
+                    arch: k.arch.clone(),
+                    rollback_available: !from.is_empty()
+                        && saved.file(k, &from).is_some_and(|f| host.exists(f)),
+                    from_version: from,
+                    to_version: to,
+                })
         })
         .collect()
 }

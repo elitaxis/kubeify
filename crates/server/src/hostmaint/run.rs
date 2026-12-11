@@ -188,7 +188,31 @@ fn merge_recorded(
     recorded: &[RecordedChange],
     changes: Vec<pb::PackageChange>,
 ) -> Vec<pb::PackageChange> {
-    let same = |c: &RecordedChange, n: &pb::PackageChange| c.name == n.name && c.arch == n.arch;
+    // Per package and architecture; for a package with several rows (an
+    // install-only kernel: one per version added or removed, Sol R4 K3)
+    // also per version.
+    let rows = |name: &str, arch: &str| {
+        recorded
+            .iter()
+            .filter(|c| c.name == name && c.arch == arch)
+            .count()
+            .max(
+                changes
+                    .iter()
+                    .filter(|n| n.name == name && n.arch == arch)
+                    .count(),
+            )
+    };
+    let same = |c: &RecordedChange, n: &pb::PackageChange| {
+        c.name == n.name
+            && c.arch == n.arch
+            && (rows(&c.name, &c.arch) <= 1
+                || if c.from.is_empty() || n.from_version.is_empty() {
+                    c.from.is_empty() && n.from_version.is_empty() && c.to == n.to_version
+                } else {
+                    c.from == n.from_version
+                })
+    };
     let mut out: Vec<pb::PackageChange> = recorded
         .iter()
         .map(|c| {
@@ -205,8 +229,9 @@ fn merge_recorded(
         .collect();
     out.extend(
         changes
-            .into_iter()
-            .filter(|n| !recorded.iter().any(|c| same(c, n))),
+            .iter()
+            .filter(|n| !recorded.iter().any(|c| same(c, n)))
+            .cloned(),
     );
     out
 }
@@ -1212,6 +1237,7 @@ impl Exec<'_> {
                             name: c.name.clone(),
                             arch: c.arch.clone(),
                             version: c.from_version.clone(),
+                            updated_version: c.to_version.clone(),
                         })
                         .collect(),
                     refuse_removals: false,
@@ -1695,5 +1721,33 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].from_version, "29.0");
         assert_eq!(out[1].name, "containerd.io");
+    }
+
+    /// Sol R4 K3: an install-only kernel has one row per version added or
+    /// removed; a resumed step keeps both, matched per version.
+    #[test]
+    fn install_only_rows_merge_per_version() {
+        let rec = |from: &str, to: &str| RecordedChange {
+            name: "kernel-core".into(),
+            arch: String::new(),
+            from: from.into(),
+            to: to.into(),
+            rollback_available: !from.is_empty(),
+        };
+        let recorded = vec![rec("1.el9", ""), rec("", "4.el9")];
+        let out = merge_recorded(
+            &recorded,
+            vec![
+                change("kernel-core", "1.el9", ""),
+                change("kernel-core", "", "4.el9"),
+            ],
+        );
+        assert_eq!(
+            out.iter()
+                .map(|c| (c.from_version.as_str(), c.to_version.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("1.el9", ""), ("", "4.el9")]
+        );
+        assert!(out[0].rollback_available);
     }
 }

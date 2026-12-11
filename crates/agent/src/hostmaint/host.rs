@@ -172,6 +172,8 @@ pub trait Host: Send + Sync + std::fmt::Debug {
     fn exists(&self, path: &Path) -> bool;
     /// File names in a directory.
     fn list(&self, dir: &Path) -> Vec<String>;
+    /// Writes a file only root can read (its directory is created).
+    fn write(&self, path: &Path, contents: &str) -> Result<(), String>;
     /// Reboots the machine (`systemctl reboot`).
     async fn reboot(&self) -> Result<(), String>;
     /// Takes the package manager's lock (`apt`: dpkg's frontend lock;
@@ -255,6 +257,22 @@ impl Host for SystemHost {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn write(&self, path: &Path, contents: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(contents.as_bytes()))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn list(&self, dir: &Path) -> Vec<String> {
