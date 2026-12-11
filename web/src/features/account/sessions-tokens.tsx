@@ -176,7 +176,15 @@ export function TokensScreen() {
     {
       key: "scopes",
       header: "Scopes",
-      cell: (row) => [plural(row.permissions.length, "permission"), row.instance_permissions.length ? `${row.instance_permissions.length} instance` : null].filter(Boolean).join(", "),
+      cell: (row) =>
+        [
+          plural(row.permissions.length, "permission"),
+          row.instance_permissions.length ? `${row.instance_permissions.length} instance` : null,
+          // A token limited to one resource (an app's own token for its customer domains).
+          row.resource_id ? "one resource only" : null,
+        ]
+          .filter(Boolean)
+          .join(", "),
       muted: true,
       hideOnNarrow: true,
     },

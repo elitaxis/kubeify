@@ -1,0 +1,466 @@
+"use client"
+
+// Customer domains (Cloudflare for SaaS, decision n79): this app's customers bring their own domains
+// (`store.alice.test CNAME shop.example.com`); Cloudflare issues their certificates and Kubeify routes them here.
+// The section switches it on (one of the app's own domains in a connected zone is the custom origin and CNAME
+// target), lists each customer domain with Cloudflare's status, gives the exact records to hand to the customer,
+// and mints a token limited to this app so the app can manage them itself.
+
+import { ExternalLink, Plus } from "lucide-react"
+import { useState } from "react"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { Copyable } from "@/components/ui/copyable"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { ConfirmDialog, DialogDone, TaskDialog } from "@/components/ui/dialog"
+import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { Section } from "@/components/ui/section"
+import { Status, type Tone } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { ReauthCancelled, useReauth } from "@/features/account/reauth"
+import { LoadError } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import type { CreatedToken, CustomHostname, CustomHostnameList, CustomHostnameSettings, CustomerRecord } from "@/lib/api/types"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { customerInstructions, customerRecords, words } from "./customer-domains-model"
+import { useResource } from "./resource-screen"
+import styles from "./resources.module.css"
+
+const stateTone: Record<string, Tone> = { pending: "progress", active: "success", failed: "danger", deleting: "idle" }
+const stateLabel: Record<string, string> = { pending: "Validating", active: "Active", failed: "Failed", deleting: "Removing" }
+const setupTone: Record<string, Tone> = { ready: "success", action_required: "warning", error: "danger", off: "idle" }
+const setupLabel: Record<string, string> = { ready: "Ready", action_required: "Needs action", error: "Cloudflare unreachable", off: "Off" }
+const purposeLabel: Record<string, string> = {
+  routing: "Sends the traffic",
+  ownership: "Proves the name is theirs before the switch (optional)",
+  certificate: "Lets Cloudflare issue the certificate",
+}
+
+function settingsKey(resourceId: string) {
+  return `/resources/${resourceId}/custom-hostnames/settings`
+}
+
+function listKey(resourceId: string) {
+  return `/resources/${resourceId}/custom-hostnames`
+}
+
+export function CustomerDomains() {
+  const { resource, perms } = useResource()
+  const settings = useApi<CustomHostnameSettings>(settingsKey(resource.id))
+  const list = useApi<CustomHostnameList>(settings.data?.enabled ? listKey(resource.id) : null)
+  const canSwitch = perms.can("domain:manage")
+  const canManage = perms.can("custom_hostname:manage")
+  const [adding, setAdding] = useState(false)
+  const [instructions, setInstructions] = useState<CustomHostname | null>(null)
+  const [removing, setRemoving] = useState<CustomHostname | null>(null)
+  const [turningOff, setTurningOff] = useState(false)
+  const [tokenOpen, setTokenOpen] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const pending = (list.data?.items ?? []).some((h) => h.state === "pending" || h.state === "deleting")
+  usePolling(pending ? listKey(resource.id) : null, 10000)
+
+  const s = settings.data
+  const refresh = async () => {
+    await Promise.all([invalidate(settingsKey(resource.id)), invalidate(listKey(resource.id))])
+  }
+
+  const checkSetup = async () => {
+    setChecking(true)
+    try {
+      await api.post(`${settingsKey(resource.id)}/check`)
+      await refresh()
+    } catch (caught) {
+      notify.error("Check failed", { description: errorMessage(caught) })
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  const checkOne = async (h: CustomHostname) => {
+    try {
+      await api.post(`/custom-hostnames/${h.id}/check`)
+      await refresh()
+    } catch (caught) {
+      notify.error(`Checking ${h.hostname} failed`, { description: errorMessage(caught) })
+    }
+  }
+
+  const columns: Column<CustomHostname>[] = [
+    {
+      key: "hostname",
+      header: "Customer domain",
+      sortValue: (row) => row.hostname,
+      cell: (row) => (
+        <StackedCell
+          primary={
+            <span className="mono" translate="no">
+              {row.hostname}
+            </span>
+          }
+          secondary={row.errors.length ? row.errors.join(" ") : row.last_error ?? undefined}
+        />
+      ),
+    },
+    {
+      key: "state",
+      header: "Status",
+      cell: (row) => (
+        <Status
+          tone={stateTone[row.state] ?? "idle"}
+          label={stateLabel[row.state] ?? row.state}
+          detail={row.state === "active" ? undefined : [words(row.status), row.ssl_status ? `certificate ${words(row.ssl_status)}` : ""].filter(Boolean).join(" · ")}
+          live={row.state === "pending"}
+        />
+      ),
+    },
+    {
+      key: "actions",
+      header: "",
+      align: "end" as const,
+      width: "3rem",
+      cell: (row) => (
+        <ActionMenu
+          label={`Actions for ${row.hostname}`}
+          items={[
+            { id: "records", label: "Instructions for the customer…", onSelect: () => setInstructions(row) },
+            ...(canManage && row.state !== "deleting"
+              ? [
+                  { id: "check", label: "Check now", onSelect: () => void checkOne(row) },
+                  { id: "remove", label: "Remove…", danger: true, separated: true, onSelect: () => setRemoving(row) },
+                ]
+              : []),
+          ]}
+        />
+      ),
+    },
+  ]
+
+  return (
+    <Section
+      id="customer-domains"
+      title="Customer domains"
+      description={s?.enabled ? `${s.count} of ${s.max_per_resource}` : undefined}
+      actions={
+        s?.enabled ? (
+          <span className={styles.inline}>
+            <Status tone={setupTone[s.status] ?? "idle"} label={setupLabel[s.status] ?? s.status} />
+            {canManage ? (
+              <Button size="sm" onClick={() => setAdding(true)} disabled={s.count >= s.max_per_resource}>
+                <Plus aria-hidden="true" />
+                Add customer domain
+              </Button>
+            ) : null}
+            {canSwitch ? (
+              <ActionMenu
+                label="Customer domain settings"
+                items={[
+                  { id: "check", label: checking ? "Checking…" : "Check setup again", onSelect: () => void checkSetup() },
+                  ...(canManage ? [{ id: "token", label: "Create a token for the app…", onSelect: () => setTokenOpen(true) }] : []),
+                  { id: "off", label: "Turn off…", danger: true, separated: true, onSelect: () => setTurningOff(true) },
+                ]}
+              />
+            ) : null}
+          </span>
+        ) : undefined
+      }
+    >
+      {settings.error ? (
+        <LoadError error={settings.error} onRetry={() => settings.reload()} what="customer domains" />
+      ) : !s ? null : !s.enabled ? (
+        <TurnOn settings={s} canSwitch={canSwitch} onDone={refresh} />
+      ) : (
+        <>
+          <p className={styles.later}>
+            Customers point a CNAME at <Copyable value={s.cname_target ?? ""} label="CNAME target" />. Cloudflare issues their certificate; requests
+            reach this app with their name as <span className="mono">Host</span>.
+          </p>
+          {s.problems.map((p) => (
+            <Notice
+              key={`${p.kind}-${p.message}`}
+              tone={p.blocking ? "danger" : "warning"}
+              title={p.blocking ? "Needed before customer domains work" : "Worth fixing"}
+              action={
+                p.action_url ? (
+                  <a className="link" href={p.action_url} target="_blank" rel="noreferrer">
+                    Open in Cloudflare <ExternalLink aria-hidden="true" size={12} />
+                  </a>
+                ) : undefined
+              }
+            >
+              {p.message}
+            </Notice>
+          ))}
+          {list.error ? (
+            <LoadError error={list.error} onRetry={() => list.reload()} what="customer domains" />
+          ) : (
+            <DataTable
+              label={`Customer domains of ${resource.name}`}
+              columns={columns}
+              rows={list.data?.items ?? []}
+              rowKey={(row) => row.id}
+              loading={list.loading && !list.data}
+              empty="No customer domains yet."
+            />
+          )}
+          <p className={styles.tableNote}>
+            Your app can add and remove customer domains itself: <span className="mono">POST /api/v1/resources/{resource.id}/custom-hostnames</span>{" "}
+            with a token limited to this app{canManage ? " (Create a token for the app, in the menu above)" : ""}.
+          </p>
+        </>
+      )}
+      {adding ? (
+        <AddDialog
+          resourceId={resource.id}
+          onClose={() => setAdding(false)}
+          onAdded={(h) => {
+            setAdding(false)
+            setInstructions(h)
+            void refresh()
+          }}
+        />
+      ) : null}
+      {instructions ? <InstructionsDialog hostname={instructions} onClose={() => setInstructions(null)} /> : null}
+      {removing ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setRemoving(null))}
+          title={`Remove ${removing.hostname}?`}
+          description="Requests for it stop reaching this app within seconds, and Kubeify removes it from Cloudflare. The customer can then delete their records."
+          confirmLabel="Remove customer domain"
+          tone="danger"
+          onConfirm={async () => {
+            await api.delete(`/custom-hostnames/${removing.id}`)
+            notify.success(`Removed ${removing.hostname}`)
+            setRemoving(null)
+            await refresh()
+          }}
+        />
+      ) : null}
+      {turningOff ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setTurningOff(false))}
+          title="Turn customer domains off?"
+          description={`All ${s?.count ?? 0} customer domains stop reaching this app and are removed from Cloudflare. Customers would have to add their records again.`}
+          confirmLabel="Turn off"
+          tone="danger"
+          onConfirm={async () => {
+            await api.delete(settingsKey(resource.id))
+            notify.success("Customer domains turned off")
+            setTurningOff(false)
+            await refresh()
+          }}
+        />
+      ) : null}
+      {tokenOpen ? <AppTokenDialog resourceId={resource.id} resourceName={resource.name} onClose={() => setTokenOpen(false)} /> : null}
+    </Section>
+  )
+}
+
+// Off: pick the app's domain customers' CNAMEs point at (one of its domains in a zone of a Cloudflare connection).
+function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSettings; canSwitch: boolean; onDone: () => Promise<void> }) {
+  const { resource } = useResource()
+  const options = settings.candidates.map((c) => ({
+    value: `${c.connection_id}|${c.origin_hostname}`,
+    label: `${c.origin_hostname} · ${c.zone_name} (${c.connection_name})${c.custom_hostnames === "unavailable" ? " · Cloudflare for SaaS not enabled yet" : ""}`,
+  }))
+  const [choice, setChoice] = useState<string | null>(options[0]?.value ?? null)
+  const [busy, setBusy] = useState(false)
+  const intro = "Let this app’s customers use their own domains: they add a CNAME, Cloudflare for SaaS issues the certificate, and Kubeify routes the requests here."
+  if (!canSwitch) return <p className={styles.later}>{intro} Someone who manages this app’s domains can turn it on.</p>
+  if (options.length === 0) {
+    return (
+      <p className={styles.later}>
+        {intro} It needs one of this app’s domains (routed at /) in a zone of a Cloudflare connection: connect Cloudflare in Settings, then add such a
+        domain above.
+      </p>
+    )
+  }
+  return (
+    <div className={styles.usage}>
+      <p className={styles.later}>{intro}</p>
+      <FormField label="Customers point their CNAME at" description="The app’s own domain is Cloudflare’s custom origin, so its certificate keeps working.">
+        <SelectInput options={options} value={choice} onValueChange={setChoice} />
+      </FormField>
+      <span className={styles.inline}>
+        <Button
+          size="sm"
+          disabled={!choice || busy}
+          onClick={async () => {
+            if (!choice) return
+            const [connection_id, origin_hostname] = choice.split("|")
+            setBusy(true)
+            try {
+              await api.put(`/resources/${resource.id}/custom-hostnames/settings`, { connection_id, origin_hostname })
+              notify.success("Customer domains turned on")
+              await onDone()
+            } catch (caught) {
+              notify.error("Could not turn customer domains on", { description: errorMessage(caught) })
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          {busy ? "Setting up Cloudflare…" : "Turn on"}
+        </Button>
+      </span>
+    </div>
+  )
+}
+
+function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClose: () => void; onAdded: (h: CustomHostname) => void }) {
+  const [hostname, setHostname] = useState("")
+  const [validation, setValidation] = useState<string | null>("http")
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  return (
+    <TaskDialog
+      open
+      onOpenChange={(open) => (open ? undefined : onClose())}
+      title="Add customer domain"
+      description="Kubeify creates it at Cloudflare and shows the records to give the customer."
+      submitLabel="Add customer domain"
+      submitDisabled={!hostname.trim()}
+      onSubmit={async () => {
+        setErrors({})
+        try {
+          const h = await api.post<CustomHostname>(`/resources/${resourceId}/custom-hostnames`, {
+            hostname: hostname.trim(),
+            certificate_validation: validation ?? "http",
+          })
+          onAdded(h)
+        } catch (caught) {
+          const byField = fieldErrors(caught)
+          setErrors(byField)
+          if (Object.keys(byField).length > 0) return false
+          throw caught
+        }
+      }}
+    >
+      <FormField label="Customer’s domain" error={errors.hostname}>
+        <TextInput value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="store.customer.com" spellCheck={false} autoComplete="off" />
+      </FormField>
+      <FormField
+        label="Certificate"
+        error={errors.certificate_validation}
+        description="Automatic needs no extra record but the name has no certificate for a few minutes after the CNAME switch. A TXT record gets it ready before."
+      >
+        <SelectInput
+          value={validation}
+          onValueChange={setValidation}
+          options={[
+            { value: "http", label: "Automatic, once the CNAME points here" },
+            { value: "txt", label: "TXT record, before the switch" },
+          ]}
+        />
+      </FormField>
+    </TaskDialog>
+  )
+}
+
+function RecordRow({ record }: { record: CustomerRecord }) {
+  return (
+    <div className={styles.usage}>
+      <span className={styles.muted}>
+        {record.type} · {purposeLabel[record.purpose] ?? record.purpose}
+        {record.required ? "" : " · optional"}
+      </span>
+      <Copyable value={record.name} label={`${record.type} name`} variant="block" />
+      <Copyable value={record.value} label={`${record.type} value`} variant="block" />
+    </div>
+  )
+}
+
+function InstructionsDialog({ hostname, onClose }: { hostname: CustomHostname; onClose: () => void }) {
+  // Validation records can arrive a little after creation: look again while it is pending.
+  const h = useApi<CustomHostname>(`/custom-hostnames/${hostname.id}`)
+  const current = h.data ?? hostname
+  usePolling(current.state === "pending" ? `/custom-hostnames/${hostname.id}` : null, 10000)
+  const records = customerRecords(current)
+  return (
+    <TaskDialog
+      open
+      size="lg"
+      onOpenChange={(open) => (open ? undefined : onClose())}
+      title={`Records for ${current.hostname}`}
+      description="The customer adds these at their DNS provider. The CNAME is what sends the traffic; Cloudflare validates the name and issues the certificate within minutes of it."
+      submitLabel="Done"
+      footer={<DialogDone />}
+    >
+      {records.map((r) => (
+        <RecordRow key={`${r.type}-${r.name}-${r.purpose}`} record={r} />
+      ))}
+      <FormField label="To send the customer">
+        <Copyable value={customerInstructions(current)} label="instructions" display="Copy all instructions as text" variant="block" />
+      </FormField>
+    </TaskDialog>
+  )
+}
+
+// A token that acts only on this app's customer domains, for the app itself.
+function AppTokenDialog({ resourceId, resourceName, onClose }: { resourceId: string; resourceName: string; onClose: () => void }) {
+  const reauth = useReauth()
+  const [days, setDays] = useState<string | null>("365")
+  const [created, setCreated] = useState<CreatedToken | null>(null)
+  const origin = typeof window === "undefined" ? "" : window.location.origin
+  return (
+    <>
+      <TaskDialog
+        open
+        onOpenChange={(open) => (open ? undefined : onClose())}
+        title={created ? "Token created" : "Create a token for the app"}
+        description={
+          created ? undefined : `It can only list, add and remove ${resourceName}’s customer domains, nothing else, and never more than you hold.`
+        }
+        submitLabel="Create token"
+        footer={created ? <DialogDone /> : undefined}
+        onSubmit={async () => {
+          try {
+            const result = await reauth.run((proof) =>
+              api.post<CreatedToken>("/me/tokens", {
+                name: `${resourceName} customer domains`,
+                permissions: ["custom_hostname:manage"],
+                resource_id: resourceId,
+                expires_in_days: Number(days ?? "365"),
+                ...proof,
+              }),
+            )
+            setCreated(result)
+            return false
+          } catch (caught) {
+            if (caught instanceof ReauthCancelled) return false
+            throw caught
+          }
+        }}
+      >
+        {created ? (
+          <>
+            <Notice tone="warning" title="Copy it now. You won’t see it again." />
+            <Copyable value={created.token} label="token" variant="block" />
+            <FormField label="Add a customer domain from the app">
+              <Copyable
+                variant="block"
+                label="example request"
+                value={`curl -X POST ${origin}/api/v1/resources/${resourceId}/custom-hostnames \\\n  -H "Authorization: Bearer $KUBEIFY_TOKEN" -H "Content-Type: application/json" \\\n  -d '{"hostname": "store.customer.com"}'`}
+              />
+            </FormField>
+          </>
+        ) : (
+          <FormField label="Expires after">
+            <SelectInput
+              value={days}
+              onValueChange={setDays}
+              options={[
+                { value: "30", label: "30 days" },
+                { value: "90", label: "90 days" },
+                { value: "365", label: "1 year" },
+              ]}
+            />
+          </FormField>
+        )}
+      </TaskDialog>
+      {reauth.dialog}
+    </>
+  )
+}
