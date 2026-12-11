@@ -2744,7 +2744,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     its version; half-installed, unpacked, half-configured or
     triggers-pending packages are listed with their state, so a restore
     that unpacked the old version but failed to configure it is
-    `rollback_incomplete`, never `rolled_back`. Held packages stay in the
+    `rollback_incomplete`, never `rolled_back`. The other way round (Sol
+    R5): a version the rollback must take away counts as present in any
+    state (`1.0-1 [unpacked]` is still `1.0-1`, compared by the version
+    itself), so a partly installed new package is removed, never taken as
+    already gone. Held packages stay in the
     snapshot. Because apt runs with its own locking off under the agent's
     lock, which also skips apt's "dpkg was interrupted" check, the agent
     checks under the lock itself: a journal in `/var/lib/dpkg/updates/` or
