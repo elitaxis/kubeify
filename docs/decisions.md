@@ -3064,3 +3064,119 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   second policy switch in the dashboard: the policy stays the one place an
   admin turns scanning on and off. The agent's scanner test removes a
   database volume it created unless `KUBEIFY_TEST_KEEP_VULNDB=1`.
+
+- <a id="n77"></a>**2026-12-11, spec §6 (routing) / §1 (firewall): origin
+  protection behind Cloudflare** (Cloudflare integration, phase C). The
+  owner's choice: Cloudflare's proxy (orange cloud) plus a host firewall
+  that lets only Cloudflare reach 80/443 hide a server's address; Cloudflare
+  Tunnel is a later follow-up.
+  - **The visitor's address.** An instance setting, *behind Cloudflare*
+    (`routing_settings.behind_cloudflare`, `PUT /instance/routing`), puts a
+    `cloudflare` section with Cloudflare's ranges into every server's
+    routing document. The edge's `web`, `websecure` and `meshsecure`
+    entrypoints then trust `X-Forwarded-*` from those ranges only (static
+    configuration: the edge is recreated once, ≈1 s, when the setting or
+    the ranges change; `meshsecure` because PROXY protocol gives it the
+    original connection's address). Traefik's `ipStrategy` reads
+    `X-Forwarded-For` only, and a direct client's is empty (the entrypoint
+    drops it and does not add the connection's address, verified in
+    Traefik v3.5's `forwardedheaders` and `ip/strategy.go`), so one
+    middleware chain cannot serve both kinds of client: an allowlist would
+    refuse every direct client and a rate limit would put them all in one
+    bucket. Every local route therefore has a router pair per entrypoint,
+    same priority, disjoint rules: `… && !ClientIP(<Cloudflare>)` (the
+    connection's address, as before) and `… && ClientIP(<Cloudflare>)`
+    (`-cf`), whose allowlists and rate limits (the domain's own and n61's
+    named ones) skip Cloudflare's ranges in `X-Forwarded-For`: the visitor
+    is the right-most entry that is not Cloudflare's, so entries a visitor
+    sends itself (Cloudflare appends to them) cannot choose it. On
+    `meshweb` the skipped sources are the peers and Cloudflare. Port 80
+    forwards and HTTPS relays (n60) are split the same way on the receiving
+    edge, before the request crosses the mesh; TLS passthrough stays TCP
+    (the owner sees Cloudflare through PROXY v2 and splits there).
+  - **Headers.** Requests from Cloudflare first lose the forwarded headers
+    a visitor could pass through Cloudflare (`X-Forwarded-Host`, `-Port`,
+    `-Server`, `-Uri`, `-Method`, `-Prefix`, `-Tls-Client-Cert`,
+    `-Tls-Client-Cert-Info`): trusting the entrypoint keeps them, and a
+    forward-auth (n61, `trustForwardHeader`) would decide on a forged
+    `X-Forwarded-Host`. They are absent on that path (apps fall back to
+    `Host`, which the edge passes unchanged) and set again by the owner
+    after a mesh hop. `X-Forwarded-For` and `X-Forwarded-Proto` (which
+    Cloudflare overwrites) stay. Every other request loses
+    `CF-Connecting-IP`, `CF-Connecting-IPv6`, `CF-Pseudo-IPv4` and
+    `True-Client-IP`, so an app behind Kubeify may trust
+    `CF-Connecting-IP`. `X-Real-Ip` names the address that connected (a
+    Cloudflare edge): Traefik cannot derive it from `X-Forwarded-For`, and
+    Cloudflare strips a visitor's own `x-real-ip` (Cloudflare's "HTTP
+    request headers" reference, read 2026-12-11), so it is never
+    visitor-chosen; apps read the visitor from `CF-Connecting-IP` or
+    `X-Forwarded-For`. *Limit:* anyone can send requests from Cloudflare's
+    network (Workers) with headers of their choice; Cloudflare recommends
+    authenticating the Cloudflare-to-origin connection (Authenticated
+    Origin Pulls, phase B, [n78](#n78)) before using visitor addresses for
+    access decisions.
+  - **The panel.** The installer's Traefik keeps trusting nobody's
+    `X-Forwarded-For` (changing its static configuration would restart the
+    join endpoint). The server instead reads the visitor from
+    `CF-Connecting-IP` when the address its trusted proxies name is one of
+    Cloudflare's (`client_ip_behind`), for rate limits, sessions, audit and
+    webhooks; a direct sender's header is ignored. Every instance refreshes
+    that trust every 30 s, the one saving the setting at once.
+  - **Cloudflare-only firewall.** Per server `cloudflare_only` = `auto`
+    (default) / `on` / `off` (`servers.cloudflare_only`,
+    `PUT /servers/{id}/origin`, audited `server.origin.update`). The
+    document's section says `firewall_only`; the agent's firewall plan
+    (nftables, ufw, firewalld) then accepts the edge's own web host ports
+    only from Cloudflare's IPv4 and IPv6 ranges, in `input` and, for the
+    Docker-published (DNATed) connections that actually carry the edge's
+    traffic, in the shared `forward` chain (interval sets `cloudflare4` /
+    `cloudflare6`; ufw gets one `allow proto tcp from <range>` rule per
+    range and port, firewalld rich rules). The mesh interface and Docker's
+    bridges are accepted before, so peers' edges and local containers are
+    unaffected. Never restricted: SSH ports, ports that are not public,
+    anything when the ranges lack either family or include special-use
+    space (also refused by the document's validation: a private range would
+    let containers or mesh devices claim any visitor address), and the
+    installer Traefik's ports. `auto` is on when the instance is behind
+    Cloudflare and every HTTP(S) name the server's edge answers is proxied
+    — its domains and www aliases, the names it forwards (n60), the panel's
+    — and the agent announces `routing_cloudflare_origin`; any other name
+    keeps it off and the report names it. `on` forces it (direct visitors
+    of names Cloudflare does not proxy are refused, listed as such).
+  - **Control-plane hosts.** The join endpoint and the WireGuard relay
+    can never go through Cloudflare. Where the installer's Traefik owns
+    443 (the default `--join-port 443`, reported by the agent as the edge's
+    "front door"), 443 is never restricted (the agent only restricts its
+    edge's own ports) and `on` is refused with `409`
+    (`reason: join_endpoint`, also `edge_unknown` before the first report)
+    explaining to re-run `kubeify install --join-port 0` (servers then join
+    through the dashboard port) or another join port. Then the edge owns
+    443 and the restriction applies; the join and bootstrap ports stay
+    public and are listed as revealing the host. Kubernetes nodes are never
+    restricted (their cluster's ingress owns 80/443), and Kubernetes
+    environments' ingress does not trust Cloudflare's headers yet:
+    allowlists there see Cloudflare's addresses (documented limit).
+  - **Exposure report.** `GET /servers/{id}/origin` and
+    `GET /instance/origin` list what reveals an address: names Cloudflare
+    does not proxy, sslip.io-style names, ports published straight through
+    the edge, public databases' domains, the join endpoint, 80/443 still
+    open to everyone (and why), an unmanaged host firewall; for the
+    instance: panel domain or ingress host name not proxied, sslip.io-style
+    names on.
+  - **Interim state, for the later phases.** Cloudflare's ranges are the
+    built-in list (`kubeify_core::routing::cloudflare_ips`, same as
+    `GET /client/v4/ips` on 2026-12-11), read through one function,
+    `routing::origin::cloudflare_ranges`, which the connection's daily
+    fetch (n76) replaces, calling `routing::origin::ranges_changed` (every
+    document's hash changes: edges and firewalls are re-planned). "Behind
+    Cloudflare" is the setting (`routing::origin::behind_cloudflare`;
+    n78 adds "a name is proxied through a connection"), and a name is
+    proxied when the instance is behind Cloudflare and it is not an
+    sslip.io-style name (`routing::origin::name_proxied`; n78 uses each
+    managed record's proxied flag). The planner takes a per-name `proxied`
+    input, so only those functions change.
+  - **Compatibility.** The section is left out of documents when unset, so
+    no existing document's hash changes on upgrade. Agents of earlier
+    releases ignore it: their edges keep seeing Cloudflare's addresses as
+    clients and their firewalls stay open (the report says "agent too
+    old").

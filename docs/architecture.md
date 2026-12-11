@@ -1645,6 +1645,33 @@ basic auth → named middlewares → strip prefix → headers. A route's
 `web`/`websecure` once routed) to the public TCP/UDP set, like Phase 3
 published ports; installs already list 80/443.
 
+**Behind Cloudflare** (n77, `kubeify_core::routing::origin`,
+`routing::origin`, `api::origin`).
+
+```text
+ routing_settings.behind_cloudflare ─┐   routing::origin::cloudflare_ranges (built-in list;
+ servers.cloudflare_only ────────────┤       the n76 fetch replaces it, then ranges_changed → kick_all)
+ the document's names (own, forwarded,│
+   panel), proxied? (name_proxied)  ──┴─▶ origin::plan ─▶ ServerRouting.cloudflare
+                                                         { ranges, firewall_only }
+ agent: edge static args  --entrypoints.{web,websecure,meshsecure}.forwardedheaders.trustedips
+        edge routers      d-<id>-tls / -web (… && !ClientIP(cf), strip CF-Connecting-IP …)
+                          d-<id>-tls-cf / -web-cf (… && ClientIP(cf), sanitize X-Forwarded-*,
+                          allowlists/rate limits: ipStrategy.excludedIPs = cf)
+                          f-…-web(-cf), f-…-relay(-cf) the same before the mesh hop
+        firewall plan     reads edge/routing.json + edge/web-ports.json on every refresh
+                          (each EdgeApplyRouting refreshes it): OriginOnly{tcp, v4, v6}
+ server: CloudflareTrust (every instance, 30 s + on save) ─▶ client_ip_behind:
+         CF-Connecting-IP when the trusted proxies' address is Cloudflare's
+```
+
+`document()` builds the section last, from the finished document
+(`origin::served_names`), so a name forwarded from another server counts for
+`auto`; `GET /servers/{id}/origin` and `GET /instance/origin` rebuild the
+documents to report blockers and exposures. The section is omitted when
+unset (`skip_serializing_if`), so documents of instances not behind
+Cloudflare keep their hashes; agents announce `routing_cloudflare_origin`.
+
 **Extension points.** `kubeify_core::routing::traefik` for new middlewares
 (one function, snapshot tests), `ServerRouting` for new per-server sections,
 `routing::sync_server` for new triggers. Kubernetes mode (Phase 6) renders
