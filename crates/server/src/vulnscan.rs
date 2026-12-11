@@ -23,6 +23,9 @@
 //!            their last scan, with results nothing points at
 //! ```
 //!
+//! `deploy.auto_image_scans=false` (test harnesses) keeps only the API's
+//! requests: nothing is requested after deploys or on schedule.
+//!
 //! Docker mode only: Kubernetes-mode images live in the cluster's
 //! container runtime, not in a Docker Engine the agent can save from.
 //! A server that cannot scan (agent without `image_scan_platform`: "needs a
@@ -134,9 +137,13 @@ pub fn release_images(image_digest: Option<&str>, config: &Value) -> Vec<Release
 }
 
 /// Asks for scans of a release that just succeeded (Docker mode; skipped
-/// when scanning is off). Runs in the background: never delays or fails
-/// the deploy.
+/// when scanning is off, or automatic scans are off in the configuration:
+/// `deploy.auto_image_scans`). Runs in the background: never delays or
+/// fails the deploy.
 pub fn after_deploy(state: &AppState, deployment: kubeify_core::DeploymentId) {
+    if !state.config.deploy.auto_image_scans {
+        return;
+    }
     let state = state.clone();
     tokio::spawn(async move {
         if let Err(e) = request_release(&state, deployment).await {
@@ -284,26 +291,30 @@ async fn run(state: AppState, leadership: Leadership) {
     );
 }
 
-/// Requests rescans of running images older than the interval and drops
-/// scans of images nothing runs any more.
+/// Requests rescans of running images older than the interval (unless
+/// automatic scans are off: `deploy.auto_image_scans`) and drops scans of
+/// images nothing runs any more.
 async fn schedule(state: &AppState) -> Result<(), kubeify_core::Error> {
     let policy = db::policy(&state.pool).await?;
     let before =
         OffsetDateTime::now_utc() - time::Duration::hours(i64::from(policy.interval_hours));
+    let auto = state.config.deploy.auto_image_scans;
     let mut current: BTreeSet<(String, Uuid)> = BTreeSet::new();
     for r in db::current_releases(&state.pool, None, None).await? {
         if is_kubernetes(&r.config) {
             continue;
         }
         for img in release_images(r.image_digest.as_deref(), &r.config) {
-            db::request(
-                &state.pool,
-                &img.digest,
-                &img.reference,
-                r.server_id,
-                Some(before),
-            )
-            .await?;
+            if auto {
+                db::request(
+                    &state.pool,
+                    &img.digest,
+                    &img.reference,
+                    r.server_id,
+                    Some(before),
+                )
+                .await?;
+            }
             current.insert((img.digest, r.server_id));
         }
     }

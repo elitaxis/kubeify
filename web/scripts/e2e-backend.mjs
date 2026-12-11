@@ -144,6 +144,9 @@ export async function start() {
     // Self-update (Phase 8): no release checks against GitHub from tests; the suite uploads a
     // release signed with a key generated for this run (scripts/selfupdate-fixture.mjs).
     KUBEIFY_UPDATES_ENABLED: process.env.KUBEIFY_UPDATES_ENABLED ?? "false",
+    // No image scans after deploys or on schedule (an agent would pull Trivy and download its ~2 GB database).
+    // "Scan again" in the dashboard still queues one, which the security spec relies on.
+    KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS: process.env.KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS ?? "false",
     KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE: writeSelfupdateFixture(path.join(stateDir, "selfupdate")).publicKey,
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })

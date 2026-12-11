@@ -220,6 +220,9 @@ async fn main() {
             format!("127.0.0.1:{ctl}"),
         ),
         ("KUBEIFY_DEPLOY_EDGE_WEB_PORT", edge_web.to_string()),
+        // No image scans after deploys: the agent would pull Trivy and
+        // download its ~2 GB database.
+        ("KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS", "false".to_owned()),
         (
             "KUBEIFY_DEPLOY_EDGE_WEBSECURE_PORT",
             edge_websecure.to_string(),

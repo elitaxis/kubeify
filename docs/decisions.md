@@ -3049,3 +3049,18 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   treatment, four decorative resource tiles in the canvas's own style, was
   tried side by side and rejected by the owner: made-up tiles on a sign-in
   page look like someone else's project.
+
+- <a id="n75"></a>**2026-12-10, spec §9 (dependency updates): automatic image
+  scans can be turned off in the configuration, and test harnesses do.**
+  `deploy.auto_image_scans` (default `true`, so installations behave as
+  before) decides whether the server requests scans on its own, after each
+  successful deploy and on the scanning policy's schedule ([n72](#n72)).
+  Off, only scans asked for from the dashboard or the API (`Scan again`)
+  run; retention of old results is unchanged. The Rust test harness, the
+  web e2e backend and the core-flows runtime set it to `false`: every test
+  that deployed through a real agent otherwise started a Trivy pull and a
+  ~2 GB database download into the `kubeify-vulndb` volume, which CI's
+  leftover check (rightly) reported. It is a configuration key, not a
+  second policy switch in the dashboard: the policy stays the one place an
+  admin turns scanning on and off. The agent's scanner test removes a
+  database volume it created unless `KUBEIFY_TEST_KEEP_VULNDB=1`.

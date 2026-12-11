@@ -70,6 +70,10 @@ pub async fn start_with_key(
         ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1h"),
         // No release checks against GitHub from tests (self-update, Phase 8).
         ("KUBEIFY_UPDATES_ENABLED", "false"),
+        // No image scans after deploys or on schedule: the agent would pull
+        // Trivy and download its ~2 GB database (and leave the
+        // `kubeify-vulndb` volume). Scans asked for through the API still run.
+        ("KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS", "false"),
         // Never a real CA from tests: certificate orders fail fast against a
         // closed local port unless a test points them at Pebble.
         (

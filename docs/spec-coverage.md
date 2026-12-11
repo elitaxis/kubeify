@@ -300,7 +300,7 @@ They are on the [owner checklist](owner-checklist.md).
 | One server at a time across a cluster | Done | per-group concurrency | [n31](decisions.md#n31) |
 | Server health: CPU, memory, disk, Docker disk, prune with a preview | Done | server Overview; prune plan | [n31](decisions.md#n31) |
 | Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; `hostmaint_auto.rs`, phase-8 `security.spec.ts` | [n70](decisions.md#n70) |
-| Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n71](decisions.md#n71), [n72](decisions.md#n72) |
+| Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n71](decisions.md#n71), [n72](decisions.md#n72), [n75](decisions.md#n75) |
 
 ## 10. Guardrails
 
