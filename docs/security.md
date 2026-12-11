@@ -1287,6 +1287,14 @@ decides. Everything below produces that identity.
   user.
 - Account recovery revokes them: a password reset and `admin reset` revoke
   every live token of the user; "sign out everywhere" can.
+- **Limited to one resource** (n79, `resource_id`): the token grants
+  nothing on any other target — `permissions_at` is empty and the target
+  invisible (`404`) everywhere else, no instance permissions at all — and
+  may only carry resource-level permissions the user holds on that
+  resource (checked at creation and, as for every token, intersected with
+  the user's grants at each request). It is what an app embeds to manage
+  its customers' domains (`custom_hostname:manage`): leaked, it can add or
+  remove that app's customer domains (within the caps) and nothing else.
 
 ### Abuse protection
 
@@ -2662,6 +2670,43 @@ DNS credentials.
   `architecture.md`), before outages (spec §10). A routed name whose first
   order failed three times raises one `certificate.issue_failed`
   notification (until it is issued).
+
+## Customer domains (Cloudflare for SaaS, n79)
+
+- **No certificate for customers' names.** Cloudflare connects to the
+  app's own domain (the custom origin: SNI = that name) with the customer's
+  name as `Host`; route from any server passes TLS by SNI to the app's
+  server, which presents the app's certificate. Customer names exist only
+  in the app's HTTP router rules, in the same router as the origin name, so
+  they share its TLS options (Traefik's `421` domain-fronting check passes)
+  and never become TLS names, certificate orders or passthrough routers.
+  A client that sends a customer's name as `Host` straight to a server
+  reaches the same app it would through Cloudflare, nothing else.
+- **Names.** A customer domain takes the same hostname locks and the same
+  instance-name check as a domain: never the panel's name, the public base
+  URL's host, an instance or org wildcard base, a name under another org's
+  wildcard or base, a name any org routes as a domain or redirect, or
+  another customer domain (unique across the instance); and a domain can
+  never take a customer domain's name. Ownership of a customer's name is
+  proved to Cloudflare (CNAME or TXT pre-validation), not to Kubeify: an
+  org can reserve a name it does not own inside Kubeify (as with domains,
+  see "Domains"), but Cloudflare only sends it traffic once the name's
+  owner points it at the zone.
+- **Who.** Switching on/off and choosing the zone and origin need
+  `domain:manage` on the resource; the connection must be the resource's
+  org's (instance connections: instance admins only). Customer domains need
+  `custom_hostname:manage` (reads also `resource:read`). Caps per resource
+  and org bound what a leaked app token can cost at Cloudflare ($0.10 per
+  domain beyond 100). Every change is audited.
+- **Cloudflare objects.** Kubeify only removes what it created: custom
+  hostnames of its rows, the fallback origin only while it is still the one
+  Kubeify set, and its fallback record only while it carries Kubeify's
+  marker. Removal is retried until Cloudflare confirms it; deleting an app
+  removes its customer domains there; deleting an org does not (documented
+  limit).
+- **Visitors' addresses.** Customer traffic always comes from Cloudflare;
+  the setup check asks for "Behind Cloudflare" (n77) so allowlists and rate
+  limits see the visitor.
 
 ## Cloudflare connections (n76)
 
