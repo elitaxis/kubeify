@@ -208,6 +208,30 @@ during a quiet period: the lock lasts only as long as the build.
 `NOT VALID` first, then `VALIDATE CONSTRAINT` in a later migration, so the
 long scan doesn't hold an exclusive lock.
 
+**Locks during an upgrade.** An `ALTER TABLE` that takes an ACCESS
+EXCLUSIVE lock (swapping a `CHECK`, adding a constraint, even `NOT
+VALID`) waits for every open transaction on the table, and while it
+waits every later read and write of the table queues behind it. On a
+table ordinary traffic writes (deployment requests: approvals; host
+update runs: the host-maintenance leader), keep each such step in its
+own short migration that starts with `SET LOCAL lock_timeout = '5s';`
+and does nothing slow: it then gives up after 5 s instead of stalling
+traffic, its transaction rolls back (nothing recorded), and the runner
+(`kubeify_db::migrate`) runs it again after a pause, for up to 2 minutes
+(`LOCK_CONFLICT_RETRY`), still under the migration lock; after that the
+start (or update step) fails and the next one tries again. Validation
+(`VALIDATE CONSTRAINT`, SHARE UPDATE EXCLUSIVE: reads and writes go on)
+and backfills (row locks; give them the same `lock_timeout`) go in later
+migrations, each its own transaction. To widen a state `CHECK` in place:
+`DROP CONSTRAINT` and `ADD CONSTRAINT … NOT VALID` under the same name in
+one migration (the table is never unconstrained, and the new values are
+writable before any backfill uses them), then `VALIDATE CONSTRAINT`, then
+the backfill (`20280128120000`–`…120002`; `crates/db/tests/migrations.rs`
+checks that a read gets through while such a migration waits). Only
+transactional migrations are retried; a `-- no-transaction` file never
+sets a `lock_timeout` (an interrupted concurrent build leaves an invalid
+index, see above).
+
 **Add a state/enum value**: states are `TEXT` + `CHECK`, not Postgres enums.
 Widen the `CHECK` in release N; start *writing* the new value only in N+1, so
 release N-1 never reads a value it doesn't understand. The exception is a

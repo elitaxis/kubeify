@@ -2502,8 +2502,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   stack) during a rolling upgrade; deployments started when a request is
   approved use it too. Its deployment request waits as `pending_guarded`,
   then `approved_guarded` (Sol review R4 K1; migration
-  `20280128120000`), states the previous release's approval endpoint
-  (which decides `pending` requests only) and housekeeping dispatcher
+  `20280128120000`, which swaps the state `CHECK` for a `NOT VALID` widened
+  one under `lock_timeout = 5s` so approvals never queue behind it for
+  long; `…120001` validates it and `…120002` moves older open requests,
+  each in its own transaction, Sol R5), states the previous release's
+  approval endpoint (which decides `pending` requests only) and housekeeping dispatcher
   (which starts `approved` ones only, through `deploy.run`) never match;
   the API, the UI and notifications show them as `pending` / `approved`,
   and only upgraded instances approve, start, expire or cancel one. Like
@@ -2808,7 +2811,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     migration builds its two partial indexes in its transaction, not
     `CONCURRENTLY`: `host_update_runs` holds one row per update or reboot
     run (hundreds, not millions), so the build holds the table's lock for
-    milliseconds, and only host-maintenance writers wait.
+    milliseconds, and only host-maintenance writers wait. Its locks are
+    bounded (Sol R5): it runs with `lock_timeout = 5s`, so behind an open
+    transaction it gives up after 5 s instead of queueing the leader's
+    writes, and the migration runner tries it again (for up to 2 minutes);
+    the widened `CHECK` is added `NOT VALID` and validated by the next
+    migration (`20280125120001`, SHARE UPDATE EXCLUSIVE, writes go on).
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does

@@ -100,6 +100,117 @@ async fn tolerates_migrations_from_a_newer_release() {
     assert!(report.applied.is_empty());
 }
 
+/// Sol R5: the migrations that swap a state constraint on a table written
+/// by ordinary traffic (`deployment_requests`: approvals; `host_update_runs`:
+/// the host maintenance leader) wait at most their `lock_timeout` behind an
+/// open transaction, so the reads and writes queued behind their ACCESS
+/// EXCLUSIVE request go on; the runner tries again and applies them (the
+/// constraint then validated) once the transaction ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn constraint_swaps_never_stall_traffic_behind_an_open_transaction() {
+    use std::borrow::Cow;
+    use std::time::Instant;
+
+    init_tracing();
+    for (version, table, constraint) in [
+        (
+            20_280_125_120_000_i64,
+            "host_update_runs",
+            "host_update_runs_state_check",
+        ),
+        (
+            20_280_128_120_000,
+            "deployment_requests",
+            "deployment_requests_state_check",
+        ),
+    ] {
+        let db = TestDatabase::start().await.unwrap();
+        let mut before = migrator();
+        let older: Vec<_> = before
+            .iter()
+            .filter(|m| m.version < version)
+            .cloned()
+            .collect();
+        before.migrations = Cow::Owned(older);
+        kubeify_db::migrate::run_with(&db.pool, Duration::from_secs(60), before)
+            .await
+            .unwrap();
+
+        // A transaction that read the table and stays open.
+        let mut holder = PgConnection::connect(&db.url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "BEGIN; SELECT count(*) FROM {table}"
+        )))
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+        let pool = db.pool.clone();
+        let upgrade = tokio::spawn(async move {
+            kubeify_db::migrate::run_with(&pool, Duration::from_secs(60), migrator()).await
+        });
+        // The migration queues for its lock behind the open transaction.
+        let mut probe = PgConnection::connect(&db.url).await.unwrap();
+        let waiting = Instant::now();
+        loop {
+            let queued: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                 WHERE relation = $1::regclass AND NOT granted)",
+            )
+            .bind(table)
+            .fetch_one(&mut probe)
+            .await
+            .unwrap();
+            if queued {
+                break;
+            }
+            assert!(
+                waiting.elapsed() < Duration::from_secs(30),
+                "{table}: the migration never waited for its lock"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Ordinary traffic still gets through while the transaction stays
+        // open: it waits at most the migration's lock_timeout (5 s), never
+        // until the transaction ends.
+        let mut traffic = PgConnection::connect(&db.url).await.unwrap();
+        let read = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .execute(&mut traffic),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{table}: a read stalled behind the migration"))
+        .unwrap();
+        assert!(read.elapsed() < Duration::from_secs(20));
+        assert!(
+            !upgrade.is_finished(),
+            "{table}: the migration waits for the transaction"
+        );
+
+        // The transaction ends: the runner tries again and applies it.
+        sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(120), upgrade)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(report.applied.contains(&version), "{table}: {report:?}");
+        let valid: bool = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint
+              WHERE conname = $1 AND conrelid = $2::regclass",
+        )
+        .bind(constraint)
+        .bind(table)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(valid, "{constraint} validated by the later migration");
+    }
+}
+
 /// Sol R3 F4 / R4 L4: an index an interrupted `CREATE INDEX CONCURRENTLY`
 /// left invalid (which `IF NOT EXISTS` skips, also after sqlx recorded the
 /// migration as applied), or one that is missing, is built again by the

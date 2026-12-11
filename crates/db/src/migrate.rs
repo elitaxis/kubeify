@@ -201,7 +201,23 @@ async fn migrate_locked(
     // `run_direct` instead of `run`: `run(&mut PgConnection)` hits a
     // higher-ranked `Acquire` lifetime bug that makes the future unusable in
     // `tokio::spawn` (sqlx documents `run_direct` as the workaround).
-    let outcome = migrator.run_direct(None, conn, false).await;
+    let retry_until = Instant::now() + LOCK_CONFLICT_RETRY;
+    let mut pause = Duration::from_secs(1);
+    let outcome = loop {
+        let outcome = migrator.run_direct(None, conn, false).await;
+        match &outcome {
+            Err(e) if Instant::now() < retry_until && gave_up_on_a_lock(e, &migrator) => {
+                tracing::warn!(
+                    error = %e,
+                    "a migration gave up waiting for a table lock (an open transaction holds \
+                     it); trying again"
+                );
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(10));
+            }
+            _ => break outcome,
+        }
+    };
     let after = applied_versions(conn).await;
     let _unlocked = sqlx::query_scalar!(
         r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
@@ -220,6 +236,25 @@ async fn migrate_locked(
         tracing::info!(?applied, "applied database migrations");
     }
     Ok(MigrationReport { applied })
+}
+
+/// How long [`run_with`] keeps trying a migration again that gave up on a
+/// table lock (Sol R5): a migration that takes a strong lock on a hot table
+/// sets a short `lock_timeout` (docs/migrations.md, "Locks during an
+/// upgrade"), so it never queues ordinary traffic behind an open
+/// transaction for long. Its transaction rolled back (nothing recorded),
+/// so running it again is safe.
+pub const LOCK_CONFLICT_RETRY: Duration = Duration::from_secs(120);
+
+/// Whether `e` is a transactional migration that hit its `lock_timeout`
+/// (`lock_not_available`).
+fn gave_up_on_a_lock(e: &sqlx::migrate::MigrateError, migrator: &Migrator) -> bool {
+    let sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), version) = e
+    else {
+        return false;
+    };
+    db.code().as_deref() == Some("55P03")
+        && migrator.iter().any(|m| m.version == *version && !m.no_tx)
 }
 
 /// The index a `-- no-transaction` migration builds with `CREATE [UNIQUE]
