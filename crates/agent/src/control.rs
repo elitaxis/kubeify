@@ -160,13 +160,18 @@ pub async fn run(
     // Per-org BuildKit daemons: stop idle ones, drop the least recently
     // used orgs' state beyond the cap (and the shared builder of earlier
     // releases).
-    tokio::spawn(crate::docker::build::builder_sweeper(rt, stop.clone()));
+    tokio::spawn(crate::docker::build::builder_sweeper(
+        rt.clone(),
+        stop.clone(),
+    ));
     // k3s nodes: the HTTP-01 relay for the cluster's Traefik (runs only
     // when `k3s.json` lists the control plane's responders).
     tokio::spawn(crate::acme_relay::run(
         paths.state_dir.clone(),
         stop.clone(),
     ));
+    // The page unknown host names get from the edge (decision n65).
+    tokio::spawn(crate::not_found::run(rt, stop.clone()));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control
@@ -619,6 +624,13 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // Mesh entrypoints, forwarding, named middlewares and backend
         // options in routing documents.
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),
+        // `ImageScan` (vulnerability scans of local images), reporting
+        // the platform image scanned.
+        kubeify_core::vulnscan::CAPABILITY.to_owned(),
+        kubeify_core::vulnscan::VERIFIED_CAPABILITY.to_owned(),
+        // `HostUpdateApply` honours the runtime refusal and drain and the
+        // write deadline, and commits exactly the resolved transaction.
+        kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY.to_owned(),
     ];
     caps.extend(mesh.capabilities());
     caps

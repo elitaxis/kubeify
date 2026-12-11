@@ -31,7 +31,7 @@ import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
 
-export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "settings"
+export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "security" | "settings"
 
 export interface ResourceContextValue {
   resource: Resource
@@ -191,7 +191,12 @@ export function ResourceFrame({
   panel?: PanelChrome
   children: (tab: string) => ReactNode
 }) {
-  const tabs = panel ? RESOURCE_TABS.map((label) => ({ value: label.toLowerCase(), label, href: panel.tabHref(label.toLowerCase()) })) : tabsFrom(RESOURCE_TABS, hrefBase)
+  const tabs = panel
+    ? RESOURCE_TABS.map((label) => {
+        const tabValue = label.toLowerCase()
+        return { value: tabValue, label, href: panel.tabHref(tabValue), attentionHref: resourceHref(value.resource.id, tabValue === "overview" ? undefined : tabValue) }
+      })
+    : tabsFrom(RESOURCE_TABS, hrefBase)
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
@@ -496,6 +501,9 @@ function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) =
           ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: href("terminal"), icon: SquareTerminal, keywords: ["shell", "exec", "console"] }]
           : []),
         { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: href("environment"), keywords: ["env", "secrets", "variables"] },
+        ...(resource.kind !== "volume"
+          ? [{ kind: "link" as const, id: "resource:security", label: `${resource.name} vulnerabilities`, href: href("security"), keywords: ["security", "cve", "scan", "patch"] }]
+          : []),
         { kind: "link", id: "resource:settings", label: `${resource.name} settings`, href: href("settings") },
       ],
     }),

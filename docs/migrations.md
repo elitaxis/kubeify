@@ -151,6 +151,50 @@ tables (`audit_log`, `jobs`, `sessions`, `server_events`, `server_metrics`,
 `deployments`, `deployment_logs`) in migrations
 after `20261219153000`.
 
+**Interrupted concurrent index builds.** A `CREATE INDEX CONCURRENTLY`
+that is interrupted (the server stopped, the connection dropped, a
+deadlock or a unique violation) leaves the index behind marked invalid
+(`pg_index.indisvalid = false`): Postgres keeps updating it but never uses
+it, and `IF NOT EXISTS` skips it on a retry. If sqlx recorded the
+migration as failed, the next start runs it again; if it recorded success
+(the build broke after the statement returned, or the index was marked
+invalid later), it never would. An index can also be missing entirely
+(dropped by hand, or a rebuild that failed after its drop). So a few
+seconds after each start, a background task checks the index of each
+applied `-- no-transaction` migration that builds one with `CREATE
+[UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS <name>` (unless a later
+migration drops it on purpose; while a newer release's migrations are
+applied, missing ones are left alone, as one of those may drop it): an
+invalid one is dropped (`DROP INDEX
+CONCURRENTLY`) and built again from its migration, a missing one is built,
+each with a warning in the log.
+
+The check runs outside the migration lock, on its own connection, so it
+never holds up a starting instance or another instance's migrations
+(Sol R4 L4). It is a schema change, so only an instance that runs
+migrations (`database.run_migrations`, the default) checks; with
+migrations turned off nothing is built (Sol R5). Only one instance runs
+it at a time: it takes a non-blocking advisory lock (`kubeify.index_repair`), and an instance that
+does not get it skips the check. Each statement runs with `lock_timeout =
+30s` (a concurrent build waits for transactions that started before it;
+one that stays open past that makes the build fail rather than wait) and
+`statement_timeout = 30min`. A failure never stops the server (queries
+work without the index, only slower): it is logged as an error naming the
+index, and the next start tries again. Recover by hand during a quiet
+period:
+
+```sql
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE NOT i.indisvalid;                         -- which indexes are invalid
+DROP INDEX CONCURRENTLY IF EXISTS <name>;       -- outside a transaction
+-- then run the CREATE INDEX CONCURRENTLY statement of its migration file
+-- (crates/db/migrations/), or just restart Kubeify, which does the same
+```
+
+Do not delete the migration's row from `_sqlx_migrations` to force a
+re-run: the check above covers it, and a re-run of anything else in the
+file would not be idempotent.
+
 `20261219153000_activity_and_control_route.sql` predates that test and
 builds `audit_log_project_time_idx` without `CONCURRENTLY`. That holds a
 `SHARE` lock on `audit_log` (reads continue; audited writes wait) for the
@@ -166,14 +210,49 @@ during a quiet period: the lock lasts only as long as the build.
 `NOT VALID` first, then `VALIDATE CONSTRAINT` in a later migration, so the
 long scan doesn't hold an exclusive lock.
 
+**Locks during an upgrade.** An `ALTER TABLE` that takes an ACCESS
+EXCLUSIVE lock (swapping a `CHECK`, adding a constraint, even `NOT
+VALID`) waits for every open transaction on the table, and while it
+waits every later read and write of the table queues behind it. On a
+table ordinary traffic writes (deployment requests: approvals; host
+update runs: the host-maintenance leader), keep each such step in its
+own short migration that starts with `SET LOCAL lock_timeout = '5s';`
+and does nothing slow: it then gives up after 5 s instead of stalling
+traffic, its transaction rolls back (nothing recorded), and the runner
+(`kubeify_db::migrate`) runs it again after a pause, for up to 2 minutes
+(`LOCK_CONFLICT_RETRY`), still under the migration lock; after that the
+start (or update step) fails and the next one tries again. Validation
+(`VALIDATE CONSTRAINT`, SHARE UPDATE EXCLUSIVE: reads and writes go on)
+and backfills (row locks; give them the same `lock_timeout`) go in later
+migrations, each its own transaction. To widen a state `CHECK` in place:
+`DROP CONSTRAINT` and `ADD CONSTRAINT … NOT VALID` under the same name in
+one migration (the table is never unconstrained, and the new values are
+writable before any backfill uses them), then `VALIDATE CONSTRAINT`, then
+the backfill (`20280128120000`–`…120002`; `crates/db/tests/migrations.rs`
+checks that a read gets through while such a migration waits). Only
+transactional migrations are retried; a `-- no-transaction` file never
+sets a `lock_timeout` (an interrupted concurrent build leaves an invalid
+index, see above).
+
 **Add a state/enum value**: states are `TEXT` + `CHECK`, not Postgres enums.
 Widen the `CHECK` in release N; start *writing* the new value only in N+1, so
-release N-1 never reads a value it doesn't understand.
+release N-1 never reads a value it doesn't understand. The exception is a
+state written at once **so that** release N-1 does not match it: automatic
+host update runs wait as `queued_guarded` (n70) and image updates'
+deployment requests as `pending_guarded` / `approved_guarded` (n68), so an
+older instance's scheduler, approval endpoint or dispatcher never starts
+them through a path without their safeguards. Such a migration says what
+the previous release still does with the rows (lists them, at most) and a
+test runs the previous release's statements against one.
 
 **New job kinds**: a job kind is part of the schema contract. Old workers
 ignore kinds they have no handler for (they only claim registered kinds), so
 enqueue a new kind only once every running release can handle it, or accept
-that it waits until they are replaced.
+that it waits until they are replaced. Conversely, a new kind keeps work away from
+older workers that would do it wrongly: guarded host updates
+(`host_update.guarded`) and image update deployments (`deploy.image_update`,
+whose pinned digests a `deploy.run` worker of the previous release ignores)
+wait for a worker of the release that queued them.
 
 ### Forbidden in a single release
 

@@ -84,6 +84,10 @@ pub struct DrainPlan {
     pub confirm_required: bool,
     /// Plain-language notes (control-plane host, outage, …).
     pub notes: Vec<String>,
+    /// Started by the automatic security updates policy (security
+    /// packages only; never a reboot).
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 fn invalid(field: &str, code: &str, message: String) -> CoreError {
@@ -213,10 +217,56 @@ pub async fn update(
         ));
     }
     wanted.sort_by_key(|i| Component::parse(&i.component).map_or(99, Component::order));
+    if let Some(only) = os_packages
+        && let Some(os) = wanted
+            .iter()
+            .find(|i| i.component == Component::Os.as_str())
+        && let Some(bad) = only
+            .iter()
+            .find(|n| !os.packages.iter().any(|p| &p.name == *n))
+    {
+        return Err(invalid(
+            "os_packages",
+            "unknown_package",
+            format!("{bad} has no update among this server's OS packages"),
+        ));
+    }
+    let picks: Vec<Pick<'_>> = wanted
+        .into_iter()
+        .map(|item| Pick {
+            item,
+            only: (item.component == Component::Os.as_str())
+                .then(|| os_packages.map(|o| o.iter().cloned().collect()))
+                .flatten(),
+        })
+        .collect();
+    build(state, server, m, &picks).await
+}
 
+/// An item of a run, limited to some of its packages (`None`: all).
+#[derive(Debug, Clone)]
+pub struct Pick<'a> {
+    /// The item.
+    pub item: &'a UpdateItemView,
+    /// Only these packages.
+    pub only: Option<BTreeSet<String>>,
+}
+
+/// The run items and drain plan of `picks` (sorted by component order).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn build(
+    state: &AppState,
+    server: &Server,
+    m: &Membership,
+    picks: &[Pick<'_>],
+) -> Result<(Vec<RunItem>, DrainPlan), CoreError> {
     let mut items = Vec::new();
     let mut plan = DrainPlan::default();
-    for item in wanted {
+    for pick in picks {
+        let item = pick.item;
         let component = Component::parse(&item.component).unwrap_or(Component::Os);
         let mut packages: Vec<PackageTarget> = item
             .packages
@@ -227,21 +277,8 @@ pub async fn update(
                 to: p.latest.clone(),
             })
             .collect();
-        if component == Component::Os
-            && let Some(only) = os_packages
-        {
-            let only: BTreeSet<&str> = only.iter().map(String::as_str).collect();
-            if let Some(bad) = only
-                .iter()
-                .find(|n| !packages.iter().any(|p| p.name == **n))
-            {
-                return Err(invalid(
-                    "os_packages",
-                    "unknown_package",
-                    format!("{bad} has no update among this server's OS packages"),
-                ));
-            }
-            packages.retain(|p| only.contains(p.name.as_str()));
+        if let Some(only) = &pick.only {
+            packages.retain(|p| only.contains(&p.name));
         }
         match component {
             Component::Docker | Component::Containerd => plan.restarts_docker = true,
@@ -295,6 +332,22 @@ pub async fn update(
     if plan.reboot_after {
         plan.notes.push(
             "The new kernel is only installed. It runs after a reboot, which you start and confirm separately."
+                .into(),
+        );
+    }
+    // An agent before guarded updates (Sol R2 #1) installs what the package
+    // manager resolves at that moment: it neither stops workloads for a
+    // runtime pulled in as a dependency nor stops at the window's end.
+    let packages = items
+        .iter()
+        .any(|i| !matches!(i.component.as_str(), "k3s" | "traefik") && !i.packages.is_empty());
+    if packages
+        && !super::auto::guarded_agents(state)
+            .await?
+            .contains(&server.id.as_uuid())
+    {
+        plan.notes.push(
+            "This server's agent is older than the control plane: it does not check what the update pulls in (a Docker Engine or container runtime update would not stop workloads first) and does not stop at the end of a maintenance window. Update the agent first."
                 .into(),
         );
     }

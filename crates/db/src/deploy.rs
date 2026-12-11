@@ -141,6 +141,27 @@ pub async fn insert_resource(
     .await?)
 }
 
+/// Resources by ID (deleted ones included; missing ones are left out).
+pub async fn get_resources<'e>(
+    e: impl PgExecutor<'e>,
+    ids: &[ResourceId],
+) -> Result<Vec<Resource>, DbError> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+    Ok(sqlx::query_as!(
+        Resource,
+        r#"SELECT id AS "id: ResourceId", org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId", kind, slug, name, description,
+           server_id AS "server_id: ServerId", placement, spec, registry_auth, registry_username,
+           registry_server, desired_state, current_deployment_id AS "current_deployment_id: DeploymentId",
+           status, status_at, created_by AS "created_by: UserId", created_at, updated_at, deleted_at,
+           purge_after
+           FROM resources WHERE id = ANY($1)"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// A resource by ID (deleted ones included).
 pub async fn get_resource<'e>(
     e: impl PgExecutor<'e>,
@@ -1624,6 +1645,25 @@ pub async fn active_deployment<'e>(
     .await?)
 }
 
+/// How many replicas the resource runs now: those of its latest
+/// successful deployment that ran containers (a release, or a scale,
+/// restart or start of it; a stop runs none). `None` before the first.
+/// Saved but undeployed settings never count.
+pub async fn applied_replicas<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Option<i32>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT replicas FROM deployments
+           WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'
+           ORDER BY number DESC
+           LIMIT 1"#,
+        resource as ResourceId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// Links the job running a deployment.
 pub async fn set_deployment_job<'e>(
     e: impl PgExecutor<'e>,
@@ -2032,7 +2072,9 @@ pub async fn prune_deployments<'e>(
                                  WHERE w.resource_id = $1
                                    AND d.id IN (w.release_id, w.deployment_id, w.standby_release_id))
                  AND NOT EXISTS (SELECT 1 FROM deployment_requests q
-                                 WHERE q.resource_id = $1 AND q.state IN ('pending', 'approved')
+                                 WHERE q.resource_id = $1
+                                   AND q.state IN ('pending', 'approved', 'pending_guarded',
+                                                   'approved_guarded')
                                    AND d.id IN (q.rollback_to, q.release_id,
                                                 q.source_deployment_id, q.base_deployment_id))
                  AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s

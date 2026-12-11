@@ -20,6 +20,10 @@ impl LockKey {
     /// Lock serializing schema migrations across instances.
     pub const MIGRATIONS: Self = Self::named("kubeify.migrations");
 
+    /// Lock letting one instance at a time rebuild invalid or missing
+    /// concurrent indexes after startup.
+    pub const INDEX_REPAIR: Self = Self::named("kubeify.index_repair");
+
     /// Derives a stable key from a name with 32-bit FNV-1a. Stable across
     /// builds and platforms (unlike `std` hashers), so every instance and
     /// version agrees on the key.

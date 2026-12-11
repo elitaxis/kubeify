@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { encode } from "uqr"
 import { Button } from "@/components/ui/button"
 import { Copyable, useCopy } from "@/components/ui/copyable"
-import { CodeField, FormField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, CodeField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
@@ -72,6 +72,23 @@ export function RecoveryCodesView({ codes }: { codes: readonly string[] }) {
   )
 }
 
+// The codes with an explicit acknowledgement: closing stays off until they're confirmed saved,
+// because nothing shows them again.
+export function RecoveryCodesStep({ codes, onDone, doneLabel = "Done", size }: { codes: readonly string[]; onDone: () => void; doneLabel?: string; size?: "sm" }) {
+  const [saved, setSaved] = useState(false)
+  return (
+    <div className={styles.codesStep}>
+      <RecoveryCodesView codes={codes} />
+      <CheckboxField label="I’ve saved these codes somewhere safe" checked={saved} onCheckedChange={setSaved} />
+      <div>
+        <Button variant="primary" size={size} disabled={!saved} onClick={onDone}>
+          {doneLabel}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 // Proof for sensitive account changes: the password, an authenticator code or a passkey step-up.
 export type Reauth = { current_password?: string; totp_code?: string; passkey?: { challenge_token: string; credential: object } }
 
@@ -80,12 +97,15 @@ export function TotpSetup({
   start,
   onConfirmed,
   onDone,
+  onCancel,
   doneLabel = "Done",
 }: {
   // Starts enrollment, asking to re-authenticate first when the server wants that.
   start: () => Promise<TotpEnrollment>
   onConfirmed?: () => void
   onDone: () => void
+  // Offered until the code is confirmed; after that only the saved-codes acknowledgement closes the step.
+  onCancel?: () => void
   doneLabel?: string
 }) {
   const [enrollment, setEnrollment] = useState<TotpEnrollment | null>(null)
@@ -131,12 +151,7 @@ export function TotpSetup({
   if (codes) {
     return (
       <div className={styles.flow}>
-        <RecoveryCodesView codes={codes} />
-        <div>
-          <Button variant="primary" onClick={onDone}>
-            {doneLabel}
-          </Button>
-        </div>
+        <RecoveryCodesStep codes={codes} onDone={onDone} doneLabel={doneLabel} />
       </div>
     )
   }
@@ -147,8 +162,13 @@ export function TotpSetup({
         <p className={styles.error} role="alert">
           {error}
         </p>
-        <div>
+        <div className={styles.row}>
           <Button onClick={begin}>Try again</Button>
+          {onCancel ? (
+            <Button variant="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+          ) : null}
         </div>
       </div>
     ) : (
@@ -179,10 +199,15 @@ export function TotpSetup({
         disabled={pending}
         autoFocus
       />
-      <div>
+      <div className={styles.row}>
         <Button variant="primary" type="submit" disabled={pending} aria-busy={pending || undefined}>
           Turn on
         </Button>
+        {onCancel ? (
+          <Button type="button" variant="ghost" onClick={onCancel} disabled={pending}>
+            Cancel
+          </Button>
+        ) : null}
       </div>
     </form>
   )

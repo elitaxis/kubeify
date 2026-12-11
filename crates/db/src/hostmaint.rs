@@ -22,6 +22,10 @@ pub struct Policy {
     pub detect_interval_minutes: i32,
     /// `disk.low` threshold (percent free).
     pub disk_low_percent: i32,
+    /// Install security updates automatically inside maintenance windows.
+    pub auto_security_updates: bool,
+    /// Automatic security updates also update Docker and containerd.
+    pub auto_security_include_docker: bool,
     /// Last change.
     pub updated_at: OffsetDateTime,
 }
@@ -30,7 +34,8 @@ pub struct Policy {
 pub async fn policy<'e>(e: impl PgExecutor<'e>) -> Result<Policy, DbError> {
     Ok(sqlx::query_as!(
         Policy,
-        "SELECT concurrency, detect_interval_minutes, disk_low_percent, updated_at
+        "SELECT concurrency, detect_interval_minutes, disk_low_percent, auto_security_updates,
+                auto_security_include_docker, updated_at
          FROM host_maintenance_policy WHERE id = 1"
     )
     .fetch_one(e)
@@ -38,24 +43,191 @@ pub async fn policy<'e>(e: impl PgExecutor<'e>) -> Result<Policy, DbError> {
 }
 
 /// Replaces the policy.
+#[allow(clippy::too_many_arguments)]
 pub async fn set_policy<'e>(
     e: impl PgExecutor<'e>,
     concurrency: i32,
     detect_interval_minutes: i32,
     disk_low_percent: i32,
+    auto_security_updates: bool,
+    auto_security_include_docker: bool,
     by: Option<Uuid>,
 ) -> Result<(), DbError> {
     sqlx::query!(
         "UPDATE host_maintenance_policy SET concurrency = $1, detect_interval_minutes = $2,
-             disk_low_percent = $3, updated_by = $4, updated_at = now() WHERE id = 1",
+             disk_low_percent = $3, auto_security_updates = $4,
+             auto_security_include_docker = $5, updated_by = $6, updated_at = now()
+         WHERE id = 1",
         concurrency,
         detect_interval_minutes,
         disk_low_percent,
+        auto_security_updates,
+        auto_security_include_docker,
         by
     )
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// A server's or cluster's policy override (`None` fields inherit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Override {
+    /// Automatic security updates.
+    pub auto_security_updates: Option<bool>,
+    /// Also Docker and containerd.
+    pub auto_security_include_docker: Option<bool>,
+}
+
+/// The override of a server or a cluster (exactly one is given).
+pub async fn policy_override<'e>(
+    e: impl PgExecutor<'e>,
+    server: Option<Uuid>,
+    cluster: Option<Uuid>,
+) -> Result<Override, DbError> {
+    let row = sqlx::query!(
+        "SELECT auto_security_updates, auto_security_include_docker
+         FROM host_maintenance_overrides
+         WHERE ($1::uuid IS NOT NULL AND server_id = $1)
+            OR ($2::uuid IS NOT NULL AND cluster_id = $2)",
+        server,
+        cluster
+    )
+    .fetch_optional(e)
+    .await?;
+    Ok(row.map_or_else(Override::default, |r| Override {
+        auto_security_updates: r.auto_security_updates,
+        auto_security_include_docker: r.auto_security_include_docker,
+    }))
+}
+
+/// Sets (or, when both fields inherit, removes) the override of a server
+/// or a cluster (exactly one is given).
+pub async fn set_policy_override<'e>(
+    e: impl PgExecutor<'e>,
+    server: Option<Uuid>,
+    cluster: Option<Uuid>,
+    o: Override,
+    by: Option<Uuid>,
+) -> Result<(), DbError> {
+    if o == Override::default() {
+        sqlx::query!(
+            "DELETE FROM host_maintenance_overrides
+             WHERE ($1::uuid IS NOT NULL AND server_id = $1)
+                OR ($2::uuid IS NOT NULL AND cluster_id = $2)",
+            server,
+            cluster
+        )
+        .execute(e)
+        .await?;
+        return Ok(());
+    }
+    if let Some(server) = server {
+        sqlx::query!(
+            "INSERT INTO host_maintenance_overrides
+                 (id, server_id, auto_security_updates, auto_security_include_docker, updated_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (server_id) DO UPDATE
+                 SET auto_security_updates = EXCLUDED.auto_security_updates,
+                     auto_security_include_docker = EXCLUDED.auto_security_include_docker,
+                     updated_by = EXCLUDED.updated_by, updated_at = now()",
+            Uuid::now_v7(),
+            server,
+            o.auto_security_updates,
+            o.auto_security_include_docker,
+            by
+        )
+        .execute(e)
+        .await?;
+    } else if let Some(cluster) = cluster {
+        sqlx::query!(
+            "INSERT INTO host_maintenance_overrides
+                 (id, cluster_id, auto_security_updates, auto_security_include_docker, updated_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (cluster_id) DO UPDATE
+                 SET auto_security_updates = EXCLUDED.auto_security_updates,
+                     auto_security_include_docker = EXCLUDED.auto_security_include_docker,
+                     updated_by = EXCLUDED.updated_by, updated_at = now()",
+            Uuid::now_v7(),
+            cluster,
+            o.auto_security_updates,
+            o.auto_security_include_docker,
+            by
+        )
+        .execute(e)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Every override: `(server_id, cluster_id, override)`.
+pub async fn policy_overrides<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<(Option<Uuid>, Option<Uuid>, Override)>, DbError> {
+    let rows = sqlx::query!(
+        "SELECT server_id, cluster_id, auto_security_updates, auto_security_include_docker
+         FROM host_maintenance_overrides"
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.server_id,
+                r.cluster_id,
+                Override {
+                    auto_security_updates: r.auto_security_updates,
+                    auto_security_include_docker: r.auto_security_include_docker,
+                },
+            )
+        })
+        .collect())
+}
+
+/// The last automatic security run of a server: `(fingerprint, run)`.
+pub async fn auto_update<'e>(
+    e: impl PgExecutor<'e>,
+    server: Uuid,
+) -> Result<Option<(String, Uuid)>, DbError> {
+    let row = sqlx::query!(
+        "SELECT fingerprint, run_id FROM host_auto_updates WHERE server_id = $1",
+        server
+    )
+    .fetch_optional(e)
+    .await?;
+    Ok(row.map(|r| (r.fingerprint, r.run_id)))
+}
+
+/// Records the automatic security run of a server.
+pub async fn set_auto_update<'e>(
+    e: impl PgExecutor<'e>,
+    server: Uuid,
+    fingerprint: &str,
+    run: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "INSERT INTO host_auto_updates (server_id, fingerprint, run_id) VALUES ($1, $2, $3)
+         ON CONFLICT (server_id) DO UPDATE
+             SET fingerprint = EXCLUDED.fingerprint, run_id = EXCLUDED.run_id, created_at = now()",
+        server,
+        fingerprint,
+        run
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Latest stored detections of live servers: `(server, report)`.
+pub async fn all_scans<'e>(e: impl PgExecutor<'e>) -> Result<Vec<(Uuid, Value)>, DbError> {
+    let rows = sqlx::query!(
+        "SELECT h.server_id, h.report FROM host_update_scans h
+         JOIN servers s ON s.id = h.server_id WHERE s.removed_at IS NULL"
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.server_id, r.report)).collect())
 }
 
 // ---------------------------------------------------------------- scans
@@ -366,7 +538,9 @@ pub struct NewRun<'a> {
     pub plan: &'a Value,
     /// `now` / `window`.
     pub timing: &'a str,
-    /// Initial state (`queued` / `scheduled`).
+    /// Initial state (`queued` / `scheduled`; automatic runs
+    /// `queued_guarded`, a state the previous release's leader does not
+    /// start).
     pub state: &'a str,
     /// Window bounds.
     pub window_start: Option<OffsetDateTime>,
@@ -443,14 +617,15 @@ pub async fn active_run<'e>(e: impl PgExecutor<'e>, server: Uuid) -> Result<Opti
                 steps, log, error_code, error_message, reboot_required, cluster_operation_id,
                 job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at
          FROM host_update_runs
-         WHERE server_id = $1 AND state IN ('scheduled', 'queued', 'running')",
+         WHERE server_id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
         server
     )
     .fetch_optional(e)
     .await?)
 }
 
-/// Runs waiting to start (`scheduled`, `queued`), oldest first.
+/// Runs waiting to start (`scheduled`, `queued`, `queued_guarded`), oldest
+/// first.
 pub async fn waiting_runs<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Run>, DbError> {
     Ok(sqlx::query_as!(
         Run,
@@ -458,7 +633,7 @@ pub async fn waiting_runs<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Run>, DbErro
                 steps, log, error_code, error_message, reboot_required, cluster_operation_id,
                 job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at
          FROM host_update_runs
-         WHERE state IN ('scheduled', 'queued') ORDER BY created_at, id"
+         WHERE state IN ('scheduled', 'queued', 'queued_guarded') ORDER BY created_at, id"
     )
     .fetch_all(e)
     .await?)
@@ -485,7 +660,7 @@ pub async fn set_waiting<'e>(
 ) -> Result<bool, DbError> {
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = $2, window_start = $3, window_end = $4
-         WHERE id = $1 AND state IN ('scheduled', 'queued')",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded')",
         id,
         state,
         window_start,
@@ -501,7 +676,7 @@ pub async fn set_waiting<'e>(
 pub async fn start_run<'e>(e: impl PgExecutor<'e>, id: Uuid, job: Uuid) -> Result<bool, DbError> {
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = 'running', job_id = $2, started_at = now()
-         WHERE id = $1 AND state IN ('scheduled', 'queued') AND cancel_requested_at IS NULL",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded') AND cancel_requested_at IS NULL",
         id,
         job
     )
@@ -567,7 +742,7 @@ pub async fn finish_run<'e>(
     let n = sqlx::query!(
         "UPDATE host_update_runs SET state = $2, error_code = $3, error_message = $4,
              reboot_required = $5, finished_at = now()
-         WHERE id = $1 AND state IN ('scheduled', 'queued', 'running')",
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
         id,
         state,
         code,
@@ -589,9 +764,9 @@ pub async fn request_cancel<'e>(
     Ok(sqlx::query_scalar!(
         "UPDATE host_update_runs
          SET cancel_requested_at = coalesce(cancel_requested_at, now()),
-             state = CASE WHEN state IN ('scheduled', 'queued') THEN 'cancelled' ELSE state END,
-             finished_at = CASE WHEN state IN ('scheduled', 'queued') THEN now() ELSE finished_at END
-         WHERE id = $1 AND state IN ('scheduled', 'queued', 'running')
+             state = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN 'cancelled' ELSE state END,
+             finished_at = CASE WHEN state IN ('scheduled', 'queued', 'queued_guarded') THEN now() ELSE finished_at END
+         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')
          RETURNING state",
         id
     )

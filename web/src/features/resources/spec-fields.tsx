@@ -153,7 +153,7 @@ export function HealthEditor({ value, onChange, errors = {}, defaultPort }: { va
           </FormField>
         </div>
       ) : (
-        <p className={styles.note}>Without a check, a replica counts as healthy once it starts.</p>
+        <p className={styles.note}>Without a check, a replica counts as healthy once it runs and accepts connections on its port (at most a minute).</p>
       )}
     </div>
   )

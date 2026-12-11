@@ -60,7 +60,7 @@ no Node.js process runs in production:
   names first, the way Next.js routes; the same mapping serves
   client-navigation payloads (`.txt`). Pages read the real ids from the
   address (`web/src/lib/route-params.ts`), not from the build's `params`.
-- `/` redirects to `/projects`; unknown paths get the export's `404.html`
+- `/` redirects to `/overview` ([n66](decisions.md#n66)); unknown paths get the export's `404.html`
   with status 404 (HTML, not problem+json); `/api/*` never falls back.
 - **Content-Security-Policy**: every page response gets a fresh nonce, added
   to each `<script>` and script preload as the page is served;
@@ -224,10 +224,10 @@ certificate renewals, mail and notifications behind them.
 | `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
-| `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
+| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
-| `maintenance` | `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
+| `maintenance` | `host_update.guarded`, `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
 | `general` | any kind no class lists (none today; a unit test keeps the table complete) | `jobs.concurrency` (4) | — |
 
 - **Fairness keys.** Enqueuers of tenant work set `jobs.fairness_key`
@@ -648,8 +648,11 @@ The agent converges a resource to N healthy replicas of a release
    through `nc`, reading only the status line: 2xx/3xx are healthy and
    redirects are never followed), command probes inside the replica;
    failures count once per interval after the start period; a replica that
-   exits or restarts fails at once. Failure → the new replicas are removed
-   and the old ones never stopped serving (`kept_previous`);
+   exits or restarts fails at once. Without a health check a replica must
+   run for two seconds and, when it declares a TCP port, accept connections
+   on it (at most 60 s; past that the switch happens with a warning in the
+   log). Failure → the new replicas are removed and the old ones never
+   stopped serving (`kept_previous`);
 5. **switch**: new replicas are reconnected with the service alias (the
    resource slug) and, for published ports, the edge router's backend set
    is replaced and the change confirmed through its API;
@@ -662,6 +665,33 @@ The agent converges a resource to N healthy replicas of a release
 Cancellation is honoured until the switch; afterwards the rollout
 completes. Scale and start keep healthy replicas of the same release and
 config hash and only add or drain the difference.
+
+Every replacement in Docker mode takes this path — deploy, build, compose
+service, redeploy, rollback, restart, variable changes (they ship with a
+deploy), scale, image updates and system redeploys (database TLS
+renewals); [n67](decisions.md#n67) lists each one. Two kinds of workload
+are **stop-first** instead (the old replicas stop after the pull, before
+the new ones start): one-click databases (one server per data volume) and
+host-network apps (their replicas hold the host's ports). Each phase is
+reported as structured progress (`{"stage", "detail", "rollout": {strategy,
+reason, old/new replica counts}}`), which the control plane keeps on the
+deployment's `roll_out` stage (`StageView.rollout`) and the dashboard shows
+live.
+
+**Image updates** ([n68](decisions.md#n68)) are opt-in per resource: the
+maintenance leader queues an `image_update.check` job for each watch that
+is due (interval ± 10 %); the check sends a `HEAD` manifest request for the
+tag the current release was deployed from (through the SSRF guard, with
+the resource's registry credentials) and starts a normal `Deploy` with an
+`image_update` origin when the digest changed. Its deployment (the running
+release re-pinned to the checked digests) runs as a `deploy.image_update`
+job: the same handler as `deploy.run`, under a kind control planes before
+image updates do not claim. In a protected environment its deployment
+request waits as `pending_guarded` / `approved_guarded` (shown as pending /
+approved), states an older instance's approval endpoint and dispatcher
+never match; a dispatch re-checks the release, the watched tags and the
+running replica count under the resource lock, and a skip releases the
+digest set in the transaction that ends the request or deployment.
 
 ```mermaid
 sequenceDiagram
@@ -1548,6 +1578,18 @@ the certificates leader on every confirmation). The wait is bounded: a name
 routed more than 5 minutes ago (`ROUTE_SETTLE`) is ordered regardless. The edge's default
 network is Docker's `bridge`, not a workload network, so the host firewall's
 workload→mesh drop does not apply to it.
+
+**Unknown host names** (n65, `kubeify_agent::not_found`). Every edge
+serving `web`/`websecure` has `kubeify-not-found.yml`: a priority-1 router
+per entrypoint group (`PathPrefix(/)` minus IP-literal hosts) to
+`http://127.0.0.1:9181`, a socket the agent binds inside the edge's own
+network namespace, which answers 404 with a small "This site doesn't
+exist" page. On a control-plane host the installer Traefik's `websecure`
+gets the same router (its own namespace). The agent re-binds after a
+container restart (5 s check, immediate after it recreated the edge) and
+writes the file only once a bind succeeded on the host; the file needs no
+static change, so upgrading the agent installs it without recreating the
+edge.
 
 **Route from any server** (n60, `kubeify_core::routing::forward`). With
 the instance setting on (default) and a mesh, every app server's edge
@@ -2890,12 +2932,17 @@ mechanics to that process.
                   ──▶ host_update_scans → Updates list (+ k3s catalogue,
                       pinned edge image, newest Kubeify release)
                       changed → update.available
- HostUpdateApply  ◀── job host_update.run (one item at a time)
-   save installed versions (apt-get download / dnf download)
+ HostUpdateApply  ◀── job host_update.guarded (one item at a time)
+   resolve the transaction (apt-get -s / dnf --assumeno; refuse a runtime
+   change or a removal for automatic runs)
+   snapshot installed packages (name + arch), save the versions it
+   replaces or removes (apt-get download / dnf download)
+   package manager's lock → cancelled? deadline? → write_started
    drain: stop replicas, apps first, databases last
-   install named packages only (--only-upgrade, --force-confold)
-   Docker answers? → start, databases first → healthy?
-   failure → install the saved versions → Docker → start again
+   install exactly the resolved transaction (pinned, --force-confold)
+   nothing else changed? Docker answers? → start, databases first → healthy?
+   failure → every changed package back (version / reinstall / remove),
+   verified against the snapshot → Docker → start again
  HostHealthCheck  ◀── verification against the run's baseline
  HostWorkloads / HostReboot ◀── reboot runs (explicit confirmation only)
  DockerInventory / DockerPruneExecute ◀── prune plan / execution
@@ -2940,7 +2987,9 @@ the exact versions confirmed, the drain plan that was shown, per-step state
 and a capped log. At most one unfinished run per server (unique index).
 
 - **Scheduling** (leader role `host_maintenance`, every 60 s and when a run is
-  requested or ends): `scheduled`
+  requested or ends): automatic runs wait as `queued_guarded`, which the
+  previous release's leader does not start (shown as `queued`; n70);
+  `scheduled`
   runs (timing `window`) become `queued` while one of the server's windows
   is open (its own windows, else its cluster's) and go back to `scheduled`
   for the next occurrence when it closes before they start; `queued` runs
@@ -2952,29 +3001,49 @@ and a capped log. At most one unfinished run per server (unique index).
   computed with `jiff`: a start in a skipped DST hour moves to the next
   valid instant, a start in a repeated hour uses the first one, lengths are
   elapsed time (`crates/server/src/hostmaint/window.rs`).
-- **Execution** (job `host_update.run`, retried up to 8 times): steps are
+- **Execution** (job `host_update.guarded`, retried up to 8 times; older
+  leaders queue `host_update.run`, which runs the same way; n70): steps are
   persisted and agent commands carry idempotency keys derived from the run
   and step, so a job interrupted by a control-plane restart — a Docker
   update or reboot of the control-plane host restarts Kubeify itself —
-  re-attaches to the command it had started and skips finished steps.
+  re-attaches to the command it had started and skips finished steps. A
+  command that had not started writing is stopped and, after the run is
+  checked again, sent anew; until the host first changes, each item is
+  checked again and its apply carries the decision (runtime refusal, the
+  window's end as write deadline).
   A **baseline** (Docker answers, edge serves, which workloads are healthy)
   is recorded first; verification after each item compares against it, so
   problems that existed before do not fail an update.
 - **Per item**:
   - *Package items* (OS packages, kernel, Docker, containerd, WireGuard,
-    Tailscale): `HostUpdateApply` with the exact versions. The agent saves
-    the installed versions as package files first, reports
-    `write_started` before its first change (drain, packages) — from then
-    on neither cancellation nor the 2 h timeout stops it, and the run
-    waits for its answer within `agent.write_hold` (n46) — installs only
-    the named packages, checks the Engine (Docker/containerd) and restarts drained
-    workloads; on failure it reinstalls the saved versions itself (the
-    control plane may be down while Docker restarts). The control plane
-    then verifies (agent reconnected within 10 minutes, Docker, workloads,
-    edge) and on a regression sends the rollback (`allow_downgrade` to the
-    previous versions; the saved files are used when present, else the
-    repository). The kernel item only stages the package; `reboot_required`
-    is reported.
+    Tailscale): `HostUpdateApply` with the exact versions. The agent
+    snapshots the installed packages (the set of versions per name and
+    architecture: install-only kernels have several; a dpkg package that
+    is not fully installed carries its state), resolves the transaction,
+    saves the versions it replaces or removes as package files, downloads
+    the packages into the package manager's cache, takes the package
+    manager's lock, and under it checks that dpkg was not interrupted and
+    that the installed packages are still the snapshot it resolved against
+    (otherwise it releases the lock and resolves again, at most three
+    times, then `state_changed` with nothing changed). It reports
+    `write_started` right before its first change (drain, packages) —
+    from then on neither cancellation, the write deadline nor the 2 h
+    timeout stops it, and the run waits for its answer within
+    `agent.write_hold` (n46) — installs exactly the resolved transaction
+    from the cache, checks that nothing else changed, checks the Engine
+    (Docker/containerd) and restarts drained workloads; on failure it puts
+    every changed version back itself in one transaction (the control
+    plane may be down while Docker restarts) and verifies the result
+    against the snapshot taken under the lock (`rolled_back`, or
+    `rollback_incomplete` with the packages that are not back). The
+    control plane then verifies (agent reconnected within 10 minutes,
+    Docker, workloads, edge) and on a regression sends the rollback
+    (`allow_downgrade` with the earlier and the updated version per
+    package and architecture; saved files when present, else the exact
+    repository version; missing packages reinstalled, new versions
+    removed; verified the same way). The kernel item only stages the
+    package; `reboot_required` is reported. Package-manager processes run
+    in their own process group; a timeout kills the whole group.
   - *Docker / containerd in Docker mode*: drained (below).
   - *k3s*: the cluster's node-by-node upgrade (`clusters::upgrade::start`:
     control plane first, drain, new binary, Ready, uncordon; a failing node
@@ -2984,8 +3053,9 @@ and a capped log. At most one unfinished run per server (unique index).
     the edge converges to the pinned image; verification checks it serves.
     Nothing to roll back to (the image is pinned by the release).
   - *Agent*: not run here (self-update).
-- **Failure**: the run ends `rolled_back` (previous versions restored) or
-  `failed`; later items are skipped; `update.failed` is recorded.
+- **Failure**: the run ends `rolled_back` (previous versions restored and
+  verified) or `failed` (`rollback_incomplete` names what is not back);
+  later items are skipped; `update.failed` is recorded.
 
 ### Docker mode: drain means a planned outage
 

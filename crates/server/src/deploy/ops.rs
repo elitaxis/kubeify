@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use super::controls;
-use super::job::DeployJob;
+use super::job::{DeployJob, ImageUpdateDeployJob};
 use super::{initial_stages, snapshot};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
@@ -74,9 +74,26 @@ pub struct Request {
     pub exposure: Option<Exposure>,
     /// Refuse (`409 resource_stopped`) when the resource is stopped by the
     /// time its row is locked, like a restart: a system redeploy (a
-    /// certificate renewal's) must not start a resource someone stopped
-    /// after it was decided.
+    /// certificate renewal's, an image update's) must not start a resource
+    /// someone stopped after it was decided. Kept with a deployment request:
+    /// one dispatched after approval onto a stopped resource is skipped
+    /// (`stale`, `resource_stopped`).
     pub only_if_running: bool,
+    /// Deploys only: rebuild against updated base images (no cached
+    /// layers; recorded in the snapshot as `refresh_base`). Image sources
+    /// resolve their tag again on every deploy anyway.
+    pub refresh_base: bool,
+    /// Deploys only, an image update's: the digests it checked. The
+    /// deployment is the current release's snapshot (nothing rebuilt,
+    /// nothing saved since picked up) with only these services re-pinned;
+    /// it pulls exactly these digests (also after an approval delay) and
+    /// is skipped (`configuration_changed`) when the release it was made
+    /// from is no longer current or no longer runs the checked tags.
+    pub image_pins: Vec<super::image_updates::ImagePin>,
+    /// An image update's watch key (the digest set its watch deploys
+    /// once): kept in the snapshot, released when the update is skipped
+    /// before it ran, so the same digests can start it again.
+    pub image_update_key: Option<String>,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -108,6 +125,9 @@ impl Request {
             emergency: false,
             exposure: None,
             only_if_running: false,
+            refresh_base: false,
+            image_pins: Vec::new(),
+            image_update_key: None,
         }
     }
 }
@@ -162,6 +182,13 @@ pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
 /// start makes (quotas count only running workloads).
 fn stopped_restart() -> ApiError {
     conflict("the resource is stopped; start it instead (restart only restarts running replicas)")
+        .with_extension("reason", json!("resource_stopped"))
+}
+
+/// A deploy that must not start a stopped resource
+/// ([`Request::only_if_running`]) found it stopped.
+pub(crate) fn stopped_since() -> ApiError {
+    conflict("the resource was stopped; it is not started again")
         .with_extension("reason", json!("resource_stopped"))
 }
 
@@ -233,6 +260,40 @@ fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
         id: id.to_string(),
     }
     .into()
+}
+
+/// An image update's deployment: the current release `release` again
+/// (as deployed), only the checked services re-pinned; refused
+/// (`configuration_changed`) when a deploy or a saved image change
+/// replaced a watched tag since the check.
+async fn image_update_source(
+    state: &AppState,
+    resource: &Resource,
+    release: &Deployment,
+    replicas: i32,
+    req: &Request,
+) -> Result<Source, ApiError> {
+    use super::image_updates::{CONFIGURATION_CHANGED, check_current, repin_snapshot};
+    let changed = |m: String| conflict(m).with_extension("reason", json!(CONFIGURATION_CHANGED));
+    check_current(state, resource, &req.image_pins)
+        .await?
+        .map_err(changed)?;
+    // A new release from the current one's snapshot.
+    let mut s = from_release(release, replicas, true)?;
+    repin_snapshot(
+        &mut s.config,
+        release.id,
+        &req.image_pins,
+        req.image_update_key.as_deref(),
+    )
+    .map_err(changed)?;
+    if let Some(o) = &req.origin {
+        s.config["origin"] =
+            serde_json::to_value(o).map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    }
+    s.image_digest = None;
+    s.config_hash = snapshot::hash_config(&s.config);
+    Ok(s)
 }
 
 /// Checks the request's own fields (reason, override permissions).
@@ -456,7 +517,22 @@ async fn start_fresh(
         })
     };
     let desired_replicas = i32::try_from(spec.replicas).unwrap_or(1);
+    let image_update = req.trigger == Trigger::Deploy && !req.image_pins.is_empty();
     let mut source = match req.trigger {
+        Trigger::Deploy if image_update => {
+            let release = need_release()?;
+            // The replicas running now (the release's, or a completed
+            // scale's), never a saved count still waiting for a deploy
+            // (Sol R3 B3).
+            let applied = db::applied_replicas(&state.pool, resource.id)
+                .await?
+                .unwrap_or(release.replicas);
+            let s = image_update_source(state, resource, &release, applied, &req).await?;
+            let run = snapshot::spec_of(&s.config).unwrap_or_else(|_| spec.clone());
+            crate::api::resources::check_registry_images(state, resource.org_id, resource.id, &run)
+                .await?;
+            s
+        }
         Trigger::Deploy => {
             crate::api::resources::check_registry_images(
                 state,
@@ -475,6 +551,9 @@ async fn start_fresh(
                 if !o.commit.is_empty() {
                     config["commit"] = Value::String(o.commit.clone());
                 }
+            }
+            if req.refresh_base {
+                config["refresh_base"] = Value::Bool(true);
             }
             let config_hash = snapshot::hash_config(&config);
             Source {
@@ -552,7 +631,7 @@ async fn start_fresh(
         crate::ops::databases::rebase_release(state, &mut conn, resource, &mut source).await?;
     }
     // The workload this deployment would run.
-    let run_spec = if req.trigger == Trigger::Deploy {
+    let run_spec = if req.trigger == Trigger::Deploy && !image_update {
         spec.clone()
     } else {
         snapshot::spec_of(&source.config).unwrap_or_else(|_| spec.clone())
@@ -584,6 +663,7 @@ async fn start_fresh(
     if let (true, Some(settings)) = (needs_approval, protection) {
         // Approvers see exactly what will run: pin the commit of Git builds.
         if req.trigger == Trigger::Deploy
+            && !image_update
             && source.config["commit"].as_str().is_none_or(str::is_empty)
             && let Some(commit) = controls::requests::pin_commit(state, resource, &spec).await?
         {
@@ -606,6 +686,7 @@ async fn start_fresh(
                 reason: req.reason.as_deref().map(str::trim).unwrap_or_default(),
                 idempotency_key: req.idempotency_key.as_deref(),
                 exposure: req.exposure,
+                only_if_running: req.only_if_running,
             },
         )
         .await?;
@@ -623,10 +704,7 @@ async fn start_fresh(
         return Err(stopped_restart());
     }
     if locked.desired_state == "stopped" && req.only_if_running {
-        return Err(
-            conflict("the resource was stopped; it is not started again")
-                .with_extension("reason", json!("resource_stopped")),
-        );
+        return Err(stopped_since());
     }
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have
@@ -778,7 +856,9 @@ pub(crate) async fn insert_and_enqueue(
         )));
     }
     let id = DeploymentId::generate();
+    // An image update reuses its release's built images.
     let builds = e.trigger == Trigger::Deploy
+        && super::image_updates::pins_of(&e.source.config).is_none()
         && snapshot::spec_of(&e.source.config).is_ok_and(|s| snapshot::needs_build(&s));
     let stages = initial_stages(builds);
     let source = e.source;
@@ -818,17 +898,30 @@ pub(crate) async fn insert_and_enqueue(
         }
         Trigger::Restart | Trigger::Scale => {}
     }
-    let job = state
-        .queue
-        .enqueue_in(
-            &mut *conn,
-            &DeployJob { deployment_id: id },
-            EnqueueOptions::new()
-                .idempotency_key(format!("deploy:{id}"))
-                .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid())),
-        )
-        .await?
-        .id();
+    let options = EnqueueOptions::new()
+        .idempotency_key(format!("deploy:{id}"))
+        .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid()));
+    // An image update (also one approved after a delay) runs under a kind
+    // older control planes do not claim: their `deploy.run` worker would
+    // pull the tag, not the checked digest (Sol R3 B1).
+    let image_update =
+        e.trigger == Trigger::Deploy && super::image_updates::pins_of(&e.source.config).is_some();
+    let job = if image_update {
+        state
+            .queue
+            .enqueue_in(
+                &mut *conn,
+                &ImageUpdateDeployJob { deployment_id: id },
+                options,
+            )
+            .await?
+    } else {
+        state
+            .queue
+            .enqueue_in(&mut *conn, &DeployJob { deployment_id: id }, options)
+            .await?
+    }
+    .id();
     db::set_deployment_job(&mut *conn, id, job).await?;
     if let Some(ev) = crate::notify::sources::deploy_started(&d, &e.resource.slug) {
         crate::notify::emit(&mut *conn, ev).await?;

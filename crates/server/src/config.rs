@@ -832,6 +832,12 @@ pub const KEYS: &[Key] = &[
         "How often the managed registry deletes images no longer used by any resource's kept releases.",
     ),
     key(
+        "deploy.auto_image_scans",
+        Kind::Bool,
+        "true",
+        "Request vulnerability scans of deployed images on their own: after each successful deploy and on the image scanning policy's schedule (Settings, Security). Off: only scans asked for from the dashboard or the API run, so agents never fetch the scanner or its database by themselves (test harnesses).",
+    ),
+    key(
         "certs.acme_directory_url",
         Kind::Str,
         DEFAULT_ACME_DIRECTORY,
@@ -1334,6 +1340,9 @@ pub struct DeployConfig {
     /// Git servers/registries allowed although they resolve to the mesh or
     /// the internal network (`host` or `host:port`).
     pub allowed_internal_hosts: Vec<String>,
+    /// Image scans requested after deploys and on schedule (off: only on
+    /// request).
+    pub auto_image_scans: bool,
 }
 
 /// Default ACME directory (Let's Encrypt production).
@@ -2506,6 +2515,7 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect(),
+        auto_image_scans: r.bool("deploy.auto_image_scans", true),
         rollout_timeout: r.duration(
             "deploy.rollout_timeout",
             Duration::from_secs(30 * 60),

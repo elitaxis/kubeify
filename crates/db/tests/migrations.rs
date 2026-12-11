@@ -100,6 +100,228 @@ async fn tolerates_migrations_from_a_newer_release() {
     assert!(report.applied.is_empty());
 }
 
+/// Sol R5: the migrations that swap a state constraint on a table written
+/// by ordinary traffic (`deployment_requests`: approvals; `host_update_runs`:
+/// the host maintenance leader) wait at most their `lock_timeout` behind an
+/// open transaction, so the reads and writes queued behind their ACCESS
+/// EXCLUSIVE request go on; the runner tries again and applies them (the
+/// constraint then validated) once the transaction ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn constraint_swaps_never_stall_traffic_behind_an_open_transaction() {
+    use std::borrow::Cow;
+    use std::time::Instant;
+
+    init_tracing();
+    for (version, table, constraint) in [
+        (
+            20_280_125_120_000_i64,
+            "host_update_runs",
+            "host_update_runs_state_check",
+        ),
+        (
+            20_280_128_120_000,
+            "deployment_requests",
+            "deployment_requests_state_check",
+        ),
+    ] {
+        let db = TestDatabase::start().await.unwrap();
+        let mut before = migrator();
+        let older: Vec<_> = before
+            .iter()
+            .filter(|m| m.version < version)
+            .cloned()
+            .collect();
+        before.migrations = Cow::Owned(older);
+        kubeify_db::migrate::run_with(&db.pool, Duration::from_secs(60), before)
+            .await
+            .unwrap();
+
+        // A transaction that read the table and stays open.
+        let mut holder = PgConnection::connect(&db.url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "BEGIN; SELECT count(*) FROM {table}"
+        )))
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+        let pool = db.pool.clone();
+        let upgrade = tokio::spawn(async move {
+            kubeify_db::migrate::run_with(&pool, Duration::from_secs(60), migrator()).await
+        });
+        // The migration queues for its lock behind the open transaction.
+        let mut probe = PgConnection::connect(&db.url).await.unwrap();
+        let waiting = Instant::now();
+        loop {
+            let queued: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                 WHERE relation = $1::regclass AND NOT granted)",
+            )
+            .bind(table)
+            .fetch_one(&mut probe)
+            .await
+            .unwrap();
+            if queued {
+                break;
+            }
+            assert!(
+                waiting.elapsed() < Duration::from_secs(30),
+                "{table}: the migration never waited for its lock"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Ordinary traffic still gets through while the transaction stays
+        // open: it waits at most the migration's lock_timeout (5 s), never
+        // until the transaction ends.
+        let mut traffic = PgConnection::connect(&db.url).await.unwrap();
+        let read = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .execute(&mut traffic),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{table}: a read stalled behind the migration"))
+        .unwrap();
+        assert!(read.elapsed() < Duration::from_secs(20));
+        assert!(
+            !upgrade.is_finished(),
+            "{table}: the migration waits for the transaction"
+        );
+
+        // The transaction ends: the runner tries again and applies it.
+        sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(120), upgrade)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(report.applied.contains(&version), "{table}: {report:?}");
+        let valid: bool = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint
+              WHERE conname = $1 AND conrelid = $2::regclass",
+        )
+        .bind(constraint)
+        .bind(table)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(valid, "{constraint} validated by the later migration");
+    }
+}
+
+/// Sol R3 F4 / R4 L4: an index an interrupted `CREATE INDEX CONCURRENTLY`
+/// left invalid (which `IF NOT EXISTS` skips, also after sqlx recorded the
+/// migration as applied), or one that is missing, is built again by the
+/// background repair after startup, not under the migration lock; only one
+/// instance repairs at a time (the others skip, never wait).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_or_missing_concurrent_indexes_are_built_again() {
+    use kubeify_db::LockKey;
+    use kubeify_db::migrate::repair_concurrent_indexes;
+
+    init_tracing();
+    let db = TestDatabase::migrated().await.unwrap();
+    let valid = |name: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                 WHERE c.relname = $1",
+            )
+            .bind(name)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // What an interrupted build leaves: the index, marked invalid (the
+    // test database's user is a superuser).
+    for name in [
+        "resources_org_live_idx",
+        "deployment_requests_org_pending_idx",
+    ] {
+        sqlx::query(
+            "UPDATE pg_index SET indisvalid = false
+             WHERE indexrelid = (SELECT oid FROM pg_class WHERE relname = $1)",
+        )
+        .bind(name)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(valid(name).await, Some(false));
+    }
+    // And one dropped (by hand, or a rebuild that failed after the drop).
+    sqlx::query("DROP INDEX deployment_requests_open_all_idx")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Migrations no longer repair (no wait under the migration lock).
+    let report = run_migrations(&db.pool, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(report.applied.is_empty());
+    assert_eq!(valid("resources_org_live_idx").await, Some(false));
+    // Another instance repairing: this one skips at once.
+    let key = LockKey::INDEX_REPAIR;
+    let mut holder = db.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(5), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(r.skipped && r.rebuilt.is_empty(), "{r:?}");
+    assert_eq!(valid("resources_org_live_idx").await, Some(false));
+    sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    // A transaction writing the table that started before the rebuild and
+    // stays open: the concurrent drop and build wait for it, at most
+    // `lock_timeout`, then fail (logged; the next start tries again)
+    // instead of hanging.
+    let mut old = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE resources IN ROW EXCLUSIVE MODE")
+        .execute(&mut *old)
+        .await
+        .unwrap();
+    let r = repair_concurrent_indexes(
+        &db.pool,
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(!r.skipped);
+    assert_eq!(r.failed, ["resources_org_live_idx"], "{r:?}");
+    old.rollback().await.unwrap();
+    // Nothing in the way: every one is built again.
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(30), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    for name in [
+        "resources_org_live_idx",
+        "deployment_requests_org_pending_idx",
+        "deployment_requests_open_all_idx",
+    ] {
+        assert_eq!(valid(name).await, Some(true), "{name}");
+    }
+    // A second run finds nothing to do.
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(30), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(r.rebuilt.is_empty() && r.failed.is_empty(), "{r:?}");
+}
+
 /// The mesh store's port moved from 8447 (the managed registry's port too)
 /// to 8449 without a data migration (decision n41): a fresh or upgraded
 /// database still holding the old default reads 8449 while the registry is

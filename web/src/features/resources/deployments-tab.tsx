@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
+import { RolloutProgress } from "@/components/ui/rollout-progress"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { BuildServerFix, isBuildPlacementFailure } from "@/features/servers/build-fix"
@@ -36,15 +37,16 @@ import {
   deploymentHref,
   deploymentLogLine,
   deploymentStatus,
+  deployLabel,
+  deployPast,
   deployStages,
+  rolloutOf,
   formatDuration,
   inFlight,
   resourceHref,
   shortCommit,
   shortDigest,
   deployBuildLabel,
-  triggerLabel,
-  triggerPast,
 } from "./model"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -145,7 +147,7 @@ export function DeploymentTable({
       cell: (row) => {
         const status = deploymentStatus(row)
         return (
-          <span className={styles.inline}>
+          <span className={styles.stateCell}>
             <Status tone={status.tone} label={status.label} />
             {row.current ? <Tag>Current</Tag> : null}
           </span>
@@ -160,13 +162,15 @@ export function DeploymentTable({
         <StackedCell
           primary={
             <span className={styles.inline}>
-              {triggerLabel[row.trigger] ?? row.trigger}
+              {deployLabel(row)}
               {row.source_deployment_id && row.trigger === "rollback" ? <span className={styles.muted}>uses an earlier image</span> : null}
             </span>
           }
           secondary={
             row.origin
-              ? `${originShort(row.origin)} · ${row.origin.commit.slice(0, 7)}`
+              ? row.origin.kind === "image_update"
+                ? originShort(row.origin)
+                : `${originShort(row.origin)} · ${row.origin.commit.slice(0, 7)}`
               : shortCommit(row.commit)
                 ? `${shortCommit(row.commit)} · ${deployBuildLabel(row)}`
                 : (shortDigest(row.image_digest) ?? row.image ?? undefined)
@@ -178,7 +182,7 @@ export function DeploymentTable({
     },
     { key: "by", header: "By", cell: (row) => actor(row), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
     { key: "when", header: "When", cell: (row) => formatRelative(row.created_at, now || undefined), muted: true, sortValue: (row) => row.created_at, hideOnNarrow: true },
-    { key: "took", header: "Took", cell: (row) => formatDuration(deploymentDuration(row, now)), align: "end", muted: true, width: "6rem" },
+    { key: "took", header: "Took", cell: (row) => <span className={styles.nowrap}>{formatDuration(deploymentDuration(row, now))}</span>, align: "end", muted: true, width: "6rem" },
     ...(canRollback
       ? [
           {
@@ -501,6 +505,7 @@ export function DeploymentView({
   const { resource, environment, perms, deployments } = useResource()
   const [dialog, setDialog] = useState<"cancel" | "rollback" | null>(null)
   const live = inFlight(deployment.state)
+  const rollout = rolloutOf(deployment)
   // Elapsed time ticks every second only while the deploy runs.
   const now = useNow(live ? 1000 : 30_000)
   const actor = useActorName(resource.org_id)
@@ -547,11 +552,13 @@ export function DeploymentView({
       {variant === "panel" ? (
         <div className={styles.deployHead} data-deploy-head="">
           <div className={styles.deployHeadRow}>
-            <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
-            <span className={styles.muted}>
-              {(triggerPast[deployment.trigger] ?? deployment.trigger).toLowerCase()} by {actor(deployment)}
+            <span className={styles.stateCell}>
+              <h3 className={styles.deployTitle}>Deploy #{deployment.number}</h3>
+              {deployment.current ? <Tag>Current</Tag> : null}
             </span>
-            {deployment.current ? <Tag>Current</Tag> : null}
+            <span className={styles.muted}>
+              {deployPast(deployment).toLowerCase()} by {actor(deployment)}
+            </span>
             {actions ? <span className={styles.deployActions}>{actions}</span> : null}
           </div>
           <div className={styles.deployMeta}>
@@ -571,7 +578,7 @@ export function DeploymentView({
           meta={
             <>
               <span>
-                {triggerPast[deployment.trigger] ?? deployment.trigger} by {actor(deployment)}
+                {deployPast(deployment)} by {actor(deployment)}
               </span>
               {identity}
               <span className="hide-narrow">{formatDateTime(deployment.created_at)}</span>
@@ -588,6 +595,11 @@ export function DeploymentView({
       <div className={styles.panel}>
         <div>
           <DeployStages label={`Deploy #${deployment.number} stages`} stages={deployStages(deployment.stages, now)} layout={live ? "steps" : "proportional"} />
+          {rollout && (rollout.phase || rollout.strategy) ? (
+            <div className={styles.after}>
+              <RolloutProgress report={rollout} outcome={live ? "live" : deployment.state === "succeeded" ? "succeeded" : "failed"} />
+            </div>
+          ) : null}
           {live && (progress || deployment.stages.find((stage) => stage.state === "running" || stage.state === "pending")?.message) ? (
             <p className={`${styles.note} ${styles.after}`} aria-live="polite">
               {progress || deployment.stages.find((stage) => stage.state === "running" || stage.state === "pending")?.message}
@@ -599,7 +611,7 @@ export function DeploymentView({
             {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
           </Notice>
         ) : null}
-        {origin ? <CommitStatusNote deploymentId={deployment.id} commit={origin.commit} skip={Boolean(sampleDiff)} /> : null}
+        {origin && origin.kind !== "image_update" ? <CommitStatusNote deploymentId={deployment.id} commit={origin.commit} skip={Boolean(sampleDiff)} /> : null}
         {deployment.trigger === "rollback" && deployment.source_deployment_id ? (
           <p className={styles.muted}>A rollback: it reuses an earlier release’s image, so nothing was built.</p>
         ) : null}

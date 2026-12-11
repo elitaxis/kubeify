@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployment_requests SET secrets_ciphertext = NULL\n           WHERE secrets_ciphertext IS NOT NULL\n             AND state NOT IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "f3d76f6fe976e558dbadbbff826e66db5d7ea6f839fa933f4cd3d414b03d4a3d"
+}

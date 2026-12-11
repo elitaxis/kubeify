@@ -1,0 +1,2464 @@
+{
+  "SchemaVersion": 2,
+  "Trivy": {
+    "Version": "0.76.2"
+  },
+  "ReportID": "01a260f9-dc47-73ee-b3d9-e21bafa2fee6",
+  "CreatedAt": "2026-12-10T17:21:57.319261587Z",
+  "ArtifactID": "sha256:f45c28cd1d616ddb15cfbfbd389860f8bcd500996bef1b44beaa4d2508859256",
+  "ArtifactName": "mirror.gcr.io/library/python:3.11.4-slim",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "Size": 155795968,
+    "OS": {
+      "Family": "debian",
+      "Name": "12.1"
+    },
+    "ImageID": "sha256:596e0d6b34dfaa7ed330941075bcd38b376b3eba8e5b63a1da38bf04fe08bdd3",
+    "DiffIDs": [
+      "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299",
+      "sha256:5b60283f3630414f6fe44bc0dabec675c177dfffc4db7431fb6bbf6bb6b87243",
+      "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca",
+      "sha256:3e5ac6427acb7f945ef7817f2d92ef47d19bc88525a0ee6c71dde878d0fea210",
+      "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+    ],
+    "RepoTags": [
+      "mirror.gcr.io/library/python:3.11.4-slim"
+    ],
+    "Reference": "mirror.gcr.io/library/python:3.11.4-slim",
+    "Layers": [
+      {
+        "Size": 77814784,
+        "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+        "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+      },
+      {
+        "Size": 9535488,
+        "Digest": "sha256:2b8a9a2240c1224b34f6aafbc3310f9a3fe65bd6893050906d02e89fc8326aa9",
+        "DiffID": "sha256:5b60283f3630414f6fe44bc0dabec675c177dfffc4db7431fb6bbf6bb6b87243"
+      },
+      {
+        "Size": 55519744,
+        "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+        "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+      },
+      {
+        "Size": 5120,
+        "Digest": "sha256:fce84b1f897c621e9474bd4d5a49e2e22fa35e248e78e754010d34ec3d2d28cd",
+        "DiffID": "sha256:3e5ac6427acb7f945ef7817f2d92ef47d19bc88525a0ee6c71dde878d0fea210"
+      },
+      {
+        "Size": 12920832,
+        "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+        "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+      }
+    ]
+  },
+  "Results": [
+    {
+      "Target": "/scan/img.tar (debian 12.1)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-37371",
+          "VendorIDs": [
+            "DSA-5726-1"
+          ],
+          "PkgID": "libgssapi-krb5-2@1.20.1-2",
+          "PkgName": "libgssapi-krb5-2",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libgssapi-krb5-2@1.20.1-2?arch=amd64&distro=debian-12.1",
+            "UID": "57a8503bbeff8066"
+          },
+          "InstalledVersion": "1.20.1-2",
+          "FixedVersion": "1.20.1-2+deb12u2",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-37371",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:c8f9dd672fc855a348e613a61510fcf3773069f3d22abfece80366301d6e6768",
+          "Title": "krb5: GSS message token handling",
+          "Description": "In MIT Kerberos 5 (aka krb5) before 1.21.3, an attacker can cause invalid memory reads during GSS message token handling by sending message tokens with invalid ",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-125"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 2,
+            "azure": 4,
+            "cbl-mariner": 4,
+            "julia": 4,
+            "nvd": 4,
+            "oracle-oval": 3,
+            "photon": 4,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 6.5
+            }
+          },
+          "PublishedDate": "2024-06-28T23:15:11.603Z",
+          "LastModifiedDate": "2026-06-17T07:38:14.497Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2024-37371",
+          "VendorIDs": [
+            "DSA-5726-1"
+          ],
+          "PkgID": "libk5crypto3@1.20.1-2",
+          "PkgName": "libk5crypto3",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libk5crypto3@1.20.1-2?arch=amd64&distro=debian-12.1",
+            "UID": "9738b0f3548db504"
+          },
+          "InstalledVersion": "1.20.1-2",
+          "FixedVersion": "1.20.1-2+deb12u2",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-37371",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:02f2be7c20826a041a5cfa37d73defb883e3b6bd76e64516fd6bff9ab2a37c43",
+          "Title": "krb5: GSS message token handling",
+          "Description": "In MIT Kerberos 5 (aka krb5) before 1.21.3, an attacker can cause invalid memory reads during GSS message token handling by sending message tokens with invalid ",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-125"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 2,
+            "azure": 4,
+            "cbl-mariner": 4,
+            "julia": 4,
+            "nvd": 4,
+            "oracle-oval": 3,
+            "photon": 4,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 6.5
+            }
+          },
+          "PublishedDate": "2024-06-28T23:15:11.603Z",
+          "LastModifiedDate": "2026-06-17T07:38:14.497Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-109518",
+          "VendorIDs": [
+            "DLA-4880-1"
+          ],
+          "PkgID": "apt@2.6.1",
+          "PkgName": "apt",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.1",
+            "UID": "4fc1c6e6e5f34cb3"
+          },
+          "InstalledVersion": "2.6.1",
+          "FixedVersion": "2.6.2",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-109518",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:3171983b8bef17fbc3aab703516f247d9e46cb81da7b466f162e0e733d8acd65",
+          "Title": "apt: apt: Remote code execution via hard link reuse during package download retries",
+          "Description": "On Debian, Ubuntu, and derivative Linux distributions, an on-path attacker who can manipulate the HTTP traffic (including a malicious mirror or proxy) between a",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-62",
+            "CWE-367"
+          ],
+          "VendorSeverity": {
+            "redhat": 3,
+            "ubuntu": 3
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 8.1
+            }
+          },
+          "PublishedDate": "2026-11-04T16:17:33.01Z",
+          "LastModifiedDate": "2026-11-12T20:04:52.377Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2011-3374",
+          "PkgID": "apt@2.6.1",
+          "PkgName": "apt",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.1",
+            "UID": "4fc1c6e6e5f34cb3"
+          },
+          "InstalledVersion": "2.6.1",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "debian",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2011-3374",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:9e75b38eb24a5be6422ade72d729193bfc234b9de3ba73748ced94100b2f9789",
+          "Title": "It was found that apt-key in apt, all versions, do not correctly valid ...",
+          "Description": "It was found that apt-key in apt, all versions, do not correctly validate gpg keys with the master keyring, leading to a potential man-in-the-middle attack.",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-347"
+          ],
+          "VendorSeverity": {
+            "debian": 1,
+            "nvd": 1
+          },
+          "CVSS": {
+            "nvd": {
+              "V2Vector": "AV:N/AC:M/Au:N/C:N/I:P/A:N",
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N",
+              "V2Score": 4.3,
+              "V3Score": 3.7
+            }
+          },
+          "PublishedDate": "2019-11-26T00:15:11.03Z",
+          "LastModifiedDate": "2024-11-21T01:30:22.61Z"
+        },
+        {
+          "VulnerabilityID": "TEMP-0841856-B18BAF",
+          "PkgID": "bash@5.2.15-2+b2",
+          "PkgName": "bash",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bash@5.2.15-2%2Bb2?arch=amd64&distro=debian-12.1",
+            "UID": "dd971429c86cab3c"
+          },
+          "InstalledVersion": "5.2.15-2+b2",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "debian",
+          "PrimaryURL": "https://security-tracker.debian.org/tracker/TEMP-0841856-B18BAF",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:aa804270caf6373606ce79cd6ed88004d34b5cd8c9d80bbc4285da390cb8c090",
+          "Title": "[Privilege escalation possible to other user than root]",
+          "Severity": "LOW",
+          "VendorSeverity": {
+            "debian": 1
+          }
+        },
+        {
+          "VulnerabilityID": "CVE-2026-53613",
+          "VendorIDs": [
+            "DLA-4976-1"
+          ],
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "FixedVersion": "2.38.1-5+deb12u4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-53613",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:a987394ac115c1abe8ddc57c24d873e972d694c053e91a2a28aba44ad0bcba30",
+          "Title": "util-linux: TOCTOU in the mount program via ancestor directory swap on target path",
+          "Description": "util-linux is a random collection of Linux utilities. In util-linux 2.17 through 2.41.6 and 2.42 through 2.42.3, and in 2.42.4 when the legacy `mount(2)` path i",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-367"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "azure": 3,
+            "oracle-oval": 3,
+            "redhat": 3,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 7
+            }
+          },
+          "PublishedDate": "2026-10-14T15:17:20.41Z",
+          "LastModifiedDate": "2026-10-16T16:00:33.533Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-13595",
+          "VendorIDs": [
+            "DLA-4976-1"
+          ],
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "FixedVersion": "2.38.1-5+deb12u4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-13595",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:babf768ea488468daaf35237d8908fc33b398012ca4fe98875d7ca87bae25e34",
+          "Title": "util-linux: util-linux: heap use-after-free in libblkid nested partition probing",
+          "Description": "A flaw was found in the libblkid library of util-linux. During nested partition probing, the BSD, Minix, Solaris x86, and UnixWare partition probers cache a raw",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-416"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "azure": 2,
+            "julia": 2,
+            "nvd": 2,
+            "oracle-oval": 3,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:H",
+              "V3Score": 5.3
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:H",
+              "V3Score": 5.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:H",
+              "V3Score": 6.8
+            }
+          },
+          "PublishedDate": "2026-06-29T09:16:28.303Z",
+          "LastModifiedDate": "2026-12-01T02:18:04.227Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-27456",
+          "VendorIDs": [
+            "DLA-4976-1"
+          ],
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "FixedVersion": "2.38.1-5+deb12u4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-27456",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:f8a45ce4ac5f8645fbf92dcc30e760a937c3bd66b3c8dbafd158b3b384242ffa",
+          "Title": "util-linux: TOCTOU in the mount program when setting up loop devices",
+          "Description": "util-linux is a random collection of Linux utilities. Prior to version 2.41.4, a TOCTOU (Time-of-Check-Time-of-Use) vulnerability has been identified in the SUI",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-59",
+            "CWE-269",
+            "CWE-367"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "azure": 2,
+            "bottlerocket": 2,
+            "julia": 2,
+            "oracle-oval": 3,
+            "photon": 2,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:N/A:N",
+              "V3Score": 4.7
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:N/A:N",
+              "V3Score": 4.7
+            }
+          },
+          "PublishedDate": "2026-04-03T22:16:25.4Z",
+          "LastModifiedDate": "2026-07-24T22:10:00.14Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-3184",
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-3184",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:5547572401b5d002a777da16970d6c90058191663b1df00808f35fe89d99f26d",
+          "Title": "util-linux: util-linux: Access control bypass due to improper hostname canonicalization",
+          "Description": "A flaw was found in util-linux. Improper hostname canonicalization in the `login(1)` utility, when invoked with the `-h` option, can modify the supplied remote ",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-289"
+          ],
+          "VendorSeverity": {
+            "azure": 1,
+            "nvd": 2,
+            "photon": 2,
+            "redhat": 1,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 5.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.7
+            }
+          },
+          "PublishedDate": "2026-04-03T19:17:23.377Z",
+          "LastModifiedDate": "2026-11-25T17:17:54.293Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2024-28085",
+          "VendorIDs": [
+            "DSA-5650-1"
+          ],
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "FixedVersion": "2.38.1-5+deb12u1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-28085",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:cb487e5a94570cb1505fbc8a49f0cacd850f03056b1c1107365cadacfeeb3b2a",
+          "Title": "util-linux: CVE-2024-28085: wall: escape sequence injection",
+          "Description": "wall in util-linux through 2.40, often installed with setgid tty permissions, allows escape sequences to be sent to other users' terminals through argv. (Specif",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-150"
+          ],
+          "VendorSeverity": {
+            "azure": 1,
+            "cbl-mariner": 1,
+            "julia": 1,
+            "photon": 1,
+            "redhat": 1,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N",
+              "V3Score": 4.4
+            }
+          },
+          "PublishedDate": "2024-03-27T19:15:48.367Z",
+          "LastModifiedDate": "2026-06-17T07:20:56.09Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-53615",
+          "VendorIDs": [
+            "DLA-4976-1"
+          ],
+          "PkgID": "bsdutils@1:2.38.1-5+b1",
+          "PkgName": "bsdutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "6ac71f8933ab2660"
+          },
+          "InstalledVersion": "1:2.38.1-5+b1",
+          "FixedVersion": "2.38.1-5+deb12u4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-53615",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:8ac57b5deef7dd44cf360e87042c84a02d6c626d78a47d73e9948bc55f5bb0a2",
+          "Title": "util-linux: util-linux: Partition metadata compromise via integer overflow in DOS partition parser",
+          "Description": "util-linux is a random collection of Linux utilities. Before util-linux 2.41.4, `parse_dos_extended()` in `libblkid/src/partitions/dos.c` computes an extended-p",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 3,
+            "azure": 3,
+            "oracle-oval": 3,
+            "redhat": 1,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
+              "V3Score": 3.3
+            }
+          },
+          "PublishedDate": "2026-10-14T16:17:46.07Z",
+          "LastModifiedDate": "2026-10-16T16:00:33.533Z"
+        },
+        {
+          "VulnerabilityID": "DLA-4726-1",
+          "VendorIDs": [
+            "DLA-4726-1"
+          ],
+          "PkgID": "ca-certificates@20230311",
+          "PkgName": "ca-certificates",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/ca-certificates@20230311?arch=all&distro=debian-12.1",
+            "UID": "83b6d136e1e59791"
+          },
+          "InstalledVersion": "20230311",
+          "FixedVersion": "20250419~deb12u1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:2b8a9a2240c1224b34f6aafbc3310f9a3fe65bd6893050906d02e89fc8326aa9",
+            "DiffID": "sha256:5b60283f3630414f6fe44bc0dabec675c177dfffc4db7431fb6bbf6bb6b87243"
+          },
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:6c85e9727c0c5c5718ad5e2471abda104c02f194a72ab999ad25c92a94598fac",
+          "Title": "ca-certificates - CA certificates update",
+          "Description": "Description Not Available",
+          "Severity": "UNKNOWN"
+        },
+        {
+          "VulnerabilityID": "DLA-4845-1",
+          "VendorIDs": [
+            "DLA-4845-1"
+          ],
+          "PkgID": "ca-certificates@20230311",
+          "PkgName": "ca-certificates",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/ca-certificates@20230311?arch=all&distro=debian-12.1",
+            "UID": "83b6d136e1e59791"
+          },
+          "InstalledVersion": "20230311",
+          "FixedVersion": "20250419~deb12u2",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:2b8a9a2240c1224b34f6aafbc3310f9a3fe65bd6893050906d02e89fc8326aa9",
+            "DiffID": "sha256:5b60283f3630414f6fe44bc0dabec675c177dfffc4db7431fb6bbf6bb6b87243"
+          },
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:8cd4a6d276898b95c736d90019308c416a69c521cb21aa75c59dad3eaf52af7d",
+          "Title": "ca-certificates - security update",
+          "Description": "Description Not Available",
+          "Severity": "UNKNOWN"
+        },
+        {
+          "VulnerabilityID": "CVE-2016-2781",
+          "PkgID": "coreutils@9.1-1",
+          "PkgName": "coreutils",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.1",
+            "UID": "4dcfd69f3b62ab36"
+          },
+          "InstalledVersion": "9.1-1",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "debian",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2016-2781",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:85f22dc64b2482f26c90fff955ef76b50c082889f25f7eb1c67f752d48a1e42a",
+          "Title": "coreutils: Non-privileged session can escape to the parent session in chroot",
+          "Description": "chroot in GNU coreutils, when used with --userspec, allows local users to escape to the parent session via a crafted TIOCSTI ioctl call, which pushes characters",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-20"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "cbl-mariner": 2,
+            "debian": 1,
+            "nvd": 2,
+            "redhat": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V2Vector": "AV:L/AC:L/Au:N/C:N/I:P/A:N",
+              "V3Vector": "CVSS:3.0/AV:L/AC:L/PR:L/UI:N/S:C/C:N/I:H/A:N",
+              "V2Score": 2.1,
+              "V3Score": 6.5
+            },
+            "redhat": {
+              "V2Vector": "AV:L/AC:H/Au:N/C:C/I:C/A:C",
+              "V3Vector": "CVSS:3.0/AV:L/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H",
+              "V2Score": 6.2,
+              "V3Score": 8.6
+            }
+          },
+          "PublishedDate": "2017-02-07T15:59:00.333Z",
+          "LastModifiedDate": "2026-06-17T00:44:23.16Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-91094",
+          "PkgID": "dpkg@1.21.22",
+          "PkgName": "dpkg",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/dpkg@1.21.22?arch=amd64&distro=debian-12.1",
+            "UID": "c4416dfeb2684bf8"
+          },
+          "InstalledVersion": "1.21.22",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-91094",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:8dafeb24b55a281fb5e11d6f97de8a0847fd70ea216cdbb72b0d72edec56a98a",
+          "Title": "A directory traversal bug was discovered when unpacking 3.0 (quilt) so ...",
+          "Description": "A directory traversal bug was discovered when unpacking 3.0 (quilt) source packages, where the packaging tarball could contain the quilt database directory (.pc",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-22"
+          ],
+          "VendorSeverity": {
+            "ubuntu": 2
+          },
+          "PublishedDate": "2026-11-13T14:18:01.67Z",
+          "LastModifiedDate": "2026-11-23T16:23:46.227Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-102010",
+          "PkgID": "gcc-12-base@12.2.0-14",
+          "PkgName": "gcc-12-base",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gcc-12-base@12.2.0-14?arch=amd64&distro=debian-12.1",
+            "UID": "df4dfbc34867e02"
+          },
+          "InstalledVersion": "12.2.0-14",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-102010",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:2d42833881ddb0d6c0798174af73af7c6d1bc4167802f6a40031ae6a9d7bb62e",
+          "Title": "gcc-toolset-15-gcc: gcc: gcc-toolset-16: gcc: Denial of Service via use-after-free in binary heap erase_if",
+          "Description": "A flaw was found in GCC. When an application calls the erase_if function on a binary heap priority queue in libstdc++, the library reallocates storage but fails",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-825"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "oracle-oval": 2,
+            "redhat": 2,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:H",
+              "V3Score": 7
+            }
+          },
+          "PublishedDate": "2026-09-28T19:16:48.83Z",
+          "LastModifiedDate": "2026-12-10T07:17:56.39Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-114690",
+          "PkgID": "gcc-12-base@12.2.0-14",
+          "PkgName": "gcc-12-base",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gcc-12-base@12.2.0-14?arch=amd64&distro=debian-12.1",
+            "UID": "df4dfbc34867e02"
+          },
+          "InstalledVersion": "12.2.0-14",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-114690",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:eeadd31094ff174f4f44813d40e414608ef6e4a64c22bd54e8b2fe3b2e62e0b8",
+          "Title": "gcc: Confirmed out-of-bounds read/write in libstdc++ parallel `std",
+          "Description": "A flaw was found in GCC. An out-of-bounds memory access vulnerability exists in the libstdc++ parallel search implementation due to an undersized internal buffe",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-787"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "oracle-oval": 2,
+            "redhat": 2,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 6.2
+            }
+          },
+          "PublishedDate": "2026-10-30T08:16:55.047Z",
+          "LastModifiedDate": "2026-12-10T07:17:58.3Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-114691",
+          "PkgID": "gcc-12-base@12.2.0-14",
+          "PkgName": "gcc-12-base",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gcc-12-base@12.2.0-14?arch=amd64&distro=debian-12.1",
+            "UID": "df4dfbc34867e02"
+          },
+          "InstalledVersion": "12.2.0-14",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-114691",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:e30240983d1b8a4add2e8ea3888282b214da97e5021499f59135deee7a6fe0e6",
+          "Title": "gcc: Integer wrap in `std",
+          "Description": "A flaw was found in the libstdc++ component of GCC. An attacker who can provide an excessively large element count to a boolean vector (std::vector<bool>) const",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "oracle-oval": 2,
+            "redhat": 2,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2026-10-30T08:16:55.257Z",
+          "LastModifiedDate": "2026-12-10T07:17:58.69Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-115456",
+          "PkgID": "gcc-12-base@12.2.0-14",
+          "PkgName": "gcc-12-base",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gcc-12-base@12.2.0-14?arch=amd64&distro=debian-12.1",
+            "UID": "df4dfbc34867e02"
+          },
+          "InstalledVersion": "12.2.0-14",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-115456",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:998d8a624e2583c0c5f88c494d5ef69336c70a123d698b2f936bf66f05e82fdb",
+          "Title": "gcc: Out-of-bounds read in std::from_chars",
+          "Description": "A flaw was found in gcc. An attacker could cause a Denial of Service (DoS) by passing a string that is not null-terminated to the std::from_chars() function in ",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-125"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "oracle-oval": 2,
+            "redhat": 1,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L",
+              "V3Score": 3.7
+            }
+          },
+          "PublishedDate": "2026-10-30T09:17:14.413Z",
+          "LastModifiedDate": "2026-12-10T10:17:25.877Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-105712",
+          "PkgID": "gpgv@2.2.40-1.1",
+          "PkgName": "gpgv",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gpgv@2.2.40-1.1?arch=amd64&distro=debian-12.1",
+            "UID": "6bb6881c5aee0444"
+          },
+          "InstalledVersion": "2.2.40-1.1",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-105712",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:3f672fb077fb439baef2da68d959c1696d27116112c779383e90a3c5c5e4a4f2",
+          "Title": "gnupg2: gnupg: Arbitrary file overwrite via symlink traversal in gpgtar",
+          "Description": "gpgtar in GnuPG before 2.5.19 can allow file overwrite via crafted data in an archive. When extracting an untrusted archive with --directory (aka -C) into an ex",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-61"
+          ],
+          "VendorSeverity": {
+            "julia": 1,
+            "redhat": 1,
+            "ubuntu": 1
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:N/UI:R/S:U/C:N/I:L/A:L",
+              "V3Score": 3.6
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:N/UI:R/S:U/C:N/I:L/A:L",
+              "V3Score": 3.6
+            }
+          },
+          "PublishedDate": "2026-10-05T19:17:19.527Z",
+          "LastModifiedDate": "2026-10-06T16:00:36.547Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-41992",
+          "PkgID": "gzip@1.12-1",
+          "PkgName": "gzip",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/gzip@1.12-1?arch=amd64&distro=debian-12.1",
+            "UID": "d98f822bb32810f3"
+          },
+          "InstalledVersion": "1.12-1",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-41992",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:ece1b2761f1e6144dc6362b5988cd3c59af20ff6dae2f65e21ef9996ef91e86c",
+          "Title": "gzip: gzip: Information disclosure via global buffer overflow in LZH decompression",
+          "Description": "GNU gzip contains a global buffer overflow vulnerability in the LZH decompression logic caused by improper reuse of shared global state between different decomp",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-126"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "azure": 2,
+            "julia": 2,
+            "nvd": 3,
+            "oracle-oval": 2,
+            "photon": 3,
+            "redhat": 1,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+              "V40Vector": "CVSS:4.0/AV:L/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+              "V3Score": 7.5,
+              "V40Score": 6.9
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+              "V3Score": 7.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:L",
+              "V3Score": 3.6
+            }
+          },
+          "PublishedDate": "2026-06-29T12:16:29.94Z",
+          "LastModifiedDate": "2026-10-25T21:10:00.77Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-54369",
+          "PkgID": "libacl1@2.3.1-3",
+          "PkgName": "libacl1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libacl1@2.3.1-3?arch=amd64&distro=debian-12.1",
+            "UID": "744000429704e9ad"
+          },
+          "InstalledVersion": "2.3.1-3",
+          "Status": "fix_deferred",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-54369",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:4057c487eaf2c84fc10362cd72910e70b6ea2e724fdc0377c3ee0fc8a4e804b0",
+          "Title": "acl: Symlink traversal privilege escalation via libacl functions",
+          "Description": "acl before version 2.4.0 contains a symlink traversal vulnerability in the libacl pathname-based functions acl_get_file(), acl_set_file(), acl_extended_file(), ",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-59"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 3,
+            "azure": 3,
+            "oracle-oval": 3,
+            "photon": 3,
+            "redhat": 3,
+            "rocky": 3
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+              "V3Score": 7.1
+            }
+          },
+          "PublishedDate": "2026-06-29T14:16:57.487Z",
+          "LastModifiedDate": "2026-10-25T21:10:00.77Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-3184",
+          "PkgID": "libblkid1@2.38.1-5+b1",
+          "PkgName": "libblkid1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libblkid1@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.1",
+            "UID": "5a518cf78a619e26"
+          },
+          "InstalledVersion": "2.38.1-5+b1",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-3184",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:65fd686cecbf2bd676bcef87c490df6de61ff5dfe5721c77ec1e5ac7ebec2e1e",
+          "Title": "util-linux: util-linux: Access control bypass due to improper hostname canonicalization",
+          "Description": "A flaw was found in util-linux. Improper hostname canonicalization in the `login(1)` utility, when invoked with the `-h` option, can modify the supplied remote ",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-289"
+          ],
+          "VendorSeverity": {
+            "azure": 1,
+            "nvd": 2,
+            "photon": 2,
+            "redhat": 1,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 5.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.7
+            }
+          },
+          "PublishedDate": "2026-04-03T19:17:23.377Z",
+          "LastModifiedDate": "2026-11-25T17:17:54.293Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-145112",
+          "PkgID": "libc-bin@2.36-9+deb12u1",
+          "PkgName": "libc-bin",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libc-bin@2.36-9%2Bdeb12u1?arch=amd64&distro=debian-12.1",
+            "UID": "ecf6db62378ad0e7"
+          },
+          "InstalledVersion": "2.36-9+deb12u1",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-145112",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:f681b417a190902d0d8250608d2bbaea4c90a628ee5b55b41ac4afd9f434efdb",
+          "Title": "The regcomp and regexec functions in the GNU C Library version 2.3 onw ...",
+          "Description": "The regcomp and regexec functions in the GNU C Library version 2.3 onwards may read freed memory and free the same heap block twice when a memory allocation fai",
+          "Severity": "UNKNOWN",
+          "CweIDs": [
+            "CWE-415"
+          ],
+          "PublishedDate": "2026-12-08T22:19:36.383Z",
+          "LastModifiedDate": "2026-12-08T22:19:36.383Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-146837",
+          "PkgID": "libc-bin@2.36-9+deb12u1",
+          "PkgName": "libc-bin",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libc-bin@2.36-9%2Bdeb12u1?arch=amd64&distro=debian-12.1",
+            "UID": "ecf6db62378ad0e7"
+          },
+          "InstalledVersion": "2.36-9+deb12u1",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-146837",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:8683a22dcbf78a5450aa34f78386382e03d56b0fa4e8cec6fc13de08e532dceb",
+          "Title": "The catopen function in the GNU C Library version 2.0 and later accept ...",
+          "Description": "The catopen function in the GNU C Library version 2.0 and later accept LANG environment variable entries that contain '/' or that are equal to \"..\", unless the ",
+          "Severity": "UNKNOWN",
+          "CweIDs": [
+            "CWE-23"
+          ],
+          "PublishedDate": "2026-12-08T22:19:36.537Z",
+          "LastModifiedDate": "2026-12-08T22:19:36.537Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2024-45491",
+          "VendorIDs": [
+            "DSA-5770-1"
+          ],
+          "PkgID": "libexpat1@2.5.0-1",
+          "PkgName": "libexpat1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.1",
+            "UID": "c59e78e390b152c4"
+          },
+          "InstalledVersion": "2.5.0-1",
+          "FixedVersion": "2.5.0-1+deb12u1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-45491",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:ae1af7e02e90c00f125b504c3ef3b846f18c8112526a5d52d90bcdda359bff35",
+          "Title": "libexpat: Integer Overflow or Wraparound",
+          "Description": "An issue was discovered in libexpat before 2.6.3. dtdCopy in xmlparse.c can have an integer overflow for nDefaultAtts on 32-bit platforms (where UINT_MAX equals",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "azure": 4,
+            "bottlerocket": 3,
+            "cbl-mariner": 4,
+            "julia": 4,
+            "nvd": 4,
+            "oracle-oval": 2,
+            "photon": 4,
+            "redhat": 2,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 7.5
+            }
+          },
+          "PublishedDate": "2024-08-30T03:15:03.85Z",
+          "LastModifiedDate": "2026-06-17T07:54:18.673Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2024-45492",
+          "VendorIDs": [
+            "DSA-5770-1"
+          ],
+          "PkgID": "libexpat1@2.5.0-1",
+          "PkgName": "libexpat1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.1",
+            "UID": "c59e78e390b152c4"
+          },
+          "InstalledVersion": "2.5.0-1",
+          "FixedVersion": "2.5.0-1+deb12u1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-45492",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:1e7ecdac2a05b8cc2b6ecf3c125bd3c00eabb8a02bd6be3e9eef52d232d4ce01",
+          "Title": "libexpat: integer overflow",
+          "Description": "An issue was discovered in libexpat before 2.6.3. nextScaffoldPart in xmlparse.c can have an integer overflow for m_groupSize on 32-bit platforms (where UINT_MA",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "alma": 2,
+            "azure": 4,
+            "bottlerocket": 2,
+            "cbl-mariner": 4,
+            "julia": 4,
+            "nvd": 4,
+            "oracle-oval": 2,
+            "photon": 4,
+            "redhat": 2,
+            "rocky": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 6.2
+            }
+          },
+          "PublishedDate": "2024-08-30T03:15:03.93Z",
+          "LastModifiedDate": "2026-06-17T07:54:18.84Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-117610",
+          "PkgID": "libexpat1@2.5.0-1",
+          "PkgName": "libexpat1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.1",
+            "UID": "c59e78e390b152c4"
+          },
+          "InstalledVersion": "2.5.0-1",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-117610",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:d3fc1a6b157455e22a7c585d482cc77da95a896a2d28b432311dd60f3f0a3a71",
+          "Title": "expat: expat: Denial of Service via NULL pointer dereference in external entity parsing",
+          "Description": "libexpat through 2.9.0 contains a NULL pointer dereference vulnerability in externalEntityInitProcessor2() in lib/xmlparse.c that mishandles the XML_TOK_NONE to",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-476"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 3,
+            "azure": 2,
+            "julia": 3,
+            "nvd": 3,
+            "oracle-oval": 3,
+            "photon": 3,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V40Vector": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+              "V3Score": 7.5,
+              "V40Score": 8.2
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 7.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2026-10-28T03:17:12.777Z",
+          "LastModifiedDate": "2026-11-05T16:17:35.787Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-118370",
+          "PkgID": "libexpat1@2.5.0-1",
+          "PkgName": "libexpat1",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.1",
+            "UID": "c59e78e390b152c4"
+          },
+          "InstalledVersion": "2.5.0-1",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-118370",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:9ed79f1b38868b9f51abe3c9b17968e393057db0b4fbf7f9258da6beb6c81336",
+          "Title": "expat: expat: Denial of Service via integer overflow during XML attribute parsing",
+          "Description": "libexpat through 2.9.0 contains a signed integer overflow vulnerability in storeAtts() in lib/xmlparse.c that allows attackers to trigger out-of-bounds writes v",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "alma": 3,
+            "amazon": 3,
+            "azure": 2,
+            "julia": 3,
+            "nvd": 3,
+            "oracle-oval": 3,
+            "photon": 3,
+            "redhat": 2,
+            "rocky": 3,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "julia": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:H",
+              "V40Vector": "CVSS:4.0/AV:N/AC:H/AT:P/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+              "V3Score": 8.2,
+              "V40Score": 8.2
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:H",
+              "V3Score": 8.2
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2026-10-28T03:17:13.293Z",
+          "LastModifiedDate": "2026-11-02T20:17:37.377Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2025-7458",
+          "PkgID": "libsqlite3-0@3.40.1-2",
+          "PkgName": "libsqlite3-0",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/libsqlite3-0@3.40.1-2?arch=amd64&distro=debian-12.1",
+            "UID": "f20e8e529bffc427"
+          },
+          "InstalledVersion": "3.40.1-2",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2025-7458",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:e9fbd89365a9e18b91dc00f921cc1be99716263dc3dccd5ae7da3066611fbc04",
+          "Title": "sqlite: SQLite integer overflow",
+          "Description": "An integer overflow in the sqlite3KeyInfoFromExprList function in SQLite versions 3.39.2 through 3.41.1 allows an attacker with the ability to execute arbitrary",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "bitnami": 4,
+            "cbl-mariner": 2,
+            "nvd": 4,
+            "redhat": 2
+          },
+          "CVSS": {
+            "bitnami": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 9.1
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:L",
+              "V3Score": 6.1
+            }
+          },
+          "PublishedDate": "2025-07-29T13:15:28.953Z",
+          "LastModifiedDate": "2026-06-17T10:04:59.89Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-143060",
+          "PkgID": "linux-libc-dev@6.1.38-4",
+          "PkgName": "linux-libc-dev",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/linux-libc-dev@6.1.38-4?arch=amd64&distro=debian-12.1",
+            "UID": "66cb01108dc7ef22"
+          },
+          "InstalledVersion": "6.1.38-4",
+          "Status": "affected",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-143060",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:ef28f4ed168e48b581261280d86a4a656de78ff4d6ae0d9a5427e90a62098e3b",
+          "Title": "kernel: kernel: ksmbd: Unauthorized file access via improper access control evaluation",
+          "Description": "In the Linux kernel, the following vulnerability has been resolved:\n\nksmbd: evaluate the DACL in order for explicit access requests\n\nFor requests without MAXIMU",
+          "Severity": "CRITICAL",
+          "VendorSeverity": {
+            "redhat": 4,
+            "ubuntu": 3
+          },
+          "CVSS": {
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+              "V3Score": 9.1
+            }
+          },
+          "PublishedDate": "2026-12-03T10:17:35.16Z",
+          "LastModifiedDate": "2026-12-04T04:17:34.81Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2013-7445",
+          "PkgID": "linux-libc-dev@6.1.38-4",
+          "PkgName": "linux-libc-dev",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/linux-libc-dev@6.1.38-4?arch=amd64&distro=debian-12.1",
+            "UID": "66cb01108dc7ef22"
+          },
+          "InstalledVersion": "6.1.38-4",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2013-7445",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:2f141f79d7165cb56139fd4ea752e3530daeafed87164d007ba3b18e3129ba88",
+          "Title": "kernel: memory exhaustion via crafted Graphics Execution Manager (GEM) objects",
+          "Description": "The Direct Rendering Manager (DRM) subsystem in the Linux kernel through 4.x mishandles requests for Graphics Execution Manager (GEM) objects, which allows cont",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-399"
+          ],
+          "VendorSeverity": {
+            "nvd": 3,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V2Vector": "AV:N/AC:L/Au:N/C:N/I:N/A:C",
+              "V2Score": 7.8
+            },
+            "redhat": {
+              "V2Vector": "AV:N/AC:M/Au:N/C:N/I:N/A:P",
+              "V2Score": 4.3
+            }
+          },
+          "PublishedDate": "2015-10-16T01:59:00.12Z",
+          "LastModifiedDate": "2026-05-06T22:30:45.22Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-31568",
+          "PkgID": "linux-libc-dev@6.1.38-4",
+          "PkgName": "linux-libc-dev",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/linux-libc-dev@6.1.38-4?arch=amd64&distro=debian-12.1",
+            "UID": "66cb01108dc7ef22"
+          },
+          "InstalledVersion": "6.1.38-4",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-31568",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:902daadc8ffef4ed43b9d6819a7fbc898b0583998f128d1dc28e41ecd16d403a",
+          "Title": "kernel: s390/mm: Add missing secure storage access fixups for donated memory",
+          "Description": "In the Linux kernel, the following vulnerability has been resolved:\n\ns390/mm: Add missing secure storage access fixups for donated memory\n\nThere are special cas",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-125"
+          ],
+          "VendorSeverity": {
+            "nvd": 3,
+            "photon": 3,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:H",
+              "V3Score": 7.1
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.5
+            }
+          },
+          "PublishedDate": "2026-04-24T15:16:31.313Z",
+          "LastModifiedDate": "2026-11-11T23:10:00.263Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2018-12928",
+          "PkgID": "linux-libc-dev@6.1.38-4",
+          "PkgName": "linux-libc-dev",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/linux-libc-dev@6.1.38-4?arch=amd64&distro=debian-12.1",
+            "UID": "66cb01108dc7ef22"
+          },
+          "InstalledVersion": "6.1.38-4",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:051d6521462a7eb4ca0374e97701d6eec68eb51b118d3ef5d002798b498fb12e",
+            "DiffID": "sha256:c01ec0304ec873e82bd94b3e88e9d4d14388a173f604271e8dcf02b489dfddca"
+          },
+          "SeveritySource": "debian",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2018-12928",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:24bbd8f1f4626338d0680fdc4efc8501260f248fd7ec9bc29fa42d11ae706733",
+          "Title": "kernel: NULL pointer dereference in hfs_ext_read_extent in hfs.ko",
+          "Description": "In the Linux kernel 4.15.0, a NULL pointer dereference was discovered in hfs_ext_read_extent in hfs.ko. This can occur during a mount of a crafted hfs filesyste",
+          "Severity": "LOW",
+          "CweIDs": [
+            "CWE-476"
+          ],
+          "VendorSeverity": {
+            "debian": 1,
+            "nvd": 2,
+            "oracle-oval": 3,
+            "redhat": 1,
+            "ubuntu": 1
+          },
+          "CVSS": {
+            "nvd": {
+              "V2Vector": "AV:L/AC:L/Au:N/C:N/I:N/A:C",
+              "V3Vector": "CVSS:3.0/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+              "V2Score": 4.9,
+              "V3Score": 5.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.0/AV:L/AC:L/PR:L/UI:R/S:U/C:N/I:N/A:H",
+              "V3Score": 5
+            }
+          },
+          "PublishedDate": "2018-06-28T14:29:00.353Z",
+          "LastModifiedDate": "2026-06-17T01:38:35.99Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2023-45853",
+          "PkgID": "zlib1g@1:1.2.13.dfsg-1",
+          "PkgName": "zlib1g",
+          "PkgIdentifier": {
+            "PURL": "pkg:deb/debian/zlib1g@1.2.13.dfsg-1?arch=amd64&distro=debian-12.1&epoch=1",
+            "UID": "23004a57ab06c6cd"
+          },
+          "InstalledVersion": "1:1.2.13.dfsg-1",
+          "Status": "will_not_fix",
+          "Layer": {
+            "Digest": "sha256:52d2b7f179e32b4cbd579ee3c4958027988f9a8274850ab0c7c24661e3adaac5",
+            "DiffID": "sha256:511780f88f80081112aea1bfdca6c800e1983e401b338e20b2c6e97f384e4299"
+          },
+          "SeveritySource": "nvd",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-45853",
+          "DataSource": {
+            "ID": "debian",
+            "Name": "Debian Security Tracker",
+            "URL": "https://salsa.debian.org/security-tracker-team/security-tracker"
+          },
+          "Fingerprint": "sha256:682bfae6a4987da64e652be672c7f9e74110b936cde7805993a34bd8f76c8ad3",
+          "Title": "zlib: integer overflow and resultant heap-based buffer overflow in zipOpenNewFileInZip4_6",
+          "Description": "MiniZip in zlib through 1.3 has an integer overflow and resultant heap-based buffer overflow in zipOpenNewFileInZip4_64 via a long filename, comment, or extra f",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-190"
+          ],
+          "VendorSeverity": {
+            "amazon": 2,
+            "azure": 3,
+            "cbl-mariner": 4,
+            "ghsa": 4,
+            "nvd": 4,
+            "photon": 4,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:L",
+              "V3Score": 5.3
+            }
+          },
+          "PublishedDate": "2023-10-14T02:15:09.323Z",
+          "LastModifiedDate": "2026-12-08T13:17:49.48Z"
+        }
+      ]
+    },
+    {
+      "Target": "Python",
+      "Class": "lang-pkgs",
+      "Type": "python-pkg",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-5752",
+          "VendorIDs": [
+            "GHSA-mq26-g339-26xf"
+          ],
+          "PkgName": "pip",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/pip-23.1.2.dist-info/METADATA",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/pip@23.1.2",
+            "UID": "9a4d419ebb10cc89"
+          },
+          "InstalledVersion": "23.1.2",
+          "FixedVersion": "23.3",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+            "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-5752",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"
+          },
+          "Fingerprint": "sha256:945e3b3e7496d06545a557774aef770609e9caadcf1ef4812ea69195aef31548",
+          "Title": "pip: Mercurial configuration injectable in repo revision when installing via pip",
+          "Description": "When installing a package from a Mercurial VCS URL  (ie \"pip install \nhg+...\") with pip prior to v23.3, the specified Mercurial revision could\n be used to injec",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-77"
+          ],
+          "VendorSeverity": {
+            "amazon": 2,
+            "azure": 1,
+            "cbl-mariner": 2,
+            "ghsa": 2,
+            "nvd": 1,
+            "redhat": 1
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N",
+              "V40Vector": "CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N",
+              "V3Score": 5.5,
+              "V40Score": 6.8
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N",
+              "V3Score": 3.3
+            }
+          },
+          "PublishedDate": "2023-10-25T18:17:44.867Z",
+          "LastModifiedDate": "2026-06-17T06:49:17.79Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2025-8869",
+          "VendorIDs": [
+            "GHSA-4xh5-x5gv-qwph"
+          ],
+          "PkgName": "pip",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/pip-23.1.2.dist-info/METADATA",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/pip@23.1.2",
+            "UID": "9a4d419ebb10cc89"
+          },
+          "InstalledVersion": "23.1.2",
+          "FixedVersion": "25.3",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+            "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2025-8869",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"
+          },
+          "Fingerprint": "sha256:79b69aa771e83a86491dce847ec3e1d09694146257e04bd491ca48bc5536b155",
+          "Title": "pip: pip missing checks on symbolic link extraction",
+          "Description": "When extracting a tar archive pip may not check symbolic links point into the extraction directory if the tarfile module doesn't implement PEP 706.\nNote that up",
+          "Severity": "MEDIUM",
+          "VendorSeverity": {
+            "amazon": 2,
+            "azure": 2,
+            "ghsa": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:A/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N",
+              "V40Score": 5.9
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:H/A:N",
+              "V3Score": 5.3
+            }
+          },
+          "PublishedDate": "2025-09-24T15:15:41.293Z",
+          "LastModifiedDate": "2026-09-26T00:10:00.127Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-13346",
+          "VendorIDs": [
+            "GHSA-qwm4-qh6w-59xr"
+          ],
+          "PkgName": "pip",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/pip-23.1.2.dist-info/METADATA",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/pip@23.1.2",
+            "UID": "9a4d419ebb10cc89"
+          },
+          "InstalledVersion": "23.1.2",
+          "FixedVersion": "26.2.0",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+            "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-13346",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"
+          },
+          "Fingerprint": "sha256:6eb8e3a83a9ecbbc3a27047a73fc369c5eb133cee16eeb319257dc2448e67d2f",
+          "Title": "pip: pip: Arbitrary file installation via malicious package indexes",
+          "Description": "pip would incorrectly handle doubly-encoded package URLs from indexes allowing for files to be installed to arbitrary locations on disk even when installing whe",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-36"
+          ],
+          "VendorSeverity": {
+            "azure": 2,
+            "ghsa": 2,
+            "nvd": 2,
+            "photon": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N",
+              "V40Score": 5.6
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:H/A:N",
+              "V3Score": 6.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:R/S:U/C:L/I:H/A:L",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2026-07-29T19:16:44.267Z",
+          "LastModifiedDate": "2026-10-24T13:10:00.147Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-3219",
+          "VendorIDs": [
+            "GHSA-58qw-9mgm-455v"
+          ],
+          "PkgName": "pip",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/pip-23.1.2.dist-info/METADATA",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/pip@23.1.2",
+            "UID": "9a4d419ebb10cc89"
+          },
+          "InstalledVersion": "23.1.2",
+          "FixedVersion": "26.1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+            "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-3219",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"
+          },
+          "Fingerprint": "sha256:7c311f4aca521552eab035ee9ed97f29639342ff1a0afbc488570fb225018c98",
+          "Title": "pip: pip: Incorrect file installation due to improper archive handling",
+          "Description": "pip handles concatenated tar and ZIP files as ZIP files regardless of filename or whether a file is both a tar and ZIP file. This behavior could result in confu",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-434"
+          ],
+          "VendorSeverity": {
+            "amazon": 3,
+            "azure": 2,
+            "ghsa": 2,
+            "photon": 1,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:L/AC:L/AT:N/PR:N/UI:A/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N",
+              "V40Score": 4.6
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:N/I:H/A:N",
+              "V3Score": 5
+            }
+          },
+          "PublishedDate": "2026-04-20T16:16:45.43Z",
+          "LastModifiedDate": "2026-10-26T22:10:00.163Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-6357",
+          "VendorIDs": [
+            "GHSA-jp4c-xjxw-mgf9"
+          ],
+          "PkgName": "pip",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/pip-23.1.2.dist-info/METADATA",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/pip@23.1.2",
+            "UID": "9a4d419ebb10cc89"
+          },
+          "InstalledVersion": "23.1.2",
+          "FixedVersion": "26.1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:46233543d8c2dc599bdb9d522180ca9e14cad4ac2017a5dc481660bfa4aa3ed9",
+            "DiffID": "sha256:84aede4a88e1800b67a8c71dc390bd407f6cd0ac719b412a18792d45ffb91d0a"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-6357",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"
+          },
+          "Fingerprint": "sha256:2ee50edffaee352320ec650f00d9df5cd9d760dfa8707aa6e3c5136cb72a22c1",
+          "Title": "pip: pip: Arbitrary code execution or information disclosure via malicious wheel package installation",
+          "Description": "pip prior to version 26.1 would run self-update check functionality after installing wheel files which required importing well-known Python modules names. These",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-829"
+          ],
+          "VendorSeverity": {
+            "amazon": 3,
+            "azure": 2,
+            "ghsa": 2,
+            "photon": 2,
+            "redhat": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:L/AC:L/AT:P/PR:H/UI:A/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+              "V40Score": 5.3
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:L/AC:L/PR:H/UI:R/S:U/C:H/I:H/A:N",
+              "V3Score": 5.8
+            }
+          },
+          "PublishedDate": "2026-04-27T15:16:20.857Z",
+          "LastModifiedDate": "2026-06-17T11:00:42.947Z"
+        }
+      ]
+    },
+    {
+      "Target": "Java",
+      "Class": "lang-pkgs",
+      "Type": "jar",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2021-44228",
+          "VendorIDs": [
+            "GHSA-jfh8-c2jp-5v3q"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.15.0, 2.3.1, 2.12.2",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-44228",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:3033511cf04ac3ada4070f0322b2d79d8c040b42fb7eb8b2b7dcfcc5abc703c3",
+          "Title": "log4j-core: Remote code execution in Log4j 2.x when logs contain an attacker-controlled string value",
+          "Description": "Apache Log4j2 2.0-beta9 through 2.15.0 (excluding security releases 2.12.2, 2.12.3, and 2.3.1) JNDI features used in configuration, log messages, and parameters",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-20",
+            "CWE-400",
+            "CWE-502",
+            "CWE-917"
+          ],
+          "VendorSeverity": {
+            "amazon": 4,
+            "ghsa": 4,
+            "nvd": 4,
+            "redhat": 4,
+            "ubuntu": 3
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:H",
+              "V3Score": 10
+            },
+            "nvd": {
+              "V2Vector": "AV:N/AC:M/Au:N/C:C/I:C/A:C",
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+              "V2Score": 9.3,
+              "V3Score": 10
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            }
+          },
+          "PublishedDate": "2021-12-10T10:15:09.143Z",
+          "LastModifiedDate": "2026-08-11T19:33:44.513Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2021-45046",
+          "VendorIDs": [
+            "GHSA-7rjr-3q55-vv33"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.16.0, 2.12.2, 2.3.1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-45046",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:3418fbbad0d643c0a90757825b08766c614bac97ba51a4cd089fdc8343c502e4",
+          "Title": "log4j-core: DoS in log4j 2.x with thread context message pattern and context lookup pattern (incomplete fix for CVE-2021-44228)",
+          "Description": "It was found that the fix to address CVE-2021-44228 in Apache Log4j 2.15.0 was incomplete in certain non-default configurations. This could allows attackers wit",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-917"
+          ],
+          "VendorSeverity": {
+            "amazon": 4,
+            "ghsa": 4,
+            "nvd": 4,
+            "redhat": 2,
+            "ubuntu": 3
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H",
+              "V3Score": 9.1
+            },
+            "nvd": {
+              "V2Vector": "AV:N/AC:H/Au:N/C:P/I:P/A:P",
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H",
+              "V2Score": 5.1,
+              "V3Score": 9
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 8.1
+            }
+          },
+          "PublishedDate": "2021-12-14T19:15:07.733Z",
+          "LastModifiedDate": "2026-06-17T04:13:05.57Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2021-45105",
+          "VendorIDs": [
+            "GHSA-p6xc-xr62-6r2g"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.12.3, 2.17.0, 2.3.1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-45105",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:6ade6d559f75a3b45eb7b6388ed00f7e91bc6055ed6534562ad5d7c53fc92557",
+          "Title": "log4j-core: DoS in log4j 2.x with Thread Context Map (MDC) input data contains a recursive lookup and context lookup pattern",
+          "Description": "Apache Log4j2 versions 2.0-alpha1 through 2.16.0 (excluding 2.12.3 and 2.3.1) did not protect from uncontrolled recursion from self-referential lookups. This al",
+          "Severity": "HIGH",
+          "CweIDs": [
+            "CWE-20",
+            "CWE-674"
+          ],
+          "VendorSeverity": {
+            "amazon": 4,
+            "ghsa": 3,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:N/A:H",
+              "V3Score": 8.6
+            },
+            "nvd": {
+              "V2Vector": "AV:N/AC:M/Au:N/C:N/I:N/A:P",
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V2Score": 4.3,
+              "V3Score": 5.9
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2021-12-18T12:15:07.433Z",
+          "LastModifiedDate": "2026-08-25T16:28:27.31Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2021-44832",
+          "VendorIDs": [
+            "GHSA-8489-44mv-ggj8"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.3.2, 2.12.4, 2.17.1",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-44832",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:c8e80b7565c96966d56c6dd897e83c7c92925f6bafae7c44e4db94f7bde678bc",
+          "Title": "log4j-core: remote code execution via JDBC Appender",
+          "Description": "Apache Log4j2 versions 2.0-beta7 through 2.17.0 (excluding security fix releases 2.3.2 and 2.12.4) are vulnerable to a remote code execution (RCE) attack when a",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-20",
+            "CWE-74"
+          ],
+          "VendorSeverity": {
+            "amazon": 4,
+            "ghsa": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 6.6
+            },
+            "nvd": {
+              "V2Vector": "AV:N/AC:M/Au:S/C:C/I:C/A:C",
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H",
+              "V2Score": 8.5,
+              "V3Score": 6.6
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 6.6
+            }
+          },
+          "PublishedDate": "2021-12-28T20:15:08.4Z",
+          "LastModifiedDate": "2026-06-17T04:12:52.013Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2025-68161",
+          "VendorIDs": [
+            "GHSA-vc5p-v9hr-52mj"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.25.3",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2025-68161",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:33de271024904dd83e11f0316f3f36157c587223038e1260d267c3a19350a694",
+          "Title": "Apache Log4j: Apache Log4j Core: Information disclosure via missing TLS hostname verification",
+          "Description": "The Socket Appender in Apache Log4j Core versions 2.0-beta9 through 2.25.2 does not perform TLS hostname verification of the peer certificate, even when the  ve",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-297",
+            "CWE-295"
+          ],
+          "VendorSeverity": {
+            "amazon": 2,
+            "ghsa": 2,
+            "nvd": 2,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:L/SA:N",
+              "V40Score": 6.3
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N",
+              "V3Score": 4.8
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+              "V3Score": 5.9
+            }
+          },
+          "PublishedDate": "2025-12-18T21:15:57.96Z",
+          "LastModifiedDate": "2026-06-17T09:58:39.58Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-34477",
+          "VendorIDs": [
+            "GHSA-6hg6-v5c8-fphq"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.25.4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-34477",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:633208750cc7c080ad3b92624b31fbe22b58e487dc360423f42b39542dd2380c",
+          "Title": "org.apache.logging.log4j/log4j-core: Apache Log4j Core: Man-in-the-middle attack due to incomplete hostname verification",
+          "Description": "The fix for  CVE-2025-68161 https://logging.apache.org/security.html#CVE-2025-68161  was incomplete: it addressed hostname verification only when enabled via th",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-297",
+            "CWE-295"
+          ],
+          "VendorSeverity": {
+            "ghsa": 2,
+            "nvd": 2,
+            "redhat": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:L/SA:N",
+              "V40Score": 6.3
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N",
+              "V3Score": 5.9
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:N",
+              "V3Score": 6.8
+            }
+          },
+          "PublishedDate": "2026-04-10T16:16:30.843Z",
+          "LastModifiedDate": "2026-10-26T22:10:00.163Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-34479",
+          "VendorIDs": [
+            "GHSA-h383-gmxw-35v2"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.25.4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-34479",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:92600209185f2b6e6e26e284c3d102e48be775ad5de0a98ec220d7c9a14d9947",
+          "Title": "org.apache.logging.log4j/log4j-1.2-api: Apache Log4j 1-to-Log4j 2 bridge: Log processing denial of service due to improper XML escaping",
+          "Description": "The Log4j1XmlLayout from the Apache Log4j 1-to-Log4j 2 bridge fails to escape characters forbidden by the XML 1.0 standard, producing malformed XML output. Conf",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-116"
+          ],
+          "VendorSeverity": {
+            "ghsa": 2,
+            "nvd": 3,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:L/SA:N",
+              "V40Score": 6.9
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N",
+              "V3Score": 7.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+              "V3Score": 5.3
+            }
+          },
+          "PublishedDate": "2026-04-10T16:16:31.27Z",
+          "LastModifiedDate": "2026-10-26T21:10:00.17Z"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-34480",
+          "VendorIDs": [
+            "GHSA-3pxv-7cmr-fjr4"
+          ],
+          "PkgName": "org.apache.logging.log4j:log4j-core",
+          "PkgPath": "app/lib/log4j-core-2.14.1.jar",
+          "PkgIdentifier": {
+            "PURL": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+            "UID": "602943dde5962280"
+          },
+          "InstalledVersion": "2.14.1",
+          "FixedVersion": "2.25.4",
+          "Status": "fixed",
+          "Layer": {
+            "Digest": "sha256:cfee6376b34a9ec641187729063b3a09f85bdc3e8e2ae8e152cacc77a521a369",
+            "DiffID": "sha256:c40ee20fcac9258388d1f2d235814bbf8773a238a910382ea35877f64e3dc482"
+          },
+          "SeveritySource": "ghsa",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-34480",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory Maven",
+            "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"
+          },
+          "Fingerprint": "sha256:a2d18ad28fb71a520117e84c4d7484f35ed2a0ff299683ad0133a7d755db059b",
+          "Title": "org.apache.logging.log4j/log4j-core: Apache Log4j Core: Invalid XML output causes denial of service in logging",
+          "Description": "Apache Log4j Core's  XmlLayout https://logging.apache.org/log4j/2.x/manual/layouts.html#XmlLayout , in versions up to and including 2.25.3, fails to sanitize ch",
+          "Severity": "MEDIUM",
+          "CweIDs": [
+            "CWE-116"
+          ],
+          "VendorSeverity": {
+            "ghsa": 2,
+            "nvd": 3,
+            "redhat": 2,
+            "ubuntu": 2
+          },
+          "CVSS": {
+            "ghsa": {
+              "V40Vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:L/SA:N",
+              "V40Score": 6.9
+            },
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N",
+              "V3Score": 7.5
+            },
+            "redhat": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+              "V3Score": 5.3
+            }
+          },
+          "PublishedDate": "2026-04-10T16:16:31.463Z",
+          "LastModifiedDate": "2026-10-26T22:10:00.163Z"
+        }
+      ]
+    },
+    {
+      "Target": "usr/local/bin/empty",
+      "Class": "lang-pkgs",
+      "Type": "gobinary"
+    }
+  ]
+}

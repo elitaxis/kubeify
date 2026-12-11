@@ -1,7 +1,8 @@
 //! Health-gated, zero-downtime rollouts.
 //!
 //! ```text
-//!  pull ─▶ pre-deploy hook ─▶ start new replicas (unique names only)
+//!  pull ─▶ pre-deploy hook ─▶ [stop-first only: stop old]
+//!       ─▶ start new replicas (unique names only)
 //!       ─▶ health gate (all new replicas)  ── fail ─▶ remove new, old keep serving
 //!       ─▶ switch: new replicas join the service aliases; edge routes → new
 //!       ─▶ post-deploy hook                ── fail ─▶ switch back, remove new
@@ -20,6 +21,15 @@
 //! - Without `recreate` (scale, start), healthy replicas of the same
 //!   release and configuration are kept and only the difference is
 //!   started or stopped.
+//! - Stop-first (the old replicas stop before the new ones start) only for
+//!   databases (`stop_first`: one server per data volume) and host-network
+//!   replicas (they hold the host's ports); every other replacement is a
+//!   surge: all new replicas pass the health gate before any old one stops.
+//! - Replicas without a health check also wait (at most
+//!   [`super::probe::READINESS_WAIT`]) for the port traffic reaches them on
+//!   before the switch.
+//! - Progress is reported as structured JSON ([`Progress`]): the stage,
+//!   the strategy and old/new replica counts.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,7 +45,7 @@ use kubeify_proto::agent::v1 as pb;
 use tokio_util::sync::CancellationToken;
 
 use super::edge::{self, ResourceRoutes, Route};
-use super::{Report, Runtime, RuntimeError, stage};
+use super::{Report, Runtime, RuntimeError};
 use kubeify_core::deploy::build::Scrubber;
 
 /// A replica found on the server.
@@ -90,6 +100,96 @@ impl Stages {
             s.ok = ok;
             s.message = message.to_owned();
         }
+    }
+}
+
+/// How a rollout replaces the running replicas, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strategy {
+    /// New replicas start and pass the health gate before traffic moves
+    /// and the old ones stop.
+    Rolling,
+    /// The old replicas stop first: one-click databases (`stop_first`, one
+    /// server per data volume).
+    StopFirstData,
+    /// The old replicas stop first: host-network replicas hold the host's
+    /// ports, so two cannot run at once.
+    StopFirstHostNetwork,
+}
+
+impl Strategy {
+    pub(crate) fn of(w: &pb::Workload) -> Self {
+        if w.stop_first {
+            Self::StopFirstData
+        } else if w.host_network {
+            Self::StopFirstHostNetwork
+        } else {
+            Self::Rolling
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rolling => "rolling",
+            Self::StopFirstData | Self::StopFirstHostNetwork => "stop_first",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Rolling => "",
+            Self::StopFirstData => "database",
+            Self::StopFirstHostNetwork => "host_network",
+        }
+    }
+}
+
+/// Structured rollout progress: every stage change is reported as
+/// `{"stage", "detail", "rollout": {strategy, reason, component, old_total,
+/// old_serving, new_total, new_healthy}}` (the control plane shows it live;
+/// older control planes read `stage` and `detail` only).
+struct Progress<'a> {
+    report: &'a dyn Report,
+    strategy: Strategy,
+    component: String,
+    old_total: usize,
+    old_serving: usize,
+    new_total: usize,
+    new_healthy: usize,
+}
+
+impl Progress<'_> {
+    fn json(&self, stage: &str, detail: &str) -> String {
+        serde_json::json!({
+            "stage": stage,
+            "detail": detail,
+            "rollout": {
+                "strategy": self.strategy.name(),
+                "reason": self.strategy.reason(),
+                "component": self.component,
+                "old_total": self.old_total,
+                "old_serving": self.old_serving,
+                "new_total": self.new_total,
+                "new_healthy": self.new_healthy,
+            },
+        })
+        .to_string()
+    }
+
+    /// A stage change (progress and a log line, like [`stage`]).
+    fn stage(&self, percent: u32, stage: &str, detail: &str) {
+        self.report
+            .progress(Some(percent), self.json(stage, detail));
+        self.report.log(
+            pb::log_chunk::Stream::System,
+            &format!("[{stage}] {detail}"),
+        );
+    }
+
+    /// Updated counts within a stage (progress only).
+    fn update(&self, percent: u32, stage: &str, detail: &str) {
+        self.report
+            .progress(Some(percent), self.json(stage, detail));
     }
 }
 
@@ -522,6 +622,29 @@ async fn create_and_start(
         })
 }
 
+/// What a rollout does after setting up the probe helper.
+#[derive(Debug)]
+enum ProbeSetup {
+    /// The helper runs: probes as configured.
+    Ready,
+    /// An explicit HTTP or TCP health check cannot run without it.
+    Fatal(RuntimeError),
+    /// Only the implicit readiness wait needed it: gate on the container
+    /// running instead (the warning goes to the deploy log).
+    LivenessOnly(String),
+}
+
+fn probe_setup_outcome(explicit: bool, setup: Result<(), RuntimeError>) -> ProbeSetup {
+    match setup {
+        Ok(()) => ProbeSetup::Ready,
+        Err(e) if explicit => ProbeSetup::Fatal(e),
+        Err(e) => ProbeSetup::LivenessOnly(format!(
+            "[health] warning: the probe helper could not start ({}); without a health check the new replicas are gated on running only (set a health check to gate on readiness)",
+            e.message
+        )),
+    }
+}
+
 async fn discard(docker: &Docker, rt: &Runtime, names: &[String], grace: u32) {
     for n in names {
         if let Err(e) = super::stop_and_remove(docker, n, grace).await {
@@ -713,19 +836,6 @@ pub async fn rollout(
         }
     }
 
-    // Pull.
-    stage(&report, 10, "pull", &format!("pulling {}", w.image));
-    stages.begin("pull");
-    // Scaling a compose service that was removed to zero pulls nothing.
-    if w.replicas > 0
-        && let Err(e) =
-            super::pull_trusted(rt, &docker, &w.image, cmd.registry_auth.as_ref(), &report).await
-    {
-        stages.end(false, &e.message);
-        return Err(fail(e, true, stages));
-    }
-    stages.end(true, "");
-
     // What exists.
     let current = match existing(&docker, &w.resource_id, &w.component).await {
         Ok(c) => c,
@@ -744,6 +854,28 @@ pub async fn rollout(
     }
     let needed = target - keep.len();
     let old_running = old.iter().any(|c| c.running) || !keep.is_empty();
+    let mut progress = Progress {
+        report: &report,
+        strategy: Strategy::of(w),
+        component: w.component.clone(),
+        old_total: old.len() + keep.len(),
+        old_serving: old.iter().filter(|c| c.running).count() + keep.len(),
+        new_total: needed,
+        new_healthy: 0,
+    };
+
+    // Pull.
+    progress.stage(10, "pull", &format!("pulling {}", w.image));
+    stages.begin("pull");
+    // Scaling a compose service that was removed to zero pulls nothing.
+    if w.replicas > 0
+        && let Err(e) =
+            super::pull_trusted(rt, &docker, &w.image, cmd.registry_auth.as_ref(), &report).await
+    {
+        stages.end(false, &e.message);
+        return Err(fail(e, true, stages));
+    }
+    stages.end(true, "");
 
     if cancel.is_cancelled() {
         return Err(fail(
@@ -757,7 +889,7 @@ pub async fn rollout(
     if cmd.run_hooks
         && let Some(hook) = w.pre_deploy.as_ref().filter(|h| !h.command.is_empty())
     {
-        stage(&report, 25, "pre_deploy", "running the pre-deploy command");
+        progress.stage(25, "pre_deploy", "running the pre-deploy command");
         stages.begin("pre_deploy");
         if let Err(e) = run_hook(&docker, rt, w, "pre_deploy", hook, &report, cancel).await {
             stages.end(false, &e.message);
@@ -770,34 +902,67 @@ pub async fn rollout(
     let gen_id = generation();
     let first_index = keep.iter().map(|c| c.replica + 1).max().unwrap_or(0);
     let mut new_names = Vec::new();
-    let probes_from_helper = w
+    let mut implicit = super::probe::implicit_check(w);
+    let explicit_probe = w
         .health_check
         .as_ref()
         .is_some_and(|h| h.kind == "http" || h.kind == "tcp");
-    if needed > 0
-        && !w.host_network
-        && probes_from_helper
-        && let Err(e) =
-            super::probe::ensure_probe(&docker, &edge_settings.probe_image, &w.network).await
-    {
-        return Err(fail(e, old_running, stages));
+    if needed > 0 && !w.host_network && (explicit_probe || implicit.is_some()) {
+        let setup =
+            super::probe::ensure_probe(&docker, &edge_settings.probe_image, &w.network).await;
+        match probe_setup_outcome(explicit_probe, setup) {
+            ProbeSetup::Ready => {}
+            ProbeSetup::Fatal(e) => return Err(fail(e, old_running, stages)),
+            // The implicit readiness wait is optional (Sol R2 #7): without
+            // the helper the replicas are gated on running, like a
+            // workload without a port.
+            ProbeSetup::LivenessOnly(warning) => {
+                report.log(pb::log_chunk::Stream::System, &warning);
+                implicit = None;
+            }
+        }
     }
-    if (w.host_network || w.stop_first) && needed > 0 {
+    if progress.strategy != Strategy::Rolling && needed > 0 && !old.is_empty() {
         // One host-network replica: the old one has to go first (it holds
         // the host ports). Databases (`stop_first`) never run two server
         // processes on one data volume.
+        let why = if progress.strategy == Strategy::StopFirstData {
+            "a database runs one server per data volume"
+        } else {
+            "host-network replicas hold the host's ports"
+        };
+        progress.stage(
+            35,
+            "stop_old",
+            &format!("stopping {} old replica(s) first: {why}", old.len()),
+        );
+        stages.begin("stop_old");
+        // Every old replica must be confirmed stopped before a new one
+        // starts (Sol R1 #4): a stop Docker failed while the process lives
+        // on would put two servers on one data volume.
+        let mut stops = Vec::with_capacity(old.len());
         for c in &old {
-            let _ = super::stop_and_remove(&docker, &c.name, w.stop_grace_seconds).await;
-            remove_files(&rt.files_dir(), &c.name);
+            let stopped = super::stop_and_remove(&docker, &c.name, w.stop_grace_seconds).await;
+            let state = liveness(&docker, &c.name).await;
+            if matches!(state, Liveness::Gone | Liveness::Stopped) {
+                remove_files(&rt.files_dir(), &c.name);
+            }
+            stops.push(StopCheck {
+                name: c.name.clone(),
+                error: stopped.err().map(|e| e.message),
+                state,
+            });
+        }
+        if let Err((e, still_serving)) = stop_first_verdict(&stops) {
+            stages.end(false, &e.message);
+            report.log(pb::log_chunk::Stream::System, &e.message);
+            return Err(fail(e, still_serving || !keep.is_empty(), stages));
         }
         old.clear();
+        progress.old_serving = keep.len();
+        stages.end(true, "");
     }
-    stage(
-        &report,
-        40,
-        "start",
-        &format!("starting {needed} new replica(s)"),
-    );
+    progress.stage(40, "start", &format!("starting {needed} new replica(s)"));
     stages.begin("start");
     for i in 0..needed {
         let idx = first_index + u32::try_from(i).unwrap_or(0);
@@ -821,41 +986,90 @@ pub async fn rollout(
     }
     stages.end(true, "");
 
-    // Health gate.
+    // Health gate: every new replica, reported as each one passes; the
+    // first failure ends the gate.
     if !new_names.is_empty() {
-        stage(
-            &report,
+        progress.stage(
             55,
             "health",
-            "waiting for the new replicas to become healthy",
+            &format!(
+                "waiting for the new replicas to become healthy (0/{})",
+                new_names.len()
+            ),
         );
         stages.begin("health");
-        let checks = new_names.iter().map(|n| {
-            let docker = docker.clone();
-            async move {
-                (
-                    n.clone(),
-                    super::probe::wait_healthy(
+        let mut checks: futures::stream::FuturesUnordered<_> = new_names
+            .iter()
+            .map(|n| {
+                let docker = docker.clone();
+                let implicit = implicit.clone();
+                async move {
+                    let mut r = super::probe::wait_healthy(
                         &docker,
                         n,
                         w.health_check.as_ref(),
                         w.host_network,
                         cancel,
                     )
-                    .await,
-                )
+                    .await
+                    .map(|()| true);
+                    // No health check: wait for the port traffic reaches
+                    // (bounded; an app listening elsewhere switches anyway).
+                    if let (Ok(_), Some(check)) = (&r, implicit.as_ref()) {
+                        r = super::probe::wait_listening(
+                            &docker,
+                            n,
+                            check,
+                            super::probe::READINESS_WAIT,
+                            cancel,
+                        )
+                        .await;
+                    }
+                    (n.clone(), r)
+                }
+            })
+            .collect();
+        let mut failed: Option<(String, String)> = None;
+        while let Some((name, r)) = futures::StreamExt::next(&mut checks).await {
+            match r {
+                Ok(listening) => {
+                    if !listening && let Some(check) = implicit.as_ref() {
+                        report.log(
+                            pb::log_chunk::Stream::System,
+                            &format!(
+                                "[health] {name} runs but did not accept connections on port {} within {} s; switching anyway (set a health check to gate on readiness)",
+                                check.port,
+                                super::probe::READINESS_WAIT.as_secs()
+                            ),
+                        );
+                    }
+                    progress.new_healthy += 1;
+                    progress.update(
+                        55,
+                        "health",
+                        &format!(
+                            "{name} is healthy ({}/{})",
+                            progress.new_healthy,
+                            new_names.len()
+                        ),
+                    );
+                }
+                Err(why) => {
+                    failed = Some((name, why));
+                    break;
+                }
             }
-        });
-        let results = futures::future::join_all(checks).await;
-        if let Some((name, Err(why))) = results.iter().find(|(_, r)| r.is_err()) {
+        }
+        drop(checks);
+        if let Some((name, why)) = failed {
             report.log(
                 pb::log_chunk::Stream::System,
                 &format!("[health] {name}: {why}; last log lines:"),
             );
-            for l in super::tail_logs(&docker, name, 50).await {
+            for l in super::tail_logs(&docker, &name, 50).await {
                 report.log(pb::log_chunk::Stream::Stderr, &l);
             }
-            stages.end(false, why);
+            stages.end(false, &why);
             discard(&docker, rt, &new_names, 1).await;
             let (code, msg) = if cancel.is_cancelled() {
                 ("cancelled", "cancelled".to_owned())
@@ -879,12 +1093,7 @@ pub async fn rollout(
     }
 
     // Switch traffic (point of no return for cancellation).
-    stage(
-        &report,
-        70,
-        "switch",
-        "switching traffic to the new replicas",
-    );
+    progress.stage(70, "switch", "switching traffic to the new replicas");
     stages.begin("switch");
     let mut serving: Vec<String> = keep.iter().map(|c| c.name.clone()).collect();
     serving.extend(new_names.iter().cloned());
@@ -921,12 +1130,7 @@ pub async fn rollout(
     if cmd.run_hooks
         && let Some(hook) = w.post_deploy.as_ref().filter(|h| !h.command.is_empty())
     {
-        stage(
-            &report,
-            80,
-            "post_deploy",
-            "running the post-deploy command",
-        );
+        progress.stage(80, "post_deploy", "running the post-deploy command");
         stages.begin("post_deploy");
         let never = CancellationToken::new();
         if let Err(e) = run_hook(&docker, rt, w, "post_deploy", hook, &report, &never).await {
@@ -958,8 +1162,7 @@ pub async fn rollout(
 
     // Drain and stop the old replicas.
     if !old.is_empty() {
-        stage(
-            &report,
+        progress.stage(
             90,
             "drain",
             &format!("draining {} old replica(s)", old.len()),
@@ -972,8 +1175,8 @@ pub async fn rollout(
         discard(&docker, rt, &names, w.stop_grace_seconds).await;
         stages.end(true, "");
     }
-    stage(
-        &report,
+    progress.old_serving = keep.len();
+    progress.stage(
         100,
         "healthy",
         &format!("{} replica(s) serving", serving.len()),
@@ -983,6 +1186,104 @@ pub async fn rollout(
         kept_previous: false,
         stages: stages.0,
     })
+}
+
+/// Whether an old replica's process still runs (after a stop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Liveness {
+    /// The container is gone.
+    Gone,
+    /// It exists and does not run.
+    Stopped,
+    /// It runs (or restarts, or is paused: its process holds the volume).
+    Running,
+    /// Docker could not tell.
+    Unknown(String),
+}
+
+/// The state of `name` according to Docker.
+async fn liveness(docker: &Docker, name: &str) -> Liveness {
+    match docker
+        .inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(c) => liveness_of(c.state.as_ref()),
+        Err(e) if super::docker_status(&e) == Some(404) => Liveness::Gone,
+        Err(e) => Liveness::Unknown(e.to_string()),
+    }
+}
+
+/// The liveness an inspect's `State` shows. Only an explicit
+/// `Running: false` (and not restarting or paused) counts as stopped; a
+/// missing `State` or `Running` is indeterminate (Sol R2, R1 #4).
+fn liveness_of(s: Option<&bollard::models::ContainerState>) -> Liveness {
+    let Some(s) = s else {
+        return Liveness::Unknown("Docker reported no state for the container".into());
+    };
+    if s.running == Some(true) || s.restarting == Some(true) || s.paused == Some(true) {
+        return Liveness::Running;
+    }
+    match s.running {
+        Some(false) => Liveness::Stopped,
+        _ => Liveness::Unknown("Docker did not say whether the container runs".into()),
+    }
+}
+
+/// One old replica's stop in a stop-first replacement.
+#[derive(Debug, Clone)]
+struct StopCheck {
+    name: String,
+    /// What Docker answered to the stop or removal.
+    error: Option<String>,
+    /// Its state afterwards.
+    state: Liveness,
+}
+
+/// Whether a stop-first replacement may start new replicas: only when
+/// every old replica is confirmed stopped. `Err((error, still_serving))`:
+/// nothing new starts; `still_serving` says whether an old replica may
+/// still run (and serve).
+fn stop_first_verdict(stops: &[StopCheck]) -> Result<(), (RuntimeError, bool)> {
+    let running: Vec<&StopCheck> = stops
+        .iter()
+        .filter(|s| s.state == Liveness::Running)
+        .collect();
+    let unknown: Vec<&StopCheck> = stops
+        .iter()
+        .filter(|s| matches!(s.state, Liveness::Unknown(_)))
+        .collect();
+    if running.is_empty() && unknown.is_empty() {
+        return Ok(());
+    }
+    let why = |s: &StopCheck| match (&s.error, &s.state) {
+        (Some(e), _) => format!("{} ({e})", s.name),
+        (None, Liveness::Unknown(e)) => format!("{} (its state is unknown: {e})", s.name),
+        (None, _) => s.name.clone(),
+    };
+    let msg = if running.is_empty() {
+        format!(
+            "could not confirm that the previous replica stopped: {}. No new replica was started, because two servers must never share a data volume; the previous one may still be serving",
+            unknown
+                .iter()
+                .map(|s| why(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        format!(
+            "the previous replica did not stop: {}. No new replica was started, because two servers must never share a data volume; the previous one is still serving",
+            running
+                .iter()
+                .chain(&unknown)
+                .map(|s| why(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Err((RuntimeError::new("stop_old_failed", msg), true))
 }
 
 #[cfg(test)]
@@ -1195,5 +1496,123 @@ mod tests {
             read_only: false,
         });
         assert!(check_host_mounts(&ok).is_ok());
+    }
+
+    fn stop(name: &str, error: Option<&str>, state: Liveness) -> StopCheck {
+        StopCheck {
+            name: name.into(),
+            error: error.map(Into::into),
+            state,
+        }
+    }
+
+    /// Sol R1 #4: a stop-first replacement starts nothing new unless every
+    /// old replica is confirmed stopped, and says whether one still serves.
+    #[test]
+    fn stop_first_needs_every_old_replica_confirmed_stopped() {
+        assert!(stop_first_verdict(&[]).is_ok());
+        // Docker failed, but the container is gone or not running: fine.
+        assert!(
+            stop_first_verdict(&[
+                stop("db-1", Some("removing db-1: conflict"), Liveness::Stopped),
+                stop("db-2", None, Liveness::Gone),
+            ])
+            .is_ok()
+        );
+        // The stop failed and the process lives on: abort, still serving.
+        let (e, serving) = stop_first_verdict(&[stop(
+            "db-1",
+            Some("stopping db-1: Docker responded with status code 500"),
+            Liveness::Running,
+        )])
+        .unwrap_err();
+        assert_eq!(e.code, "stop_old_failed");
+        assert!(serving);
+        assert!(e.message.contains("db-1") && e.message.contains("status code 500"));
+        assert!(e.message.contains("still serving"), "{}", e.message);
+        // Docker cannot tell: abort too (may still serve).
+        let (e, serving) = stop_first_verdict(&[
+            stop("db-1", None, Liveness::Gone),
+            stop("db-2", Some("timeout"), Liveness::Unknown("timeout".into())),
+        ])
+        .unwrap_err();
+        assert!(serving);
+        assert!(e.message.contains("may still be serving"), "{}", e.message);
+    }
+
+    /// Sol R2 #7: an app with a port and no health check still deploys
+    /// when the probe helper cannot start (its image cannot be pulled):
+    /// gated on running, with a warning in the deploy log. An explicit
+    /// HTTP or TCP check cannot run without the helper: the rollout fails.
+    #[test]
+    fn a_failed_probe_helper_only_fails_explicit_checks() {
+        let err = || RuntimeError::new("pull_failed", "registry unreachable");
+        assert!(matches!(
+            probe_setup_outcome(false, Ok(())),
+            ProbeSetup::Ready
+        ));
+        assert!(matches!(
+            probe_setup_outcome(true, Ok(())),
+            ProbeSetup::Ready
+        ));
+        match probe_setup_outcome(true, Err(err())) {
+            ProbeSetup::Fatal(e) => assert_eq!(e.code, "pull_failed"),
+            other => panic!("{other:?}"),
+        }
+        match probe_setup_outcome(false, Err(err())) {
+            ProbeSetup::LivenessOnly(w) => {
+                assert!(w.starts_with("[health] warning:"), "{w}");
+                assert!(w.contains("registry unreachable"), "{w}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sol R2 (R1 #4 tightened): only an explicit `Running: false` is a
+    /// stopped container; an inspect without `State` or `Running` is
+    /// indeterminate, so the stop-first replacement does not go ahead.
+    #[test]
+    fn absent_inspect_state_is_indeterminate() {
+        use bollard::models::ContainerState;
+        assert!(matches!(liveness_of(None), Liveness::Unknown(_)));
+        assert!(matches!(
+            liveness_of(Some(&ContainerState::default())),
+            Liveness::Unknown(_)
+        ));
+        let st = |running: Option<bool>, restarting: Option<bool>, paused: Option<bool>| {
+            ContainerState {
+                running,
+                restarting,
+                paused,
+                ..ContainerState::default()
+            }
+        };
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), None, None))),
+            Liveness::Stopped
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), Some(false), Some(false)))),
+            Liveness::Stopped
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(true), None, None))),
+            Liveness::Running
+        );
+        assert_eq!(
+            liveness_of(Some(&st(None, Some(true), None))),
+            Liveness::Running
+        );
+        assert_eq!(
+            liveness_of(Some(&st(Some(false), None, Some(true)))),
+            Liveness::Running
+        );
+        assert!(matches!(
+            liveness_of(Some(&st(None, Some(false), Some(false)))),
+            Liveness::Unknown(_)
+        ));
+        // Indeterminate stops block the replacement.
+        let state = liveness_of(None);
+        assert!(stop_first_verdict(&[stop("db-1", None, state)]).is_err());
     }
 }

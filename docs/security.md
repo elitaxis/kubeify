@@ -55,7 +55,7 @@ access to them ([Deployments](#deployments-phase-3-secrets-workloads-runtime-pol
 | Agent ↔ control plane | node certificates from the internal CA | the network, other agents | mTLS (TLS 1.3) both ways, identity from the URI SAN, revocation at the handshake, outbound-only agents |
 | Org ↔ org | the policy function and per-org keys | other orgs' members, workloads and builds | org-scoped queries and data keys, per-environment Docker networks and per-org build daemons/networks, one namespace per environment with default-deny NetworkPolicies, dedication for host-escape rules |
 | Workload → host, mesh, control plane | the host firewall and the agent | containers and pods users deploy | runtime policies, host firewall (mesh, metadata and stack networks dropped), `agent.toml` switches, PSA, egress NetworkPolicies |
-| User-supplied URLs → internal networks | the SSRF guard | webhook, Git, registry, backup and notification URLs | resolve-and-check against loopback, link-local/metadata, the mesh, the stack networks and the control-plane host's own addresses, no redirects, size limits |
+| User-supplied URLs → internal networks | the SSRF guard | webhook, Git, registry (including image update checks and their token realms), backup and notification URLs | resolve-and-check against loopback, link-local/metadata, the mesh, the stack networks and the control-plane host's own addresses, no redirects, size limits |
 
 Root on the control-plane host, the Docker daemon and the Postgres superuser
 are fully trusted: anyone with them controls Kubeify.
@@ -197,6 +197,17 @@ holds other servers' backups, the backup store (mTLS with node
 certificates plus per-namespace tokens); the store refuses to bind every
 address (`0.0.0.0`/`::`), like the managed registry. WireGuard's UDP
 socket belongs to the kernel.
+
+One more socket is not on the host at all: the "no site here" page (n65)
+listens on `127.0.0.1:9181` *inside the network namespaces* of the edge
+and of the installer's Traefik (the agent binds it there with `setns(2)`
+from a short-lived thread), so only those Traefik processes can connect.
+It answers every request with the same static `404` page (the requested
+host HTML-escaped, `Cache-Control: no-store`, a CSP allowing only the
+inline style, no version or instance details), reads at most 8 KiB of
+request head within 5 s, serves 64 connections at once, and Traefik
+rate-limits the route per client. The agent binds only into a process
+whose cgroup names the container's ID.
 
 ## Private mesh (Phase 2b, D7)
 
@@ -3174,16 +3185,35 @@ package manager, the Docker Engine and — only on an explicit request —
   any org) show versions and history, which hold no secrets. Every change
   is audited with the exact items, versions, affected resources and, for
   prunes, every object removed.
-- **What the package manager runs**: only named packages
-  (`apt-get install --only-upgrade NAME=VERSION`, `dnf upgrade|install|
-  downgrade NAME-VERSION`), at the versions the admin confirmed; never a
-  full or distribution upgrade, never `autoremove`. Package names and
+- **What the package manager runs**: only the named packages at the
+  versions the admin confirmed, plus what their resolved transaction
+  needs: the agent resolves it first (`apt-get -s`, `dnf --assumeno`) and
+  installs exactly that, every package pinned (`NAME=VERSION`,
+  `NAME-EVR.ARCH`); never a full or distribution upgrade, never
+  `autoremove`. Automatic runs never remove a package, except an older
+  kernel dnf prunes past `installonly_limit`; any removal needs the
+  removed version saved as a package file. A rollback restores each
+  changed version (name and architecture; a kernel's versions as a set)
+  in one transaction that is simulated first and must do exactly that,
+  and is verified against a snapshot taken under the package manager's
+  lock right before the change — a package another program (e.g.
+  `unattended-upgrades`) changed after the agent resolved its
+  transaction makes it resolve again, so a rollback never undoes it; a
+  dpkg package that is only unpacked or half-configured never counts as
+  restored (n70). Writes run under the package manager's lock (apt: the
+  agent holds dpkg's frontend lock and runs apt with its own locking off,
+  which skips apt's "dpkg was interrupted" check, so the agent refuses
+  itself when dpkg's journal or `dpkg --audit` shows an unfinished run:
+  `dpkg_interrupted`). Packages are downloaded before the lock and
+  installed from the cache only. Package names and
   versions are checked on the agent (letters, digits, `+-._~:^`; never a
   leading `-`, so nothing reaches the tool as an option) and passed as
   separate arguments, never through a shell. Changed configuration files
   are kept (`--force-confold`), Ubuntu's `needrestart` is told not to
   restart services by itself, and a running dpkg/rpm is never interrupted
-  (cancellation and timeouts take effect between steps). Rollback package
+  (cancellation and timeouts take effect between steps; a package tool
+  that still exceeds its own 45-minute limit is killed with its whole
+  process group, so no maintainer script is left running on its own). Rollback package
   files live under the agent's state directory (root-only) for 7 days.
 - **Reboots**: Kubeify never reboots a server on its own. The only path is
   `POST /servers/{id}/reboot` with the server's name typed, which creates a
@@ -3676,6 +3706,9 @@ and crashes:
 ### Verified only partly
 
 - Host firewall: nftables on Debian 13; ufw and firewalld by unit tests
-  only. Host maintenance: apt on Debian 13; dnf with simulated output only.
+  only. Host maintenance: apt on Debian 13; dnf with simulated output,
+  plus the restore transaction (`dnf shell` on AlmaLinux 9's dnf 4, `dnf
+  do` on Fedora 42's dnf 5, with an install-only package at its limit) and
+  download-then-cache installs checked by hand in containers.
   Multi-node k3s, HA Postgres failover, real Let's Encrypt and real GitHub
   Apps are on the [owner checklist](owner-checklist.md).

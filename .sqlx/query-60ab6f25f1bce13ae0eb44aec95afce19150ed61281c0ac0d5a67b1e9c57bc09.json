@@ -1,0 +1,114 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dr.id, dr.project_id AS \"project_id: ProjectId\",\n                  dr.environment_id AS \"environment_id: EnvironmentId\",\n                  dr.resource_id AS \"resource_id: ResourceId\",\n                  r.project_id AS \"resource_project_id: ProjectId\",\n                  r.environment_id AS \"resource_environment_id: EnvironmentId\",\n                  dr.approver_role_id, dr.requested_by AS \"requested_by: UserId\"\n           FROM deployment_requests dr\n           JOIN resources r ON r.id = dr.resource_id\n           WHERE dr.org_id = $1 AND dr.state IN ('pending', 'pending_guarded')\n             AND dr.requested_by IS DISTINCT FROM $2\n             AND NOT EXISTS (SELECT 1 FROM deployment_approvals a\n                             WHERE a.request_id = dr.id AND a.user_id = $2)\n           ORDER BY dr.created_at DESC, dr.id DESC\n           LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "resource_environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "approver_role_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "approver_role_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "requested_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "requested_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "60ab6f25f1bce13ae0eb44aec95afce19150ed61281c0ac0d5a67b1e9c57bc09"
+}

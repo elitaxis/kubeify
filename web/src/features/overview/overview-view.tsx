@@ -1,0 +1,312 @@
+"use client"
+
+import type { Route } from "next"
+import Link from "next/link"
+import type { ReactNode } from "react"
+import type { AttentionEntry } from "@/components/shell/attention"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { EmptyState } from "@/components/ui/empty-state"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status, StatusDot, type Tone } from "@/components/ui/status"
+import { backupRoutes, backupStatus, type Backup } from "@/features/backups/model"
+import { projectStatus } from "@/features/projects/projects-screen"
+import { serverHref, ServersTable } from "@/features/servers/servers-table"
+import type { Project, Server } from "@/lib/api/types"
+import { formatRelative, plural } from "@/lib/format"
+import styles from "./overview.module.css"
+
+// One recent deploy, as the project feeds say it ("tomasz deployed api (#12) in production").
+export interface OverviewDeploy {
+  id: string
+  tone?: Tone
+  // The sentence, with its links.
+  text: ReactNode
+  project: string
+  at: string
+}
+
+export interface OverviewViewProps {
+  attention: readonly AttentionEntry[]
+  attentionLoading?: boolean
+  // undefined while loading.
+  projects: readonly Project[] | undefined
+  deploys: readonly OverviewDeploy[] | undefined
+  // null: the person can't see the server pool (it isn't shown).
+  servers: readonly Server[] | null | undefined
+  backups: readonly Backup[] | undefined
+  // The running Kubeify version; `instanceUpdates` when the person can see updates of the instance.
+  version?: string
+  instanceUpdates?: boolean
+  now: number
+  // Links to the pages that add the first project or server; left out without the permission.
+  newProjectHref?: Route
+  addServerHref?: Route
+}
+
+const PROJECT_ROWS = 8
+const LIST_ROWS = 6
+
+function Figure({ value, label, tone, href }: { value: string; label: string; tone?: Tone; href?: Route }) {
+  const body = (
+    <>
+      <span className={styles.figureValue}>
+        {tone ? <StatusDot tone={tone} className={styles.figureDot} /> : null}
+        {value}
+      </span>
+      <span className={styles.figureLabel}>{label}</span>
+    </>
+  )
+  return href ? (
+    <Link href={href} className={styles.figure}>
+      {body}
+    </Link>
+  ) : (
+    <div className={styles.figure}>{body}</div>
+  )
+}
+
+function totals(projects: readonly Project[]) {
+  let resources = 0
+  let running = 0
+  let failing = 0
+  let degraded = 0
+  let deploying = 0
+  for (const project of projects) {
+    const s = project.summary
+    if (!s) continue
+    resources += s.resources
+    running += s.running
+    failing += s.failed
+    degraded += s.degraded
+    deploying += s.deploying
+  }
+  return { resources, running, failing, degraded, deploying }
+}
+
+const projectColumns: Column<Project>[] = [
+  { key: "name", header: "Project", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.summary ? plural(row.summary.resources, "resource") : undefined} /> },
+  {
+    key: "status",
+    header: "Status",
+    cell: (row) => {
+      const status = projectStatus(row.summary)
+      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+    },
+  },
+  { key: "deployed", header: "Last deploy", cell: (row) => formatRelative(row.summary?.last_deployed_at), muted: true, align: "end", hideOnNarrow: true },
+]
+
+// Worst first, then the most recently deployed.
+function byAttention(a: Project, b: Project): number {
+  const rank = (project: Project) => projectStatus(project.summary)?.rank ?? 0
+  return rank(b) - rank(a) || (b.summary?.last_deployed_at ?? "").localeCompare(a.summary?.last_deployed_at ?? "") || a.name.localeCompare(b.name)
+}
+
+export function AttentionList({ entries, now, loading = false }: { entries: readonly AttentionEntry[]; now: number; loading?: boolean }) {
+  if (loading) return <SkeletonLines lines={3} label="Loading what needs attention…" />
+  if (entries.length === 0) return <Status tone="success" label="Nothing needs attention." />
+  return (
+    <ul className={styles.list} data-attention-list="">
+      {entries.map((entry) => (
+        <li key={entry.id}>
+          <Link href={entry.href} className={styles.row} data-tone={entry.tone}>
+            <StatusDot tone={entry.tone} className={styles.rowDot} />
+            <span className={styles.rowText}>
+              <span className={styles.rowTitle}>{entry.title}</span>
+              {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+            </span>
+            <span className="visually-hidden">{entry.tone === "danger" ? "(problem)" : "(warning)"}</span>
+            {entry.at && now ? <span className={styles.rowTime}>{formatRelative(entry.at, now)}</span> : null}
+          </Link>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function Line({ tone, children, href, time }: { tone: Tone; children: ReactNode; href?: Route; time?: string }) {
+  const body = (
+    <>
+      <StatusDot tone={tone} className={styles.rowDot} />
+      <span className={styles.rowText}>{children}</span>
+      {time ? <span className={styles.rowTime}>{time}</span> : null}
+    </>
+  )
+  return <li>{href ? <Link href={href} className={styles.row}>{body}</Link> : <div className={styles.row}>{body}</div>}</li>
+}
+
+// The org at a glance: counts, what needs attention, then each area with a link to its page. Everything links.
+export function OverviewView({ attention, attentionLoading = false, projects, deploys, servers, backups, version, instanceUpdates = false, now, newProjectHref, addServerHref }: OverviewViewProps) {
+  const sum = projects ? totals(projects) : null
+  const online = servers ? servers.filter((server) => server.status === "online").length : 0
+  const problems = attention.filter((entry) => entry.tone === "danger").length
+  const fresh = projects !== undefined && projects.length === 0 && (servers === null || (servers !== undefined && servers.length === 0))
+  const ofKind = (...kinds: string[]) => attention.filter((entry) => kinds.includes(entry.kind ?? ""))
+  const release = ofKind("kubeify_update")[0]
+  const hostUpdates = ofKind("security_updates", "reboot_required", "host_update_failed", "auto_security_update_failed")
+  const certificates = ofKind("certificate_expired", "certificate_failed", "certificate_expiring", "certificate_renewal_failing")
+  const backupProblems = attention.filter((entry) => entry.section === "/backups")
+  const failedDeploys = ofKind("resource_failed", "deploy_failed").length
+
+  return (
+    <div className={styles.page}>
+      <div className={styles.figures} role="group" aria-label="At a glance">
+        <Figure value={sum ? String(projects?.length ?? 0) : "—"} label={sum ? `${projects?.length === 1 ? "project" : "projects"}, ${plural(sum.resources, "resource")}` : "projects"} href={"/projects" as Route} />
+        <Figure value={sum ? String(sum.running) : "—"} label="running" tone={sum && sum.running > 0 ? "success" : undefined} href={"/projects" as Route} />
+        <Figure
+          value={sum ? String(sum.failing + sum.degraded) : "—"}
+          label={sum && sum.deploying ? `failing or degraded, ${sum.deploying} deploying` : "failing or degraded"}
+          tone={sum ? (sum.failing ? "danger" : sum.degraded ? "warning" : undefined) : undefined}
+          href={"/projects" as Route}
+        />
+        {servers !== null ? (
+          <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} href={"/servers" as Route} />
+        ) : null}
+        <Figure value={attentionLoading ? "—" : String(attention.length)} label={problems ? `need attention, ${problems} broken` : "need attention"} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
+      </div>
+
+      {fresh ? (
+        <EmptyState id="overview-empty" title="Nothing here yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
+          {servers !== null ? "Add a server, then create a project and deploy to it." : "Projects you can see show up here."}
+        </EmptyState>
+      ) : null}
+
+      <Section id="attention" title="Needs attention" description={attention.length ? String(attention.length) : undefined}>
+        <AttentionList entries={attention} now={now} loading={attentionLoading} />
+      </Section>
+
+      <Section
+        id="projects"
+        title="Projects"
+        description={projects?.length ? String(projects.length) : undefined}
+        actions={
+          <Link href={"/projects" as Route} className="link muted">
+            All projects
+          </Link>
+        }
+      >
+        <DataTable
+          label="Projects"
+          columns={projectColumns}
+          rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
+          rowKey={(row) => row.id}
+          rowHref={(row) => `/projects/${row.id}` as Route}
+          loading={projects === undefined}
+          empty="No projects yet."
+          dense
+        />
+      </Section>
+
+      <div className={styles.columns}>
+        <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>
+          {deploys === undefined ? (
+            <SkeletonLines lines={4} label="Loading deploys…" />
+          ) : deploys.length === 0 ? (
+            <p className={styles.quiet}>No deploys yet.</p>
+          ) : (
+            <ul className={styles.list} aria-label="Recent deploys">
+              {deploys.slice(0, LIST_ROWS).map((deploy) => (
+                <li key={deploy.id}>
+                  <div className={styles.row}>
+                    <StatusDot tone={deploy.tone ?? "idle"} className={styles.rowDot} />
+                    <span className={styles.rowText}>
+                      <span className={styles.rowTitle}>{deploy.text}</span>
+                      <span className={styles.rowDetail} translate="no">
+                        {deploy.project}
+                      </span>
+                    </span>
+                    {now ? <span className={styles.rowTime}>{formatRelative(deploy.at, now)}</span> : null}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+
+        <Section
+          id="backups"
+          title="Backups"
+          description={backupProblems.length ? `${backupProblems.length} need attention` : undefined}
+          actions={
+            <Link href={backupRoutes.overview} className="link muted">
+              All backups
+            </Link>
+          }
+        >
+          {backups === undefined ? (
+            <SkeletonLines lines={4} label="Loading backups…" />
+          ) : backups.length === 0 ? (
+            <p className={styles.quiet}>No backups yet.</p>
+          ) : (
+            <ul className={styles.list} aria-label="Backups">
+              {backups.slice(0, LIST_ROWS).map((backup) => {
+                const status = backupStatus(backup)
+                return (
+                  <Line key={backup.id} tone={status.tone} href={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
+                    <span className={styles.rowTitle}>
+                      <span translate="no">{backup.resource_name}</span>
+                    </span>
+                    <span className={styles.rowDetail}>{status.label}</span>
+                  </Line>
+                )
+              })}
+            </ul>
+          )}
+        </Section>
+      </div>
+
+      {servers !== null ? (
+        <Section
+          id="servers"
+          title="Servers"
+          description={servers?.length ? String(servers.length) : undefined}
+          actions={
+            <Link href={"/servers" as Route} className="link muted">
+              All servers
+            </Link>
+          }
+        >
+          <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty={addServerHref ? "No servers yet. Add one from Servers." : "No servers yet."} hrefFor={serverHref} />
+        </Section>
+      ) : null}
+
+      <Section id="maintenance" title="Updates and certificates">
+        <ul className={styles.list} aria-label="Updates and certificates">
+          {version ? (
+            <Line tone={release ? "warning" : "success"} href={instanceUpdates ? ("/settings/instance/updates" as Route) : undefined}>
+              <span className={styles.rowTitle}>
+                <span translate="no">Kubeify {version}</span>
+              </span>
+              {release || instanceUpdates ? <span className={styles.rowDetail}>{release ? release.title : "Up to date"}</span> : null}
+            </Line>
+          ) : null}
+          {servers === null ? null : hostUpdates.length === 0 ? (
+            <Line tone="success" href={"/servers" as Route}>
+              <span className={styles.rowTitle}>No security updates or reboots pending</span>
+            </Line>
+          ) : (
+            hostUpdates.map((entry) => (
+              <Line key={entry.id} tone={entry.tone} href={entry.href}>
+                <span className={styles.rowTitle}>{entry.title}</span>
+                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+              </Line>
+            ))
+          )}
+          {certificates.length === 0 ? (
+            <Line tone="success" href={"/settings/certificates" as Route}>
+              <span className={styles.rowTitle}>No certificates expiring or failing</span>
+            </Line>
+          ) : (
+            certificates.map((entry) => (
+              <Line key={entry.id} tone={entry.tone} href={entry.href} time={entry.at && now ? formatRelative(entry.at, now) : undefined}>
+                <span className={styles.rowTitle}>{entry.title}</span>
+                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+              </Line>
+            ))
+          )}
+        </ul>
+      </Section>
+    </div>
+  )
+}

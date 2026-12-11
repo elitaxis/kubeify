@@ -142,6 +142,16 @@ impl Server {
 
         let (events, hub_task) = EventHub::spawn(pool.clone(), background.clone());
         tasks.push(hub_task);
+        // Invalid or missing concurrent indexes are built again in the
+        // background, outside the migration lock (Sol R4 L4): never holds
+        // up this start or another instance's migrations. Only where this
+        // instance may change the schema (Sol R5).
+        if repairs_indexes(&config.database) {
+            tasks.push(tokio::spawn(repair_indexes(
+                pool.clone(),
+                background.clone(),
+            )));
+        }
 
         let agents = if !config.agent.enabled {
             tracing::info!("agent endpoints disabled (agent.enabled=false)");
@@ -269,6 +279,7 @@ impl Server {
         tasks.extend(crate::k8s::reconcile::start(&state, &background));
         tasks.extend(crate::clusters::start(&state, &background));
         tasks.extend(crate::hostmaint::start(&state, &background));
+        tasks.extend(crate::vulnscan::start(&state, &background));
         tasks.extend(crate::selfbackup::start(&state, &background));
         tasks.extend(crate::selfupdate::start(&state, &background));
         tasks.extend(crate::notify::start(&state, &background));
@@ -473,6 +484,41 @@ pub async fn migrate_scoped(
     Ok(())
 }
 
+/// Whether this instance checks the concurrent indexes after startup: a
+/// rebuild is a schema change, so only when it runs migrations
+/// (`database.run_migrations`; an instance whose operator migrates by
+/// hand leaves the indexes alone too).
+fn repairs_indexes(cfg: &DatabaseConfig) -> bool {
+    cfg.run_migrations
+}
+
+/// Checks the concurrent indexes once, shortly after startup (see
+/// [`kubeify_db::migrate::repair_concurrent_indexes`]); stops with the
+/// server.
+async fn repair_indexes(pool: PgPool, stop: CancellationToken) {
+    let run = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        match kubeify_db::migrate::repair_concurrent_indexes(
+            &pool,
+            kubeify_db::migrate::INDEX_REPAIR_LOCK_TIMEOUT,
+            kubeify_db::migrate::INDEX_REPAIR_STATEMENT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(r) if !r.failed.is_empty() => tracing::error!(
+                failed = ?r.failed,
+                "some concurrent indexes could not be built again (see docs/migrations.md)"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot check the concurrent indexes"),
+        }
+    };
+    tokio::select! {
+        () = run => {}
+        () = stop.cancelled() => {}
+    }
+}
+
 /// Resolves this instance's stable ID: `server.instance_id` if set, else
 /// the UUID stored in `<data_dir>/instance-id`, else a new one persisted
 /// there. If the directory isn't writable, an ephemeral ID is used and a
@@ -584,5 +630,24 @@ mod tests {
         let cfg = server_cfg(&file.join("sub"));
         let (_, warn) = resolve_instance_id(&cfg);
         assert!(warn.unwrap().contains("ephemeral"));
+    }
+
+    /// Sol R5: the background index repair changes the schema, so an
+    /// instance told not to migrate (`database.run_migrations = false`)
+    /// never starts it.
+    #[test]
+    fn index_repair_follows_the_migration_opt_out() {
+        let cfg = |run_migrations| DatabaseConfig {
+            url: crate::config::Secret::new("postgres://localhost/kubeify"),
+            max_connections: 1,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(1),
+            statement_timeout: None,
+            connect_timeout: Duration::from_secs(1),
+            run_migrations,
+            migration_lock_timeout: Duration::from_secs(1),
+        };
+        assert!(repairs_indexes(&cfg(true)));
+        assert!(!repairs_indexes(&cfg(false)));
     }
 }

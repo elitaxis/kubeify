@@ -135,6 +135,11 @@ function samples(now: number) {
   return { destinations, backups, detail, restores, policies, missed, settings, runs, resource, servers }
 }
 
+// The recent backups, for other samples (the Overview).
+export function sampleBackupList(now: number): Backup[] {
+  return samples(now).backups
+}
+
 function useSamples() {
   const now = useNow(60_000)
   return { now: now || undefined, data: useMemo(() => samples(now || Date.UTC(2026, 11, 3, 12)), [now]) }

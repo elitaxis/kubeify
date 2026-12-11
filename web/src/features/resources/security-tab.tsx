@@ -1,0 +1,290 @@
+"use client"
+
+import { useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { ConfirmDialog } from "@/components/ui/dialog"
+import { Segmented } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status, type Tone } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { controlRefusal, triggerRelease } from "@/features/deploy-controls/model"
+import { LoadError } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import type { ImageVulnerabilities, ResourceVulnerabilities, SeverityCounts, VulnerabilityFinding, VulnerabilitySeverity } from "@/lib/api/types"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { formatDateTime, formatRelative, plural } from "@/lib/format"
+import { useResource } from "./resource-screen"
+import styles from "./security.module.css"
+
+export const vulnerabilitiesKey = (id: string) => `/resources/${id}/vulnerabilities`
+
+const SEVERITIES: { key: VulnerabilitySeverity; label: string; tone: Tone }[] = [
+  { key: "critical", label: "Critical", tone: "danger" },
+  { key: "high", label: "High", tone: "warning" },
+  { key: "medium", label: "Medium", tone: "idle" },
+  { key: "low", label: "Low", tone: "idle" },
+  { key: "unknown", label: "Unrated", tone: "idle" },
+]
+const severityOf = (key: VulnerabilitySeverity) => SEVERITIES.find((s) => s.key === key) ?? SEVERITIES[4]!
+
+// Server reasons are clauses ("the server is offline"); shown as sentences.
+function sentence(text: string): string {
+  const t = text.trim()
+  return t ? `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? "" : "."}` : t
+}
+
+// The Security tab: what the latest scan of the release's images found, and the one action that picks up fixes
+// (a rebuild against updated base images, or a redeploy that resolves the image's tag again). Decisions n71, n72.
+export function SecurityTab() {
+  const { resource } = useResource()
+  if (resource.kind === "volume") return <p className={styles.muted}>Volumes have no images to scan.</p>
+  return <SecurityPanel />
+}
+
+function SecurityPanel() {
+  const { resource, perms, reload } = useResource()
+  const key = vulnerabilitiesKey(resource.id)
+  const scan = useApi<ResourceVulnerabilities>(key)
+  const data = scan.data
+  usePolling(data?.scanning ? key : null, 5000)
+  const [scanning, setScanning] = useState(false)
+  const [fixing, setFixing] = useState(false)
+  const canOperate = perms.can("resource:operate")
+  const canDeploy = perms.can("deploy:create")
+
+  const rescan = async () => {
+    setScanning(true)
+    try {
+      await api.post(`${key}/scan`)
+      await invalidate(key)
+      notify.success("Scan queued", { description: "It runs on the resource’s server, one scan at a time." })
+    } catch (caught) {
+      notify.error("Couldn’t start a scan", { description: errorMessage(caught) })
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  const fixLabel = data?.fix_action === "rebuild" ? "Rebuild with updated base…" : "Redeploy latest image…"
+  const scannedAt = data?.scanned_at
+  const scanner = data?.images.find((i) => i.scanner)?.scanner
+  const database = data?.images.find((i) => i.database_updated_at)?.database_updated_at
+  const actionable = data ? data.fixable.critical + data.fixable.high : 0
+
+  return (
+    <div className={styles.stack}>
+      <Section
+        id="vulnerabilities"
+        title="Vulnerabilities"
+        description={
+          data?.scanning
+            ? "Scanning…"
+            : scannedAt
+              ? `Scanned ${formatRelative(scannedAt).toLowerCase()}${scanner ? ` with ${scanner}` : ""}${database ? `, database of ${formatDateTime(database)}` : ""}`
+              : undefined
+        }
+        actions={
+          data && ["ok", "pending", "unavailable", "failed"].includes(data.state) ? (
+            <span className={styles.actions}>
+              {canOperate ? (
+                <Button size="sm" variant="secondary" onClick={() => void rescan()} disabled={scanning || data.scanning} aria-busy={scanning || undefined}>
+                  {data.scanning ? "Scanning…" : "Scan again"}
+                </Button>
+              ) : null}
+              {canDeploy && data.fix_action ? (
+                <Button size="sm" variant={actionable > 0 ? "primary" : "secondary"} onClick={() => setFixing(true)}>
+                  {fixLabel}
+                </Button>
+              ) : null}
+            </span>
+          ) : null
+        }
+      >
+        {scan.error && !data ? (
+          <LoadError error={scan.error} onRetry={() => scan.reload()} what="the scan results" />
+        ) : !data ? (
+          <SkeletonLines lines={5} label="Loading the scan results…" />
+        ) : (
+          <Results data={data} />
+        )}
+      </Section>
+      {fixing && data?.fix_action ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setFixing(false)
+          }}
+          title={data.fix_action === "rebuild" ? "Rebuild with updated base images?" : "Redeploy the latest image?"}
+          description={
+            data.fix_action === "rebuild"
+              ? "A normal rolling deploy of the current configuration, built without cached layers so base images and packages are fetched fresh. The new release is scanned when it’s up."
+              : "A normal rolling deploy of the current configuration: the image’s tag is resolved again, so a republished tag with fixes is pulled. The new release is scanned when it’s up."
+          }
+          confirmLabel={data.fix_action === "rebuild" ? "Rebuild" : "Redeploy"}
+          onConfirm={async () => {
+            try {
+              const outcome = await triggerRelease(`/resources/${resource.id}/deploy`, data.fix_action === "rebuild" ? { refresh_base: true } : {})
+              notify.success(outcome.kind === "request" ? "Waiting for approval" : `Deploying ${resource.name}`, {
+                description: outcome.kind === "request" ? `Deployment request #${outcome.request.number}.` : `Recorded as #${outcome.deployment.number}.`,
+              })
+              setFixing(false)
+              await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
+            } catch (caught) {
+              const refusal = controlRefusal(caught)
+              throw new Error(refusal ? refusal.detail : errorMessage(caught))
+            }
+          }}
+        />
+      ) : null}
+    </div>
+  )
+}
+
+function Results({ data }: { data: ResourceVulnerabilities }) {
+  switch (data.state) {
+    case "disabled":
+      return <p className={styles.muted}>Image scanning is off for this instance. Instance admins turn it on in Settings, Security updates.</p>
+    case "kubernetes":
+      return <p className={styles.muted}>Images of Kubernetes deployments aren’t scanned.</p>
+    case "no_release":
+      return <p className={styles.muted}>Not deployed yet. The image is scanned after its first deploy.</p>
+    case "no_images":
+      return <p className={styles.muted}>This release runs no image pinned by digest, so there is nothing to scan.</p>
+  }
+  const never = data.images.every((i) => !i.scanned_at)
+  return (
+    <div className={styles.content}>
+      {data.images
+        .filter((i) => i.state === "unavailable" || i.state === "failed")
+        .map((i) => (
+          <Notice key={i.digest} tone="warning" title={noticeTitle(i)}>
+            {i.error ? sentence(i.error) : "No reason given."}
+            {i.scanned_at && i.state !== "ok" && i.counts && i.counts.critical + i.counts.high + i.counts.medium + i.counts.low + i.counts.unknown > 0 ? " The results below are from the previous scan." : ""}
+          </Notice>
+        ))}
+      {never ? (
+        <p className={styles.muted}>{data.scanning ? "The first scan is running. Results appear here in a few minutes." : "Not scanned yet."}</p>
+      ) : (
+        <>
+          <Counts counts={data.counts} fixable={data.fixable} />
+          {data.images.length > 1 ? (
+            data.images.map((image) => <ImageFindings key={`${image.component ?? ""}:${image.digest}`} image={image} heading />)
+          ) : data.images[0] ? (
+            <ImageFindings image={data.images[0]} />
+          ) : null}
+        </>
+      )}
+    </div>
+  )
+}
+
+function noticeTitle(image: { state: string; reason?: string | null }): string {
+  if (image.reason === "agent_outdated") return "Scanner needs a newer agent"
+  return image.state === "unavailable" ? "Scanning isn’t available on this server right now" : "The last scan failed"
+}
+
+function Counts({ counts, fixable }: { counts: SeverityCounts; fixable: SeverityCounts }) {
+  return (
+    <dl className={styles.counts} aria-label="Vulnerabilities by severity">
+      {SEVERITIES.map((s) => (
+        <div key={s.key} className={styles.count} data-severity={s.key}>
+          <dt>
+            <Status tone={counts[s.key] > 0 ? s.tone : "idle"} label={s.label} />
+          </dt>
+          <dd>
+            <span className={`mono ${styles.number}`}>{counts[s.key]}</span>
+            <span className={styles.fixable}>{fixable[s.key] > 0 ? `${fixable[s.key]} fixable` : "—"}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function ImageFindings({ image, heading = false }: { image: ImageVulnerabilities; heading?: boolean }) {
+  const fixableCount = image.fixable.critical + image.fixable.high + image.fixable.medium + image.fixable.low + image.fixable.unknown
+  const [show, setShow] = useState<"fixable" | "all">(fixableCount > 0 ? "fixable" : "all")
+  const rows = useMemo(() => (show === "fixable" ? image.findings.filter((f) => f.fixed) : image.findings), [image.findings, show])
+  const columns: Column<VulnerabilityFinding>[] = [
+    {
+      key: "severity",
+      header: "Severity",
+      cell: (row) => <Status tone={severityOf(row.severity).tone} label={severityOf(row.severity).label} />,
+    },
+    {
+      key: "id",
+      header: "Vulnerability",
+      cell: (row) => (
+        <StackedCell
+          primary={
+            row.url ? (
+              <a className="link mono" href={row.url} target="_blank" rel="noreferrer noopener" translate="no">
+                {row.id}
+                <span className="visually-hidden"> (opens in a new tab)</span>
+              </a>
+            ) : (
+              <span className="mono" translate="no">
+                {row.id}
+              </span>
+            )
+          }
+          secondary={row.title ?? undefined}
+          hideSecondaryOnNarrow
+        />
+      ),
+    },
+    {
+      key: "package",
+      header: "Package",
+      cell: (row) => <StackedCell primary={<span className="mono" translate="no">{row.package}</span>} secondary={row.source === "os" ? "OS package" : row.source} hideSecondaryOnNarrow />,
+    },
+    { key: "installed", header: "Installed", cell: (row) => <span className={`mono ${styles.version}`}>{row.installed}</span>, hideOnNarrow: true },
+    {
+      key: "fixed",
+      header: "Fixed in",
+      cell: (row) => (row.fixed ? <span className={`mono ${styles.version}`}>{row.fixed}</span> : <span className={styles.muted}>No fix yet</span>),
+    },
+  ]
+  const label = image.component ? `Findings in ${image.component}` : "Findings"
+  return (
+    <div className={styles.image}>
+      <div className={styles.imageHead}>
+        {heading ? (
+          <h3 className={styles.imageTitle}>
+            <span translate="no">{image.component ?? "Main image"}</span>
+          </h3>
+        ) : null}
+        <span className={`mono ${styles.imageRef}`} translate="no" title={image.image}>
+          {image.image}
+          {image.os ? <span className={styles.muted}> · {image.os}</span> : null}
+        </span>
+        <Segmented
+          aria-label={`Show ${image.component ?? "image"} findings`}
+          value={show}
+          onValueChange={(v: string | null) => setShow(v === "all" ? "all" : "fixable")}
+          options={[
+            { value: "fixable", label: "Fixable" },
+            { value: "all", label: "All" },
+          ]}
+        />
+      </div>
+      <DataTable
+        label={label}
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => `${row.id}:${row.package}:${row.installed}`}
+        empty={show === "fixable" ? "Nothing fixable among the most severe findings." : "No vulnerabilities found."}
+        dense
+      />
+      {image.more_findings > 0 ? (
+        <p className={styles.muted}>
+          The {plural(image.findings.length, "most severe finding is", "most severe findings are")} listed; {plural(image.more_findings, "other", "others")} aren’t.
+        </p>
+      ) : null}
+    </div>
+  )
+}

@@ -53,6 +53,28 @@
   gap: var(--space-2);
 }
 
+/* A label with its tag ("Succeeded  Current", "Deploy #4  Current"): one line with shared text
+   baselines, so the tag never drops under the label and stretches its row. */
+.stateCell {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 2px var(--space-2);
+  white-space: nowrap;
+}
+
+/* The tag sits right after the label, never pushed to the far edge. */
+.stateCell > * {
+  margin-left: 0;
+}
+
+/* A phone has no room for both on one line: the tag stacks under the label, on its left edge. */
+@media (max-width: 30rem) {
+  .stateCell {
+    flex-wrap: wrap;
+  }
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -840,6 +862,14 @@
 }
 
 .address {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A value with a quieter second line (an image and the digests it runs). */
+.stackedValue {
+  display: grid;
+  gap: var(--space-1);
   min-width: 0;
   overflow-wrap: anywhere;
 }

@@ -1,0 +1,168 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.image_digest, t.server_id, t.image_ref, t.state, t.reason, t.error,\n                  t.requested_at, t.scan_key, v.platform AS \"platform?\",\n                  v.scanned_at AS \"scanned_at?\", v.scanner_version AS \"scanner_version?\",\n                  v.db_updated_at AS \"db_updated_at?\",\n                  COALESCE(v.summary, '{}'::jsonb) AS \"summary!\"\n           FROM image_scan_targets t\n           LEFT JOIN image_vuln_scans v ON v.scan_key = t.scan_key\n           WHERE t.server_id = $1 AND t.image_digest = ANY($2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "image_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "image_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "scan_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_scan_targets",
+            "name": "scan_key"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "platform?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "platform"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "scanned_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "scanned_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "scanner_version?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "scanner_version"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "db_updated_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image_vuln_scans",
+            "name": "db_updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "summary!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "56b3751fe1a0f9625b3c37aca8c0f0e7d14eae14b560c7bb57edbbfc9278af19"
+}

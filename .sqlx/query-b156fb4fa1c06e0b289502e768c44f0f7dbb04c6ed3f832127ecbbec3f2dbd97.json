@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM deployment_requests\n           WHERE resource_id = $1\n             AND state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')\n           ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b156fb4fa1c06e0b289502e768c44f0f7dbb04c6ed3f832127ecbbec3f2dbd97"
+}

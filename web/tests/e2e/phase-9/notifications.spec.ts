@@ -107,6 +107,9 @@ test("more channels, and what goes where", async ({ page }) => {
   await dialog.getByRole("checkbox", { name: "Backups and restores" }).click()
   await dialog.getByRole("checkbox", { name: "Deploy started" }).click()
   await expect(dialog.getByRole("checkbox", { name: "Deploys" })).toHaveAttribute("aria-checked", "mixed")
+  // The event list scrolls under the dialog's sticky footer at this height: check it scrolled to its end, where
+  // the footer covers nothing (axe counts a box half under it as too small).
+  await dialog.evaluate((node) => node.scrollTo({ top: node.scrollHeight }))
   await review(page, "notifications-rule-dialog", shots)
   await dialog.getByRole("button", { name: "Save" }).click()
   const rules = page.getByRole("table", { name: "What goes where" })

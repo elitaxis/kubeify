@@ -245,6 +245,9 @@ export default async function globalSetup() {
         // Never a real CA or release source from tests.
         KUBEIFY_CERTS_ACME_DIRECTORY_URL: "https://127.0.0.1:9/directory",
         KUBEIFY_UPDATES_ENABLED: "false",
+        // No image scans after deploys: the agent would pull Trivy and download its ~2 GB database (and leave
+        // the kubeify-vulndb volume behind). Scans asked for through the dashboard still run.
+        KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS: "false",
       }),
     })
     await waitFor("the runtime harness", 180_000, () => {

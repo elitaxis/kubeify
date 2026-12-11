@@ -14,13 +14,14 @@ import { errorMessage, reasonMessage } from "@/lib/api/messages"
 import type { PasskeyOptions, SignInOptions, SignInResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useLocationParams } from "@/lib/location"
-import { safeReturnTo, useSession } from "@/lib/session"
+import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
-import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
+import { BarTrail, PasswordInput } from "./auth-controls"
+import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
 export function mfaRoute(response: { mfa_token: string; methods: string[] }, returnTo: string): Route {
-  const query = returnTo && returnTo !== "/projects" ? `?return_to=${encodeURIComponent(returnTo)}` : ""
+  const query = returnTo && returnTo !== DEFAULT_ROUTE ? `?return_to=${encodeURIComponent(returnTo)}` : ""
   const fragment = new URLSearchParams({ mfa_token: response.mfa_token, methods: response.methods.join(",") })
   return `/login/mfa${query}#${fragment.toString()}` as Route
 }
@@ -48,6 +49,7 @@ export function LoginScreen() {
   const [resent, setResent] = useState(false)
   const [pending, setPending] = useState(false)
   const autofill = useRef<AbortController | null>(null)
+  const host = useInstanceHost()
 
   useLeaveWhenSignedIn(returnTo, ready)
 
@@ -137,11 +139,10 @@ export function LoginScreen() {
   const { password: passwordOn, passkeys, providers, registration_mode } = options.data
   const canSignUp = registration_mode === "open" || registration_mode === "email_domain"
   const hasAlternatives = passkeys || providers.length > 0
-  const host = typeof window === "undefined" ? "" : window.location.host
 
   return (
     <div className={styles.form}>
-      <AuthHeading title="Sign in" lead={host ? <>to <span translate="no">{host}</span></> : undefined} />
+      <AuthHeading title="Sign in" lead={host ? <>to <span translate="no">{host}</span></> : undefined} narrowLead />
       {oauthError ? (
         <div className={styles.notice}>
           <Notice tone="danger" title={reasonMessage(oauthError) ?? "Sign-in didn’t finish. Try again."} live />
@@ -171,11 +172,9 @@ export function LoginScreen() {
                 </Link>
               }
             >
-              <TextInput
-                type="password"
+              <PasswordInput
                 name="password"
                 autoComplete="current-password"
-                inputSize="lg"
                 required
                 value={password}
                 onValueChange={(value: string) => setPassword(value)}
@@ -184,6 +183,7 @@ export function LoginScreen() {
           </div>
           <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
             Sign in
+            <BarTrail enter />
           </Button>
         </form>
       ) : null}
@@ -212,6 +212,7 @@ export function LoginScreen() {
               <Button size="lg" block className={styles.alt} onClick={passkeySignIn} pendingAnnouncement="Waiting for your passkey">
                 <Fingerprint aria-hidden="true" />
                 Sign in with a passkey
+                <BarTrail />
               </Button>
             ) : null}
             {providers.map((provider) => (

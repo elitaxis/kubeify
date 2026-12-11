@@ -886,6 +886,8 @@ pub async fn run(
             cache_key: cache_key.unwrap_or_default(),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             untrusted,
+            // "Rebuild with updated base" (the resource's Security tab).
+            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false),
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
             railpack: builds
@@ -1126,6 +1128,10 @@ pub async fn run(
                 "cap_drop": s.cap_drop,
                 "read_only": s.read_only,
                 "init": s.init,
+                "container_name": s.container_name,
+                // The reference as written (tag), before pinning: image
+                // updates watch it.
+                "requested_image": s.image,
                 "environment": s.environment.iter().map(|e| json!({
                     "name": e.name, "secret": e.secret,
                     "value": if e.secret { Value::Null } else { Value::String(e.value.clone()) },
@@ -1138,7 +1144,7 @@ pub async fn run(
             "volumes": stack.volumes,
         });
         // Pulled services are pinned on the app server before any rollout.
-        pin_compose_images(state, hub, resource, d, &mut config, stages, ctx).await?
+        pin_compose_images(state, hub, resource, d, &mut config, None, stages, ctx).await?
     } else {
         match pinned_by_component.get("") {
             Some(p) => Ok(p.clone()),
@@ -1179,14 +1185,106 @@ pub async fn run(
     Ok(Ok(()))
 }
 
-/// Pins the pulled images of a compose stack on the app server. Returns
-/// the first service's image (the deployment's `image_digest`).
+/// An image update of a compose stack (its snapshot is the release's, see
+/// [`super::image_updates::repin_snapshot`]): pulls the checked services
+/// by the checked digests and pins them in the snapshot. Nothing is built;
+/// the other services keep the release's images.
+pub async fn repin_compose(
+    state: &AppState,
+    hub: &AgentHub,
+    resource: &Resource,
+    d: &mut Deployment,
+    pins: &[super::image_updates::ImagePin],
+    stages: &mut Value,
+    ctx: &JobContext,
+) -> Result<Result<(), End>, JobError> {
+    set_stage(
+        stages,
+        Stage::RollOut,
+        StageState::Running,
+        Some("pulling the updated images"),
+    );
+    db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
+    let mut config = d.config.clone();
+    let first = match pin_compose_images(
+        state,
+        hub,
+        resource,
+        d,
+        &mut config,
+        Some(pins),
+        stages,
+        ctx,
+    )
+    .await?
+    {
+        Ok(i) => i,
+        Err((c, m)) => return Ok(Err(End::failed(&c, m, true))),
+    };
+    // Every checked service now runs its checked digest.
+    for p in pins {
+        let ok = config["compose"]["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                s["name"].as_str() == p.service.as_deref()
+                    && s["image"]
+                        .as_str()
+                        .is_some_and(|i| i.ends_with(&format!("@{}", p.digest)))
+            });
+        if !ok {
+            return Ok(Err(End::failed(
+                "image_digest_mismatch",
+                format!(
+                    "service {}: the checked digest {} was not pinned",
+                    p.service.as_deref().unwrap_or_default(),
+                    p.digest
+                ),
+                true,
+            )));
+        }
+    }
+    config["image_digest"] = Value::String(first.clone());
+    let hash = snapshot::hash_config(&config);
+    let secrets = d.secrets_ciphertext.clone().unwrap_or_default();
+    db::set_deployment_snapshot(&state.pool, d.id, &first, &config, &hash, &secrets).await?;
+    let pinned: Vec<String> = pins
+        .iter()
+        .filter_map(|p| {
+            let name = p.service.as_deref()?;
+            config["compose"]["services"]
+                .as_array()?
+                .iter()
+                .find(|s| s["name"].as_str() == Some(name))
+                .and_then(|s| s["image"].as_str())
+                .map(|i| format!("{name}: {i}"))
+        })
+        .collect();
+    log(
+        state,
+        d.id,
+        "system",
+        &format!("pinned {}", pinned.join(", ")),
+    )
+    .await;
+    d.image_digest = Some(first);
+    d.config = config;
+    d.config_hash = hash;
+    Ok(Ok(()))
+}
+
+/// Pins the pulled images of a compose stack on the app server (an image
+/// update's services by the digests it checked, `pins`). Returns the first
+/// service's image (the deployment's `image_digest`).
+#[allow(clippy::too_many_arguments)]
 async fn pin_compose_images(
     state: &AppState,
     hub: &AgentHub,
     resource: &Resource,
     d: &Deployment,
     config: &mut Value,
+    pins: Option<&[super::image_updates::ImagePin]>,
     stages: &mut Value,
     ctx: &JobContext,
 ) -> Result<Result<String, (String, String)>, JobError> {
@@ -1243,10 +1341,24 @@ async fn pin_compose_images(
             }
             Err(e) => return Err(JobError::retryable(e.to_string())),
         };
-        let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
-            image: image.clone(),
-            auth,
-        }));
+        let pin = pins
+            .into_iter()
+            .flatten()
+            .find(|p| p.service.as_deref() == Some(name.as_str()));
+        let pull = match pin {
+            Some(p) => match super::image_updates::pinned_reference(p) {
+                Some(r) => r,
+                None => {
+                    return Ok(Err((
+                        "compose_invalid".to_owned(),
+                        format!("service {name}: the checked image reference is not valid"),
+                    )));
+                }
+            },
+            None => image.clone(),
+        };
+        let cmd =
+            AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage { image: pull, auth }));
         let rec = hub
             .dispatch(
                 d.server_id,
@@ -1262,6 +1374,17 @@ async fn pin_compose_images(
         let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Rollout).await?;
         match (&out.state, &out.output) {
             (CommandState::Succeeded, Some(CommandOutput::DockerPulledImage(p))) => {
+                if let Some(want) = pin
+                    && !p.pinned.ends_with(&format!("@{}", want.digest))
+                {
+                    return Ok(Err((
+                        "image_digest_mismatch".to_owned(),
+                        format!(
+                            "service {name}: the server pulled {}, not the checked digest {}",
+                            p.pinned, want.digest
+                        ),
+                    )));
+                }
                 svc["image"] = Value::String(p.pinned.clone());
             }
             _ => return Ok(Err(failure(&out))),
@@ -1552,9 +1675,16 @@ fn service_workload(
         .collect();
     w.files = Vec::new();
     w.aliases = vec![format!("{}-{}", resource.slug, name.replace('_', "-"))];
+    // `container_name` is another host name on the stack's network (the
+    // containers keep their per-rollout names: old and new replicas of a
+    // service run side by side during a rolling update).
+    let mut stack_aliases = vec![name.clone()];
+    if let Some(c) = svc["container_name"].as_str().filter(|c| *c != name) {
+        stack_aliases.push(c.to_owned());
+    }
     w.extra_networks = vec![pb::NetworkAttachment {
         name: naming::stack_network(resource.id.as_uuid()),
-        aliases: vec![name.clone()],
+        aliases: stack_aliases,
     }];
     w.cap_add = str_list(&svc["cap_add"]);
     w.cap_drop = str_list(&svc["cap_drop"]);
@@ -1677,6 +1807,16 @@ pub async fn rollout_compose(
         }));
         let detail = format!("service {name} ({}/{n})", i + 1);
         set_stage(stages, Stage::RollOut, StageState::Running, Some(&detail));
+        let (strategy, reason) = super::docker_strategy(&resource.kind, &spec);
+        super::set_rollout(
+            stages,
+            &json!({
+                "component": name, "service_index": i + 1, "service_count": n,
+                "strategy": strategy, "reason": reason,
+                "phase": Value::Null, "old_total": Value::Null, "old_serving": Value::Null,
+                "new_total": Value::Null, "new_healthy": Value::Null,
+            }),
+        );
         db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
         log(state, d.id, "system", &format!("rolling out {detail}")).await;
         let rec = hub

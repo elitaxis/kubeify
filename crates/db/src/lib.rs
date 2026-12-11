@@ -36,6 +36,7 @@
 //! lives in the workspace `.sqlx/` directory; see `docs/migrations.md`.
 
 pub mod activity;
+pub mod attention;
 pub mod audit;
 pub mod auth;
 pub mod backups;
@@ -49,6 +50,7 @@ pub mod deploy_controls;
 pub mod error;
 pub mod github;
 pub mod hostmaint;
+pub mod image_updates;
 pub mod job_owner;
 pub mod k8s;
 pub mod keys;
@@ -71,6 +73,7 @@ pub mod servers;
 pub mod tenancy;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod vulnscan;
 
 pub use error::DbError;
 pub use leader::{LeaderConfig, LeaderElection, LeaderHandle, Leadership};

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE host_update_runs SET state = $2, error_code = $3, error_message = $4,\n             reboot_required = $5, finished_at = now()\n         WHERE id = $1 AND state IN ('scheduled', 'queued', 'queued_guarded', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b6ac19d8de15fd96c86992fd8a8f3e5096540124bb730cafcac8fa7610639fcb"
+}

@@ -1,4 +1,5 @@
-//! The `deploy.run` and `resource.teardown` jobs.
+//! The `deploy.run` and `resource.teardown` jobs (and `deploy.image_update`,
+//! an image update's `deploy.run` under a kind older workers do not claim).
 //!
 //! `deploy.run` is idempotent: every agent command it dispatches carries an
 //! idempotency key derived from the deployment (`deploy:<id>:pull`,
@@ -32,6 +33,22 @@ pub struct DeployJob {
 
 impl Job for DeployJob {
     const KIND: &'static str = "deploy.run";
+    const MAX_ATTEMPTS: u32 = 3;
+}
+
+/// Runs one image update's deployment (Sol R3 B1): a kind control planes
+/// before image updates do not claim. Their `deploy.run` worker knows
+/// nothing of the checked digests in the snapshot (`image_update.pins`):
+/// it would pull whatever the tag points at when it runs, or rebuild a
+/// compose stack, during a rolling upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageUpdateDeployJob {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+}
+
+impl Job for ImageUpdateDeployJob {
+    const KIND: &'static str = "deploy.image_update";
     const MAX_ATTEMPTS: u32 = 3;
 }
 
@@ -139,6 +156,26 @@ async fn finish(
     stages: &mut Value,
     end: End,
 ) -> Result<(), JobError> {
+    finish_with(state, d, stages, end, None).await
+}
+
+/// An image update's deployment skipped before it ran: what its watch
+/// records, and the key it releases ([`super::image_updates::skip_in`]).
+struct Skip<'a> {
+    message: &'a str,
+    key: Option<&'a str>,
+}
+
+/// [`finish`]; with `skip`, the watch records the skip and frees the digest
+/// set in the transaction that ends the deployment (Sol R4 L2): only when
+/// this call ended it (the exact attempt), and never one without the other.
+async fn finish_with(
+    state: &AppState,
+    d: &Deployment,
+    stages: &mut Value,
+    end: End,
+    skip: Option<Skip<'_>>,
+) -> Result<(), JobError> {
     match end.state {
         DeploymentState::Succeeded => {
             set_stage(stages, Stage::RollOut, StageState::Succeeded, None);
@@ -203,6 +240,9 @@ async fn finish(
         ) {
             crate::notify::emit(&mut tx, ev).await?;
         }
+        if let Some(s) = &skip {
+            super::image_updates::skip_in(&mut tx, d.resource_id, s.message, s.key).await?;
+        }
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
     if !finished {
@@ -231,6 +271,8 @@ async fn finish(
     if end.state == DeploymentState::Succeeded && d.trigger()?.creates_release() {
         db::set_current_deployment(&state.pool, d.resource_id, d.id).await?;
         retire_images(state, d).await;
+        // Scan the release's images for vulnerabilities (in the background).
+        crate::vulnscan::after_deploy(state, d.id);
     }
     Ok(())
 }
@@ -391,6 +433,9 @@ pub(crate) async fn relay(
                 let dstate = match mode {
                     Relay::Rollout => {
                         set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                        if let Some(update) = super::rollout_update(&parsed) {
+                            super::set_rollout(stages, &update);
+                        }
                         DeploymentState::Deploying
                     }
                     Relay::Build if stage == "push" => {
@@ -520,11 +565,17 @@ impl DeployHandler {
             .await;
         }
         let trigger = d.trigger()?;
+        // An image update's deployment is its release's snapshot, re-pinned
+        // (see `image_updates::repin_snapshot`): nothing is built.
+        let image_pins = (trigger == Trigger::Deploy)
+            .then(|| super::image_updates::pins_of(&d.config))
+            .flatten();
         let builds = snapshot::spec_of(&d.config)
             .map(|s| snapshot::needs_build(&s))
             .unwrap_or(false)
             && d.image_digest.is_none()
-            && trigger == Trigger::Deploy;
+            && trigger == Trigger::Deploy
+            && image_pins.is_none();
         set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
         if !builds {
             set_stage(
@@ -545,6 +596,27 @@ impl DeployHandler {
         let k8s_target = crate::k8s::deploy::target(state, resource.environment_id)
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
+        // Which strategy replaces the running replicas (shown before the
+        // agent reports; it confirms it with every phase).
+        if let Ok(spec) = snapshot::spec_of(&d.config) {
+            let strategy = match &k8s_target {
+                Some(_) => (
+                    match spec.kubernetes.rollout {
+                        kubeify_core::deploy::kubernetes::RolloutStrategy::BlueGreen {} => {
+                            "blue_green"
+                        }
+                        kubeify_core::deploy::kubernetes::RolloutStrategy::Canary(_) => "canary",
+                        _ => "rolling",
+                    },
+                    None,
+                ),
+                None => super::docker_strategy(&resource.kind, &spec),
+            };
+            super::set_rollout(
+                &mut stages,
+                &json!({"strategy": strategy.0, "reason": strategy.1}),
+            );
+        }
         // Dedication, checked again where the work runs (final council
         // round 2, Sol #1): the target may have been dedicated to another
         // org since the deployment was queued. Stopping stays possible.
@@ -657,12 +729,55 @@ impl DeployHandler {
                     .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))
             }
         };
+        // An image update: only while the release it was made from is
+        // current and runs the checked tags; a stack's checked services are
+        // pinned now (the others keep the release's images).
+        if let Some(pins) = &image_pins {
+            let current =
+                super::image_updates::still_current(state, &resource, &d.config, pins).await?;
+            if let Err(m) = current {
+                let end = End::cancelled(super::image_updates::CONFIGURATION_CHANGED, m.clone());
+                let key = super::image_updates::key_of(&d.config);
+                let skip = Skip {
+                    message: &m,
+                    key: key.as_deref(),
+                };
+                return finish_with(state, &d, &mut stages, end, Some(skip)).await;
+            }
+            if d.image_digest.is_none() && d.config["compose"]["services"].is_array() {
+                let pinned = super::build::repin_compose(
+                    state,
+                    hub,
+                    &resource,
+                    &mut d,
+                    pins,
+                    &mut stages,
+                    ctx,
+                )
+                .await?;
+                if let Err(end) = pinned {
+                    return finish(state, &d, &mut stages, end).await;
+                }
+            }
+        }
         // Resolve the tag to a digest and pin it in the snapshot.
         if d.image_digest.is_none() {
             let image = d
                 .image
                 .clone()
                 .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
+            // An image update pulls the digest it checked.
+            let pin = image_pins
+                .iter()
+                .flatten()
+                .find(|p| p.service.is_none())
+                .cloned();
+            let pull = match &pin {
+                Some(p) => super::image_updates::pinned_reference(p).ok_or_else(|| {
+                    JobError::permanent("the checked image reference is not valid")
+                })?,
+                None => image.clone(),
+            };
             let auth = own_auth(image.clone()).await?;
             set_stage(
                 &mut stages,
@@ -673,7 +788,7 @@ impl DeployHandler {
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
             let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
-                image: image.clone(),
+                image: pull.clone(),
                 auth,
             }));
             let rec = hub
@@ -701,6 +816,21 @@ impl DeployHandler {
                     return finish(state, &d, &mut stages, end).await;
                 }
             };
+            if let Some(p) = &pin
+                && !pinned.ends_with(&format!("@{}", p.digest))
+            {
+                let m = format!(
+                    "the server pulled {pinned}, not the checked digest {}",
+                    p.digest
+                );
+                return finish(
+                    state,
+                    &d,
+                    &mut stages,
+                    End::failed("image_digest_mismatch", m, true),
+                )
+                .await;
+            }
             let mut config = d.config.clone();
             config["image_digest"] = Value::String(pinned.clone());
             let hash = snapshot::hash_config(&config);
@@ -877,10 +1007,50 @@ impl JobHandler for DeployHandler {
     type Job = DeployJob;
 
     async fn handle(&self, job: DeployJob, ctx: JobContext) -> Result<(), JobError> {
-        let Some(d) = db::get_deployment(&self.state.pool, job.deployment_id).await? else {
+        self.handle_deployment(job.deployment_id, ctx).await
+    }
+}
+
+/// Handler for [`ImageUpdateDeployJob`]: the same deployment run.
+#[derive(Debug, Clone)]
+pub struct ImageUpdateDeployHandler(pub DeployHandler);
+
+impl JobHandler for ImageUpdateDeployHandler {
+    type Job = ImageUpdateDeployJob;
+
+    async fn handle(&self, job: ImageUpdateDeployJob, ctx: JobContext) -> Result<(), JobError> {
+        self.0.handle_deployment(job.deployment_id, ctx).await
+    }
+}
+
+impl DeployHandler {
+    async fn handle_deployment(
+        &self,
+        deployment_id: DeploymentId,
+        ctx: JobContext,
+    ) -> Result<(), JobError> {
+        let Some(d) = db::get_deployment(&self.state.pool, deployment_id).await? else {
             return Ok(());
         };
         if d.state()?.is_terminal() {
+            // A retry after the deployment ended. An image update skipped
+            // by an earlier attempt that died before freeing its digest set
+            // (possible before the skip and the end shared a transaction,
+            // Sol R4 L2): free it now.
+            if d.error_code.as_deref() == Some(super::image_updates::CONFIGURATION_CHANGED)
+                && d.idempotency_key.is_some()
+                && let Some(key) = super::image_updates::key_of(&d.config)
+                && d.idempotency_key.as_deref()
+                    == Some(super::image_updates::request_key(&key).as_str())
+            {
+                kubeify_db::image_updates::release(
+                    &self.state.pool,
+                    d.resource_id,
+                    &key,
+                    &super::image_updates::request_key(&key),
+                )
+                .await?;
+            }
             return Ok(());
         }
         let mut stages = d.stages.clone();

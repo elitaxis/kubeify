@@ -6,6 +6,7 @@ import { StatusDot, type Tone } from "@/components/ui/status"
 import { ActivityPreview } from "@/features/activity/project-activity"
 import { ProjectRequests } from "@/features/deploy-controls/requests"
 import type { Environment, Project } from "@/lib/api/types"
+import { plural } from "@/lib/format"
 import type { CanvasNode } from "./model"
 import { kindIcon, StageBar, useDeployProgress } from "./tile"
 import styles from "./canvas.module.css"
@@ -30,6 +31,12 @@ function Row({ node, onOpen }: { node: CanvasNode; onOpen: (id: string) => void 
             {node.status}
           </span>
           {node.pending ? <span className={styles.tableWaiting}>Deploy waiting for approval</span> : null}
+          {node.vulnerabilities ? (
+            <span className={styles.phoneRowStatus}>
+              <StatusDot tone={node.vulnerabilities.critical > 0 ? "danger" : "warning"} />
+              {plural(node.vulnerabilities.critical + node.vulnerabilities.high, "fixable vulnerability", "fixable vulnerabilities")}
+            </span>
+          ) : null}
           {progress ? <StageBar progress={progress} /> : null}
         </span>
         <ChevronRight aria-hidden="true" className={styles.phoneChevron} />

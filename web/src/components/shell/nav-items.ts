@@ -1,5 +1,5 @@
 import type { Route } from "next"
-import { Archive, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
+import { Archive, Gauge, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
 
 export interface NavItem {
   href: Route
@@ -10,7 +10,11 @@ export interface NavItem {
   chord: string
 }
 
+// Where signed-in people land ("/", after sign-in, the mark and the org crumb).
+export const HOME_ROUTE = "/overview" as Route
+
 export const navItems: readonly NavItem[] = [
+  { href: "/overview", label: "Overview", icon: Gauge, keywords: ["home", "dashboard", "summary", "attention", "health", "status"], chord: "o" },
   { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"], chord: "p" },
   { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"], chord: "s" },
   { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"], chord: "b" },
@@ -23,6 +27,7 @@ export function chordLabel(key: string): string {
 
 // Gallery screen mocks stand in for pages inside these sections, so the rail marks them the same way.
 const galleryAliases: Record<string, string> = {
+  "/_gallery/screens/overview": "/overview",
   "/_gallery/screens/projects": "/projects",
   "/_gallery/screens/project": "/projects",
   "/_gallery/screens/app": "/projects",

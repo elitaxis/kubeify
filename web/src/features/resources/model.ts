@@ -13,6 +13,7 @@ import type {
   ResourceLogLine,
   ResourceSource,
   ResourceSpec,
+  RolloutProgress,
   StageView,
 } from "@/lib/api/types"
 
@@ -76,6 +77,22 @@ export const triggerPast: Record<string, string> = {
   scale: "Scaled",
 }
 
+// The roll-out stage's rollout report (strategy, phase, replica counts), when the deploy has one.
+export function rolloutOf(deployment: Pick<Deployment, "stages">): RolloutProgress | null {
+  return deployment.stages.find((stage) => stage.stage === "roll_out")?.rollout ?? null
+}
+
+// "Image update" for a deploy an image update started (its trigger is still a deploy).
+export function deployLabel(deployment: Pick<Deployment, "trigger" | "origin">): string {
+  if (deployment.origin?.kind === "image_update") return "Image update"
+  return triggerLabel[deployment.trigger] ?? deployment.trigger
+}
+
+export function deployPast(deployment: Pick<Deployment, "trigger" | "origin">): string {
+  if (deployment.origin?.kind === "image_update") return "Updated"
+  return triggerPast[deployment.trigger] ?? deployment.trigger
+}
+
 export const triggerLabel: Record<string, string> = {
   deploy: "Deploy",
   redeploy: "Redeploy",
@@ -104,6 +121,8 @@ export function clock(total: number): string {
 
 export function formatDuration(total: number | null | undefined): string {
   if (total === null || total === undefined) return "—"
+  // Durations are whole seconds; a scale or restart that finished inside one reads as such, not "0s".
+  if (total < 1) return "<1s"
   if (total < 60) return `${total}s`
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)

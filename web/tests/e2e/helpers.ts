@@ -3,6 +3,7 @@ import type { Page } from "@playwright/test"
 export const THEME_KEY = "kubeify-color-scheme"
 
 export const sections = [
+  { path: "/overview", label: "Overview", heading: "Overview" },
   { path: "/projects", label: "Projects", heading: "Projects" },
   { path: "/servers", label: "Servers", heading: "Servers" },
   { path: "/backups", label: "Backups", heading: "Backups" },
@@ -16,6 +17,7 @@ export const galleryPages = [
   { path: "/_gallery", label: "Design kit", slug: "gallery-kit" },
   { path: "/_gallery/screens/setup", label: "First-run setup mock", slug: "mock-setup" },
   { path: "/_gallery/screens/sign-in", label: "Sign-in mock", slug: "mock-sign-in" },
+  { path: "/_gallery/screens/overview", label: "Overview sample", slug: "sample-overview" },
   { path: "/_gallery/screens/projects", label: "Projects list mock", slug: "mock-projects" },
   { path: "/_gallery/screens/project", label: "Project overview mock", slug: "mock-project" },
   { path: "/_gallery/screens/create", label: "Add a resource mock", slug: "mock-create" },

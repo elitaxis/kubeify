@@ -28,8 +28,8 @@ Requirement rows in sections "Clean-room rule" to "13. Quality bar":
 
 | | Count |
 |---|---|
-| Done | 130 |
-| Deviation | 41 |
+| Done | 129 |
+| Deviation | 42 |
 | Not done | 0 |
 
 ### Resolved gaps (for the record)
@@ -218,7 +218,8 @@ They are on the [owner checklist](owner-checklist.md).
 
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
-| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second | D11, [n14](decisions.md#n14) |
+| Zero-downtime rolling deploys gated by HTTP/TCP/command health checks | Deviation | Docker mode keeps each app on one server; raw published-port changes still restart the edge for about a second; databases and host-network apps are stop-first; every other replacement (deploy, redeploy, rollback, restart, scale, compose services, image updates) is health-gated, `rolling.rs` | D11, [n14](decisions.md#n14), [n67](decisions.md#n67) |
+| Automatic image updates (opt-in): new digests of a watched tag roll out through the deploy pipeline | Done | `deploy/image_updates.rs`, `api/image_updates.rs`; `rolling.rs`, phase-3 e2e | [n68](decisions.md#n68) |
 | One-click rollback, last N images kept | Done | `api/deployments.rs`; `deploy.rs`, phase-3 e2e | — |
 | History with commit, author, duration, config diff | Done | Deployments tab | — |
 | Manual deploy, redeploy, restart, stop, scale | Done | `deploy/ops` | — |
@@ -253,6 +254,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Multiple domains, www/HTTPS redirects, path routing, headers, basic auth, IP allowlists, rate limits | Done | `crates/core/src/routing`; `routing.rs`, `routing_review.rs`, `traefik_templates.rs`, phase-5 e2e | [n22](decisions.md#n22) |
 | Reusable middlewares on domains (forward auth, basic auth, allowlists, headers, rate limits, redirects), HTTPS backends (beyond the spec) | Done (typed only; forward-auth endpoints are public `https://` URLs; skip-verify is Docker-mode only) | `routing::middleware`, `api/middlewares.rs`, k8s `render.rs`; `routing_middlewares.rs`, `route_from_any_server.rs`, `render_tests.rs` | [n61](decisions.md#n61), [n62](decisions.md#n62) |
 | A domain works whichever server DNS points at (beyond the spec) | Done (needs the mesh and agents of this release; Docker mode only) | `routing::forward`, `routing::forwarding`, edge mesh entrypoints; `route_from_any_server.rs` (two real edges), `routing_middlewares.rs` | [n60](decisions.md#n60) |
+| A host name nothing is linked to shows a "This site doesn't exist" page (beyond the spec) | Done (Docker mode: every edge and the installer's Traefik; Kubernetes keeps Traefik's 404) | `kubeify_agent::not_found` (responder in the Traefik container's network namespace), `routing::traefik::not_found_routing`; `unknown_host_page.rs` (real edge), `not_found` unit tests (the namespace bind against a real container with `KUBEIFY_TEST_NETNS=1`) | [n65](decisions.md#n65) |
 | Let's Encrypt HTTP-01, DNS-01 for wildcards (Cloudflare, Route 53, others), renewal, expiry alerts, uploads | Deviation | the control plane does ACME (not Traefik); DNS providers: Cloudflare, Route 53, RFC 2136; tested against Pebble | D12, [n18](decisions.md#n18), [n40](decisions.md#n40) |
 | Preview domains from a wildcard or an sslip.io-style fallback | Deviation | sslip.io names off by default | [n15](decisions.md#n15) |
 | Port allocation per server, configurable range, conflicts, owners | Done | `crates/core/src/deploy` port allocation, server Workloads view | — |
@@ -297,6 +299,8 @@ They are on the [owner checklist](owner-checklist.md).
 | Drain/migrate, update, verify, uncordon, roll back or alert; never reboot without confirmation | Deviation | Docker mode: an ordered, verified planned outage; kernel updates only stage the package | [n31](decisions.md#n31), [n39](decisions.md#n39); `remote-hostmaint.sh` (apt) |
 | One server at a time across a cluster | Done | per-group concurrency | [n31](decisions.md#n31) |
 | Server health: CPU, memory, disk, Docker disk, prune with a preview | Done | server Overview; prune plan | [n31](decisions.md#n31) |
+| Security updates of host packages installed automatically (opt-in, instance → cluster → server) | Done | `crates/server/src/hostmaint/auto.rs`; Settings → Security updates, server Updates tab; `hostmaint_auto.rs`, phase-8 `security.spec.ts` | [n70](decisions.md#n70) |
+| Deployed images scanned for known vulnerabilities (OS packages and language dependencies), with rebuild/redeploy to pick up fixes | Deviation | Docker mode only; `crates/agent/src/docker/vulnscan.rs` (`crates/agent/tests/vulnscan.rs`, real Trivy), `crates/server/src/vulnscan.rs`; resource Security tab, canvas badge | [n71](decisions.md#n71), [n72](decisions.md#n72), [n75](decisions.md#n75) |
 
 ## 10. Guardrails
 
@@ -336,8 +340,8 @@ They are on the [owner checklist](owner-checklist.md).
 | Empty states with one primary action | Done | `EmptyState` | — |
 | Responsive to tablet; phones: monitoring, logs, approvals, redeploy/rollback | Done | `web/tests/e2e/phase-9-mobile` | [n36](decisions.md#n36) |
 | Fully accessible | Done | axe in every e2e screen review | — |
-| Sidebar: Projects, Servers, Backups, Settings | Done | `components/shell/sidebar-nav.tsx` | — |
-| Resource tabs Overview, Deployments, Logs, Terminal, Environment, Domains, Settings | Done | `web/src/app/(app)/resources/[resourceId]/` | — |
+| Sidebar: Projects, Servers, Backups, Settings | Deviation: Overview added above them; collapsible; attention dots on sections, sub-navigation and tabs (security findings included) | `components/shell/sidebar-nav.tsx`, `features/overview/`, `api/attention.rs`; `attention.rs`, `shell-overview.spec.ts`, phase-8 `security.spec.ts` | [n66](decisions.md#n66), [n73](decisions.md#n73) |
+| Resource tabs Overview, Deployments, Logs, Terminal, Environment, Domains, Settings | Deviation: a Security tab (image vulnerability scans) before Settings | `web/src/app/(app)/resources/[resourceId]/` | [n71](decisions.md#n71), [n72](decisions.md#n72) |
 | Server tabs Overview, Workloads, Updates, Terminal, Settings | Done | `web/src/app/(app)/servers/[serverId]/` | — |
 | One Activity feed per project | Done | `api/activity.rs`; `activity.rs`, phase-9 e2e | [n36](decisions.md#n36) |
 

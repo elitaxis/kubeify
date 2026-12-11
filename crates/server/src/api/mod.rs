@@ -8,6 +8,7 @@
 
 pub mod account;
 pub mod activity;
+pub mod attention;
 pub mod audit;
 pub mod auth;
 pub mod auth_admin;
@@ -24,6 +25,7 @@ pub mod deployments;
 pub mod detect;
 pub mod github;
 pub mod hostmaint;
+pub mod image_updates;
 pub mod instance;
 pub mod jobs;
 pub mod kubernetes;
@@ -43,6 +45,7 @@ pub mod servers;
 pub mod system;
 pub mod terminal;
 pub mod variables;
+pub mod vulnscan;
 
 use std::sync::OnceLock;
 
@@ -103,6 +106,7 @@ use crate::state::AppState;
         (name = "kubernetes", description = "Kubernetes-mode resources (Phase 6): status (pods, restarts, drift, node pressure in plain language), the generated YAML per object, validated override patches (JSON Patch or merge patch; runtime policy re-checked; server-side dry run), pods (restart), pod logs (including a crashed container's previous run), events, PersistentVolumeClaims with a read-only file browser, and CronJob run history. Terminals into pods use `GET /resources/{id}/terminal`; stored logs and the live tail use `/resources/{id}/logs`. Guide: `docs/api.md` (Kubernetes resource screens)."),
         (name = "backups", description = "Backups (Phase 7): backup destinations (S3-compatible, SFTP, local disk, another server over the mesh), workload backups of databases and volumes, restores, and Kubeify self-backups of the control plane (instance admins) with the offline recovery key. Guide: `docs/api.md` (Backups screens)."),
         (name = "maintenance", description = "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."),
+        (name = "vulnerabilities", description = "Vulnerability scans of deployed images (Docker mode): after each deploy and on a schedule, a pinned scanner on the resource's server reports vulnerabilities in the image's OS packages and language dependencies (counts by severity, fixable counts, the most severe findings with package, installed and fixed version). Results are kept per image digest. Reads need `resource:read`; a rescan `resource:operate`; the instance policy is changed with `instance:servers`. Rebuild with updated base images: `POST /resources/{id}/deploy` with `refresh_base`."),
         (name = "updates", description = "Kubeify self-update (Phase 8, `instance:update`): the running release and live control-plane instances, channel (stable/beta) and the optional automatic-update window, available releases (discovered on the channel or uploaded for air-gapped installs; minisign-verified with the embedded release key), the plan preview (images by digest, expand/contract migrations, hosts, agent batches), rolling update runs with per-step progress and logs, cancel before the point of no return, rollback while the contract migrations have not run, and every server's agent version with \"update this agent\". Guide: `docs/api.md` (Settings → Updates)."),
         (name = "notifications", description = "Notifications (Phase 9): org channels (email, Slack, Discord, Telegram, generic webhooks with HMAC-signed payloads; credentials encrypted and write-only), test sends, routing rules (org defaults and per-project rules by event kind/group and minimum severity), personal email settings, the event catalogue and the delivery log (status, attempts, last error). Channels and org rules need `notification:manage`; project rules `notification:manage` or `project:update`. Guide and webhook verification: `docs/api.md` (Notifications)."),
         (name = "jobs", description = "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, certificate order, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."),
@@ -161,7 +165,25 @@ fn session_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::sign_in_options))
 }
 
+/// Authenticated routes outside the areas [`authenticated_router`] adds.
+/// Built from one function per area: a single chain of two hundred
+/// `.routes(...)` calls had a 1.5 MB stack frame in debug builds (every
+/// intermediate router gets its own slot), enough to overflow a 2 MiB
+/// thread that starts the server (a test's main thread).
 fn authenticated_routes() -> OpenApiRouter<AppState> {
+    account_routes()
+        .merge(org_routes())
+        .merge(org_admin_routes())
+        .merge(instance_routes())
+        .merge(server_routes())
+        .merge(cluster_routes())
+        .merge(resource_routes())
+        .merge(deployment_routes())
+        .merge(variable_routes())
+}
+
+/// The caller's own account, instance sign-in settings and permissions.
+fn account_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
         .routes(routes!(account::get_account, account::update_account))
@@ -200,10 +222,16 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(me::my_permissions))
         .routes(routes!(me::permission_catalog))
+}
+
+/// Orgs, attention, projects and environments.
+fn org_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(orgs::list_orgs, orgs::create_org))
         .routes(routes!(orgs::get_org, orgs::update_org, orgs::delete_org))
         .routes(routes!(orgs::list_instance_orgs))
         .routes(routes!(orgs::set_default_org))
+        .routes(routes!(attention::list_attention))
         .routes(routes!(projects::list_projects, projects::create_project))
         .routes(routes!(
             projects::get_project,
@@ -222,6 +250,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             projects::delete_environment
         ))
         .routes(routes!(projects::restore_environment))
+}
+
+/// Deploy controls, members, audit and instance keys.
+fn org_admin_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         // Deploy controls (Phase 4).
         .routes(routes!(
             deploy_controls::get_protection,
@@ -282,6 +315,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(instance::test_mail))
         .routes(routes!(instance::rotate_keys))
+}
+
+/// Self-backups and self-update.
+fn instance_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(
             self_backup::get_settings,
             self_backup::update_settings
@@ -302,6 +340,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(self_update::rollback))
         .routes(routes!(self_update::list_agents))
         .routes(routes!(self_update::get_agent, self_update::update_agent))
+}
+
+/// Servers, join tokens, host maintenance and image scans.
+fn server_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(servers::list_servers))
         .routes(routes!(
             servers::get_server,
@@ -336,9 +379,27 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(hostmaint::update_window, hostmaint::delete_window))
         .routes(routes!(hostmaint::get_policy, hostmaint::set_policy))
+        .routes(routes!(
+            hostmaint::get_server_policy,
+            hostmaint::set_server_policy
+        ))
+        .routes(routes!(
+            hostmaint::get_cluster_policy,
+            hostmaint::set_cluster_policy
+        ))
+        // Vulnerability scans of deployed images.
+        .routes(routes!(vulnscan::get_policy, vulnscan::set_policy))
+        .routes(routes!(vulnscan::get_resource))
+        .routes(routes!(vulnscan::scan_resource))
+        .routes(routes!(vulnscan::list_environment))
         .routes(routes!(hostmaint::get_disk))
         .routes(routes!(hostmaint::plan_prune))
         .routes(routes!(hostmaint::execute_prune))
+}
+
+/// Kubernetes clusters and the mesh.
+fn cluster_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         // Kubernetes clusters (Phase 6).
         .routes(routes!(
             clusters::list_clusters,
@@ -374,6 +435,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(mesh::get_server_mesh))
         .routes(routes!(mesh::rotate_server_mesh_key))
         .routes(routes!(mesh::get_server_firewall))
+}
+
+/// Resources, Kubernetes-mode resources and image updates.
+fn resource_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(resources::server_ports))
         .routes(routes!(resources::set_port_range))
         .routes(routes!(
@@ -409,6 +475,16 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(kubernetes::read_claim_file))
         .routes(routes!(kubernetes::cron_runs))
         .routes(routes!(kubernetes::storage_classes))
+        .routes(routes!(
+            image_updates::get_image_updates,
+            image_updates::set_image_updates
+        ))
+        .routes(routes!(image_updates::check_image_updates))
+}
+
+/// Deployments, builds and the managed registry.
+fn deployment_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(deployments::deploy_resource))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
@@ -445,6 +521,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(builds::ensure_managed_registry))
         .routes(routes!(builds::run_registry_gc, builds::plan_registry_gc))
+}
+
+/// Variables and variable groups.
+fn variable_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(
             variables::list_environment_variables,
             variables::create_environment_variable
@@ -846,6 +927,7 @@ mod tests {
             "/api/v1/orgs",
             "/api/v1/orgs/{org_id}",
             "/api/v1/orgs/{org_id}/projects",
+            "/api/v1/orgs/{org_id}/attention",
             "/api/v1/projects/{project_id}",
             "/api/v1/projects/{project_id}/restore",
             "/api/v1/projects/{project_id}/environments",
@@ -927,6 +1009,8 @@ mod tests {
             "/api/v1/resources/{resource_id}/scale",
             "/api/v1/resources/{resource_id}/deploy/preview",
             "/api/v1/resources/{resource_id}/deployments",
+            "/api/v1/resources/{resource_id}/image-updates",
+            "/api/v1/resources/{resource_id}/image-updates/check",
             "/api/v1/deployments/{deployment_id}",
             "/api/v1/deployments/{deployment_id}/diff",
             "/api/v1/deployments/{deployment_id}/commit-statuses",

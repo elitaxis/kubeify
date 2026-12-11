@@ -3,17 +3,23 @@
 import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import type { Route } from "next"
 import Link from "next/link"
-import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { marksByHref } from "@/components/shell/attention"
+import { useAttentionEntries } from "@/components/shell/attention-context"
+import { AttentionDot } from "@/components/shell/sidebar-nav"
 import styles from "./resource-tabs.module.css"
 
 export interface ResourceTab {
   value: string
   label: string
   href?: Route
+  // The page whose attention entries mark this tab, when `href` is somewhere else (a canvas panel's tab links
+  // into the canvas, but its entries point at the resource's own page).
+  attentionHref?: Route
   count?: number
 }
 
-export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Settings"] as const
+export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"] as const
 export const SERVER_TABS = ["Overview", "Workloads", "Updates", "Terminal", "Settings"] as const
 
 export function tabsFrom(labels: readonly string[], base?: string): ResourceTab[] {
@@ -61,6 +67,16 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
   // Uncontrolled tabs: follow the selection here too, so the strip scrolls when it changes.
   const [chosen, setChosen] = useState(defaultValue ?? tabs[0]?.value)
   useSelectedTabInView(list, value ?? chosen, tabs.map((tab) => `${tab.value}:${tab.count ?? ""}`).join("|"))
+  // A tab whose page shows something that needs attention carries the sidebar's dot.
+  const entries = useAttentionEntries()
+  const markHref = (tab: ResourceTab) => tab.attentionHref ?? tab.href
+  const hrefs = tabs.flatMap((tab) => {
+    const href = markHref(tab)
+    return href ? [href] : []
+  })
+  const hrefsKey = hrefs.join("|")
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `hrefsKey` stands for `hrefs`
+  const marks = useMemo(() => marksByHref(entries, hrefs), [entries, hrefsKey])
   return (
     <Tabs
       {...(value === undefined ? { defaultValue: defaultValue ?? tabs[0]?.value } : { value })}
@@ -82,6 +98,12 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
           >
             {tab.label}
             {tab.count !== undefined ? <span className={styles.count}>{tab.count}</span> : null}
+            {markHref(tab) && marks.get(markHref(tab) ?? "") ? (
+              <>
+                <AttentionDot mark={marks.get(markHref(tab) ?? "") ?? null} className={styles.attention} />
+                <span className="visually-hidden"> — needs attention</span>
+              </>
+            ) : null}
           </TabsTab>
         ))}
         <TabsIndicator className={styles.indicator} />

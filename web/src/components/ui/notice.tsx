@@ -12,10 +12,11 @@ export interface NoticeProps {
   dot?: boolean
 }
 
-// An inline, persistent message about the page it sits on: one framed line, dot, sentence, action.
+// An inline, persistent message about the page it sits on: a framed block with dot and title, the detail
+// under the title, and an action at the end.
 export function Notice({ tone = "idle", title, children, action, live = false, dot = true }: NoticeProps) {
   return (
-    <div className={styles.notice} data-tone={tone} role={live ? (tone === "danger" ? "alert" : "status") : undefined}>
+    <div className={styles.notice} data-notice="" data-tone={tone} role={live ? (tone === "danger" ? "alert" : "status") : undefined}>
       <div className={styles.text} data-plain={dot ? undefined : ""}>
         {dot ? <StatusDot tone={tone} className={styles.dot} /> : null}
         <span className={styles.title}>{title}</span>

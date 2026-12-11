@@ -74,8 +74,8 @@ test("setup: the owner account and the organization", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "Add a second factor" })).toBeVisible()
   await page.getByRole("button", { name: "Skip for now" }).click()
 
-  await expect(page).toHaveURL(/\/projects$/)
-  await expect(page.getByRole("heading", { level: 1, name: "Projects" })).toBeVisible()
+  await expect(page).toHaveURL(/\/overview$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible()
   await expect(page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: owner.org })).toBeVisible()
   await settledPage(page)
   await expectAccessibleInBothThemes(page)

@@ -4,6 +4,7 @@ import { Box, Clock, Cog, Database, FolderOpen, GitBranch, HardDrive, LogOut, Pl
 import type { Route } from "next"
 import { useMemo, useState, type ReactNode } from "react"
 import { CatalogCommands, usePaletteOpen, useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
+import { useAttention } from "@/features/attention/use-attention"
 import { useBackupCommands } from "@/features/backups/commands"
 import { approvalsHref } from "@/features/deploy-controls/model"
 import { useActionableCount } from "@/features/deploy-controls/requests"
@@ -191,6 +192,7 @@ export function LiveShell({ children }: { children: ReactNode }) {
   const servers = useMemo(() => serverList.data?.filter((server) => !server.removed_at) ?? [], [serverList.data])
   const approvals = useActionableCount()
   const version = useApi<VersionResponse>("/version")
+  const { entries: attention } = useAttention()
 
   const workspace = useMemo<Workspace>(
     () => ({
@@ -206,11 +208,12 @@ export function LiveShell({ children }: { children: ReactNode }) {
       })),
       serverCount: servers.length > 0 ? servers.length : undefined,
       approvals: { count: approvals, href: approvalsHref },
+      attention,
       account: { name: user.display_name || user.email, email: user.email, initials: initials(user.display_name, user.email) },
       version: version.data?.version,
       onSignOut: () => void signOut(),
     }),
-    [org, orgs, selectOrg, projects, servers.length, approvals, user, signOut, version.data?.version],
+    [org, orgs, selectOrg, projects, servers.length, approvals, attention, user, signOut, version.data?.version],
   )
 
   return (

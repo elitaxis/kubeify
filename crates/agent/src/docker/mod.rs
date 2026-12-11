@@ -20,6 +20,7 @@
 pub mod build;
 pub mod channel;
 pub mod edge;
+pub mod engine_http;
 pub mod files;
 pub mod jobs;
 pub mod logs;
@@ -28,6 +29,7 @@ pub mod probe;
 pub mod registry;
 pub mod reload;
 pub mod rollout;
+pub mod vulnscan;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -199,6 +201,13 @@ impl Runtime {
     #[must_use]
     pub fn state_dir(&self) -> &std::path::Path {
         &self.state_dir
+    }
+
+    /// The Docker Engine's socket (`/var/run/docker.sock`, `unix://…`, or
+    /// `tcp://…` in tests).
+    #[must_use]
+    pub fn socket(&self) -> &str {
+        &self.socket
     }
 
     /// The Docker Engine client (a Unix socket; `tcp://` only for tests
@@ -440,18 +449,24 @@ pub async fn pull(
         .inspect_image(image)
         .await
         .map_err(|e| RuntimeError::docker("image_pull_failed", "inspecting the image", &e))?;
-    let digest = inspect
-        .repo_digests
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|d| {
-            let r = kubeify_core::validate::ImageRef::parse(&d).ok()?;
-            (r.name() == parsed.name())
-                .then(|| r.digest().cloned())
-                .flatten()
+    // Pulled by digest: that digest (an image can carry several repository
+    // digests, e.g. its index's and its platform manifest's).
+    let digest = parsed
+        .digest()
+        .cloned()
+        .or_else(|| {
+            inspect
+                .repo_digests
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| {
+                    let r = kubeify_core::validate::ImageRef::parse(&d).ok()?;
+                    (r.name() == parsed.name())
+                        .then(|| r.digest().cloned())
+                        .flatten()
+                })
+                .next()
         })
-        .next()
-        .or_else(|| parsed.digest().cloned())
         .ok_or_else(|| {
             RuntimeError::new(
                 "image_digest_unknown",

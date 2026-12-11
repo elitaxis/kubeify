@@ -15,12 +15,30 @@
   translate: 0 0;
 }
 
-/* Rail (56px) | top bar (48px) over the page. The rail spans both rows. */
+/* Sidebar | top bar (48px) over the page. The sidebar spans both rows: labeled (14.5rem) by default, an icon
+   rail (56px) when collapsed. The width comes from <html data-sidebar>, set before first paint. */
 .shell {
+  --shell-sidebar: var(--sidebar-width);
   display: grid;
-  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  grid-template-columns: var(--shell-sidebar) minmax(0, 1fr);
   grid-template-rows: var(--topbar-height) minmax(0, 1fr);
   min-height: 100dvh;
+  transition: grid-template-columns var(--duration-slow) var(--ease-out);
+}
+
+:global(:root[data-sidebar="collapsed"]) .shell {
+  --shell-sidebar: var(--rail-width);
+}
+
+/* Words that only the labeled sidebar shows. On the rail they stay for screen readers (the controls keep their
+   names) and the tooltips say them. */
+:global(:root[data-sidebar="collapsed"]) .railText {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .rail {
@@ -31,10 +49,11 @@
   grid-column: 1;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  min-width: 0;
   height: 100dvh;
-  padding: 0.625rem 0 var(--space-3);
-  padding-left: env(safe-area-inset-left);
+  padding: 0.625rem var(--space-2) var(--space-2);
+  padding-left: calc(var(--space-2) + env(safe-area-inset-left));
+  overflow: hidden;
   border-right: 1px solid var(--color-border);
   background: var(--color-bg-sunken);
 }
@@ -63,21 +82,39 @@
   font-weight: var(--weight-semibold);
 }
 
-/* The org: the mark at the top of the rail, a switcher once there are two orgs. */
+/* The org at the top: the mark and its name, a switcher once there are two orgs. Every row of the sidebar starts
+   with a 2.5rem icon column, so icons stay put while it collapses to the rail. */
 .org {
   position: relative;
   display: grid;
-  place-items: center;
-  width: 2.5rem;
-  height: 2rem;
-  margin-bottom: 0.75rem;
-  padding: 0;
+  flex: none;
+  grid-template-columns: 2.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: start;
+  width: 100%;
+  height: 2.25rem;
+  margin-bottom: var(--space-3);
+  padding: 0 var(--space-2) 0 0;
   border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--color-text);
+  font: inherit;
+  font-weight: var(--weight-semibold);
+  text-align: left;
   cursor: pointer;
   transition: background-color var(--duration-fast) ease;
+}
+
+.org > :first-child {
+  justify-self: center;
+}
+
+.orgName {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .org:hover,
@@ -86,12 +123,23 @@
 }
 
 .orgChevron {
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--color-text-3);
+}
+
+:global(:root[data-sidebar="collapsed"]) .org {
+  grid-template-columns: 2.5rem;
+  width: 2.5rem;
+  padding: 0;
+}
+
+:global(:root[data-sidebar="collapsed"]) .orgChevron {
   position: absolute;
   right: 1px;
   bottom: 1px;
-  width: 0.625rem !important;
-  height: 0.625rem !important;
-  color: var(--color-text-3);
+  width: 0.625rem;
+  height: 0.625rem;
 }
 
 .railNav {
@@ -100,35 +148,36 @@
 
 .railList {
   display: grid;
-  gap: var(--space-2);
+  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-/* An icon over its name. The current item fills the square behind its icon and sets its name in full weight;
-   nothing else marks it (no side bar). */
+/* An icon and its name. The current item is filled and its name set in full weight; nothing else marks it. */
 .railItem {
   display: grid;
-  grid-template-rows: 1.75rem auto;
-  justify-items: center;
-  gap: 3px;
-  width: 3.25rem;
-  padding-bottom: 2px;
+  grid-template-columns: 2.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  width: 100%;
+  height: 2rem;
+  padding-right: var(--space-3);
   border-radius: var(--radius-md);
   color: var(--color-text-2);
+  font-weight: var(--weight-medium);
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 
 .railIcon {
   position: relative;
   display: grid;
   place-items: center;
-  width: 2.25rem;
-  height: 1.75rem;
-  border-radius: var(--radius-md);
+  width: 2.5rem;
+  height: 2rem;
   color: var(--color-text-3);
   transition:
-    background-color var(--duration-fast) ease,
     color var(--duration-fast) ease,
     scale var(--duration-fast) ease;
 }
@@ -143,47 +192,79 @@
 }
 
 .railLabel {
-  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
-  font-size: 0.6875rem;
-  line-height: 0.875rem;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: color var(--duration-fast) ease;
-}
-
-.railItem:hover .railIcon,
-.railItem[aria-current="page"] .railIcon {
-  background: var(--color-fill-hover);
-  color: var(--color-text);
 }
 
 .railItem:hover,
 .railItem[aria-current="page"] {
+  background: var(--color-fill-hover);
   color: var(--color-text);
 }
 
-.railItem[aria-current="page"] .railLabel {
-  font-weight: var(--weight-medium);
+.railItem:hover .railIcon,
+.railItem[aria-current="page"] .railIcon {
+  color: var(--color-text);
 }
 
 .railItem:focus-visible {
-  outline-offset: 0;
+  outline-offset: -2px;
 }
 
-.railBadge,
-.tabBadge {
+:global(:root[data-sidebar="collapsed"]) .railItem {
+  grid-template-columns: 2.5rem;
+  width: 2.5rem;
+  padding: 0;
+}
+
+:global(:root[data-sidebar="collapsed"]) .railLabel {
   position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Something to look at: amber (warning) or red (a problem). After the name in the labeled sidebar, on the icon's
+   corner on the rail and the phone tab bar. */
+.attentionDot {
+  display: inline-block;
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--color-warn);
+}
+
+.attentionDot[data-tone="danger"] {
+  background: var(--color-danger);
+}
+
+.railIconDot,
+.tabDot {
+  position: absolute;
   box-shadow: 0 0 0 2px var(--color-bg-sunken);
 }
 
-.railBadge {
-  top: 3px;
-  right: 6px;
+.railIconDot {
+  top: 5px;
+  right: 9px;
+  display: none;
+}
+
+:global(:root[data-sidebar="collapsed"]) .railIconDot {
+  display: inline-block;
+}
+
+:global(:root[data-sidebar="collapsed"]) .railLabelDot {
+  display: none;
+}
+
+.railItem:hover .railIconDot,
+.railItem[aria-current="page"] .railIconDot {
+  box-shadow: 0 0 0 2px var(--color-fill-hover);
 }
 
 .tip {
@@ -214,15 +295,82 @@
   gap: 3px;
 }
 
+/* The foot: the API's state (only when it can't be reached), the account and the collapse toggle. */
 .railFooter {
   display: grid;
-  justify-items: center;
-  gap: var(--space-2);
   margin-top: auto;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
 }
 
-.railFooter .api {
-  display: none;
+.footRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+:global(:root[data-sidebar="collapsed"]) .footRow {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+/* Empty but rendered while the API answers, so the live region is in place when it stops. */
+.apiStatus:empty {
+  height: 0;
+}
+
+.apiStatus {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  align-items: center;
+  height: 2rem;
+  color: var(--color-text);
+  font-size: var(--text-xs);
+}
+
+.apiStatus > :first-child {
+  justify-self: center;
+}
+
+.sidebarToggle {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--color-text-3);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.sidebarToggle:hover {
+  background: var(--color-fill-hover);
+  color: var(--color-text);
+}
+
+.sidebarToggle svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+/* Touch screens wide enough for the sidebar: 44 px rows. */
+@media (pointer: coarse) {
+  .railItem,
+  .railIcon {
+    height: 2.75rem;
+  }
+
+  .sidebarToggle {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
 }
 
 .accountButton {
@@ -238,6 +386,51 @@
   font: inherit;
   cursor: pointer;
   transition: background-color var(--duration-fast) ease;
+}
+
+/* In the labeled sidebar the account shows the name and address beside the avatar. */
+.accountButton[data-placement="rail"] {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  align-items: center;
+  justify-items: start;
+  min-width: 0;
+  height: 2.75rem;
+  text-align: left;
+}
+
+.accountButton[data-placement="rail"] > .avatar {
+  justify-self: center;
+}
+
+:global(:root[data-sidebar="collapsed"]) .accountButton[data-placement="rail"] {
+  flex: none;
+  grid-template-columns: 2.5rem;
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+.who {
+  display: grid;
+  min-width: 0;
+  max-width: 100%;
+  line-height: var(--leading-xs);
+}
+
+.who > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.whoMain {
+  font-weight: var(--weight-medium);
+}
+
+.whoSub {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
 }
 
 button.accountButton:hover,
@@ -604,7 +797,7 @@ button.accountButton:hover,
     grid-row: 3;
     grid-column: 1;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     height: calc(3.5rem + env(safe-area-inset-bottom));
     padding-bottom: env(safe-area-inset-bottom);
     border-top: 1px solid var(--color-border);
@@ -632,7 +825,7 @@ button.accountButton:hover,
     color: var(--color-text);
   }
 
-  .tabBadge {
+  .tabDot {
     top: 9px;
     left: calc(50% + 6px);
   }

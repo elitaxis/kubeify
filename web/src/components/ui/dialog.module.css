@@ -25,6 +25,8 @@
   margin: 0;
   padding: var(--space-5) var(--space-6);
   overflow-y: auto;
+  /* Focus that scrolls the dialog stops above the sticky footer, never under it. */
+  scroll-padding-bottom: 5rem;
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-lg);
   background: var(--color-surface);

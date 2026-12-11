@@ -6,7 +6,8 @@
 //! receives typed commands ([`commands`]) and reports facts and metrics
 //! ([`facts`]). It listens on no port, except on k3s nodes the HTTP-01
 //! relay on the node's mesh address ([`acme_relay`], challenge requests
-//! only).
+//! only), and the "no site here" page on the loopback of the edge's own
+//! network namespace ([`not_found`]).
 //!
 //! - [`config`]: `/etc/kubeify-agent/agent.toml` and file locations.
 //! - [`identity`]: the node key (generated here, never leaves the host),
@@ -34,6 +35,7 @@ pub mod hostmaint;
 pub mod identity;
 pub mod k3s;
 pub mod mesh;
+pub mod not_found;
 pub mod selfcheck;
 pub mod selfupdate;
 pub mod status;

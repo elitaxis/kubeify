@@ -344,7 +344,7 @@ fn check_literal(u: &Url, g: &Guard) -> Result<(), SendError> {
     let port = u.port_or_known_default().unwrap_or(443);
     match refused(&ip.to_string(), port, ip, g) {
         Some(r) => Err(SendError::permanent(format!(
-            "{ip} is {r}; Kubeify does not send notifications there"
+            "{ip} is {r}; Kubeify does not connect there"
         ))),
         None => Ok(()),
     }
@@ -360,6 +360,50 @@ pub async fn check_destination(state: &AppState, raw: &str) -> Result<(), String
     let g = refresh_guard(state).await.map_err(|e| e.to_string())?;
     let u = Url::parse(raw).map_err(|_| "not a valid URL".to_owned())?;
     check_literal(&u, &g).map_err(|e| e.to_string())
+}
+
+/// Sends one request through the guarded client (any status is returned;
+/// redirects are not followed). Used for registry checks (image updates),
+/// which reach hosts named in user configuration just like webhooks do.
+///
+/// # Errors
+///
+/// A refused address (permanent) or a network failure (transient);
+/// messages never contain the URL.
+pub async fn guarded_request(
+    state: &AppState,
+    method: reqwest::Method,
+    url: &Url,
+    headers: &[(&str, String)],
+) -> Result<reqwest::Response, SendError> {
+    let g = send_guard(state).await?;
+    check_literal(url, &g)?;
+    let mut req = client_for(url, &g)?.request(method, url.clone());
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    match req.send().await {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let e = e.without_url();
+            let mut cause: Option<&dyn std::error::Error> = std::error::Error::source(&e);
+            while let Some(c) = cause {
+                let text = c.to_string();
+                if text.contains("does not contact") {
+                    return Err(SendError::permanent(text));
+                }
+                cause = c.source();
+            }
+            let host = url.host_str().unwrap_or("the host");
+            Err(SendError::transient(if e.is_timeout() {
+                format!("{host} did not answer in time")
+            } else if e.is_connect() {
+                format!("cannot connect to {host}")
+            } else {
+                format!("request to {host} failed: {e}")
+            }))
+        }
+    }
 }
 
 /// POSTs `body` (JSON) to `url` with `headers`; `Ok` on any 2xx.

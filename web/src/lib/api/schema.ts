@@ -745,6 +745,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/clusters/{cluster_id}/maintenance-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A cluster's own automatic security updates setting (its servers inherit
+         *     it unless they set their own).
+         */
+        get: operations["getClusterMaintenancePolicy"];
+        /**
+         * Sets a cluster's own automatic security updates setting
+         *     (`instance:servers`); `null` fields inherit from the instance.
+         */
+        put: operations["setClusterMaintenancePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/clusters/{cluster_id}/maintenance-windows": {
         parameters: {
             query?: never;
@@ -1917,6 +1941,26 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["importEnvironmentVariables"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/vulnerabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Resources of an environment whose current release has fixable critical
+         *     or high vulnerabilities (only resources the caller may read).
+         */
+        get: operations["listEnvironmentVulnerabilities"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3823,6 +3867,33 @@ export interface paths {
         patch: operations["updateOrg"];
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/attention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What needs attention in an org (and the instance, for its admins).
+         * @description Every item is filtered by the permission of the page that shows it:
+         *     resources (states, image vulnerabilities, image update checks) and
+         *     backups by `resource:read` / `backup:read` on each resource, approvals by who may decide them, servers and clusters by
+         *     `instance:servers` or an org-wide `server:read`, org certificates by
+         *     `org:read`, and the instance's items by `instance:mail` (mail),
+         *     `instance:settings` (instance certificates, Kubeify's own backup) and
+         *     `instance:update` (releases). Cheap enough to poll: database reads
+         *     only.
+         */
+        get: operations["listAttention"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/audit": {
         parameters: {
             query?: never;
@@ -4966,6 +5037,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/image-updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A resource's image updates (`resource:read`). */
+        get: operations["getImageUpdates"];
+        /**
+         * Turns image updates on or off (`resource:update` and `deploy:create`:
+         *     an enabled watch deploys on its own). Audited as
+         *     `resource.image_updates`.
+         */
+        put: operations["setImageUpdates"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/image-updates/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks the watched tags now (`deploy:create`; audited as
+         *     `resource.image_updates.check`). With image updates on, a
+         *     new digest starts a deployment as a scheduled check would; with them
+         *     off, the result only says whether one is available.
+         */
+        post: operations["checkImageUpdates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/kubernetes": {
         parameters: {
             query?: never;
@@ -5671,6 +5786,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/vulnerabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Vulnerabilities in the images of a resource's current release
+         *     (`resource:read`): counts by severity, fixable counts, the most severe
+         *     findings with package, installed and fixed version, and when it was
+         *     last scanned.
+         */
+        get: operations["getResourceVulnerabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/vulnerabilities/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scans the images of a resource's current release again
+         *     (`resource:operate`). The scan runs on the resource's server in the
+         *     background, one scan at a time per server.
+         */
+        post: operations["scanResourceVulnerabilities"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/roles/{role_id}": {
         parameters: {
             query?: never;
@@ -5977,6 +6135,27 @@ export interface paths {
          *     valid for one minute, and bound to this browser session.
          */
         post: operations["createHostShellTicket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/maintenance-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A server's automatic security updates setting. */
+        get: operations["getServerMaintenancePolicy"];
+        /**
+         * Sets a server's own automatic security updates setting
+         *     (`instance:servers`); `null` fields inherit.
+         */
+        put: operations["setServerMaintenancePolicy"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6490,6 +6669,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vulnerability-scanning/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The scanning policy. */
+        get: operations["getVulnerabilityScanPolicy"];
+        /** Changes the scanning policy (`instance:servers`). */
+        put: operations["setVulnerabilityScanPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6873,6 +7070,70 @@ export interface components {
             /** @description Its name. */
             name: string;
         };
+        /** @description One thing to look at. */
+        AttentionItem: {
+            /**
+             * @description When it happened or was last seen (RFC 3339): a server's last
+             *     heartbeat, a certificate's expiry, a backup's or run's end.
+             */
+            at?: string | null;
+            /**
+             * Format: int64
+             * @description How many (security updates, waiting requests).
+             */
+            count?: number | null;
+            /** @description A short qualifier (a cluster's status, a run's kind, a version). */
+            detail?: string | null;
+            environment?: components["schemas"]["AttentionRef"] | null;
+            /**
+             * @description It belongs to the instance (instance settings, the server pool,
+             *     Kubeify's own backup), not to the org.
+             */
+            instance: boolean;
+            /** @description What it is. */
+            kind: components["schemas"]["AttentionKind"];
+            project?: components["schemas"]["AttentionRef"] | null;
+            /** @description Where the dashboard shows it. */
+            section: components["schemas"]["AttentionSection"];
+            /** @description How bad. */
+            severity: components["schemas"]["AttentionSeverity"];
+            subject?: components["schemas"]["AttentionRef"] | null;
+            /**
+             * Format: int64
+             * @description Out of how many (all pending packages).
+             */
+            total?: number | null;
+        };
+        /**
+         * @description What needs attention.
+         * @enum {string}
+         */
+        AttentionKind: "resource_failed" | "resource_degraded" | "deploy_failed" | "image_vulnerabilities" | "image_update_failed" | "approvals_waiting" | "server_offline" | "cluster_unhealthy" | "security_updates" | "reboot_required" | "host_update_failed" | "auto_security_update_failed" | "backup_failed" | "backup_partial" | "self_backup_failed" | "mail_not_configured" | "certificate_expired" | "certificate_failed" | "certificate_expiring" | "certificate_renewal_failing" | "kubeify_update";
+        /** @description Everything that needs attention, problems first. */
+        AttentionList: {
+            /** @description Items. */
+            items: components["schemas"]["AttentionItem"][];
+        };
+        /** @description An object an item is about. */
+        AttentionRef: {
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Display name. */
+            name: string;
+        };
+        /**
+         * @description The dashboard section it belongs to.
+         * @enum {string}
+         */
+        AttentionSection: "projects" | "servers" | "backups" | "settings";
+        /**
+         * @description How bad it is: a `warning` should be looked at, a `problem` is broken.
+         * @enum {string}
+         */
+        AttentionSeverity: "problem" | "warning";
         /** @description Who performed an audited action. */
         AuditActorView: {
             /** @description Email at the time (`system` for Kubeify itself). */
@@ -6972,6 +7233,24 @@ export interface components {
             updated_at: string;
             /** @description WebAuthn relying party ID in use. */
             webauthn_rp_id?: string | null;
+        };
+        /** @description Automatic security updates on a server. */
+        AutomaticSecurityUpdates: components["schemas"]["EffectiveAutoSecurity"] & {
+            /**
+             * @description The server's agent runs guarded updates (capability
+             *     `host_update_guarded`). Without it automatic security updates do
+             *     not start on this server: update the agent.
+             */
+            agent_supported: boolean;
+            /** @description A maintenance window applies (automatic runs only start in one). */
+            has_window: boolean;
+            /**
+             * Format: uuid
+             * @description The last automatic run.
+             */
+            last_run_id?: string | null;
+            /** @description Its state. */
+            last_run_state?: string | null;
         };
         /** @description Horizontal autoscaling (a HorizontalPodAutoscaler). */
         Autoscaling: {
@@ -8693,6 +8972,8 @@ export interface components {
             branch: string;
             /** @description Full 40-character commit SHA the build is pinned to. */
             commit: string;
+            /** @description Image updates: the new digest (`sha256:…`) of the watched tag. */
+            digest?: string | null;
             /**
              * @description Pull requests: the head repository is a fork of the base repository
              *     (untrusted code; never receives secrets).
@@ -9813,6 +10094,15 @@ export interface components {
              */
             timeout_secs?: number | null;
         };
+        /** @description The automatic security updates setting that applies to a server. */
+        EffectiveAutoSecurity: {
+            /** @description Security updates install automatically in maintenance windows. */
+            enabled: boolean;
+            /** @description Docker and containerd updates are included (a planned outage). */
+            include_docker: boolean;
+            /** @description Where `enabled` comes from. */
+            source: components["schemas"]["PolicySource"];
+        };
         /** @description An email address. */
         EmailRequest: {
             /** @description Email. */
@@ -9932,6 +10222,11 @@ export interface components {
              * @description Live resources (the target can change only while there are none).
              */
             resource_count: number;
+        };
+        /** @description Resources with fixable critical or high vulnerabilities. */
+        EnvironmentVulnerabilities: {
+            /** @description Resources the caller may read, with any. */
+            items: components["schemas"]["ResourceVulnerabilityCount"][];
         };
         /**
          * @description Stable machine-readable error code.
@@ -10695,6 +10990,19 @@ export interface components {
         /** @description The instance's host-maintenance policy. */
         HostMaintenancePolicy: {
             /**
+             * @description Automatic security updates also update Docker and containerd: a
+             *     planned outage of the server's workloads (stopped and started again
+             *     in order) inside the window.
+             */
+            auto_security_include_docker: boolean;
+            /**
+             * @description Install security updates of host packages automatically inside each
+             *     server's maintenance window (security packages only; nothing
+             *     reboots automatically; servers without a window are left alone).
+             *     Servers and clusters can override it.
+             */
+            auto_security_updates: boolean;
+            /**
              * Format: int32
              * @description Servers of one cluster (or of the Docker-mode pool) updated at the
              *     same time (default 1).
@@ -10710,6 +11018,31 @@ export interface components {
              * @description `disk.low` below this share of free disk (percent).
              */
             disk_low_percent: number;
+        };
+        /**
+         * @description Changes to the host-maintenance policy (omitted fields keep their
+         *     value).
+         */
+        HostMaintenancePolicyUpdate: {
+            /** @description Automatic security updates include Docker and containerd. */
+            auto_security_include_docker?: boolean | null;
+            /** @description Automatic security updates. */
+            auto_security_updates?: boolean | null;
+            /**
+             * Format: int32
+             * @description Servers of one group updated at the same time (1–50).
+             */
+            concurrency?: number | null;
+            /**
+             * Format: int32
+             * @description Detection interval, minutes (15 minutes to 7 days).
+             */
+            detect_interval_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description `disk.low` threshold, percent free (1–50).
+             */
+            disk_low_percent?: number | null;
         };
         /**
          * @description A host directory or file bind-mounted into the container. Blocked by the
@@ -10758,6 +11091,11 @@ export interface components {
         };
         /** @description What a run will do to workloads. */
         HostUpdatePlan: {
+            /**
+             * @description Started by the automatic security updates policy (security
+             *     packages only; never a reboot).
+             */
+            automatic?: boolean;
             /** @description A k3s cluster upgrade runs (every node, one at a time). */
             cluster_upgrade?: string | null;
             /** @description Typing the server's name is required. */
@@ -10969,6 +11307,112 @@ export interface components {
              * @description Server ID.
              */
             server_id: string;
+        };
+        /** @description Changes a resource's image updates. */
+        ImageUpdatesRequest: {
+            /** @description Roll out new digests automatically. */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Minutes between checks (5–10080; default 60).
+             */
+            interval_minutes?: number | null;
+        };
+        /** @description A resource's image updates. */
+        ImageUpdatesView: {
+            /**
+             * @description Whether anything can be watched (an image by tag, or compose
+             *     services pulling images by tag, of a deployed release).
+             */
+            eligible: boolean;
+            /** @description Roll out new digests of the watched tags automatically. */
+            enabled: boolean;
+            /** @description What is watched. */
+            images: components["schemas"]["WatchedImageView"][];
+            /** @description Why not (when `eligible` is false). */
+            ineligible_reason?: string | null;
+            /**
+             * Format: int32
+             * @description Minutes between checks (each check is jittered by up to a tenth).
+             */
+            interval_minutes: number;
+            /**
+             * Format: date-time
+             * @description The last check.
+             */
+            last_checked_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The deployment the last update started.
+             */
+            last_deployment_id?: string | null;
+            /** @description What the last check found or why it failed. */
+            last_message?: string | null;
+            /**
+             * @description `up_to_date`, `update_found`, `waiting`, `skipped` (its deployment
+             *     did not run: the configuration changed after the check),
+             *     `not_eligible` or `error`.
+             */
+            last_result?: string | null;
+            /**
+             * Format: date-time
+             * @description The next check (while enabled).
+             */
+            next_check_at?: string | null;
+        };
+        /** @description The scan of one image of a release. */
+        ImageVulnerabilities: {
+            /** @description Compose service (`null` for the main image). */
+            component?: string | null;
+            /** @description Distinct vulnerabilities by severity. */
+            counts: components["schemas"]["SeverityCounts"];
+            /**
+             * Format: date-time
+             * @description When the vulnerability database it used was built.
+             */
+            database_updated_at?: string | null;
+            /** @description `sha256:…`. */
+            digest: string;
+            /** @description Why it is unavailable or failed (counts are then the last known). */
+            error?: string | null;
+            /** @description Most severe first (fixable first within a severity). */
+            findings: components["schemas"]["VulnerabilityFinding"][];
+            /** @description Those with a fixed version available. */
+            fixable: components["schemas"]["SeverityCounts"];
+            /** @description Pinned reference. */
+            image: string;
+            /**
+             * Format: int32
+             * @description Findings not listed.
+             */
+            more_findings: number;
+            /** @description The image's operating system. */
+            os?: string | null;
+            /**
+             * @description The platform of the image scanned on the resource's server
+             *     (`linux/arm64/v8`).
+             */
+            platform?: string | null;
+            /**
+             * @description Why not `ok`, when known: `agent_outdated` (the scanner needs a
+             *     newer agent on the server), `server_offline`.
+             */
+            reason?: string | null;
+            /**
+             * Format: date-time
+             * @description Last scan.
+             */
+            scanned_at?: string | null;
+            /** @description Scanner and version (`trivy 0.76.2`). */
+            scanner?: string | null;
+            /** @description A scan is queued or running. */
+            scanning: boolean;
+            /**
+             * @description `pending` (never scanned yet), `ok`, `unavailable` (no database,
+             *     agent too old, not enough disk, server offline: try later),
+             *     `failed`.
+             */
+            state: string;
         };
         /** @description Registers an existing GitHub App. */
         ImportAppRequest: {
@@ -11818,6 +12262,16 @@ export interface components {
             /** @description Whether a Resend API key is stored (provider `resend`). */
             resend_api_key_set?: boolean | null;
             smtp?: components["schemas"]["SmtpSettingsView"] | null;
+        };
+        /** @description A server's or cluster's own automatic security updates setting. */
+        MaintenancePolicyOverride: {
+            /** @description Include Docker and containerd; `null` inherits. */
+            auto_security_include_docker?: boolean | null;
+            /**
+             * @description `true`/`false`: this server's (cluster's) own setting; `null`:
+             *     inherit (server → its cluster → the instance).
+             */
+            auto_security_updates?: boolean | null;
         };
         /** @description A maintenance window. */
         MaintenanceWindow: {
@@ -12930,7 +13384,7 @@ export interface components {
          * @description What triggered a deployment request.
          * @enum {string}
          */
-        OriginKind: "manual" | "push" | "pull_request";
+        OriginKind: "manual" | "push" | "pull_request" | "image_update";
         /** @description Operating system. */
         OsFacts: {
             /** @description `x86_64` or `aarch64`. */
@@ -13269,6 +13723,11 @@ export interface components {
              */
             volume?: string | null;
         };
+        /**
+         * @description Where an effective setting comes from.
+         * @enum {string}
+         */
+        PolicySource: "server" | "cluster" | "instance";
         /** @description A backup schedule. */
         PolicyView: {
             /**
@@ -14574,6 +15033,53 @@ export interface components {
              */
             summary: string;
         };
+        /** @description Vulnerabilities of a resource's current release. */
+        ResourceVulnerabilities: {
+            /** @description Sums over the images. */
+            counts: components["schemas"]["SeverityCounts"];
+            /**
+             * Format: uuid
+             * @description The release scanned.
+             */
+            deployment_id?: string | null;
+            fix_action?: components["schemas"]["VulnerabilityFixAction"] | null;
+            /** @description Fixable, summed over the images. */
+            fixable: components["schemas"]["SeverityCounts"];
+            /** @description Per image. */
+            images: components["schemas"]["ImageVulnerabilities"][];
+            /**
+             * Format: date-time
+             * @description Newest scan of any image.
+             */
+            scanned_at?: string | null;
+            /** @description A scan is queued or running. */
+            scanning: boolean;
+            /**
+             * @description `ok`; `pending`, `unavailable` or `failed` (the first image that is
+             *     not `ok`); `disabled` (scanning is off), `kubernetes` (images of
+             *     Kubernetes deployments are not scanned), `no_release` (never
+             *     deployed), `no_images` (no image pinned by digest).
+             */
+            state: string;
+        };
+        /** @description Fixable critical and high vulnerabilities of one resource. */
+        ResourceVulnerabilityCount: {
+            /**
+             * Format: int32
+             * @description Fixable critical.
+             */
+            fixable_critical: number;
+            /**
+             * Format: int32
+             * @description Fixable high.
+             */
+            fixable_high: number;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+        };
         /**
          * @description Docker restart policy.
          * @enum {string}
@@ -14860,6 +15366,61 @@ export interface components {
             reason?: string | null;
             /** @description The release it returns to. */
             target_version?: string | null;
+        };
+        /** @description A rollout's live state (the `roll_out` stage of a deployment). */
+        RolloutProgress: {
+            /** @description Compose stacks: the service rolling out now. */
+            component?: string | null;
+            /** @description The phase's last message. */
+            detail?: string | null;
+            /**
+             * Format: int32
+             * @description Of those, past the health gate.
+             */
+            new_healthy?: number | null;
+            /**
+             * Format: int32
+             * @description New replicas this rollout starts.
+             */
+            new_total?: number | null;
+            /**
+             * Format: int32
+             * @description Of those, still serving.
+             */
+            old_serving?: number | null;
+            /**
+             * Format: int32
+             * @description Replicas of the previous release when the rollout started (kept
+             *     ones included).
+             */
+            old_total?: number | null;
+            /**
+             * @description Current phase: `pull`, `pre_deploy`, `stop_old`, `start`, `health`,
+             *     `switch`, `post_deploy`, `drain`, `healthy` (done). Absent until the
+             *     agent reports.
+             */
+            phase?: string | null;
+            /**
+             * @description Why `stop_first`: `database` (one server per data volume) or
+             *     `host_network` (replicas hold the host's ports).
+             */
+            reason?: string | null;
+            /**
+             * Format: int32
+             * @description Compose stacks: the number of services.
+             */
+            service_count?: number | null;
+            /**
+             * Format: int32
+             * @description Compose stacks: its position (1-based) and the number of services.
+             */
+            service_index?: number | null;
+            /**
+             * @description How running replicas are replaced: `rolling` (new replicas pass the
+             *     health gate before old ones stop), `stop_first` (old replicas stop
+             *     first; see `reason`), or in Kubernetes mode `blue_green`/`canary`.
+             */
+            strategy?: string | null;
         };
         /** @description How a new release replaces the running one. */
         RolloutStrategy: {
@@ -15520,6 +16081,11 @@ export interface components {
              */
             reported_at?: string | null;
         };
+        /** @description A server's maintenance policy: its own settings and what applies. */
+        ServerMaintenancePolicy: components["schemas"]["MaintenancePolicyOverride"] & {
+            /** @description What applies after inheritance. */
+            effective: components["schemas"]["EffectiveAutoSecurity"];
+        };
         /** @description A server's mesh membership and the state its agent reported. */
         ServerMeshView: {
             /**
@@ -15688,6 +16254,8 @@ export interface components {
         /** @description The Updates section of a server. */
         ServerUpdates: {
             active_run?: components["schemas"]["HostUpdateRun"] | null;
+            /** @description Automatic security updates for this server. */
+            automatic: components["schemas"]["AutomaticSecurityUpdates"];
             /**
              * Format: uuid
              * @description The cluster this server is a node of (its windows apply when the
@@ -15713,6 +16281,11 @@ export interface components {
              * @description Last detection (none yet: `null`).
              */
             scanned_at?: string | null;
+            /**
+             * Format: int32
+             * @description Security updates listed (all items).
+             */
+            security_updates: number;
             /**
              * Format: uuid
              * @description Server.
@@ -15849,6 +16422,34 @@ export interface components {
              */
             status: string;
         };
+        /** @description Vulnerability counts by severity. */
+        SeverityCounts: {
+            /**
+             * Format: int32
+             * @description Critical.
+             */
+            critical: number;
+            /**
+             * Format: int32
+             * @description High.
+             */
+            high: number;
+            /**
+             * Format: int32
+             * @description Low.
+             */
+            low: number;
+            /**
+             * Format: int32
+             * @description Medium.
+             */
+            medium: number;
+            /**
+             * Format: int32
+             * @description Not rated.
+             */
+            unknown: number;
+        };
         /** @description What the sign-in page can offer. */
         SignInOptions: {
             /** @description Passkey sign-in (enabled and available on this URL). */
@@ -15980,6 +16581,7 @@ export interface components {
             finished_at?: string | null;
             /** @description Last message. */
             message: string;
+            rollout?: components["schemas"]["RolloutProgress"] | null;
             /** @description `queued`, `build`, `push`, `roll_out`, `healthy`. */
             stage: string;
             /** @description Started. */
@@ -16339,6 +16941,13 @@ export interface components {
              *     protected environment (at most 1000 characters).
              */
             reason?: string | null;
+            /**
+             * @description Deploy only: rebuild against updated base images — every base image
+             *     is resolved from its registry again and no cached layers are used
+             *     (a build's own cache is refreshed). Image sources ignore it: a
+             *     deploy always resolves their tag again.
+             */
+            refresh_base?: boolean;
         };
         /** @description Two-factor status. */
         TwoFactorView: {
@@ -17168,6 +17777,65 @@ export interface components {
              */
             name: string;
         };
+        /** @description One vulnerable package. */
+        VulnerabilityFinding: {
+            /** @description The first version with the fix (`null`: no fix yet). */
+            fixed?: string | null;
+            /** @description `CVE-…`, `GHSA-…`, `DLA-…`. */
+            id: string;
+            /** @description Installed version. */
+            installed: string;
+            /** @description Package name. */
+            package: string;
+            /** @description Severity. */
+            severity: components["schemas"]["VulnerabilitySeverity"];
+            /**
+             * @description Where it was found: `os` (the distribution's packages) or the
+             *     language ecosystem (`python-pkg`, `jar`, `gobinary`, `npm`, …).
+             */
+            source: string;
+            /** @description One-line title, when the database has one. */
+            title?: string | null;
+            /** @description Advisory page. */
+            url?: string | null;
+        };
+        /**
+         * @description How to pick up fixes: rebuild (built images, with updated base images)
+         *     or redeploy (image sources: the tag is resolved again).
+         * @enum {string}
+         */
+        VulnerabilityFixAction: "rebuild" | "redeploy";
+        /** @description The instance's image scanning policy. */
+        VulnerabilityScanPolicy: {
+            /**
+             * @description Scan deployed images (after each deploy and on schedule). Each
+             *     server keeps a vulnerability database of about 2 GB (another 1.5 GB
+             *     once an image has Java archives).
+             */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Scan every running image again this often, hours (6 to 720): new
+             *     vulnerabilities are published against unchanged images.
+             */
+            interval_hours: number;
+        };
+        /**
+         * @description A vulnerability's severity (Trivy's scale).
+         * @enum {string}
+         */
+        VulnerabilitySeverity: "unknown" | "low" | "medium" | "high" | "critical";
+        /** @description One image the watch follows. */
+        WatchedImageView: {
+            /** @description The digest the current release runs. */
+            current_digest?: string | null;
+            /** @description The reference as configured (a tag). */
+            image: string;
+            /** @description The digest the tag pointed at in the last check. */
+            latest_digest?: string | null;
+            /** @description Compose stacks: the service. */
+            service?: string | null;
+        };
         /** @description What the webhook endpoint answers. */
         WebhookAck: {
             /**
@@ -17244,11 +17912,18 @@ export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsReque
 export type SchemaAttachRequest = components['schemas']['AttachRequest'];
 export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
 export type SchemaAttachedMiddleware = components['schemas']['AttachedMiddleware'];
+export type SchemaAttentionItem = components['schemas']['AttentionItem'];
+export type SchemaAttentionKind = components['schemas']['AttentionKind'];
+export type SchemaAttentionList = components['schemas']['AttentionList'];
+export type SchemaAttentionRef = components['schemas']['AttentionRef'];
+export type SchemaAttentionSection = components['schemas']['AttentionSection'];
+export type SchemaAttentionSeverity = components['schemas']['AttentionSeverity'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
 export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
 export type SchemaAuditTargetView = components['schemas']['AuditTargetView'];
 export type SchemaAuthSettingsView = components['schemas']['AuthSettingsView'];
+export type SchemaAutomaticSecurityUpdates = components['schemas']['AutomaticSecurityUpdates'];
 export type SchemaAutoscaling = components['schemas']['Autoscaling'];
 export type SchemaAvailableRelease = components['schemas']['AvailableRelease'];
 export type SchemaBackupHook = components['schemas']['BackupHook'];
@@ -17384,6 +18059,7 @@ export type SchemaDomainView = components['schemas']['DomainView'];
 export type SchemaDrainNote = components['schemas']['DrainNote'];
 export type SchemaDrainPlan = components['schemas']['DrainPlan'];
 export type SchemaDrainRequest = components['schemas']['DrainRequest'];
+export type SchemaEffectiveAutoSecurity = components['schemas']['EffectiveAutoSecurity'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
 export type SchemaEngine = components['schemas']['Engine'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
@@ -17392,6 +18068,7 @@ export type SchemaEnvironmentBuildSettings = components['schemas']['EnvironmentB
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaEnvironmentRouting = components['schemas']['EnvironmentRouting'];
 export type SchemaEnvironmentRuntime = components['schemas']['EnvironmentRuntime'];
+export type SchemaEnvironmentVulnerabilities = components['schemas']['EnvironmentVulnerabilities'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
@@ -17439,6 +18116,7 @@ export type SchemaHostFactsView = components['schemas']['HostFactsView'];
 export type SchemaHostKeyList = components['schemas']['HostKeyList'];
 export type SchemaHostKeyView = components['schemas']['HostKeyView'];
 export type SchemaHostMaintenancePolicy = components['schemas']['HostMaintenancePolicy'];
+export type SchemaHostMaintenancePolicyUpdate = components['schemas']['HostMaintenancePolicyUpdate'];
 export type SchemaHostMount = components['schemas']['HostMount'];
 export type SchemaHostShellTicket = components['schemas']['HostShellTicket'];
 export type SchemaHostStatusList = components['schemas']['HostStatusList'];
@@ -17452,6 +18130,9 @@ export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest']
 export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaIgnoreContractHostRequest = components['schemas']['IgnoreContractHostRequest'];
 export type SchemaIgnoredHostView = components['schemas']['IgnoredHostView'];
+export type SchemaImageUpdatesRequest = components['schemas']['ImageUpdatesRequest'];
+export type SchemaImageUpdatesView = components['schemas']['ImageUpdatesView'];
+export type SchemaImageVulnerabilities = components['schemas']['ImageVulnerabilities'];
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportClusterRequest = components['schemas']['ImportClusterRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
@@ -17505,6 +18186,7 @@ export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaLooseningApproval = components['schemas']['LooseningApproval'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
+export type SchemaMaintenancePolicyOverride = components['schemas']['MaintenancePolicyOverride'];
 export type SchemaMaintenanceWindow = components['schemas']['MaintenanceWindow'];
 export type SchemaMaintenanceWindowRequest = components['schemas']['MaintenanceWindowRequest'];
 export type SchemaManagedRegistryRequest = components['schemas']['ManagedRegistryRequest'];
@@ -17587,6 +18269,7 @@ export type SchemaPlanMigration = components['schemas']['PlanMigration'];
 export type SchemaPolicyList = components['schemas']['PolicyList'];
 export type SchemaPolicyOverrides = components['schemas']['PolicyOverrides'];
 export type SchemaPolicyRequest = components['schemas']['PolicyRequest'];
+export type SchemaPolicySource = components['schemas']['PolicySource'];
 export type SchemaPolicyView = components['schemas']['PolicyView'];
 export type SchemaPortConfig = components['schemas']['PortConfig'];
 export type SchemaPortRangeRequest = components['schemas']['PortRangeRequest'];
@@ -17658,6 +18341,8 @@ export type SchemaResourceLogLine = components['schemas']['ResourceLogLine'];
 export type SchemaResourceLogPage = components['schemas']['ResourceLogPage'];
 export type SchemaResourceSpec = components['schemas']['ResourceSpec'];
 export type SchemaResourceStatusView = components['schemas']['ResourceStatusView'];
+export type SchemaResourceVulnerabilities = components['schemas']['ResourceVulnerabilities'];
+export type SchemaResourceVulnerabilityCount = components['schemas']['ResourceVulnerabilityCount'];
 export type SchemaRestartPolicy = components['schemas']['RestartPolicy'];
 export type SchemaRestoreList = components['schemas']['RestoreList'];
 export type SchemaRestoreMode = components['schemas']['RestoreMode'];
@@ -17676,6 +18361,7 @@ export type SchemaRoleRequest = components['schemas']['RoleRequest'];
 export type SchemaRoleSummary = components['schemas']['RoleSummary'];
 export type SchemaRollbackRequest = components['schemas']['RollbackRequest'];
 export type SchemaRollbackView = components['schemas']['RollbackView'];
+export type SchemaRolloutProgress = components['schemas']['RolloutProgress'];
 export type SchemaRolloutStrategy = components['schemas']['RolloutStrategy'];
 export type SchemaRotateCredentialsRequest = components['schemas']['RotateCredentialsRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
@@ -17705,6 +18391,7 @@ export type SchemaServerContainers = components['schemas']['ServerContainers'];
 export type SchemaServerDisk = components['schemas']['ServerDisk'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
+export type SchemaServerMaintenancePolicy = components['schemas']['ServerMaintenancePolicy'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
 export type SchemaServerPortView = components['schemas']['ServerPortView'];
 export type SchemaServerPorts = components['schemas']['ServerPorts'];
@@ -17720,6 +18407,7 @@ export type SchemaSetEnvironmentRuntime = components['schemas']['SetEnvironmentR
 export type SchemaSetRecoveryKeyRequest = components['schemas']['SetRecoveryKeyRequest'];
 export type SchemaSetupRequest = components['schemas']['SetupRequest'];
 export type SchemaSetupStatusView = components['schemas']['SetupStatusView'];
+export type SchemaSeverityCounts = components['schemas']['SeverityCounts'];
 export type SchemaSignInOptions = components['schemas']['SignInOptions'];
 export type SchemaSignInResponse = components['schemas']['SignInResponse'];
 export type SchemaSignupRequest = components['schemas']['SignupRequest'];
@@ -17805,6 +18493,11 @@ export type SchemaVolumeAccessMode = components['schemas']['VolumeAccessMode'];
 export type SchemaVolumeList = components['schemas']['VolumeList'];
 export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
+export type SchemaVulnerabilityFinding = components['schemas']['VulnerabilityFinding'];
+export type SchemaVulnerabilityFixAction = components['schemas']['VulnerabilityFixAction'];
+export type SchemaVulnerabilityScanPolicy = components['schemas']['VulnerabilityScanPolicy'];
+export type SchemaVulnerabilitySeverity = components['schemas']['VulnerabilitySeverity'];
+export type SchemaWatchedImageView = components['schemas']['WatchedImageView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
 export type SchemaWeekday = components['schemas']['Weekday'];
 export type SchemaWouldPublish = components['schemas']['WouldPublish'];
@@ -19407,6 +20100,74 @@ export interface operations {
             };
             /** @description Refused kubeconfig. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getClusterMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The cluster's setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenancePolicyOverride"];
+                };
+            };
+            /** @description Unknown cluster. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setClusterMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenancePolicyOverride"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenancePolicyOverride"];
+                };
+            };
+            /** @description Unknown cluster. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -22605,6 +23366,38 @@ export interface operations {
             };
         };
     };
+    listEnvironmentVulnerabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resources with fixable critical or high vulnerabilities. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentVulnerabilities"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     deleteFreezeWindow: {
         parameters: {
             query?: never;
@@ -23243,7 +24036,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["HostMaintenancePolicy"];
+                "application/json": components["schemas"]["HostMaintenancePolicyUpdate"];
             };
         };
         responses: {
@@ -27986,6 +28779,38 @@ export interface operations {
             };
         };
     };
+    listAttention: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What needs attention, problems first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttentionList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listOrgAudit: {
         parameters: {
             query?: {
@@ -31450,6 +32275,133 @@ export interface operations {
             };
         };
     };
+    getImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings and the last check. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImageUpdatesRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description Missing resource:update or deploy:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Nothing to watch (`reason: not_eligible`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Interval out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkImageUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The check ran (its outcome is `last_result`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageUpdatesView"];
+                };
+            };
+            /** @description Missing deploy:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getKubernetesStatus: {
         parameters: {
             query?: never;
@@ -33452,6 +34404,88 @@ export interface operations {
             };
         };
     };
+    getResourceVulnerabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The scan results. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceVulnerabilities"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scanResourceVulnerabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceVulnerabilities"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Scanning is off, never deployed, or a Kubernetes deployment. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getRole: {
         parameters: {
             query?: never;
@@ -34209,6 +35243,74 @@ export interface operations {
             };
             /** @description Too many open sessions. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The server's setting and what applies. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerMaintenancePolicy"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setServerMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenancePolicyOverride"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerMaintenancePolicy"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35621,6 +36723,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VersionResponse"];
+                };
+            };
+        };
+    };
+    getVulnerabilityScanPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VulnerabilityScanPolicy"];
+                };
+            };
+        };
+    };
+    setVulnerabilityScanPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VulnerabilityScanPolicy"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VulnerabilityScanPolicy"];
+                };
+            };
+            /** @description Out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };

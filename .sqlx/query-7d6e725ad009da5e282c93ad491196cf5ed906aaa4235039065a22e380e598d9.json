@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM deployment_requests\n           WHERE state IN ('approved', 'approved_guarded') AND expires_at > now()\n           ORDER BY decided_at NULLS FIRST, created_at LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7d6e725ad009da5e282c93ad491196cf5ed906aaa4235039065a22e380e598d9"
+}

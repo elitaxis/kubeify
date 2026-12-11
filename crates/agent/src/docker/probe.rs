@@ -17,7 +17,9 @@
 //! - **host-network replicas** are probed by the agent directly on
 //!   `127.0.0.1`.
 //! - **no health check**: a replica counts as healthy after running for two
-//!   seconds without restarting.
+//!   seconds without restarting and, when it declares a TCP port, once that
+//!   port accepts connections ([`implicit_check`], at most
+//!   [`READINESS_WAIT`]; past that the rollout switches with a warning).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -396,9 +398,108 @@ pub async fn wait_healthy(
     }
 }
 
+/// How long a replica without a health check may take to start listening
+/// on its port before traffic switches to it anyway (with a warning).
+pub const READINESS_WAIT: Duration = Duration::from_secs(60);
+
+/// The implicit readiness check of a replica without a health check: a TCP
+/// connect to the port traffic reaches it on (the first published port,
+/// else the first declared one). `None` without ports or for host-network
+/// replicas (their host ports are only free once the old replica stopped).
+#[must_use]
+pub fn implicit_check(w: &pb::Workload) -> Option<pb::HealthCheckSpec> {
+    if w.host_network || w.health_check.as_ref().is_some_and(|h| !h.kind.is_empty()) {
+        return None;
+    }
+    let tcp = || {
+        w.ports
+            .iter()
+            .filter(|p| (p.protocol.is_empty() || p.protocol == "tcp") && p.container_port > 0)
+    };
+    let port = tcp()
+        .find(|p| p.host_port > 0)
+        .or_else(|| tcp().next())
+        .map(|p| p.container_port)?;
+    Some(pb::HealthCheckSpec {
+        kind: "tcp".to_owned(),
+        port,
+        interval_seconds: 1,
+        timeout_seconds: 2,
+        retries: 1,
+        ..Default::default()
+    })
+}
+
+/// Waits (at most `limit`) until a replica without a health check accepts
+/// connections on its port. `Ok(true)` once it does, `Ok(false)` when it
+/// still runs but never answered (the caller switches anyway: the port may
+/// not be the one it listens on); `Err` when it stopped or on cancellation.
+pub async fn wait_listening(
+    docker: &Docker,
+    container: &str,
+    check: &pb::HealthCheckSpec,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    let mut wait = Duration::from_millis(250);
+    loop {
+        let (running, restarts, desc) = container_running(docker, container).await?;
+        if !running || restarts > 0 {
+            return Err(format!("the container stopped: {desc}"));
+        }
+        if probe_once(docker, container, check, false).await.is_ok() {
+            return Ok(true);
+        }
+        if started.elapsed() >= limit {
+            return Ok(false);
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Err("cancelled".into()),
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(Duration::from_secs(2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_readiness_uses_the_routed_port() {
+        let mut w = pb::Workload {
+            ports: vec![
+                pb::PortMapping {
+                    container_port: 9090,
+                    protocol: "tcp".into(),
+                    host_port: 0,
+                },
+                pb::PortMapping {
+                    container_port: 8080,
+                    protocol: "tcp".into(),
+                    host_port: 20001,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(implicit_check(&w).unwrap().port, 8080);
+        w.ports[1].host_port = 0;
+        assert_eq!(implicit_check(&w).unwrap().port, 9090);
+        w.ports[0].protocol = "udp".into();
+        assert_eq!(implicit_check(&w).unwrap().port, 8080);
+        w.health_check = Some(pb::HealthCheckSpec {
+            kind: "command".into(),
+            ..Default::default()
+        });
+        assert!(implicit_check(&w).is_none(), "an explicit check wins");
+        w.health_check = None;
+        w.host_network = true;
+        assert!(implicit_check(&w).is_none());
+        w.host_network = false;
+        w.ports.clear();
+        assert!(implicit_check(&w).is_none());
+    }
 
     #[test]
     fn request_is_fixed() {

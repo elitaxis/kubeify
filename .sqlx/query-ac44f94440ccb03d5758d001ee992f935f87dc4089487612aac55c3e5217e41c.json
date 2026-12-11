@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH rel AS (\n               SELECT r.id AS resource_id, r.project_id, r.environment_id, d.server_id,\n                      d.image_digest, d.config\n               FROM resources r\n               JOIN deployments d ON d.id = r.current_deployment_id\n               WHERE r.org_id = $1 AND r.deleted_at IS NULL\n                 AND ($2::uuid IS NULL OR r.environment_id = $2)\n                 AND COALESCE(d.config -> 'kubernetes', 'null'::jsonb) = 'null'::jsonb\n           ),\n           refs AS (\n               SELECT rel.resource_id, rel.server_id, svc ->> 'image' AS ref\n               FROM rel, jsonb_array_elements(rel.config -> 'compose' -> 'services') AS svc\n               WHERE jsonb_typeof(rel.config -> 'compose' -> 'services') = 'array'\n               UNION ALL\n               SELECT rel.resource_id, rel.server_id, rel.image_digest\n               FROM rel\n               WHERE jsonb_typeof(rel.config -> 'compose' -> 'services') IS DISTINCT FROM 'array'\n                  OR jsonb_array_length(rel.config -> 'compose' -> 'services') = 0\n           ),\n           imgs AS (\n               SELECT DISTINCT resource_id, server_id,\n                      substring(ref FROM '@(sha256:[0-9a-f]{64})$') AS digest\n               FROM refs\n           ),\n           sums AS (\n               SELECT i.resource_id, SUM(v.fixable_critical)::bigint AS critical,\n                      SUM(v.fixable_high)::bigint AS high\n               FROM imgs i\n               JOIN image_scan_targets t\n                 ON t.image_digest = i.digest AND t.server_id = i.server_id\n               JOIN image_vuln_scans v ON v.scan_key = t.scan_key\n               GROUP BY i.resource_id\n           )\n           SELECT rel.resource_id AS \"resource_id!\", rel.project_id AS \"project_id!\",\n                  rel.environment_id AS \"environment_id!\", rel.server_id AS \"server_id!\",\n                  sums.critical AS \"fixable_critical!\", sums.high AS \"fixable_high!\"\n           FROM rel JOIN sums ON sums.resource_id = rel.resource_id\n           WHERE sums.critical + sums.high > 0\n           ORDER BY rel.resource_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "environment_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "server_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fixable_critical!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "fixable_high!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "ac44f94440ccb03d5758d001ee992f935f87dc4089487612aac55c3e5217e41c"
+}

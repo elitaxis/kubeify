@@ -12,7 +12,7 @@ use kubeify_db::queue::{EnqueueOptions, JobQueue};
 use serde_json::json;
 use time::OffsetDateTime;
 
-use super::run::HostUpdateJob;
+use super::run::GuardedHostUpdateJob;
 use super::{effective_windows, events, membership, scan, weekly, window};
 use crate::state::AppState;
 
@@ -42,7 +42,13 @@ pub async fn run(state: AppState, leadership: Leadership) {
     );
     let mut last_detect: Option<tokio::time::Instant> = None;
     let mut last_disk: Option<tokio::time::Instant> = None;
+    let mut last_auto: Option<tokio::time::Instant> = None;
     loop {
+        // Automatic security updates whose window is open (n70).
+        if last_auto.is_none_or(|t| t.elapsed() >= TICK) {
+            last_auto = Some(tokio::time::Instant::now());
+            super::auto::tick(&state, OffsetDateTime::now_utc()).await;
+        }
         if let Err(e) = dispatch(&state, OffsetDateTime::now_utc()).await {
             tracing::warn!(error = %e, "host maintenance: dispatching runs failed");
         }
@@ -90,23 +96,43 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
         .into_iter()
         .collect();
     for r in waiting {
+        let automatic = super::auto::is_automatic(&r);
+        // An automatic run goes ahead only while its policy still selects
+        // it and the window it was planned for is open (Sol R1 #1): one
+        // that waited past its window or whose policy changed is cancelled
+        // with the reason, and a fresh one is planned when it applies.
+        if automatic
+            && let super::auto::Revalidation::Stop(code, why) =
+                super::auto::revalidate(state, &r, now).await?
+        {
+            let mut steps: Vec<super::run::Step> =
+                serde_json::from_value(r.steps.clone()).unwrap_or_default();
+            super::auto::invalidate(state, &r, &mut steps, code, &why).await?;
+            continue;
+        }
         if r.timing == "window" {
             let m = membership(state, ServerId::from_uuid(r.server_id)).await?;
             let (stored, _) = effective_windows(state, r.server_id, m.cluster_id).await?;
             let ws = weekly(&stored);
+            // Automatic runs only ever wait as `queued_guarded`, which an
+            // older leader does not start (Sol R3 B4).
+            let (queued, scheduled) = if automatic {
+                (super::auto::QUEUED_GUARDED, super::auto::QUEUED_GUARDED)
+            } else {
+                ("queued", "scheduled")
+            };
             match window::open_at(&ws, now) {
                 Some((start, end)) => {
-                    if r.state != "queued" || r.window_start != Some(start) {
-                        db::set_waiting(&state.pool, r.id, "queued", Some(start), Some(end))
-                            .await?;
+                    if r.state != queued || r.window_start != Some(start) {
+                        db::set_waiting(&state.pool, r.id, queued, Some(start), Some(end)).await?;
                     }
                 }
                 None => {
                     // Closed (or no window configured): wait for the next.
                     let next = window::next_after(&ws, now);
                     let (s, e) = next.map_or((None, None), |(s, e)| (Some(s), Some(e)));
-                    if r.state != "scheduled" || r.window_start != s {
-                        db::set_waiting(&state.pool, r.id, "scheduled", s, e).await?;
+                    if r.state != scheduled || r.window_start != s {
+                        db::set_waiting(&state.pool, r.id, scheduled, s, e).await?;
                     }
                     continue;
                 }
@@ -123,7 +149,10 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
     Ok(())
 }
 
-/// Queues the job of a run and marks it running (atomically).
+/// Queues the job of a run and marks it running (atomically). The job is
+/// `host_update.guarded`, a kind control planes before the guarded updates
+/// never claim (they would send the agent commands without the runtime
+/// refusal and the write deadline; Sol R2 #1).
 async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_core::Error> {
     let queue = JobQueue::new(state.pool.clone());
     let mut tx = state
@@ -134,7 +163,7 @@ async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_co
     let job = queue
         .enqueue_in(
             &mut tx,
-            &HostUpdateJob { run_id: run },
+            &GuardedHostUpdateJob { run_id: run },
             EnqueueOptions::new().idempotency_key(format!("host_update:{run}")),
         )
         .await?;

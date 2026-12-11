@@ -851,6 +851,24 @@ pub async fn get_environment<'e>(
     .await?)
 }
 
+/// Environments by ID (deleted ones included; missing ones are left out).
+pub async fn get_environments<'e>(
+    e: impl PgExecutor<'e>,
+    ids: &[EnvironmentId],
+) -> Result<Vec<Environment>, DbError> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+    Ok(sqlx::query_as!(
+        Environment,
+        r#"SELECT id AS "id: EnvironmentId", org_id AS "org_id: OrgId",
+                  project_id AS "project_id: ProjectId", slug, name, protected,
+                  created_at, updated_at, deleted_at, purge_after
+           FROM environments WHERE id = ANY($1)"#,
+        &ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Environments of a project: live ones, or soft-deleted ones.
 pub async fn list_environments<'e>(
     e: impl PgExecutor<'e>,

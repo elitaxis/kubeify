@@ -31,6 +31,16 @@ fn deployments_link(resource: Uuid) -> String {
     format!("/resources/{resource}/deployments")
 }
 
+/// What a deployment is called in notifications: its trigger, or "image
+/// update" for a deploy an image update started.
+fn what(d: &Deployment) -> &str {
+    if d.config["origin"]["kind"] == "image_update" {
+        "image update"
+    } else {
+        &d.trigger
+    }
+}
+
 /// `deploy.started` for a queued deploy, redeploy or rollback (other
 /// operations are not announced when they start).
 #[must_use]
@@ -41,7 +51,7 @@ pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
     Some(
         Event::new(
             "deploy.started",
-            format!("{slug}: {} #{} started", d.trigger, d.number),
+            format!("{slug}: {} #{} started", what(d), d.number),
         )
         .org(d.org_id.as_uuid())
         .project(d.project_id.as_uuid())
@@ -53,6 +63,7 @@ pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
             "deployment_id": d.id,
             "number": d.number,
             "trigger": d.trigger,
+            "origin": d.config["origin"]["kind"],
             "image": d.image,
         })),
     )
@@ -76,12 +87,12 @@ pub fn deploy_finished(
         {
             (
                 "deploy.succeeded",
-                format!("{slug}: {} #{} succeeded", d.trigger, d.number),
+                format!("{slug}: {} #{} succeeded", what(d), d.number),
             )
         }
         DeploymentState::Failed => (
             "deploy.failed",
-            format!("{slug}: {} #{} failed", d.trigger, d.number),
+            format!("{slug}: {} #{} failed", what(d), d.number),
         ),
         _ => return None,
     };
@@ -106,6 +117,7 @@ pub fn deploy_finished(
                 "deployment_id": d.id,
                 "number": d.number,
                 "trigger": d.trigger,
+                "origin": d.config["origin"]["kind"],
                 "error_code": code,
                 "kept_previous": kept_previous,
             })),
@@ -523,6 +535,24 @@ pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Even
                 .link(format!("/servers/{server}/updates"))
                 .meta(json!({"run_id": meta.get("run_id"), "kind": meta.get("kind"), "rolled_back": rolled_back, "error_code": meta.get("error_code")}))
         }
+        "update.automatic" => {
+            let security = meta.get("security_updates").and_then(Value::as_u64).unwrap_or(0);
+            Event::new(
+                "update.automatic",
+                format!("Security updates started on server {name}"),
+            )
+            .detail(format!(
+                "{security} security update{} install automatically in the maintenance window{}. Nothing reboots automatically.",
+                if security == 1 { "" } else { "s" },
+                if meta.get("restarts_docker").and_then(Value::as_bool) == Some(true) {
+                    "; Docker restarts, so the server's workloads stop and start again"
+                } else {
+                    ""
+                }
+            ))
+            .link(format!("/servers/{server}/updates"))
+            .meta(json!({"run_id": meta.get("run_id"), "security_updates": security}))
+        }
         _ => return None,
     };
     Some(
@@ -540,6 +570,47 @@ impl Event {
         }
         self
     }
+}
+
+/// `vulnerability.found` on a resource (`target`) whose current release
+/// runs an image with fixable critical or high vulnerabilities.
+#[must_use]
+pub fn vulnerability_found(target: &AuditTarget, slug: &str, meta: &Value) -> Event {
+    let n = |k: &str| meta.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let (critical, high) = (n("fixable_critical"), n("fixable_high"));
+    let count = critical + high;
+    let ids: Vec<&str> = meta
+        .get("top")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let image = meta
+        .get("image")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let resource = target.id.clone().unwrap_or_default();
+    let mut e = Event::new(
+        "vulnerability.found",
+        format!(
+            "{slug}: {count} fixable critical or high vulnerabilit{}",
+            if count == 1 { "y" } else { "ies" }
+        ),
+    )
+    .scope_of(target)
+    .detail(format!(
+        "{critical} critical and {high} high in {image} have a fixed version{}. Rebuild or redeploy to pick up the fixes.",
+        if ids.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", ids.join(", "))
+        }
+    ))
+    .link(format!("/resources/{resource}/security"))
+    .meta(meta.clone());
+    if critical > 0 {
+        e = e.severity(Severity::Error);
+    }
+    e
 }
 
 /// `kubeify.update_available`.

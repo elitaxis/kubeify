@@ -132,7 +132,7 @@ test("an instance admin in a single org can still delete it when others exist", 
   const confirm = page.getByRole("alertdialog")
   await confirm.getByRole("textbox").fill(spare.slug)
   await confirm.getByRole("button", { name: "Delete organization" }).click()
-  await expect(page).toHaveURL(/\/projects$/)
+  await expect(page).toHaveURL(/\/overview$/)
   const owner = await Api.as(ownerStatePath, baseURL)
   const all = await owner.get<{ items: { id: string }[] }>("/instance/orgs")
   expect(all.items.some((item) => item.id === spare.id)).toBe(false)

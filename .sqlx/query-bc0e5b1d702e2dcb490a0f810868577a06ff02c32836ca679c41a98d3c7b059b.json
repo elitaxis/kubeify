@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE vuln_scan_policy SET enabled = $1, interval_hours = $2, updated_by = $3,\n             updated_at = now() WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc0e5b1d702e2dcb490a0f810868577a06ff02c32836ca679c41a98d3c7b059b"
+}

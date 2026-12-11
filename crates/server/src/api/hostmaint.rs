@@ -174,7 +174,7 @@ impl RunView {
             server_id: r.server_id,
             kind: r.kind,
             timing: r.timing,
-            state: r.state,
+            state: hostmaint::auto::shown_state(r.state),
             items: serde_json::from_value(r.items).unwrap_or_default(),
             plan: serde_json::from_value(r.plan).unwrap_or_default(),
             steps: serde_json::from_value(r.steps).unwrap_or_default(),
@@ -228,6 +228,29 @@ pub struct UpdatesView {
     pub cluster_id: Option<Uuid>,
     /// The unfinished run, if any.
     pub active_run: Option<RunView>,
+    /// Security updates listed (all items).
+    pub security_updates: u32,
+    /// Automatic security updates for this server.
+    pub automatic: AutomaticView,
+}
+
+/// Automatic security updates on a server.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = AutomaticSecurityUpdates)]
+pub struct AutomaticView {
+    /// What applies (and where it comes from).
+    #[serde(flatten)]
+    pub effective: hostmaint::auto::Effective,
+    /// A maintenance window applies (automatic runs only start in one).
+    pub has_window: bool,
+    /// The server's agent runs guarded updates (capability
+    /// `host_update_guarded`). Without it automatic security updates do
+    /// not start on this server: update the agent.
+    pub agent_supported: bool,
+    /// The last automatic run.
+    pub last_run_id: Option<Uuid>,
+    /// Its state.
+    pub last_run_state: Option<String>,
 }
 
 async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiError> {
@@ -236,6 +259,10 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
     let (ws, source) = effective_windows(state, s.id.as_uuid(), m.cluster_id).await?;
     let now = OffsetDateTime::now_utc();
     let active = db::active_run(&state.pool, s.id.as_uuid()).await?;
+    let last_auto = match db::auto_update(&state.pool, s.id.as_uuid()).await? {
+        Some((_, run)) => db::run(&state.pool, run).await?,
+        None => None,
+    };
     let (scan_row, report) = match stored {
         Some((row, report)) => (Some(row), report),
         None => (None, hostmaint::items::ScanReport::default()),
@@ -248,6 +275,11 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
     } else {
         Vec::new()
     };
+    let security_updates = items.iter().map(|i| i.security_updates).sum();
+    let effective = hostmaint::auto::effective_for(state, s.id.as_uuid(), m.cluster_id).await?;
+    let agent_supported = hostmaint::auto::guarded_agents(state)
+        .await?
+        .contains(&s.id.as_uuid());
     Ok(UpdatesView {
         server_id: s.id.as_uuid(),
         scanned_at: scan_row.as_ref().map(|r| r.scanned_at),
@@ -263,6 +295,14 @@ async fn updates_view(state: &AppState, s: &Server) -> Result<UpdatesView, ApiEr
         window_source: source.to_owned(),
         cluster_id: m.cluster_id,
         active_run: active.map(|r| RunView::new(r, false)),
+        security_updates,
+        automatic: AutomaticView {
+            effective,
+            has_window: !ws.is_empty(),
+            agent_supported,
+            last_run_id: last_auto.as_ref().map(|r| r.id),
+            last_run_state: last_auto.map(|r| hostmaint::auto::shown_state(r.state)),
+        },
     })
 }
 
@@ -1022,7 +1062,7 @@ pub async fn delete_window(
 // --------------------------------------------------------------- policy
 
 /// The instance's host-maintenance policy.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[schema(as = HostMaintenancePolicy)]
 pub struct PolicyView {
     /// Servers of one cluster (or of the Docker-mode pool) updated at the
@@ -1032,6 +1072,48 @@ pub struct PolicyView {
     pub detect_interval_minutes: i32,
     /// `disk.low` below this share of free disk (percent).
     pub disk_low_percent: i32,
+    /// Install security updates of host packages automatically inside each
+    /// server's maintenance window (security packages only; nothing
+    /// reboots automatically; servers without a window are left alone).
+    /// Servers and clusters can override it.
+    pub auto_security_updates: bool,
+    /// Automatic security updates also update Docker and containerd: a
+    /// planned outage of the server's workloads (stopped and started again
+    /// in order) inside the window.
+    pub auto_security_include_docker: bool,
+}
+
+/// Changes to the host-maintenance policy (omitted fields keep their
+/// value).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[schema(as = HostMaintenancePolicyUpdate)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRequest {
+    /// Servers of one group updated at the same time (1–50).
+    #[serde(default)]
+    pub concurrency: Option<i32>,
+    /// Detection interval, minutes (15 minutes to 7 days).
+    #[serde(default)]
+    pub detect_interval_minutes: Option<i32>,
+    /// `disk.low` threshold, percent free (1–50).
+    #[serde(default)]
+    pub disk_low_percent: Option<i32>,
+    /// Automatic security updates.
+    #[serde(default)]
+    pub auto_security_updates: Option<bool>,
+    /// Automatic security updates include Docker and containerd.
+    #[serde(default)]
+    pub auto_security_include_docker: Option<bool>,
+}
+
+fn policy_view(p: &db::Policy) -> PolicyView {
+    PolicyView {
+        concurrency: p.concurrency,
+        detect_interval_minutes: p.detect_interval_minutes,
+        disk_low_percent: p.disk_low_percent,
+        auto_security_updates: p.auto_security_updates,
+        auto_security_include_docker: p.auto_security_include_docker,
+    }
 }
 
 /// The host-maintenance policy.
@@ -1045,17 +1127,13 @@ pub async fn get_policy(
 ) -> Result<Json<PolicyView>, ApiError> {
     pool_read(&caller)?;
     let p = db::policy(&state.pool).await?;
-    Ok(Json(PolicyView {
-        concurrency: p.concurrency,
-        detect_interval_minutes: p.detect_interval_minutes,
-        disk_low_percent: p.disk_low_percent,
-    }))
+    Ok(Json(policy_view(&p)))
 }
 
 /// Changes the host-maintenance policy (`instance:servers`).
 #[utoipa::path(
     put, path = "/api/v1/host-maintenance/policy", tag = "maintenance", operation_id = "setHostMaintenancePolicy",
-    request_body = PolicyView,
+    request_body = PolicyRequest,
     responses(
         (status = 200, description = "Updated.", body = PolicyView),
         (status = 422, description = "Out of range.", body = Problem, content_type = "application/problem+json"),
@@ -1064,56 +1142,248 @@ pub async fn get_policy(
 pub async fn set_policy(
     State(state): State<AppState>,
     caller: Caller,
-    ApiJson(req): ApiJson<PolicyView>,
+    ApiJson(req): ApiJson<PolicyRequest>,
 ) -> Result<Json<PolicyView>, ApiError> {
     caller.authorize_instance(InstancePermission::Servers)?;
-    if !(1..=50).contains(&req.concurrency) {
+    let before = db::policy(&state.pool).await?;
+    let concurrency = req.concurrency.unwrap_or(before.concurrency);
+    let detect = req
+        .detect_interval_minutes
+        .unwrap_or(before.detect_interval_minutes);
+    let disk = req.disk_low_percent.unwrap_or(before.disk_low_percent);
+    let auto = req
+        .auto_security_updates
+        .unwrap_or(before.auto_security_updates);
+    let docker = req
+        .auto_security_include_docker
+        .unwrap_or(before.auto_security_include_docker);
+    if !(1..=50).contains(&concurrency) {
         return Err(ApiError::invalid_field(
             "concurrency",
             "out_of_range",
             "1 to 50",
         ));
     }
-    if !(15..=10080).contains(&req.detect_interval_minutes) {
+    if !(15..=10080).contains(&detect) {
         return Err(ApiError::invalid_field(
             "detect_interval_minutes",
             "out_of_range",
             "15 minutes to 7 days",
         ));
     }
-    if !(1..=50).contains(&req.disk_low_percent) {
+    if !(1..=50).contains(&disk) {
         return Err(ApiError::invalid_field(
             "disk_low_percent",
             "out_of_range",
             "1 to 50",
         ));
     }
-    let before = db::policy(&state.pool).await?;
     let mut mu = Mutation::begin(&state.pool, &caller).await?;
     db::set_policy(
         mu.conn(),
-        req.concurrency,
-        req.detect_interval_minutes,
-        req.disk_low_percent,
+        concurrency,
+        detect,
+        disk,
+        auto,
+        docker,
         caller.user_id().map(|u| u.as_uuid()),
     )
     .await?;
+    let after = db::Policy {
+        concurrency,
+        detect_interval_minutes: detect,
+        disk_low_percent: disk,
+        auto_security_updates: auto,
+        auto_security_include_docker: docker,
+        updated_at: before.updated_at,
+    };
     mu.commit(
         AuditEntry::new(
             "host_maintenance.policy.update",
             AuditTarget::instance("host_maintenance_policy", None, "Host maintenance"),
         )
         .diff(
+            Some(&json!(policy_view(&before))),
+            Some(&json!(policy_view(&after))),
+        ),
+    )
+    .await?;
+    Ok(Json(policy_view(&after)))
+}
+
+/// A server's or cluster's own automatic security updates setting.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[schema(as = MaintenancePolicyOverride)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideView {
+    /// `true`/`false`: this server's (cluster's) own setting; `null`:
+    /// inherit (server → its cluster → the instance).
+    #[serde(default)]
+    pub auto_security_updates: Option<bool>,
+    /// Include Docker and containerd; `null` inherits.
+    #[serde(default)]
+    pub auto_security_include_docker: Option<bool>,
+}
+
+/// A server's maintenance policy: its own settings and what applies.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ServerMaintenancePolicy)]
+pub struct ServerPolicyView {
+    /// The server's own settings.
+    #[serde(flatten)]
+    pub own: OverrideView,
+    /// What applies after inheritance.
+    pub effective: hostmaint::auto::Effective,
+}
+
+async fn server_policy_view(state: &AppState, s: &Server) -> Result<ServerPolicyView, ApiError> {
+    let m = membership(state, s.id).await?;
+    let own = db::policy_override(&state.pool, Some(s.id.as_uuid()), None).await?;
+    let effective = hostmaint::auto::effective_for(state, s.id.as_uuid(), m.cluster_id).await?;
+    Ok(ServerPolicyView {
+        own: OverrideView {
+            auto_security_updates: own.auto_security_updates,
+            auto_security_include_docker: own.auto_security_include_docker,
+        },
+        effective,
+    })
+}
+
+/// A server's automatic security updates setting.
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}/maintenance-policy", tag = "maintenance", operation_id = "getServerMaintenancePolicy",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    responses(
+        (status = 200, description = "The server's setting and what applies.", body = ServerPolicyView),
+        (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_server_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+) -> Result<Json<ServerPolicyView>, ApiError> {
+    pool_read(&caller)?;
+    let s = live_server(&state, server_id).await?;
+    Ok(Json(server_policy_view(&state, &s).await?))
+}
+
+/// Sets a server's own automatic security updates setting
+/// (`instance:servers`); `null` fields inherit.
+#[utoipa::path(
+    put, path = "/api/v1/servers/{server_id}/maintenance-policy", tag = "maintenance", operation_id = "setServerMaintenancePolicy",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    request_body = OverrideView,
+    responses(
+        (status = 200, description = "Updated.", body = ServerPolicyView),
+        (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_server_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    ApiJson(req): ApiJson<OverrideView>,
+) -> Result<Json<ServerPolicyView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let s = live_server(&state, server_id).await?;
+    let before = db::policy_override(&state.pool, Some(s.id.as_uuid()), None).await?;
+    let mut mu = Mutation::begin(&state.pool, &caller).await?;
+    db::set_policy_override(
+        mu.conn(),
+        Some(s.id.as_uuid()),
+        None,
+        db::Override {
+            auto_security_updates: req.auto_security_updates,
+            auto_security_include_docker: req.auto_security_include_docker,
+        },
+        caller.user_id().map(|u| u.as_uuid()),
+    )
+    .await?;
+    mu.commit(
+        AuditEntry::new("host_maintenance.server_policy.update", target(&s)).diff(
             Some(&json!({
-                "concurrency": before.concurrency,
-                "detect_interval_minutes": before.detect_interval_minutes,
-                "disk_low_percent": before.disk_low_percent,
+                "auto_security_updates": before.auto_security_updates,
+                "auto_security_include_docker": before.auto_security_include_docker,
             })),
+            Some(&json!(req)),
+        ),
+    )
+    .await?;
+    Ok(Json(server_policy_view(&state, &s).await?))
+}
+
+/// A cluster's own automatic security updates setting (its servers inherit
+/// it unless they set their own).
+#[utoipa::path(
+    get, path = "/api/v1/clusters/{cluster_id}/maintenance-policy", tag = "maintenance", operation_id = "getClusterMaintenancePolicy",
+    params(("cluster_id" = Uuid, Path, description = "Cluster ID.")),
+    responses(
+        (status = 200, description = "The cluster's setting.", body = OverrideView),
+        (status = 404, description = "Unknown cluster.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_cluster_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(cluster_id): Path<Uuid>,
+) -> Result<Json<OverrideView>, ApiError> {
+    pool_read(&caller)?;
+    kubeify_db::clusters::get_cluster(&state.pool, ClusterId::from_uuid(cluster_id))
+        .await?
+        .ok_or_else(|| not_found("cluster", cluster_id))?;
+    let o = db::policy_override(&state.pool, None, Some(cluster_id)).await?;
+    Ok(Json(OverrideView {
+        auto_security_updates: o.auto_security_updates,
+        auto_security_include_docker: o.auto_security_include_docker,
+    }))
+}
+
+/// Sets a cluster's own automatic security updates setting
+/// (`instance:servers`); `null` fields inherit from the instance.
+#[utoipa::path(
+    put, path = "/api/v1/clusters/{cluster_id}/maintenance-policy", tag = "maintenance", operation_id = "setClusterMaintenancePolicy",
+    params(("cluster_id" = Uuid, Path, description = "Cluster ID.")),
+    request_body = OverrideView,
+    responses(
+        (status = 200, description = "Updated.", body = OverrideView),
+        (status = 404, description = "Unknown cluster.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_cluster_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(cluster_id): Path<Uuid>,
+    ApiJson(req): ApiJson<OverrideView>,
+) -> Result<Json<OverrideView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let c = kubeify_db::clusters::get_cluster(&state.pool, ClusterId::from_uuid(cluster_id))
+        .await?
+        .ok_or_else(|| not_found("cluster", cluster_id))?;
+    let before = db::policy_override(&state.pool, None, Some(cluster_id)).await?;
+    let mut mu = Mutation::begin(&state.pool, &caller).await?;
+    db::set_policy_override(
+        mu.conn(),
+        None,
+        Some(cluster_id),
+        db::Override {
+            auto_security_updates: req.auto_security_updates,
+            auto_security_include_docker: req.auto_security_include_docker,
+        },
+        caller.user_id().map(|u| u.as_uuid()),
+    )
+    .await?;
+    mu.commit(
+        AuditEntry::new(
+            "host_maintenance.cluster_policy.update",
+            AuditTarget::instance("cluster", Some(cluster_id.to_string()), c.name.clone()),
+        )
+        .diff(
             Some(&json!({
-                "concurrency": req.concurrency,
-                "detect_interval_minutes": req.detect_interval_minutes,
-                "disk_low_percent": req.disk_low_percent,
+                "auto_security_updates": before.auto_security_updates,
+                "auto_security_include_docker": before.auto_security_include_docker,
             })),
+            Some(&json!(req)),
         ),
     )
     .await?;

@@ -21,6 +21,8 @@ export interface CanvasNode {
   services?: string[]
   // A deploy request waits for approval ("7 min" since it was asked for).
   pending?: { age: string }
+  // The running release's images have fixable critical or high vulnerabilities (the latest scan; n72).
+  vulnerabilities?: { critical: number; high: number }
   // A deploy in flight: its ID drives the stage bar from the events stream; `progress` is a fixed
   // snapshot (the gallery) or the last known state until the stream answers.
   deploymentId?: string

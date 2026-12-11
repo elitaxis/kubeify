@@ -35,7 +35,7 @@ interface ProjectStatus {
 
 // One sentence for a project, from the API's summary of the resources you can read: the worst state leads, and it
 // names where it is when that's one place ("1 degraded in production", "Deploying web to staging").
-function projectStatus(summary: ProjectSummary | null | undefined): ProjectStatus | null {
+export function projectStatus(summary: ProjectSummary | null | undefined): ProjectStatus | null {
   if (!summary) return null
   const { attention } = summary
   const workloads = summary.running + summary.degraded + summary.failed + summary.deploying + summary.stopped + summary.not_deployed + summary.unknown

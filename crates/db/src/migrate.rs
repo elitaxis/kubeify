@@ -201,7 +201,23 @@ async fn migrate_locked(
     // `run_direct` instead of `run`: `run(&mut PgConnection)` hits a
     // higher-ranked `Acquire` lifetime bug that makes the future unusable in
     // `tokio::spawn` (sqlx documents `run_direct` as the workaround).
-    let outcome = migrator.run_direct(None, conn, false).await;
+    let retry_until = Instant::now() + LOCK_CONFLICT_RETRY;
+    let mut pause = Duration::from_secs(1);
+    let outcome = loop {
+        let outcome = migrator.run_direct(None, conn, false).await;
+        match &outcome {
+            Err(e) if Instant::now() < retry_until && gave_up_on_a_lock(e, &migrator) => {
+                tracing::warn!(
+                    error = %e,
+                    "a migration gave up waiting for a table lock (an open transaction holds \
+                     it); trying again"
+                );
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(10));
+            }
+            _ => break outcome,
+        }
+    };
     let after = applied_versions(conn).await;
     let _unlocked = sqlx::query_scalar!(
         r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
@@ -220,6 +236,218 @@ async fn migrate_locked(
         tracing::info!(?applied, "applied database migrations");
     }
     Ok(MigrationReport { applied })
+}
+
+/// How long [`run_with`] keeps trying a migration again that gave up on a
+/// table lock (Sol R5): a migration that takes a strong lock on a hot table
+/// sets a short `lock_timeout` (docs/migrations.md, "Locks during an
+/// upgrade"), so it never queues ordinary traffic behind an open
+/// transaction for long. Its transaction rolled back (nothing recorded),
+/// so running it again is safe.
+pub const LOCK_CONFLICT_RETRY: Duration = Duration::from_secs(120);
+
+/// Whether `e` is a transactional migration that hit its `lock_timeout`
+/// (`lock_not_available`).
+fn gave_up_on_a_lock(e: &sqlx::migrate::MigrateError, migrator: &Migrator) -> bool {
+    let sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), version) = e
+    else {
+        return false;
+    };
+    db.code().as_deref() == Some("55P03")
+        && migrator.iter().any(|m| m.version == *version && !m.no_tx)
+}
+
+/// The index a `-- no-transaction` migration builds with `CREATE [UNIQUE]
+/// INDEX CONCURRENTLY IF NOT EXISTS <name>`, if that is what it does.
+#[must_use]
+pub fn concurrent_index(sql: &str) -> Option<String> {
+    let code = sql
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let rest = [
+        "create index concurrently if not exists ",
+        "create unique index concurrently if not exists ",
+    ]
+    .iter()
+    .find_map(|p| code.find(p).map(|i| &code[i + p.len()..]))?;
+    let name = rest.split_whitespace().next()?.trim_matches('"');
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| name.to_owned())
+}
+
+/// How long [`repair_concurrent_indexes`] waits for a lock (a `DROP INDEX
+/// CONCURRENTLY` or `CREATE INDEX CONCURRENTLY` waiting for transactions
+/// that started before it) before it gives up until the next start.
+pub const INDEX_REPAIR_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one rebuild may run.
+pub const INDEX_REPAIR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// What [`repair_concurrent_indexes`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexRepair {
+    /// Another instance holds the repair lock: nothing checked.
+    pub skipped: bool,
+    /// Indexes built again.
+    pub rebuilt: Vec<String>,
+    /// Indexes that could not be built (logged with the reason).
+    pub failed: Vec<String>,
+}
+
+/// Builds again the indexes of applied concurrent-index migrations that
+/// are invalid or missing (Sol R3 F4, R4 L4): an interrupted `CREATE INDEX
+/// CONCURRENTLY` leaves an invalid index behind that `IF NOT EXISTS` then
+/// skips, also when sqlx already recorded the migration as applied; an
+/// index dropped by hand, or whose rebuild failed after the drop, is
+/// missing. An index a later migration drops on purpose is left alone.
+///
+/// Runs after startup, outside the migration lock, on its own connection
+/// (so it never holds up another instance's migrations): at most one
+/// instance at a time (a non-blocking advisory lock; the others skip), each
+/// statement bounded by `lock_timeout` / `statement_timeout`. A failure is
+/// logged with the manual recovery (`docs/migrations.md`) and returned;
+/// queries work without the index, only slower, and the next start tries
+/// again.
+///
+/// # Errors
+///
+/// Connecting or taking the lock failed.
+pub async fn repair_concurrent_indexes(
+    pool: &PgPool,
+    lock_timeout: Duration,
+    statement_timeout: Duration,
+) -> Result<IndexRepair, DbError> {
+    let mut conn = PgConnection::connect_with(&pool.connect_options()).await?;
+    let result = repair_on(&mut conn, lock_timeout, statement_timeout).await;
+    // Closing releases the advisory lock.
+    if let Err(e) = conn.close().await {
+        tracing::debug!(error = %e, "closing index repair connection failed");
+    }
+    result
+}
+
+async fn repair_on(
+    conn: &mut PgConnection,
+    lock_timeout: Duration,
+    statement_timeout: Duration,
+) -> Result<IndexRepair, DbError> {
+    let key = LockKey::INDEX_REPAIR;
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !got {
+        tracing::debug!("another instance is checking the concurrent indexes");
+        return Ok(IndexRepair {
+            skipped: true,
+            ..IndexRepair::default()
+        });
+    }
+    // Plain integers (milliseconds): no injection.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET lock_timeout = {}; SET statement_timeout = {}",
+        lock_timeout.as_millis().max(1),
+        statement_timeout.as_millis().max(1)
+    )))
+    .execute(&mut *conn)
+    .await?;
+    let applied = applied_versions(conn).await?;
+    let migrator = migrator();
+    // A newer release migrated the database: one of its migrations may drop
+    // an index on purpose that this binary does not know about, so only
+    // invalid indexes are rebuilt then, not missing ones.
+    let known: HashSet<i64> = migrator.iter().map(|m| m.version).collect();
+    let newer = applied.iter().any(|v| !known.contains(v));
+    let mut out = IndexRepair::default();
+    for m in migrator
+        .iter()
+        .filter(|m| m.no_tx && applied.contains(&m.version))
+    {
+        let Some(index) = concurrent_index(m.sql.as_str()) else {
+            continue;
+        };
+        if dropped_later(&migrator, m.version, &index) {
+            continue;
+        }
+        let valid: Result<Option<bool>, _> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = $1 AND c.relnamespace = current_schema()::regnamespace",
+        )
+        .bind(&index)
+        .fetch_optional(&mut *conn)
+        .await;
+        let what = match valid {
+            Ok(Some(true)) => continue,
+            Ok(Some(false)) => {
+                "an interrupted concurrent build left this index invalid; building it again"
+            }
+            Ok(None) if newer => continue,
+            Ok(None) => "this index is missing; building it again",
+            Err(e) => {
+                tracing::warn!(index, error = %e, "cannot check whether an index is valid");
+                continue;
+            }
+        };
+        tracing::warn!(index, migration = m.version, "{what}");
+        let rebuilt = async {
+            // `index` is letters, digits and underscores only.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS \"{index}\""
+            )))
+            .execute(&mut *conn)
+            .await?;
+            sqlx::raw_sql(m.sql.clone()).execute(&mut *conn).await
+        }
+        .await;
+        match rebuilt {
+            Ok(_) => {
+                tracing::info!(index, "index built again");
+                out.rebuilt.push(index);
+            }
+            Err(e) => {
+                tracing::error!(
+                    index,
+                    migration = m.version,
+                    error = %e,
+                    "cannot build the index again; queries that need it are slow until it is (the next start tries again; see docs/migrations.md, \"Interrupted concurrent index builds\")"
+                );
+                out.failed.push(index);
+            }
+        }
+    }
+    let _unlocked: Result<bool, _> = sqlx::query_scalar("SELECT pg_advisory_unlock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .fetch_one(&mut *conn)
+        .await;
+    Ok(out)
+}
+
+/// Whether a migration after `version` drops `index` (then its absence is
+/// intended).
+fn dropped_later(migrator: &Migrator, version: i64, index: &str) -> bool {
+    migrator.iter().filter(|m| m.version > version).any(|m| {
+        let code = m
+            .sql
+            .as_str()
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .replace('"', "");
+        code.split(';').any(|stmt| {
+            let words: Vec<&str> = stmt.split_whitespace().collect();
+            words.starts_with(&["drop", "index"]) && words.contains(&index)
+        })
+    })
 }
 
 async fn applied_versions(conn: &mut PgConnection) -> Result<HashSet<i64>, DbError> {
@@ -734,6 +962,45 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn concurrent_index_migrations_name_their_index() {
+        use super::concurrent_index;
+        assert_eq!(
+            concurrent_index(
+                "-- no-transaction\n-- CREATE INDEX CONCURRENTLY IF NOT EXISTS commented ON x (a);\nCREATE INDEX CONCURRENTLY IF NOT EXISTS resources_org_live_idx ON resources (org_id)\n    WHERE deleted_at IS NULL;"
+            )
+            .as_deref(),
+            Some("resources_org_live_idx")
+        );
+        assert_eq!(
+            concurrent_index(
+                "CREATE UNIQUE INDEX\n  CONCURRENTLY IF NOT EXISTS \"u_idx\" ON t (a);"
+            )
+            .as_deref(),
+            Some("u_idx")
+        );
+        assert_eq!(concurrent_index("CREATE INDEX x ON t (a);"), None);
+        assert_eq!(
+            concurrent_index("CREATE INDEX CONCURRENTLY x ON t (a);"),
+            None
+        );
+        // Every concurrent-index migration names one.
+        let found: Vec<String> = super::migrator()
+            .iter()
+            .filter(|m| m.no_tx)
+            .filter_map(|m| concurrent_index(m.sql.as_str()))
+            .collect();
+        for want in [
+            "jobs_running_fairness_idx",
+            "resources_org_live_idx",
+            "deployment_requests_org_pending_idx",
+            "deployment_requests_open_all_idx",
+            "deployment_requests_org_undecided_idx",
+        ] {
+            assert!(found.iter().any(|f| f == want), "{want}: {found:?}");
+        }
     }
 
     #[test]

@@ -3,11 +3,13 @@ import type { Route } from "next"
 import type { ActivityDay } from "@/components/ui/activity"
 import type { LogLine } from "@/components/ui/log-viewer"
 import type { Tone } from "@/components/ui/status"
+import type { AttentionEntry } from "@/components/shell/attention"
 import type { Workspace } from "@/components/shell/workspace"
 
 export const SAMPLE_NOTE = "Sample data for design review. Nothing on this page is live."
 
 export const mockRoutes = {
+  overview: "/_gallery/screens/overview" as Route,
   projects: "/_gallery/screens/projects" as Route,
   project: "/_gallery/screens/project" as Route,
   create: "/_gallery/screens/create" as Route,
@@ -36,6 +38,25 @@ export const sampleWorkspace: Workspace = {
   ],
   serverCount: 3,
   account: { name: "Tomasz Wilk", email: "tomasz@larchwood.example", initials: "TW" },
+  attention: sampleAttention(),
+}
+
+// What the sample org's sidebar marks and its Overview lists (the shapes GET /orgs/{id}/attention turns into).
+function sampleAttention(): AttentionEntry[] {
+  const now = Date.now()
+  const at = (ago: number) => new Date(now - ago).toISOString()
+  const r = (path: string) => path as Route
+  return [
+    { id: "server_offline:lon-1", kind: "server_offline", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "danger", title: "lon-1 is offline", detail: "Its agent isn’t connected.", at: at(12 * 60_000) },
+    { id: "resource_failed:worker", kind: "resource_failed", section: r("/projects"), href: mockRoutes.app, tone: "danger", title: "worker is failing", detail: "larchwood · production", at: null },
+    { id: "backup_failed:redis", kind: "backup_failed", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "danger", title: "The last backup of redis failed", at: at(5 * 3_600_000) },
+    { id: "approvals_waiting", kind: "approvals_waiting", section: r("/projects"), href: mockRoutes.project, tone: "warning", title: "1 deploy waiting for your approval", at: null },
+    { id: "security_updates:fra-1", kind: "security_updates", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "warning", title: "2 security updates on fra-1", detail: "9 packages in all", at: at(3_600_000) },
+    { id: "backup_partial:postgres", kind: "backup_partial", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "warning", title: "The last backup of postgres is missing a copy", detail: "Stored on some destinations only.", at: at(2 * 3_600_000) },
+    { id: "certificate_expiring:docs", kind: "certificate_expiring", section: r("/settings"), href: r("/settings/certificates"), tone: "warning", title: "Certificate docs.larchwood.example expires soon", at: at(-5 * 86_400_000) },
+    { id: "mail_not_configured:instance", kind: "mail_not_configured", section: r("/settings"), href: r("/settings/instance/mail"), tone: "warning", title: "Mail isn’t set up", detail: "Invites, sign-up verification and password resets can’t be sent.", at: null },
+    { id: "kubeify_update:instance", kind: "kubeify_update", section: r("/settings"), href: r("/settings/instance/updates"), tone: "warning", title: "Kubeify 1.3.0 is available", at: null },
+  ]
 }
 
 export interface SampleProject {

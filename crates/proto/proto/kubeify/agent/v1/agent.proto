@@ -385,6 +385,11 @@ message Command {
     // Removes exactly the listed Docker objects. Answered with
     // `docker_prune`.
     DockerPruneExecute docker_prune_execute = 136;
+
+    // Image vulnerability scanning. Tags 140-149 are reserved for it.
+    // Scans images on this server's Docker Engine with a pinned scanner
+    // container. Answered with `image_scan`.
+    ImageScan image_scan = 140;
   }
 }
 
@@ -557,6 +562,9 @@ message CommandResult {
     HostRebootScheduled host_reboot = 133;
     DockerInventory docker_inventory = 134;
     DockerPruneResult docker_prune = 135;
+
+    // Image vulnerability scanning. Tags 140-149 are reserved for it.
+    ImageScanResult image_scan = 140;
   }
 }
 
@@ -1265,6 +1273,11 @@ message BuildImage {
   // separate untrusted BuildKit daemon (own state, cache mounts, socket
   // and network), never the daemon trusted builds use.
   bool untrusted = 14;
+  // Rebuild against updated base images: resolve every base image from
+  // its registry again and use no cached layers (the build's own cache is
+  // not imported; it is refreshed). Agents of earlier releases ignore it
+  // and build as usual.
+  bool refresh_base = 15;
 }
 
 message BuiltImage {
@@ -2022,14 +2035,60 @@ message HostUpdateApply {
   string run_id = 5;
   // Verify the Docker Engine answers afterwards (Docker/containerd items).
   bool verify_docker = 6;
+  // Refuse, before any change, when the resolved package transaction
+  // (dependencies included) would change a Docker Engine or container
+  // runtime package (automatic updates without the Docker opt-in).
+  bool refuse_runtime_changes = 7;
+  // With no `drain_resource_ids`: drain these (same order and meaning) when
+  // the resolved transaction changes a Docker Engine or container runtime
+  // package, and verify Docker afterwards. (Agents with the
+  // `host_update_guarded` capability resolve every forward apply, install
+  // exactly that transaction and fail it when a runtime package changed
+  // that was not allowed.)
+  repeated string runtime_drain_resource_ids = 8;
+  // The agent does not begin its first write (drain or package change)
+  // after this time: it answers `window_closed` and leaves the host as it
+  // was. The time is checked after the package manager's lock is taken,
+  // right before the first write; the agent's clock must be in sync with
+  // the control plane's (NTP). Unset: no deadline (a run outside a
+  // maintenance window, or one that already changed the host).
+  google.protobuf.Timestamp write_deadline = 9;
+  // Refuse, before any change, a resolved transaction that removes a
+  // package (automatic runs). Without it a removal needs a saved package
+  // file of the removed version, so a rollback can put it back.
+  bool refuse_removals = 10;
+  // Rollback (`allow_downgrade`): the exact state to restore, per package
+  // and architecture (an empty `version`: not installed, so it is
+  // removed). The agent restores each one explicitly and verifies the
+  // result. Empty: restore `packages` (by name).
+  repeated PackageState restore = 11;
+}
+
+// A package's installed state.
+message PackageState {
+  string name = 1;
+  // Architecture (`amd64`, `x86_64`, `all`, `noarch`; empty: any).
+  string arch = 2;
+  // The version installed before the update (empty: none).
+  string version = 3;
+  // The version the update installed (the change's `to_version`; empty:
+  // it removed `version`). With `version`: back at exactly `version`;
+  // alone: this version removed again, any other version of the package
+  // stays (a new package, or a kernel version beside the others). Both
+  // empty: the package is not installed.
+  string updated_version = 4;
 }
 
 message PackageChange {
   string name = 1;
+  // Empty: the package was not installed before (a new dependency).
   string from_version = 2;
+  // Empty: the package was removed.
   string to_version = 3;
   // A package file of `from_version` was saved for a rollback.
   bool rollback_available = 4;
+  // Architecture of the package (empty: not reported, an older agent).
+  string arch = 5;
 }
 
 message WorkloadState {
@@ -2045,10 +2104,15 @@ message HostUpdateApplied {
   bool reboot_required = 2;
   // Drained workloads, with their state after the restart.
   repeated WorkloadState workloads = 3;
-  // The previous versions were restored after a failure.
+  // The previous versions were restored after a failure: every changed
+  // package is back at its previous version (or absent again), verified
+  // after the restore.
   bool rolled_back = 4;
   string rollback_error = 5;
   HostHealth health = 6;
+  // After a rollback: packages that are still not in their previous state
+  // (`name:arch expected …, found …`); `rolled_back` is false then.
+  repeated string rollback_incomplete = 7;
 }
 
 // Reports the state a health verification needs. Answered with
@@ -2267,3 +2331,71 @@ message SelfUpdateAgentResult {
   bool restarting = 3;
 }
 
+// ---------------------------------------------------------------------------
+// Image vulnerability scanning. The agent saves each image from the local
+// Docker Engine to a private file and runs the pinned scanner on it in a
+// container without network, capabilities or a writable root filesystem;
+// only refreshing the vulnerability database (a named cache volume) uses
+// the network. One scan at a time per agent, at low CPU priority.
+// ---------------------------------------------------------------------------
+
+// Scans images. Answered with `image_scan`.
+message ImageScan {
+  // Images as the Docker Engine names them (`repo@sha256:…`, `repo:tag`
+  // or an image ID), at most 16.
+  repeated string images = 1;
+  // The scanner image, pinned by digest (Trivy).
+  string scanner_image = 2;
+  // Refresh the vulnerability database when it was downloaded longer ago
+  // than this (seconds); 0 = never download (air-gapped: scan with the
+  // database already on the server, if any).
+  uint32 db_max_age_seconds = 3;
+  // Findings kept per image.
+  uint32 top_findings = 4;
+  // Scanner CPU limit in millicores (0 = 1000).
+  uint32 cpu_millis = 5;
+  // Scanner memory limit in MiB (0 = 2048).
+  uint32 memory_mib = 6;
+  // The platform the images must be (`linux/arm64`): this server's. An
+  // image of another platform is not scanned (`failed`). Empty = this
+  // server's own platform.
+  string platform = 7;
+  // Most bytes an image's export may write before the scan of it stops
+  // (0 = twice the image's size plus 1 GiB). Exports are also stopped when
+  // Docker sends nothing for 60 s.
+  uint64 export_max_bytes = 8;
+}
+
+message ImageScanResult {
+  repeated ImageScanReport reports = 1;
+  // The scanner's version.
+  string scanner_version = 2;
+  // When the vulnerability database in use was built (RFC 3339; empty =
+  // none on this server).
+  string db_updated_at = 3;
+  // Why refreshing the database failed (the scan then used the database
+  // already on the server, or reports `unavailable`).
+  string db_error = 4;
+}
+
+message ImageScanReport {
+  // As requested.
+  string image = 1;
+  // `ok`, `unavailable` (no vulnerability database, not enough disk, or
+  // the scanner cannot be pulled), `failed` (the image or the scan).
+  string status = 2;
+  string error = 3;
+  // `kubeify_core::vulnscan::Summary` as JSON (`ok` only).
+  string summary_json = 4;
+  // What was scanned (`ok` only): the local image ID and its platform
+  // (`linux/arm64/v8`).
+  string image_id = 5;
+  string platform = 6;
+  // The platform image scanned (`ok` only; agents announcing
+  // `image_scan_platform`), which the results are keyed by: the platform
+  // manifest digest the server's containers use (containerd image store,
+  // `platform_digest_kind = "manifest"`), or the image ID (classic image
+  // store, one platform per image: `"image_id"`).
+  string platform_digest = 7;
+  string platform_digest_kind = 8;
+}

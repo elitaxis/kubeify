@@ -79,6 +79,11 @@ export const instanceSettings: SubnavGroup = {
     { href: r("/settings/instance/operations"), label: "Terminals and logs", keywords: ["host shell", "recording", "log retention"] },
     { href: r("/settings/instance/mail"), label: "Mail", keywords: ["smtp", "resend", "email"] },
     { href: r("/settings/instance/keys"), label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
+    {
+      href: r("/settings/instance/security-updates"),
+      label: "Security updates",
+      keywords: ["patches", "unattended upgrades", "security patches", "cve", "vulnerabilities", "image scanning", "trivy", "maintenance policy"],
+    },
     { href: r("/settings/instance/updates"), label: "Updates", keywords: ["kubeify version", "upgrade", "self-update", "release", "channel", "beta", "rollback", "agents", "auto-update"] },
     { href: r("/settings/instance/audit"), label: "Audit log", keywords: ["history", "events", "instance audit log"] },
   ],

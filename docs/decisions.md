@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n63`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n74`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -28,19 +28,22 @@ semantics, event names) are not repeated here; they are in the notes.
 | Railpack (§5) | An omitted `builder` means `dockerfile` (the create flow sends `auto`); language toolchains mise installs during a Railpack build, images a provider names itself and the `alpine:latest` Railpack's frontend uses for steps with some of the secrets are not pinned by Kubeify; agents must announce `railpack`; specs using it need every control-plane instance on this release. | [n53](#n53) |
 | Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
 | Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
-| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
+| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode; `container_name` is a host name on the stack's network, not the containers' name. | [n17](#n17), [n23](#n23), [n67](#n67) |
+| Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n67](#n67) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
 | Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
-| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
+| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only; automatic security updates run only inside maintenance windows and never reboot. | [n31](#n31), [n39](#n39), [n70](#n70) |
+| Image scanning (§9) | Deployed images are scanned with a pinned Trivy on their server (Docker mode only; the control plane's own images are not scanned); results are kept per image digest while a release runs it, 30 days after. | [n71](#n71), [n72](#n72) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
 | Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49), [n50](#n50) |
 | Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
 | UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
+| Information architecture (§12) | The sidebar has a fifth top-level item, **Overview** (the landing page: the org at a glance and what needs attention), above Projects, Servers, Backups and Settings; the sidebar is labeled by default and collapses to an icon rail. | [n66](#n66) |
 | Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
 | Secrets (§5) | The external KMS for the master key is Vault/OpenBao Transit only, and it wraps the master key, which each instance holds unwrapped in memory. | [n44](#n44) |
 | Long operations (§10) | Each operation has its own cancel (deployments, backups, restores, cron runs, cluster operations, update runs); the generic job cancel and job event stream are development-only. `GET /jobs/{id}` serves only jobs that belong to an object the caller may read. | [n47](#n47) |
@@ -2249,3 +2252,815 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `cloud.example.com` and custom names like `app.example.com`. With several
   organizations the earlier rules stay.
 
+- <a id="n64"></a>**2026-12-10, spec §12 (dashboard): sign-in layout, recovery
+  codes acknowledgement, sub-second durations.** The signed-out pages use
+  the app's own canvas/panel layout instead of a centered column: the dotted
+  canvas names the instance (its address in large mono type, the version
+  under a hairline) and the form sits in a docked panel on the right, so
+  someone running several instances sees which one they are signing in to.
+  Turning on an authenticator app shows the recovery codes in the same step
+  (the confirm call already returns them; nothing changed server-side) and
+  the step closes only after "I've saved these codes somewhere safe" is
+  checked; regenerated codes use the same acknowledgement. Deploy durations
+  under one second read "<1s" instead of "0s".
+
+- <a id="n65"></a>**2026-12-10, spec §6 (routing): a page for host names
+  nothing is linked to.** A name whose DNS points at a Kubeify server but
+  that no domain, forward or panel route claims used to get Traefik's plain
+  `404 page not found`. It now gets a small page: `404`, "This site doesn't
+  exist" and "No site is set up at `<host>`." (the `Host` header, printed
+  only when it is a plain host name, HTML-escaped). Self-contained HTML
+  (inline CSS, Swiss monochrome, light and dark via
+  `prefers-color-scheme`, system fonts after Geist), no links, no redirect,
+  `Cache-Control: no-store`, a CSP allowing nothing but the inline style,
+  `X-Robots-Tag: noindex`, and nothing about Kubeify (no version, instance,
+  panel name or `Server` header), so it does not tell a visitor which panel
+  this is.
+  - **Where.** Every edge serving `web`/`websecure` (on those and, with
+    the mesh entrypoints, on `meshweb`/`meshsecure`, where a peer may still
+    forward a name this server just stopped serving), and on a
+    control-plane host the installer Traefik's `websecure` too (it keeps
+    every SNI name while the edge does not take 443's app traffic, e.g. no
+    domain on that host yet; with the edge as front door, unknown names
+    are passed through to the edge as before).
+  - **Never in the way.** One router per entrypoint group with priority 1
+    (the lowest explicit priority; Traefik reads 0 as "the rule's
+    length"), rule `PathPrefix(/) && !HostRegexp(^[0-9.]+$|:)`. Every
+    other router Kubeify writes has 100 000 or more (installer: 100–200),
+    and TCP routers (TLS passthrough of other servers' names and the
+    panel, the agents' SNI routes) are matched before any HTTP router, so
+    routes, wildcards, path routes, the ACME challenge route, redirects,
+    forwards (n60) and the panel all win. Requests by address (an IP
+    literal as host, or no SNI on the installer's 443) keep Traefik's own
+    404, so the bootstrap port, join and webhook routes and visits by IP
+    answer exactly as before. n60's known case (a path route under
+    another server's wildcard) still answers 404, now with the page.
+  - **Who answers: the agent, inside the Traefik container's own network
+    namespace.** Traefik v3.5 cannot answer with a body by itself (no
+    static-response middleware; `errors` needs a backend), a local plugin
+    would change every edge's static configuration (an edge recreate on
+    every server, n14) and run interpreted Go, and a container per server
+    is the weight we wanted to avoid. A responder in the agent listening on
+    a host address would need a firewall rule (ufw's default deny drops
+    container→host traffic; single-server installs have no mesh address)
+    and would be reachable by every container on the host. Instead the
+    agent opens the listening socket in the Traefik container's network
+    namespace (`setns(2)` from a short-lived thread, `127.0.0.1:9181`,
+    `kubeify_agent::not_found`): only that container can connect, nothing
+    is published, no firewall or network changes, no new container. The
+    process Docker reports must carry the container's ID in its cgroup
+    (the agent shares Docker's PID namespace), otherwise nothing is bound.
+    The cgroup check and the namespace go through one handle on the process
+    (a pidfd on Linux 5.8+, plus its `/proc/<pid>` directory, files opened
+    relative to it), and the bind thread joins that namespace file, so a
+    PID reused in between cannot put the socket elsewhere; the container
+    (ID, PID, namespace) is confirmed again before the route is installed
+    (Sol R1 #10).
+    Bounded: 64 connections at once, 8 KiB heads within 5 s, one request
+    per connection; Traefik rate-limits the catch-all per client (50/s,
+    burst 100).
+  - **Lifecycle.** A container restart gets a new namespace: the agent
+    checks every 5 s (at once after it recreated the edge itself) and binds
+    again; until then, and while the agent restarts (self-update), unknown
+    names answer 502 for a few seconds. The catch-all file
+    (`kubeify-not-found.yml`) is written only after a socket was bound on
+    the host, so an agent that cannot join namespaces (not root, Docker in
+    a VM) leaves Traefik's 404 rather than producing 502s.
+  - **Upgrade.** No static configuration changes: an existing edge is not
+    recreated. After the agent's self-update it binds the socket and
+    uploads the file into the running edge (and writes the installer
+    Traefik's file, which watches its directory); no routing re-push is
+    needed. Full routing applies include the file from then on (it is
+    confirmed like every other object and not pruned).
+  - **Not covered.** A server whose edge serves no domain and forwards
+    nothing (route from any server off, or no mesh) does not listen on
+    80/443 at all and keeps refusing connections: publishing 80/443 there
+    for the page would recreate edges and could collide with a workload
+    publishing those ports. **Kubernetes mode** keeps the cluster Traefik's
+    404: the responder would have to be reachable from the cluster's
+    Traefik pods, and the one agent port pods reach (the HTTP-01 relay on
+    `:8448`) has per-source connection limits that scanner traffic to
+    unknown names would use up, starving certificate challenges. A
+    separate relay port (a firewall exception for pods) plus a catch-all
+    IngressRoute would do it; not now.
+  - **Linked but not serving** (unchanged): a domain whose resource is
+    stopped or has no replicas keeps its router with an empty backend
+    list, so it answers Traefik's `503 Service Unavailable`; one whose
+    environment network is missing also 503; a forward to an unreachable
+    server answers 502/504 (n60). Those names exist, so they do not get
+    "This site doesn't exist".
+
+- <a id="n66"></a>**2026-12-10, spec §12 (information architecture):
+  Overview, a collapsible sidebar and attention dots.** Asked for by the
+  owner. (1) *Overview* is a fifth top-level section, above the spec's
+  four, and the landing page: `/` redirects there, as do sign-in (the
+  default return target), the mark, the org crumb, deleting an org and the
+  not-found page; its chord is `G` then `O`. It summarizes on purpose (the
+  spec's "no repeated information" is about panels that compete, not a
+  home page): counts with health, what needs attention, projects worst
+  first, recent deploys (from the projects' own activity feeds, there is no
+  org-wide one), backups, servers with usage (only with pool read), and
+  updates and certificates; every row links to the page that owns it.
+  (2) *The sidebar* is labeled by default (the 01-mono layout: icon and
+  name in rows, the org's name, the account's name and address) and
+  collapses to the 56px icon rail of variation A, with tooltips naming each
+  item and its chord. The choice is per browser (`data-sidebar` on
+  `<html>`, set by the boot script before first paint, like the theme),
+  toggled by a button at its foot, `[` (a single-key shortcut, so it
+  follows the switch for those) and the palette. Phones keep the tab bar
+  (now five tabs). The API status in the sidebar says nothing while the
+  API answers and "API unreachable" (the dot alone on the rail) when it
+  stops. (3) *Attention*: `GET /orgs/{id}/attention` lists what needs a
+  look — failed/degraded resources and failed latest deploys, deployment
+  requests the caller can decide, offline servers, unhealthy clusters,
+  security updates, pending reboots and failed host update runs, failed or
+  partial latest backups, Kubeify's own backup failing, no mail provider,
+  expired/failed/expiring/not-renewing certificates and a newer Kubeify
+  release — each filtered by the permission of the page that shows it
+  (resource:read / backup:read per resource, the approval rules, pool read,
+  `org:read`, `instance:mail`, `instance:settings`, `instance:update`).
+  Database reads only (no agent round trips), polled every minute by the
+  dashboard. Not included, because the data doesn't exist or isn't cheap:
+  missed backup slots (only audit events; the Backups page shows them),
+  ordinary package updates (always present on a Debian host; the server's
+  Updates tab lists them), destinations failing their connection test,
+  notification channel failures. The sidebar section, the sub-navigation
+  item (Settings' list and its overview rows, where the Instance row adds
+  up the instance's pages) and the tab (Backups, a server, a resource)
+  that lead to an item carry a dot: red for a problem, amber for a
+  warning; the link's name adds "— N items need attention". The dot that
+  used to mark Projects while approvals waited is one of these items now.
+
+- <a id="n67"></a>**2026-12-10, spec §5 "Zero-downtime rolling deploys" (every
+  replacement is health-gated; audit of the paths).** Every path that
+  replaces or restarts running containers, as of this note:
+
+  | Path | Docker mode | Kubernetes mode |
+  |---|---|---|
+  | Image deploy; Dockerfile, Railpack and Git builds | `DockerRollout` with `recreate`: all new replicas start next to the old ones, pass the health gate, take the traffic (aliases, edge backends), then the old ones drain | Deployment `RollingUpdate` |
+  | Compose stacks | the same rollout per service, in dependency order; services publishing ports switch through the edge like apps | refused (n23) |
+  | Redeploy, rollback | rollout with `recreate` | rollout of the release's objects |
+  | Restart | rollout with `recreate`: a surge of all replicas, never stop-all (checked: the old replicas stop only after every new one is healthy) | restart annotation, Deployment `RollingUpdate` |
+  | Variable, file and setting changes | saved only; they ship with the next deploy (a rollout). A database's renewed TLS certificate is written into the running container (`DockerReloadFiles`, no restart) | same |
+  | Scale | healthy replicas of the release are kept; the difference starts behind the health gate or drains | replica count |
+  | Start / stop | nothing runs to protect / stops everything (intended) | same |
+  | Image updates (n68) | a normal deploy | same |
+  | System redeploys | database TLS delivery is a `Redeploy` (stop-first, a database); certificates of app domains are dynamic edge configuration (n14), nothing restarts; re-sealing secrets changes nothing that runs | — |
+  | Host maintenance (Docker/kernel updates, reboots) | a planned outage of that server's workloads (n31; D11 keeps an app on one server); a failed package update puts every changed package back, verified, before the workloads start again (n70) | node drain respects disruption budgets |
+  | Agent self-update | containers keep running (the agent is a host binary) | — |
+  | Raw published-port set changes | the edge is recreated, about a second (n14) | LoadBalancer Service |
+
+  Changes made: (1) a replica **without a health check** must also accept
+  connections on its port (the first published TCP port, else the first
+  declared one) before the switch, at most 60 s; past that the rollout
+  switches anyway and says so in the log (the app may listen elsewhere;
+  failing those deploys would break apps that worked). Before, two seconds
+  of running counted as healthy. That wait runs from the probe helper;
+  when the helper cannot start (its image cannot be pulled on a fresh
+  server, say) the rollout gates on the container running instead and the
+  deploy log says so (Sol review R2 #7); an explicit HTTP or TCP health
+  check still fails the rollout without it. (2) **Stop-first** stays for one-click
+  databases (two servers must never share a data volume) and host-network
+  apps (their replicas hold the host's ports, so a second copy cannot
+  start); it now has its own `stop_old` phase, and the dashboard says why
+  and that a short interruption is expected. Every old replica must be
+  confirmed stopped (Docker reports it gone, or its inspect says
+  `Running: false` and neither restarting nor paused; an inspect without
+  `State` or `Running` counts as unknown, Sol R2) before a new one starts: when a stop fails and the old process lives on, or Docker
+  cannot tell, the rollout fails with `stop_old_failed`, starts nothing
+  and keeps the previous release, saying it is (or may be) still serving
+  (Sol R1 #4). (3) Compose `container_name`
+  is accepted: it becomes another host name of the service on the stack's
+  network (checked against the service names and other `container_name`s),
+  and Kubeify keeps naming the containers, because old and new replicas of
+  a service run side by side during a rollout. (4) Kubernetes Deployments
+  were already `RollingUpdate` with `maxSurge` 25 % (rounded up: at least
+  one extra pod) and `maxUnavailable` 0 %, plus `minReadySeconds: 2`
+  without a readiness probe; a resource that sets `max_unavailable_percent`
+  explicitly keeps its choice. Surge rather than one-at-a-time in Docker
+  mode: the guarantee is the same (never fewer healthy replicas than
+  before), one switch instead of N, at the cost of briefly running twice
+  the replicas (quotas count the desired replicas). Tested by
+  `crates/server/tests/rolling.rs`: a one-replica app under a 20 ms probe
+  loop through its published port for redeploy, restart, a variable
+  change, scaling up and down, an image update and a rollback, and a
+  compose service with a published port and `container_name`; zero failed
+  requests on each.
+
+- <a id="n68"></a>**2026-12-10, spec §5 (automatic image updates, opt-in per
+  resource).** A resource that runs a pulled image by tag (an image
+  source, or compose services pulling images) can watch that tag and roll
+  out a new digest. (1) *Scope*: the tag the **current release** was
+  deployed from (an image changed in the settings but not deployed is not
+  watched: an update never ships an undeployed image); never images pinned
+  by digest, built images (they change with their source), one-click
+  databases (versions change through their settings) or a stopped
+  resource. Compose releases record each service's tag as written
+  (`requested_image`) from this release on; older stack releases need one
+  deploy first. (2) *Checks*: per resource, off by default, every 60
+  minutes by default (5 minutes to 7 days), each next check jittered by
+  ±10 %. The maintenance leader claims due watches (`FOR UPDATE SKIP
+  LOCKED`, the next check moved at once) and queues an
+  `image_update.check` job each, at most 25 per tick. A check is one `HEAD
+  /v2/<repo>/manifests/<tag>` (Docker Hub does not count `HEAD` requests
+  against its pull limit) asking for an index first (the digest `docker
+  pull` records), with the registry credentials a deploy would use; Docker
+  token authentication (`WWW-Authenticate: Bearer`) and Basic are
+  followed; the credentials go only to the registry's exact origin
+  (scheme, host and port) and, across origins, only to the known token
+  service of that registry (`TOKEN_SERVICES`: `auth.docker.io` for
+  `registry-1.docker.io`/`index.docker.io`, `gitlab.com` for
+  `registry.gitlab.com`; GHCR, Quay, GCR/Artifact Registry, ACR and public
+  ECR serve their token endpoint on the registry host); any other realm is
+  asked for an anonymous token, and a refusal says why (Sol review R1 #6,
+  2026-12-10: the earlier "same registrable domain" rule grouped hosts
+  under public suffixes like `co.uk` and other ports of the registry host).
+  A 429 defers the next check by its `Retry-After` (1 h without
+  one), a 5xx by 10 minutes. Requests go through the notification SSRF
+  guard (no loopback, link-local, metadata or Kubeify's own networks unless
+  allowed; no redirects); registries on `localhost` are spoken to over
+  plain HTTP, as the Docker Engine does. (3) *Rolling it out*: a new digest
+  starts a normal `Deploy` through `ops::start` as `system:image-updates`
+  with an `image_update` origin (repository, tag, digest), so freeze
+  windows (the check records "waiting" and tries again at the next
+  interval), allowed sources, runtime policies, quotas, approvals (a
+  deployment request), the health gate and keeping the previous release on
+  failure all apply. It ships **only the watched image change** (Sol
+  review R2 #4, 2026-12-10): its deployment is the **current release's
+  snapshot** (compose file, built images, environment, secrets and
+  settings as deployed; a new release with `source_deployment_id` = that
+  release) with only the watched services re-pinned; nothing is built
+  (`build:` services keep the release's images) and settings saved since
+  but not deployed (another service's pinned image, variables, a staged
+  tag) are not picked up: they ship with the next deploy. The checked
+  digests are pinned (Sol review R1 #3): the snapshot keeps
+  `image_update.{base,pins}` (also through a deployment request's
+  approval), and the deployment pulls `repo:tag@sha256:<checked>`, never
+  what the tag points at by then; the audited `to` digest is the deployed
+  digest. Its job is `deploy.image_update` (Sol review R3 B1), a kind
+  control planes before image updates do not claim: their `deploy.run`
+  worker knows nothing of the pins and would pull the tag (or rebuild a
+  stack) during a rolling upgrade; deployments started when a request is
+  approved use it too. Its deployment request waits as `pending_guarded`,
+  then `approved_guarded` (Sol review R4 K1; migration
+  `20280128120000`, which swaps the state `CHECK` for a `NOT VALID` widened
+  one under `lock_timeout = 5s` so approvals never queue behind it for
+  long; `…120001` validates it and `…120002` moves older open requests,
+  each in its own transaction, Sol R5), states the previous release's
+  approval endpoint (which decides `pending` requests only) and housekeeping dispatcher
+  (which starts `approved` ones only, through `deploy.run`) never match;
+  the API, the UI and notifications show them as `pending` / `approved`,
+  and only upgraded instances approve, start, expire or cancel one. Like
+  `queued_guarded` host runs (n70), this release writes the states at
+  once. During a rolling upgrade the previous release still lists such a
+  request under its stored state and its housekeeping, seeing a finished
+  request, drops its sealed secrets (the request then fails at dispatch,
+  `invalid_snapshot`, and is asked for again by the next check) and may
+  free its idempotency key: neither starts anything. A test runs the
+  previous release's approval and dispatch statements (213fe913) against
+  a guarded request. It runs the **replicas running now** (Sol review R3
+  B3): those of the resource's latest successful deployment that ran
+  containers (the release, or a completed scale, restart or start of it),
+  never a count saved but not deployed; a request also checks this when
+  it is dispatched, under the resource lock (Sol review R4 L1): a scale
+  completed while it waited for approval makes it `stale`
+  (`replicas_changed`, "skipped" on the watch, the digest set released),
+  never a deploy that puts the old count back, and the next check asks
+  again with the count running then. At start, when an approved request
+  is dispatched and again when the deploy job runs, one check applies (Sol
+  review R3 F1): the release it was made from must still be **the**
+  current release (a redeploy of the same snapshot is another release) and
+  still run the checked tags (a single image's settings still name that
+  tag). Otherwise the deployment ends `cancelled` with
+  `configuration_changed` (a request goes `stale` with that code), the
+  release keeps running, the watch shows **skipped**, and the digest set
+  is released: the watch forgets it was started and the skipped request's
+  or deployment's idempotency key is freed, so the next check starts it
+  again against the release running then. The release, the watch's
+  "skipped" and the key happen in the transaction that ends the deployment
+  or request, and only when that transaction ended it (Sol review R4 L2):
+  a crash in between cannot leave the digest set marked as rolled out; a
+  retried deploy job that finds its deployment already skipped and still
+  holding its key frees it. An
+  image update's deployment request keeps `only_if_running`: dispatched
+  after approval onto a resource stopped meanwhile, it is not started; the
+  request goes `stale` (`resource_stopped`, audited
+  `deployment_request.stale`; the digest set is released too). A digest
+  set is started once: when its deploy fails, the next new digest starts
+  another (no retry loop against a broken image); one that never ran
+  (skipped) can start again.
+  The deployments list shows it as "Image update"; `resource.image_update`
+  (images, old and new digests, the deployment) and `resource.image_updates`
+  (settings) are audited, and the deploy notifications name it "image
+  update". (4) *Access*: reading needs `resource:read`; turning it on or
+  changing the interval needs `resource:update` and `deploy:create` (an
+  enabled watch deploys on its own); "Check now" needs `deploy:create` and,
+  with the watch off, only reports whether a new digest exists. Settings
+  show the watched images with their running and latest digests and the
+  last check.
+
+- <a id="n69"></a>**2026-12-10, spec §12 (dashboard): live rollout progress.**
+  The agent reports every rollout phase as structured progress (strategy
+  and reason, old replicas and how many still serve, new replicas and how
+  many passed the health gate, the compose service); the control plane
+  keeps the latest report on the deployment's `roll_out` stage
+  (`StageView.rollout`, pushed over the deployment's event stream like any
+  stage change; agents of earlier releases report phases without counts).
+  The deployment view and the resource panel's deploy summary show the
+  phases as a ruled row (Pull → Start new → Health gate → Switch traffic →
+  Drain old; stop-first: Pull → Stop old → Start new → Health gate →
+  Switch traffic) with the old/new counts beside status dots; the strategy
+  is one sentence (rolling, or stop-first with its reason and "expect a
+  short interruption"; Kubernetes names blue-green and canary). Settings
+  gain an Updates row: the strategy sentence and, for pulled images, image
+  updates (n68).
+
+- <a id="n70"></a>**2026-12-10, spec §9 (host maintenance): automatic security
+  updates.** An opt-in policy installs *security* updates of host packages
+  by itself, with the same run machinery as a person's update (baseline,
+  per-item verification, rollback, `update.succeeded` / `update.failed`).
+  - **Policy and inheritance.** Instance-wide (`PUT /host-maintenance/policy`
+    `auto_security_updates`, `auto_security_include_docker`; off by
+    default), overridden per cluster and then per server
+    (`PUT /clusters|servers/{id}/maintenance-policy`, `null` inherits),
+    field by field, the same server → cluster fallback as maintenance
+    windows. The dashboard has the instance policy (Settings → Security
+    updates) and the server's own choice (its Updates tab); the cluster
+    override is API-only, like cluster windows (n31 (9)). Changing any of
+    them needs `instance:servers` (n31 (3)).
+  - **When.** Only inside an open maintenance window: the host-maintenance
+    leader looks every minute for servers whose policy is on, whose window
+    is open, that have no active run and whose last detection lists
+    security updates. It detects again (fresh package lists) and queues a
+    window run for exactly the security packages, which starts as soon as
+    the group's concurrency allows. A server without a window (its own or
+    its cluster's) is never updated automatically; its Updates tab says so.
+  - **What.** Packages the distribution marks as security updates (apt:
+    from a `-security` suite; dnf: named by a security advisory) of the OS,
+    kernel, WireGuard tools and Tailscale items. The kernel is only staged:
+    n31 (2) stands, nothing reboots automatically, and the pending reboot
+    is shown on the server. Docker and containerd are left out unless the
+    policy also sets `auto_security_include_docker`: their update is the
+    planned outage of n31 (1), and this opt-in replaces the typed server
+    name a person gives. Because Docker's own repository does not mark
+    security releases, an included Docker/containerd item is updated in
+    full. k3s, Traefik and the agent are never part of it.
+  - **Checked again before it runs** (Sol R1 #1, R2 #2). A queued
+    automatic run is checked when the leader dispatches it and again by the
+    worker right before each item while the host is still unchanged: the
+    agent must run guarded updates (below), the policy that applies now
+    must still be on, still include Docker for a Docker/containerd item,
+    every other package must still be listed as a security update by the
+    latest detection, and the window it was planned for must still be open
+    (a person's window run: some window open). Otherwise it is cancelled
+    with the reason (`agent_outdated` / `policy_changed` / `window_closed`,
+    shown on the server's Updates tab, audited `host_update.invalidated`)
+    and its package set may be tried again in a later window. What that
+    last check decided goes into the agent command, never an earlier
+    capture: refuse a runtime change (automatic without Docker) and a
+    **write deadline**, the open window's end (none for a person's run
+    started outside a window). The deadline bounds the **start of the
+    actual change** (Sol R3 P1): the agent resolves the transaction, saves
+    rollback packages, **downloads the transaction's packages into the
+    package manager's cache** (apt `--download-only`, dnf `install
+    --downloadonly`; Sol R4 P1), then takes the package manager's lock
+    (apt: it holds dpkg's `lock-frontend` itself, and its apt commands run
+    with apt's own locking off, so apt never waits for a lock after the
+    check; dnf: rpm's lock cannot be held across dnf, so the agent waits
+    until it is free), checks dpkg's state and that the installed packages
+    did not change (below), checks that the drain can run and nothing was
+    cancelled, checks the deadline, and only then reports `write_started`
+    and begins (drain, packages). The install reads the cache only (apt
+    `--no-download`, dnf `-C`), so no download happens after the deadline
+    check. *Residual*: dnf only saw rpm's lock free and cannot hold it, so
+    another rpm client can still start between the check and dnf's own
+    lock (dnf then waits for it); a package the repository changed between
+    the download and the install is not in the cache, so the install fails
+    before changing anything rather than fetching it; dnf 4 may still read
+    a local (`file://`) repository under `-C`, which is not a download. A lock still held by another program at the deadline, a
+    deadline passed while waiting, or a cancellation before that point
+    answers `window_closed` / `cancelled` with the host untouched and
+    `write_started` never recorded; the run is cancelled the same way.
+    Without a deadline the lock is waited for up to 5 minutes
+    (`package_manager_busy`). The run log names both. A step marked running is not a change that began: each
+    package step records whether its command started writing (`wrote`,
+    from the command's `write_started_at`); a step resumed after an
+    interruption re-attaches to a command that wrote, and stops one still
+    pending or running without a write (cancel, wait for its answer) so it
+    is checked again and sent as a new command. A run that started
+    changing the host is never interrupted (n31 (6)); later items carry no
+    deadline. **Clock sync is required**: the deadline is a wall-clock
+    time (Unix seconds) set by the control plane and compared with the
+    agent's clock, so both must run NTP (systemd-timesyncd, chrony); an
+    agent clock that is behind by *n* minutes can begin a write up to *n*
+    minutes after the window closed, one ahead refuses early. The agent's
+    documentation lists it with the host prerequisites.
+  - **The Engine in any packaging** (Sol R1 #2, R2 #3). Docker's own
+    packages, the distributions' (`docker.io`, `docker-cli`,
+    `docker-buildx`, `moby-*`) and the runtime under them (`containerd`,
+    `containerd.io`, `runc`) are the Docker/containerd items, never OS
+    packages. Because a quiet update can still pull one of them in as a
+    dependency, the agent resolves every forward update first (`apt-get
+    -s`, `dnf --assumeno`, under `LC_ALL=C`): an automatic run without the
+    Docker opt-in refuses it before any change (`runtime_change_refused`);
+    with the opt-in, and for a person's run, the server's workloads drain
+    around it like a Docker item and the runtime packages are saved and
+    restored with the rest on failure. Reading the transaction fails
+    closed: apt's rows must add up to its summary line, dnf sections and
+    rows must be ones Kubeify knows (dnf 4's `replacing NAME.ARCH` rows
+    lose the architecture suffix; fixtures of apt, dnf 4 and dnf 5 are
+    tested), anything else is `transaction_unresolved` with nothing
+    changed. The install then commits exactly that transaction: every
+    package pinned (apt `NAME=VERSION`, dnf `NAME-EVR.ARCH`), recommends
+    and weak dependencies off, apt with `--no-remove` unless the resolution
+    removed something and never `--allow-change-held-packages`; new
+    dependencies are marked automatic again. Because the repository can
+    still change between resolving and installing, the agent compares the
+    runtime packages' installed versions before and after: one that
+    changed without being allowed (any, for a refused run) fails the update
+    (`runtime_changed`) and is restored with the rest.
+  - **Removals and exact rollbacks** (Sol R3 B2, P2). The resolved
+    transaction can remove packages (an obsoleting or conflicting
+    package). An **automatic run refuses any removal** before any change
+    (except an older kernel pruned past `installonly_limit`, below;
+    `removal_refused`; a `replacing` row of a package the transaction
+    also installs is its old version, not a removal). A person's run lists
+    the removals in its log and goes ahead only when the agent saved a
+    package file of every removed package's installed version
+    (`removal_unrestorable` otherwise: nothing changed, the admin updates by
+    hand if the removal is intended; there is no "accept the risk" switch
+    in the dashboard). Before the first write the agent snapshots every
+    installed package **by name and architecture** (`dpkg-query`, `rpm
+    -qa`; `libssl3t64` amd64 and i386 are two packages) and afterwards
+    compares: what changed is the update's real transaction (also reported
+    as changes: a new package has no "from", a removed one no "to"), and
+    anything outside the resolved transaction fails it
+    (`runtime_changed`, `removal_unexpected`, `transaction_changed`). A
+    rollback — the agent's own after a failure, or the control plane's
+    after its verification failed — restores **each changed package
+    explicitly**: an upgraded one to its exact earlier version
+    (`--allow-downgrades` / `dnf downgrade`, never `--only-upgrade`, which
+    skips missing packages and exits 0), a removed one reinstalled from its
+    saved file or the exact repository version, a newly installed one
+    removed; each restore transaction is simulated first and not run when
+    it would change any other package. Then the agent **verifies** the
+    package set against the snapshot and reports `rolled_back` only when
+    every package matches; otherwise `rollback_incomplete` lists each one
+    (`name:arch expected …, found …`) and the run fails with that code.
+    The control plane's rollback carries the earlier state per package and
+    architecture (`restore`), and is attempted even when a package is
+    missing now (it is not rejected as "not installed"). A resumed apply
+    reports and restores against its first attempt's snapshot (kept with
+    the run's saved packages for 7 days).
+  - **The baseline is taken under the lock** (Sol R4 K2). The agent
+    snapshots the installed packages, resolves its transaction, saves and
+    downloads, then takes the package manager's lock and snapshots again:
+    when anything changed in between (`unattended-upgrades`, a person's
+    `apt upgrade`), it releases the lock and resolves again, at most three
+    times in all, then fails `state_changed` with the host untouched. The
+    snapshot taken under the lock by the attempt that writes is the
+    rollback baseline (saved with the run only once it reports
+    `write_started`), so a rollback never attributes another program's
+    update to this run and never undoes it.
+  - **Installed state is a set of versions** (Sol R4 K3). Per name and
+    architecture the snapshot holds every installed version: install-only
+    RPMs (kernels, `installonly_limit`) have several. A transaction's
+    `Removing` rows — including a kernel dnf prunes past the limit — are
+    removals; a `replacing` row is the old version of a package the
+    transaction installs (an upgrade) unless nothing installs that package
+    (obsoleted: a removal). Changes are reported per version for such a
+    package (`from` only: removed; `to` only: added), the control plane's
+    `restore` carries both the earlier and the updated version, and the
+    rollback puts a pruned kernel back beside the others and removes the
+    new one; verification compares the sets. Only the versions a
+    transaction replaces or removes are saved (not every installed
+    kernel). An automatic run may remove exactly one kind of package: an
+    older kernel pruned past `installonly_limit` (otherwise every kernel
+    security update on an RHEL-family host at its default limit would be
+    refused); like any removal it needs that kernel's package file saved
+    first (`removal_unrestorable` otherwise; repositories that dropped the
+    old kernel make the update a person's job).
+  - **dpkg states** (Sol R4 K4). Only a fully installed package (`ii`, or
+    held `hi`, without the reinstall-required flag) counts as installed at
+    its version; half-installed, unpacked, half-configured or
+    triggers-pending packages are listed with their state, so a restore
+    that unpacked the old version but failed to configure it is
+    `rollback_incomplete`, never `rolled_back`. The other way round (Sol
+    R5): a version the rollback must take away counts as present in any
+    state (`1.0-1 [unpacked]` is still `1.0-1`, compared by the version
+    itself), so a partly installed new package is removed, never taken as
+    already gone. Held packages stay in the
+    snapshot. Because apt runs with its own locking off under the agent's
+    lock, which also skips apt's "dpkg was interrupted" check, the agent
+    checks under the lock itself: a journal in `/var/lib/dpkg/updates/` or
+    anything `dpkg --audit` lists refuses the update (`dpkg_interrupted`,
+    host untouched; run `dpkg --configure -a`), and a restore is not
+    attempted while the journal is pending. apt's `Conf` rows are read
+    with the rest of the simulation: one for a package the transaction
+    does not install (left unpacked earlier) refuses it
+    (`transaction_unexpected`), and in a restore it is an extra change.
+  - **One restore transaction** (Sol R4 L5). Install (an exact version: a
+    saved file or the repository's), downgrade and removal are resolved
+    together: apt in one `apt-get install` (`NAME=VER` / files, `NAME-`);
+    dnf 4 through a `dnf shell` script (`install …`, `remove …`, `run`),
+    dnf 5 through `dnf do --action=install … --action=remove …`, both with
+    `installonly_limit=0` so nothing is pruned (checked in AlmaLinux 9
+    and Fedora 42 containers with a package at its install-only limit).
+    The simulated transaction must do exactly the plan — each install at
+    its version and architecture, each removal, a `replacing` row only for
+    the old version of a package put back, `Conf` only for a package put
+    back — or nothing runs.
+  - **Process groups.** Package-manager processes run in their own
+    process group; a command that exceeds its own timeout (45 minutes for
+    a package operation) is killed with the whole group, so no maintainer
+    script keeps running on its own.
+  - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
+    agent support, advertised as the capability `host_update_guarded`; an
+    older agent ignores the new command fields. Automatic runs start only
+    on servers whose agent has it (the Updates tab says "update the agent
+    to enable automatic security updates"; a queued run for an agent that
+    lost it is cancelled `agent_outdated`); a person's plan on such a
+    server says what the older agent does not do. Runs are queued as
+    `host_update.guarded` jobs, a kind older control planes do not claim
+    (workers claim only kinds they have handlers for), so during a rolling
+    upgrade an older worker never sends a guarded run's apply without the
+    refusal and deadline; `host_update.run` jobs an older leader queued are
+    still run by the new worker. **Automatic runs wait as
+    `queued_guarded`** (Sol R3 B4), a run state the previous release's
+    leader never reads: it lists and starts only `scheduled` / `queued`
+    runs (`state IN ('scheduled', 'queued')`, checked against its query at
+    213fe913), so after a failover to an older leader an automatic run just
+    waits until an upgraded instance leads again (and is cancelled
+    `window_closed` if its window ends first). The migration widens the
+    state `CHECK` and adds a unique index covering the new state, so an
+    older instance still cannot queue a second run on that server (its
+    `ON CONFLICT DO NOTHING` insert is its "a run is active" answer). This
+    deliberately writes the new value in the release that adds it
+    (docs/migrations.md asks for N+1): the point is that the previous
+    release does not match it; it shows such a run with its raw state and
+    cannot cancel it (an upgraded instance can). The API shows it as
+    `queued`. A person's runs still wait as `scheduled` / `queued`: an
+    older leader may start one as a `host_update.run` job, which an older
+    worker runs with the older release's safeguards — the ones that
+    release offered when the person confirmed the plan.
+    **Downgrading the control plane** (Sol R4 L3): a `queued_guarded` row
+    is invisible to the previous release's scheduler and cancel path, but
+    its entry in the unique index still keeps that release from queueing
+    any run on the server. Before rolling back to a release without it,
+    turn automatic security updates off and cancel the waiting automatic
+    runs; when the older release already runs, cancel them in SQL (`UPDATE
+    host_update_runs SET state = 'cancelled', cancel_requested_at =
+    coalesce(cancel_requested_at, now()), finished_at = now(), error_code
+    = 'downgraded' WHERE state = 'queued_guarded'`; such a run never
+    changed the host). Both are in `docs/install.md` (Rollback). The
+    migration builds its two partial indexes in its transaction, not
+    `CONCURRENTLY`: `host_update_runs` holds one row per update or reboot
+    run (hundreds, not millions), so the build holds the table's lock for
+    milliseconds, and only host-maintenance writers wait. Its locks are
+    bounded (Sol R5): it runs with `lock_timeout = 5s`, so behind an open
+    transaction it gives up after 5 s instead of queueing the leader's
+    writes, and the migration runner tries it again (for up to 2 minutes);
+    the widened `CHECK` is added `NOT VALID` and validated by the next
+    migration (`20280125120001`, SHARE UPDATE EXCLUSIVE, writes go on).
+  - **Once per set.** The run's package set (names and target versions) is
+    recorded per server; a set that was tried (failed, rolled back,
+    cancelled) is not tried again automatically, so a broken update does
+    not loop window after window. The Updates tab names the failed run; a
+    person updates by hand, and a new candidate version makes a new set.
+  - **Record.** The run carries `plan.automatic = true`, a system audit
+    entry `host_update.auto_request` (packages, affected resources) and the
+    notification `update.automatic` (group `update`, server pool readers).
+  - **Prominence.** The server's Updates tab leads with "N security updates
+    pending" and what happens to them (installed in the next window, or
+    waiting for a person). The attention list ([n73](#n73)) reads
+    `hostmaint::auto::pending_security_updates` (servers with pending
+    security updates or a pending reboot; callers check pool read access).
+
+- <a id="n71"></a>**2026-12-10, spec §9 / §10 (dependency updates): image
+  vulnerability scanner.** Deployed images are scanned with **Trivy**,
+  pinned by digest (`kubeify_core::vulnscan::TRIVY_IMAGE`, `ghcr.io`, no
+  Docker Hub rate limit), run by the agent on the server that has the image
+  (`ImageScan`, capability `image_scan`). Trivy over Grype: one tool covers
+  OS packages and language dependencies (Python, Node, Go binaries, Java
+  archives, …) from an OCI-distributed database, works fully offline once
+  the database is local, and its JSON report is stable (schema 2).
+  - **Isolation.** The agent saves the image from the local Engine by ID
+    into its root-only state directory and runs the scanner with no
+    network, no capabilities, `no-new-privileges`, a read-only root and the
+    database read-only; the Docker socket is never mounted. Only the
+    database refresh (`kubeify-vulndb` volume) has network, and it parses
+    no image. The report (tens of MB for large images) is reduced to a
+    summary on the server; only the summary is sent.
+  - **Database.** Refreshed when older than a day, before a scan. About
+    2 GB per server; Trivy's separate Java database (about 1.5 GB) is
+    downloaded only the first time an image has Java archives. A download
+    needs 4 GB free on Docker's data root and a scan the image's size plus
+    1 GB free in the agent's state directory.
+  - **Offline / air-gapped.** A server that cannot pull the scanner or
+    download the database scans with the database it already has; without
+    one the scan is `unavailable` (with the reason), never an error and
+    never a deploy failure. Offline servers and full disks are
+    `unavailable` too. Scans run only on agents announcing
+    `image_scan_platform` (reports that name the platform image scanned);
+    an agent with only `image_scan` (an earlier one) is never asked and its
+    images show `unavailable` with reason `agent_outdated` ("Scanner needs
+    a newer agent"), not `failed` (Sol review R2 #1). The last good results
+    stay visible.
+  - **Platform.** Results are keyed by the **platform image a server
+    runs**, not the reference's digest (Sol review R1 #9, R2 #6,
+    2026-12-10): a multi-platform index digest is a different image on
+    amd64 and arm64 servers, and on two servers of one architecture
+    (arm/v6 and arm/v7, amd64 v2/v3). The agent inspects the image with
+    the Engine API's `manifests=1`: on the **containerd image store** it
+    picks the platform manifest whose containers run on the server (else
+    the only one present of the server's platform; several candidates and
+    none in use: `failed`, not guessed), exports exactly that platform
+    (`GET /images/{id}/get?platform=…`, Engine API 1.48+; the archive must
+    hold one image) and keys the results by that **platform manifest
+    digest**; on the **classic store** the local image is one platform, is
+    exported by ID and keyed by its **image ID** (config digest). Which
+    store and API the Engine has is **read, not inferred** from fields an
+    inspection lacks (Sol review R3 F5: below API 1.48 both `Descriptor`
+    and `Manifests` are missing, also on the containerd store): before the
+    first image the agent reads `/version` (`ApiVersion`) and `/info`
+    (`DriverStatus` driver type `io.containerd.snapshotter.*` = containerd
+    store). The containerd store below API 1.48 is `unavailable` ("update
+    Docker"); with 1.48+ an image listing no available platform image is
+    `failed`. The command names the server's platform
+    (`linux/arm64`); an image of another platform is `failed`. Requests
+    are per image digest and server (`image_scan_targets`, which point at
+    the results, `image_vuln_scans` by `scan_key`); a resource shows what
+    its server's latest scan of each image found.
+  - **Engine reads are bounded** (Sol review R3 F3, R4 F3): every Engine
+    answer a scan reads (the image inspections, `/version`, `/info`) comes
+    through one client: JSON answers at most 8 MiB, error messages cut at
+    64 KiB, the answer's headers within 60 s and every later part within
+    60 s, all of it stopped on cancellation. An image export writes at
+    most twice the image's size plus 1 GiB (or the command's
+    `export_max_bytes`) and stops when Docker sends nothing for 60 s; the
+    partial archive is removed. Docker not answering (or not in time),
+    also for the first inspection of an image, is `unavailable`
+    (`docker_unavailable`), not a failed image; an image the Engine does
+    not have (404) is `failed`.
+  - **Limits.** One scan at a time per server (the agent's lock and the
+    control plane's per-server queue), at most four images per command,
+    1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
+    workloads win under load. A claimed batch is stored with its members
+    as claimed (`image_scan_batches`: digest, reference, request
+    generation) until its outcomes are stored: its ID is the agent
+    command's idempotency key, so a new leader resumes the same command
+    with the same members, and a different batch never reuses another's
+    result (Sol review R1 #8). Every new request, or one under another
+    repository name for the same digest, is a new generation: a batch's
+    outcome clears only the generation it claimed, so the newer request
+    scans again (Sol review R2 #5).
+  - **Docker mode only** (**deviation**): images of Kubernetes deployments
+    are not in a Docker Engine the agent can save from (they live in the
+    cluster's container runtime); their Security tab says so. The control
+    plane's own images are not scanned yet (left for later: they are
+    pinned by the release and updated with Kubeify itself).
+
+- <a id="n72"></a>**2026-12-10, spec §9 / §11 (dependency updates): scan
+  results, retention and actions.**
+  - **When.** After every successful deploy, redeploy or rollback (in the
+    background: the deploy is never delayed or failed by it; an image
+    scanned within the last hour is not scanned again), every running image
+    again after the policy's interval (default 24 hours, 6–720; new CVEs
+    are published against unchanged images), and on request (Security tab,
+    `POST /resources/{id}/vulnerabilities/scan`, `resource:operate`).
+    Scanning is on by default and can be turned off for the instance
+    (`PUT /vulnerability-scanning/policy`, `instance:servers`).
+  - **What is kept.** Per image digest and server, the latest scan's
+    outcome (`image_scan_targets`: state, reason, error, requests); per
+    platform image (`image_vuln_scans`, see [n71](#n71)): its platform and
+    local image ID, the last scan's time, scanner version and database
+    date, counts
+    by severity (all and fixable) and the 50 most severe findings (package,
+    installed, fixed version, ID, title, advisory link), most severe first
+    and fixable first within a severity. A vulnerability counts once per
+    image even when several packages carry it; it is fixable when any of
+    them has a fixed version. A rescan replaces the row, **unless its
+    vulnerability database is older** than the stored results' (Sol review
+    R4 L6): servers refresh their databases independently, and a lagging
+    one could otherwise bring back fixed findings, hide new ones and reset
+    what resources were told. The agent reports the database's build time
+    (`trivy version --format json`, `VulnerabilityDB.UpdatedAt`) with every
+    batch; a result is stored when its database is as new or newer
+    (results of an unknown database age never replace dated ones), and an
+    ignored one changes nothing but its server's target state (logged).
+    Announcements (below) follow only a stored result; an ignored scan
+    still links its image to the stored results, so a resource on that
+    server that was not told of the stored findings is told of them then
+    (Sol R5: otherwise a server that ran the image later, with a lagging
+    database, never announced it to its resources). Images no current
+    release runs are deleted 30 days after their last scan (a rollback
+    target scanned again on deploy), and results nothing points at with
+    them, so the tables follow what runs, not history.
+  - **Events.** `vulnerability.found` (group `vulnerability`, resource
+    readers; error severity when a critical one is fixable) on each
+    resource whose current release runs that platform image (its server's
+    latest scan of the image found it), naming the image as that resource
+    references it (the same digest can
+    be pulled through another org's private repository name; Sol review R1
+    #5), when a scan finds
+    fixable critical or high vulnerabilities that were not announced **to
+    that resource** for that platform image (a fingerprint of the fixable
+    critical/high IDs per resource and platform image,
+    `image_vuln_announcements`, claimed in the transaction that records and
+    notifies; Sol review R3 F2: a fingerprint shared by every server kept
+    the resources of a server that ran the image later from ever hearing of
+    it; a scan without such findings resets them), with a
+    system audit entry. Medium and lower are shown, not announced.
+  - **Indicators.** The canvas tile (and the phone list) shows "N fixable
+    vulnerabilities" with the worst severity when the release's images have
+    fixable critical or high ones; `vulnscan::fixable_critical_high` lists
+    them per resource of one org for the caller (`resource:read`), from one
+    org-scoped query that sums the distinct images of each release (a
+    compose release's images are its services'); the attention list
+    ([n73](#n73)) and the resource's Security tab dot read it.
+  - **Fixing.** The Security tab's action is a normal rolling deploy of the
+    current configuration: **Rebuild with updated base** for built images
+    (git, Dockerfile, Railpack, compose services with `build`) sends
+    `refresh_base`: every `FROM` is resolved from its registry again and no
+    layer cache is used (the build cache is refreshed, not imported);
+    **Redeploy latest image** for image sources is a plain deploy, which
+    resolves the tag to a digest again. Deploy controls (approvals, freeze
+    windows, policies) apply as to any deploy; the new release is scanned
+    when it is up.
+
+- <a id="n73"></a>**2026-12-10, spec §12 (dashboard): security findings in
+  "needs attention".** The attention list ([n66](#n66)) now also carries
+  the batch's security signals, under the same per-page permission filter:
+  - `image_vulnerabilities` (Projects; `resource:read`): a resource whose
+    current release's images have fixable critical or high
+    vulnerabilities ([n71](#n71), [n72](#n72)). A problem (red) when a
+    fixable critical one is among them, otherwise a warning (amber);
+    `count` is fixable critical + high, `detail` the worst. It links to,
+    and dots, the resource's Security tab (also in the canvas panel).
+    Images not scanned yet, unscannable or Kubernetes-mode count as
+    nothing.
+  - `image_update_failed` (Projects; `resource:read`, a warning): an
+    enabled image update watch whose last check ended in `error`
+    ([n68](#n68)); links to the resource's Settings, where the watch and
+    its message are. A deploy the watch started that fails is already
+    `deploy_failed` / `resource_failed`, so it is not listed twice.
+  - `auto_security_update_failed` (Servers; pool read, a problem): the
+    server's newest finished run failed or was rolled back and the
+    automatic security updates policy started it (`plan.automatic`,
+    [n70](#n70)); listed instead of `host_update_failed`, saying the same
+    packages are not tried again automatically. Links to the server's
+    Updates tab.
+  - `security_updates` / `reboot_required` count through
+    `hostmaint::auto::pending_security_updates`, the packages automatic
+    updates act on (`security` set in the last detection), so the
+    dashboard and the policy never disagree on what is pending.
+  Not listed: images that were scanned and have only medium or lower
+  findings, failed scans (the Security tab says why), and per-org
+  vulnerability totals (the Overview lists per resource).
+  *Cost* (Sol review R1 #11, 2026-12-10): the dashboard polls this list, so
+  each signal stays one small query: vulnerabilities are summed in SQL for
+  the requested org only (counts and IDs, no snapshots; indexes
+  `resources_org_live_idx`, `deployment_requests_org_pending_idx`);
+  `approvals_waiting` is one query of the org's pending requests the
+  caller neither made nor decided, checked in memory, and skipped without
+  a query for callers holding no `deploy:approve` grant in the org.
+
+- <a id="n74"></a>**2026-12-10, spec §12 (dashboard): ruled controls and the
+  sign-in canvas, second pass on [n64](#n64).** The owner found the sign-in
+  controls generic and the canvas side too empty. (1) *Ruled controls*, on
+  the signed-out pages only for now (`data-controls="ruled"` on the auth
+  frame; the rules live in the kit's own stylesheets under that scope):
+  a field is one squared cell holding its label (12px, secondary), value,
+  hint and error; stacked fields share their rules, so a form reads as one
+  ruled block; the field being typed in gets a 2px ink frame, an invalid
+  one a red edge. A one-time code is six columns split by hairlines inside
+  its cell. Buttons are squared; a full-width button is a 48px bar with the
+  label on the left edge and a trailing hint: the Enter key on a form's
+  submit (an arrow on touch screens) and an arrow on anything that moves
+  on. Passkeys and providers are ruled rows under "or" instead of a second
+  stack of boxed buttons. Password fields say "Caps Lock is on" at their
+  end. Labels stay sans and sentence case (mono remains for values). (2)
+  *The canvas side* sets the instance's address as display type fitted to
+  the canvas width (Geist Mono's 0.6em advance, 1.75–6rem) with Version,
+  Connection (HTTPS, or HTTP flagged as not encrypted, read from the
+  browser's own URL) and Hosting ("Self-hosted") under a hairline; nothing
+  else about the instance is shown, and on phones it folds into a footer
+  line. The address is the one thing the canvas is there to say. A second
+  treatment, four decorative resource tiles in the canvas's own style, was
+  tried side by side and rejected by the owner: made-up tiles on a sign-in
+  page look like someone else's project.
+
+- <a id="n75"></a>**2026-12-10, spec §9 (dependency updates): automatic image
+  scans can be turned off in the configuration, and test harnesses do.**
+  `deploy.auto_image_scans` (default `true`, so installations behave as
+  before) decides whether the server requests scans on its own, after each
+  successful deploy and on the scanning policy's schedule ([n72](#n72)).
+  Off, only scans asked for from the dashboard or the API (`Scan again`)
+  run; retention of old results is unchanged. The Rust test harness, the
+  web e2e backend and the core-flows runtime set it to `false`: every test
+  that deployed through a real agent otherwise started a Trivy pull and a
+  ~2 GB database download into the `kubeify-vulndb` volume, which CI's
+  leftover check (rightly) reported. It is a configuration key, not a
+  second policy switch in the dashboard: the policy stays the one place an
+  admin turns scanning on and off. The agent's scanner test removes a
+  database volume it created unless `KUBEIFY_TEST_KEEP_VULNDB=1`.

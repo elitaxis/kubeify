@@ -60,7 +60,7 @@ test("Servers lists clusters with their status, one click from each", async ({ p
   await expect(row).toContainText("Degraded, 2 of 3 nodes ready")
   await expect(page.getByRole("button", { name: "Import cluster" })).toBeVisible()
   await expect(page.getByRole("button", { name: "Create cluster" })).toBeVisible()
-  // The sidebar keeps its four sections: clusters live under Servers.
+  // The sidebar keeps its five sections: clusters live under Servers.
   const nav = page.getByRole("navigation", { name: "Main" })
   await expect(nav.getByRole("link", { name: "Clusters" })).toHaveCount(0)
   await review(page, "servers-with-clusters", shots)

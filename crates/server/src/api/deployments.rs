@@ -54,6 +54,54 @@ pub struct StageView {
     pub finished_at: Option<String>,
     /// Last message.
     pub message: String,
+    /// `roll_out` only: the rollout as the agent reports it (live while it
+    /// runs, the last report afterwards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutProgress>,
+}
+
+/// A rollout's live state (the `roll_out` stage of a deployment).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RolloutProgress {
+    /// How running replicas are replaced: `rolling` (new replicas pass the
+    /// health gate before old ones stop), `stop_first` (old replicas stop
+    /// first; see `reason`), or in Kubernetes mode `blue_green`/`canary`.
+    #[serde(default)]
+    pub strategy: Option<String>,
+    /// Why `stop_first`: `database` (one server per data volume) or
+    /// `host_network` (replicas hold the host's ports).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Current phase: `pull`, `pre_deploy`, `stop_old`, `start`, `health`,
+    /// `switch`, `post_deploy`, `drain`, `healthy` (done). Absent until the
+    /// agent reports.
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// The phase's last message.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Compose stacks: the service rolling out now.
+    #[serde(default)]
+    pub component: Option<String>,
+    /// Compose stacks: its position (1-based) and the number of services.
+    #[serde(default)]
+    pub service_index: Option<u32>,
+    /// Compose stacks: the number of services.
+    #[serde(default)]
+    pub service_count: Option<u32>,
+    /// Replicas of the previous release when the rollout started (kept
+    /// ones included).
+    #[serde(default)]
+    pub old_total: Option<u32>,
+    /// Of those, still serving.
+    #[serde(default)]
+    pub old_serving: Option<u32>,
+    /// New replicas this rollout starts.
+    #[serde(default)]
+    pub new_total: Option<u32>,
+    /// Of those, past the health gate.
+    #[serde(default)]
+    pub new_healthy: Option<u32>,
 }
 
 /// A deployment.
@@ -232,6 +280,12 @@ pub struct TriggerRequest {
     /// audited with the reason).
     #[serde(default)]
     pub override_freeze: bool,
+    /// Deploy only: rebuild against updated base images — every base image
+    /// is resolved from its registry again and no cached layers are used
+    /// (a build's own cache is refreshed). Image sources ignore it: a
+    /// deploy always resolves their tag again.
+    #[serde(default)]
+    pub refresh_base: bool,
 }
 
 /// An optional JSON body (empty = defaults).
@@ -336,6 +390,7 @@ macro_rules! trigger_endpoint {
                     idempotency_key: req.idempotency_key,
                     reason: req.reason,
                     override_freeze: req.override_freeze,
+                    refresh_base: req.refresh_base && matches!($trig, Trigger::Deploy),
                     ..Request::new($trig)
                 },
             )

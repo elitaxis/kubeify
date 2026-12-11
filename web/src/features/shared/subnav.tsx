@@ -3,6 +3,9 @@
 import Link from "next/link"
 import { usePathname } from "next/navigation"
 import type { ReactNode } from "react"
+import { attentionLabel, type AttentionMark } from "@/components/shell/attention"
+import { useAttentionEntries } from "@/components/shell/attention-context"
+import { AttentionDot } from "@/components/shell/sidebar-nav"
 import { currentItem, type SubnavGroup } from "@/features/settings/nav"
 import styles from "./subnav.module.css"
 
@@ -11,11 +14,18 @@ import styles from "./subnav.module.css"
 // one never show on phones, because their index lists the same places itself (the Settings overview).
 export function SubnavBody({ label, groups, children }: { label: string; groups: readonly SubnavGroup[]; children: ReactNode }) {
   const pathname = usePathname()
-  const current = currentItem(
-    groups.flatMap((group) => group.items),
-    pathname,
-  )?.href
+  const items = groups.flatMap((group) => group.items)
+  const current = currentItem(items, pathname)?.href
   const indexGroup = groups.findIndex((group) => group.phoneIndex === pathname)
+  // Each entry marks the item its page belongs to (the same longest match as the current item).
+  const entries = useAttentionEntries()
+  const marks = new Map<string, AttentionMark>()
+  for (const entry of entries) {
+    const owner = currentItem(items, entry.href.split(/[?#]/)[0] ?? entry.href)
+    if (!owner) continue
+    const before = marks.get(owner.href)
+    marks.set(owner.href, { tone: before?.tone === "danger" || entry.tone === "danger" ? "danger" : "warning", count: (before?.count ?? 0) + 1 })
+  }
   return (
     <div className={styles.body} data-subnav-shell="" data-index={indexGroup >= 0 || undefined}>
       <nav aria-label={label} className={styles.nav}>
@@ -29,13 +39,17 @@ export function SubnavBody({ label, groups, children }: { label: string; groups:
                 </p>
               ) : null}
               <ul aria-labelledby={group.label ? id : undefined} className={styles.list}>
-                {group.items.map((item) => (
-                  <li key={item.href}>
-                    <Link href={item.href} className={styles.link} aria-current={item.href === current ? "page" : undefined}>
-                      {item.label}
-                    </Link>
-                  </li>
-                ))}
+                {group.items.map((item) => {
+                  const found = marks.get(item.href) ?? null
+                  return (
+                    <li key={item.href}>
+                      <Link href={item.href} className={styles.link} aria-current={item.href === current ? "page" : undefined} aria-label={found ? attentionLabel(item.label, found) : undefined} data-attention={found ? found.tone : undefined}>
+                        {item.label}
+                        <AttentionDot mark={found} />
+                      </Link>
+                    </li>
+                  )
+                })}
               </ul>
             </div>
           )

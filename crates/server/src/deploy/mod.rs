@@ -30,6 +30,7 @@ pub mod build;
 pub mod controls;
 pub mod dedication;
 pub mod git;
+pub mod image_updates;
 pub mod job;
 pub mod ops;
 pub mod placement;
@@ -55,7 +56,7 @@ use crate::jobs::Instrumented;
 use crate::metrics::Metrics;
 use crate::state::AppState;
 
-pub use job::{DeployHandler, DeployJob, TeardownHandler, TeardownJob};
+pub use job::{DeployHandler, DeployJob, ImageUpdateDeployJob, TeardownHandler, TeardownJob};
 
 /// The user-facing message of a refused managed-registry image.
 pub(crate) fn registry_refusal(e: &kubeify_core::Error) -> String {
@@ -70,14 +71,22 @@ pub fn register(
     state: &AppState,
     metrics: &Arc<Metrics>,
 ) -> Result<(), DbError> {
+    let deploy = DeployHandler {
+        state: state.clone(),
+    };
+    registry.register(Instrumented::new(deploy.clone(), metrics.clone()))?;
     registry.register(Instrumented::new(
-        DeployHandler {
+        job::ImageUpdateDeployHandler(deploy),
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        TeardownHandler {
             state: state.clone(),
         },
         metrics.clone(),
     ))?;
     registry.register(Instrumented::new(
-        TeardownHandler {
+        image_updates::ImageCheckHandler {
             state: state.clone(),
         },
         metrics.clone(),
@@ -160,6 +169,101 @@ pub fn set_stage(stages: &mut Value, stage: Stage, state: StageState, message: O
                 s["message"] = Value::String(m.to_owned());
             }
         }
+    }
+}
+
+/// Rollout phases the agent reports (`stage` of its progress JSON), in
+/// order; `stop_old` only for stop-first rollouts.
+pub const ROLLOUT_PHASES: &[&str] = &[
+    "pull",
+    "pre_deploy",
+    "stop_old",
+    "start",
+    "health",
+    "switch",
+    "post_deploy",
+    "drain",
+    "healthy",
+];
+
+/// Merges `update` (an object) into the `rollout` object of the `roll_out`
+/// stage: the live rollout view (phase, strategy, old/new replica counts;
+/// see `StageView::rollout`). Keys set to `null` are removed.
+pub fn set_rollout(stages: &mut Value, update: &Value) {
+    let (Some(list), Some(update)) = (stages.as_array_mut(), update.as_object()) else {
+        return;
+    };
+    let key = serde_json::to_value(Stage::RollOut).unwrap_or(Value::Null);
+    for s in list.iter_mut() {
+        if s["stage"] != key {
+            continue;
+        }
+        if !s["rollout"].is_object() {
+            s["rollout"] = json!({});
+        }
+        if let Some(obj) = s["rollout"].as_object_mut() {
+            for (k, v) in update {
+                if v.is_null() {
+                    obj.remove(k);
+                } else {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The rollout fields of an agent progress message (`{"stage", "detail",
+/// "rollout": {..}}`), for [`set_rollout`]; `None` when it is not a rollout
+/// phase (a build step, or a pull's layer progress without a stage).
+#[must_use]
+pub fn rollout_update(progress: &Value) -> Option<Value> {
+    let stage = progress["stage"].as_str()?;
+    if !ROLLOUT_PHASES.contains(&stage) {
+        return None;
+    }
+    let mut out = json!({
+        "phase": stage,
+        "detail": progress["detail"].as_str().unwrap_or_default(),
+    });
+    if let Some(r) = progress["rollout"].as_object() {
+        for k in [
+            "strategy",
+            "old_total",
+            "old_serving",
+            "new_total",
+            "new_healthy",
+        ] {
+            if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
+                out[k] = v.clone();
+            }
+        }
+        // Empty strings mean "none" on the wire.
+        for k in ["reason", "component"] {
+            if let Some(v) = r.get(k).and_then(Value::as_str) {
+                out[k] = if v.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(v.to_owned())
+                };
+            }
+        }
+    }
+    Some(out)
+}
+
+/// How a Docker-mode rollout replaces running replicas: `("rolling",
+/// None)`, or `("stop_first", Some(reason))` for one-click databases (one
+/// server per data volume) and host-network apps (they hold the host's
+/// ports).
+#[must_use]
+pub fn docker_strategy(kind: &str, spec: &ResourceSpec) -> (&'static str, Option<&'static str>) {
+    if kind == ResourceKind::Database.as_str() {
+        ("stop_first", Some("database"))
+    } else if spec.host_network {
+        ("stop_first", Some("host_network"))
+    } else {
+        ("rolling", None)
     }
 }
 
@@ -483,6 +587,10 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
         ),
         Err(e) => tracing::warn!(error = %e, "cannot blank withdrawn preview secrets"),
     }
+    // Image updates whose check is due.
+    if let Err(e) = image_updates::schedule(state).await {
+        tracing::warn!(error = %e, "cannot schedule image update checks");
+    }
     job::reconcile_interrupted(state).await
 }
 
@@ -509,4 +617,67 @@ pub async fn housekeeping_slow(state: &AppState) -> Result<(), DbError> {
         Err(e) => tracing::warn!(error = %e, "cannot prune deployment history"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollout_progress_lands_on_the_roll_out_stage() {
+        let mut stages = initial_stages(false);
+        set_rollout(&mut stages, &json!({"strategy": "rolling", "reason": null}));
+        // An agent's progress: phase, counts, empty strings for "none".
+        let p = json!({"stage": "health", "detail": "web-1 is healthy (1/2)", "rollout": {
+            "strategy": "rolling", "reason": "", "component": "",
+            "old_total": 2, "old_serving": 2, "new_total": 2, "new_healthy": 1}});
+        set_rollout(&mut stages, &rollout_update(&p).unwrap());
+        let ro = stages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["stage"] == "roll_out")
+            .unwrap()["rollout"]
+            .clone();
+        assert_eq!(ro["phase"], "health");
+        assert_eq!(ro["new_healthy"], 1);
+        assert_eq!(ro["old_serving"], 2);
+        assert!(
+            ro.get("reason").is_none() && ro.get("component").is_none(),
+            "{ro}"
+        );
+        // Other stages never carry it.
+        assert!(
+            stages
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["stage"] != "roll_out")
+                .all(|s| s.get("rollout").is_none())
+        );
+        // Older agents: stage and detail only.
+        let old = rollout_update(&json!({"stage": "switch", "detail": "switching"})).unwrap();
+        assert_eq!(old, json!({"phase": "switch", "detail": "switching"}));
+        // Not a rollout phase (build steps, pull layer progress).
+        assert!(rollout_update(&json!({"stage": "build", "detail": "x"})).is_none());
+        assert!(rollout_update(&json!({"detail": "layer 3/7"})).is_none());
+    }
+
+    #[test]
+    fn stop_first_only_for_databases_and_host_network() {
+        let spec = ResourceSpec::default();
+        assert_eq!(docker_strategy("app", &spec), ("rolling", None));
+        assert_eq!(
+            docker_strategy("database", &spec),
+            ("stop_first", Some("database"))
+        );
+        let host = ResourceSpec {
+            host_network: true,
+            ..ResourceSpec::default()
+        };
+        assert_eq!(
+            docker_strategy("service", &host),
+            ("stop_first", Some("host_network"))
+        );
+    }
 }

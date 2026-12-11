@@ -17,6 +17,7 @@ import { isBuildServer } from "@/features/servers/model"
 import { CronJobs } from "./cron-jobs"
 import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { FileBrowser } from "./file-browser"
+import { UpdatesSection } from "./image-updates"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
 import { repositoryOf } from "./model"
 import { RepositoryAccess } from "./repository-access"
@@ -82,6 +83,7 @@ export function SettingsTab() {
       {resource.spec.source?.type === "image" && app ? <RegistrySection canEdit={canEdit} /> : null}
       {k8s ? <ClusterPlacement status={k8s} /> : <PlacementSection key={`placement-${resource.updated_at}`} canEdit={canEdit} />}
       {app && !compose ? <RuntimeSections key={`runtime-${resource.updated_at}`} canEdit={canEdit} /> : null}
+      {resource.kind !== "volume" ? <UpdatesSection canEdit={canEdit} kubernetes={Boolean(k8s)} /> : null}
       {k8s && app && !compose ? <RolloutSection key={`rollout-${k8sKey}`} canEdit={canEdit} /> : null}
       {k8s && app && !compose ? <AutoscalingSection key={`autoscaling-${k8sKey}`} canEdit={canEdit} /> : null}
       {k8s && resource.kind !== "volume" ? <SchedulingSection key={`scheduling-${k8sKey}`} canEdit={canEdit} /> : null}

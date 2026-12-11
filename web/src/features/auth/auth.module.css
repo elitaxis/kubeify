@@ -1,13 +1,23 @@
+/* Wide: the canvas (brand, instance) on the left, the form in a docked panel on the right. */
 .page {
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-areas:
+    "top body"
+    "foot body";
+  grid-template-columns: minmax(0, 1fr) clamp(28rem, 40vw, 40rem);
+  grid-template-rows: auto 1fr;
   min-height: 100dvh;
-  padding: var(--space-5) var(--space-6);
+  background-color: var(--color-bg);
+  background-image: radial-gradient(circle, var(--color-canvas-dot) 1px, transparent 1.3px);
+  background-position: 10px 10px;
+  background-size: 20px 20px;
 }
 
 .top {
   display: flex;
+  grid-area: top;
   align-items: center;
+  padding: var(--space-5) var(--space-6);
 }
 
 .brand {
@@ -19,8 +29,13 @@
 
 .body {
   display: grid;
-  place-items: center;
-  padding: var(--space-8) 0;
+  grid-area: body;
+  align-content: center;
+  justify-items: start;
+  min-width: 0;
+  padding: var(--space-8) clamp(var(--space-6), 4.5vw, var(--space-9));
+  border-left: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
 }
 
 .body:focus {
@@ -51,26 +66,62 @@
   color: var(--color-text-2);
 }
 
+/* Fields stack as one ruled block (the cells share their rules, see forms.module.css). */
 .fields {
   display: grid;
-  gap: var(--space-4);
 }
 
 .submit {
-  margin-top: var(--space-5);
+  margin-top: var(--space-4);
 }
 
+/* The bar's trailing hint: the Enter key on a submit (an arrow on touch screens), an arrow elsewhere. */
+.trail {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+.trail > svg {
+  width: 1rem;
+  height: 1rem;
+  transition: translate var(--duration-fast) var(--ease-out);
+}
+
+:is(a, button):hover > .trail > svg:not(.enterKey) {
+  translate: 2px 0;
+}
+
+.trail > .enterKey {
+  opacity: 0.7;
+}
+
+.touchArrow {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .enterKey {
+    display: none;
+  }
+
+  .touchArrow {
+    display: block;
+  }
+}
+
+/* Other ways in: "or" on the rule that opens a list of ruled rows, not a second set of boxed buttons. */
 .or {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: auto 1fr;
   align-items: center;
   gap: var(--space-3);
-  margin: var(--space-5) 0;
+  margin-top: var(--space-6);
   color: var(--color-text-3);
   font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
-.or::before,
 .or::after {
   content: "";
   height: 1px;
@@ -79,19 +130,77 @@
 
 .alts {
   display: grid;
-  gap: var(--space-2);
+  border-top: 1px solid var(--color-border);
 }
 
-.alt {
+.or + .alts {
+  border-top: 0;
+}
+
+.page .alt {
   justify-content: flex-start;
   gap: var(--space-3);
+  height: 3rem;
   padding: 0 var(--space-3);
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text);
+}
+
+.page .alt:hover {
+  background: var(--color-fill-hover);
+}
+
+.page .alt:focus-visible {
+  outline-offset: -2px;
+}
+
+.alt > svg:first-child {
+  color: var(--color-text-2);
+}
+
+.alt .trail {
+  color: var(--color-text-3);
+}
+
+.alt:hover .trail {
+  color: var(--color-text);
 }
 
 .hint {
   margin-left: auto;
   color: var(--color-text-3);
   font-weight: var(--weight-regular);
+}
+
+.hint + .trail {
+  margin-left: 0;
+}
+
+/* Caps Lock, said at the end of the password field while it is on. */
+.caps {
+  position: absolute;
+  top: calc(var(--space-1) + 1.5rem);
+  right: var(--space-3);
+  display: flex;
+  align-items: center;
+  height: 2rem;
+  color: var(--color-warn-text);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  pointer-events: none;
+}
+
+/* Outranks the ruled field's padding in forms.module.css. */
+.page input.capsRoom.capsRoom {
+  padding-right: 8.5rem;
+}
+
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .caps {
+    height: calc(var(--control-height) - var(--space-1));
+  }
 }
 
 .githubMark {
@@ -115,30 +224,121 @@
   line-height: var(--leading-xs);
 }
 
+/* The canvas side: the address you're signing in to, set to the width of the canvas (Geist Mono's advance
+   is 0.6em, so the size is the width over the number of characters), up to 6rem, with its facts under it. */
 .foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
+  display: grid;
+  grid-area: foot;
+  align-self: center;
+  gap: var(--space-5);
+  min-width: 0;
+  padding: var(--space-6);
+}
+
+.instance {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.instanceLabel {
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
 }
 
-.footEnd {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-3);
-  margin-left: auto;
+/* Phones only, where the canvas is folded away: the version and "Self-hosted" in the footer. */
+.footMeta {
+  display: none;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-5);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
+.plate {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.plateHost {
+  font-family: var(--font-mono);
+  font-size: clamp(1.75rem, calc(100cqi / var(--chars, 16) / 0.6), 6rem);
+  line-height: 1;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border-strong);
+}
+
+.facts > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.facts dt {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.narrowOnly {
+  display: none;
+}
+
+/* Narrow: one column, top bar, form, footer; the canvas folds away. */
 @media (max-width: 56.25rem) {
   .page {
+    grid-template-areas:
+      "top"
+      "body"
+      "foot";
+    grid-template-columns: minmax(0, 1fr);
+    background-image: none;
+  }
+
+  .top {
     padding: var(--space-4);
   }
 
   .body {
-    padding: var(--space-6) 0;
+    align-content: start;
+    justify-items: stretch;
+    padding: var(--space-6) var(--space-4);
+    border-left: 0;
+    background: none;
+  }
+
+  .foot {
+    align-self: auto;
+    padding: var(--space-4);
+  }
+
+  .plate {
+    display: none;
+  }
+
+  .footMeta {
+    display: flex;
+  }
+
+  .narrowOnly {
+    display: inline;
   }
 }
 
@@ -154,7 +354,6 @@
 .switch {
   margin-top: var(--space-6);
   color: var(--color-text-2);
-  text-align: center;
 }
 
 .textButton {
@@ -214,5 +413,18 @@
 
 .skip {
   margin-top: var(--space-4);
-  text-align: center;
+}
+
+/* Phones: a text button on its own line ("Use a recovery code", "Skip for now") grows its hit area to 44px
+   without moving anything, like the app's standalone links. */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .methods {
+    gap: var(--space-5);
+  }
+
+  .methods .textButton,
+  .skip .textButton {
+    padding-block: 12px;
+    margin-block: -12px;
+  }
 }

@@ -111,6 +111,7 @@ const TOP_KEYS: &[&str] = &["version", "name", "services", "volumes"];
 /// Service keys that are accepted.
 const SERVICE_KEYS: &[&str] = &[
     "image",
+    "container_name",
     "build",
     "command",
     "entrypoint",
@@ -218,6 +219,12 @@ pub struct ComposeService {
     pub read_only: bool,
     /// Run an init process.
     pub init: bool,
+    /// `container_name`: another host name the service answers to on the
+    /// stack's network. Kubeify still names the containers itself (each
+    /// rollout starts new replicas next to the old ones, so two containers
+    /// of a service exist for a moment and cannot share one name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
 }
 
 /// A parsed, validated compose stack.
@@ -859,6 +866,26 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
             }
         }
     }
+    // Host names (service names and `container_name`s) must not repeat.
+    let mut hosts: BTreeMap<&str, &str> = out
+        .iter()
+        .map(|s| (s.name.as_str(), s.name.as_str()))
+        .collect();
+    for s in &out {
+        if let Some(c) = &s.container_name
+            && let Some(other) = hosts.insert(c.as_str(), s.name.as_str())
+        {
+            e.push(
+                &format!("services/{}/container_name", s.name),
+                "duplicate",
+                if other == c {
+                    format!("'{c}' is also a service name")
+                } else {
+                    format!("'{c}' is also the container_name of '{other}'")
+                },
+            );
+        }
+    }
     // Published host ports must not repeat across services.
     let mut published = BTreeMap::new();
     for s in &out {
@@ -960,9 +987,6 @@ fn parse_service(
             let msg = match k.as_str() {
                 "env_file" => {
                     "env_file is not supported: add the variables to the resource instead"
-                }
-                "container_name" => {
-                    "container_name is not supported: Kubeify names containers (replicas need distinct names)"
                 }
                 "networks" => {
                     "per-service networks are not supported: services reach each other by name on the stack's network"
@@ -1486,6 +1510,20 @@ fn parse_service(
         );
     }
 
+    // `container_name` becomes a host name on the stack's network.
+    let container_name = match obj.get("container_name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) if valid_service_name(c) => (c != name).then(|| c.clone()),
+        Some(_) => {
+            e.push(
+                &field("container_name"),
+                "compose_container_name",
+                "1–40 lowercase letters, digits, '-' or '_' (it becomes a host name on the stack's network)",
+            );
+            None
+        }
+    };
+
     // The same validation and runtime policy as any resource.
     for fe in spec.validate(ResourceKind::Service, "") {
         let f = format!("{path}/{}", fe.field);
@@ -1503,6 +1541,7 @@ fn parse_service(
         return None;
     }
     Some(ComposeService {
+        container_name,
         name: name.to_owned(),
         image: if build.is_some() { None } else { image },
         build,
@@ -1844,6 +1883,25 @@ mod tests {
         }
     }
 
+    /// `container_name` is another host name on the stack's network; the
+    /// containers keep Kubeify's per-rollout names (two replicas of a
+    /// service exist during a rolling update).
+    #[test]
+    fn container_name_is_an_alias() {
+        let stack = parse(
+            "services: {db: {image: postgres, container_name: my-db}, web: {image: nginx, container_name: web}}",
+            &ctx(),
+        )
+        .unwrap();
+        let db = stack.services.iter().find(|s| s.name == "db").unwrap();
+        assert_eq!(db.container_name.as_deref(), Some("my-db"));
+        let web = stack.services.iter().find(|s| s.name == "web").unwrap();
+        assert_eq!(
+            web.container_name, None,
+            "the service's own name adds nothing"
+        );
+    }
+
     fn codes(errs: &[FieldError]) -> Vec<(String, String)> {
         errs.iter()
             .map(|e| (e.field.clone(), e.code.clone()))
@@ -2000,9 +2058,19 @@ volumes:
                 "compose_key_unsafe",
             ),
             (
-                "services: {a: {image: nginx, container_name: x}}",
+                "services: {a: {image: nginx, container_name: X}}",
                 "compose/services/a/container_name",
-                "compose_key_unsupported",
+                "compose_container_name",
+            ),
+            (
+                "services: {a: {image: nginx, container_name: b}, b: {image: nginx}}",
+                "compose/services/a/container_name",
+                "duplicate",
+            ),
+            (
+                "services: {a: {image: nginx, container_name: db}, b: {image: nginx, container_name: db}}",
+                "compose/services/b/container_name",
+                "duplicate",
             ),
             (
                 "services: {a: {image: nginx, ports: ['127.0.0.1:80:80']}}",

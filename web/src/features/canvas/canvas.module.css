@@ -469,6 +469,18 @@
   font-size: var(--text-xs);
 }
 
+/* Quieter than a pending approval: a hairline strip, the dot carries the severity. */
+.tileVulnerabilities {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 1.875rem;
+  padding: 0 var(--space-3);
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+}
+
 .tilePendingAge {
   margin-left: auto;
   color: var(--color-text-3);

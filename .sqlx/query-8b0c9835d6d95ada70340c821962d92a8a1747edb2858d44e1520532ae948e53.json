@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT concurrency, detect_interval_minutes, disk_low_percent, auto_security_updates,\n                auto_security_include_docker, updated_at\n         FROM host_maintenance_policy WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "concurrency",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "concurrency"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "detect_interval_minutes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "detect_interval_minutes"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "disk_low_percent",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "disk_low_percent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "auto_security_updates",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "auto_security_updates"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "auto_security_include_docker",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "auto_security_include_docker"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_maintenance_policy",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8b0c9835d6d95ada70340c821962d92a8a1747edb2858d44e1520532ae948e53"
+}
