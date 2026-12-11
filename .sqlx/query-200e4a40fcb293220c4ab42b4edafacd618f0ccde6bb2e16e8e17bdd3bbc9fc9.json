@@ -1,0 +1,166 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO customer_domain_settings\n               (resource_id, org_id, connection_id, zone_id, zone_name, origin_hostname, created_by)\n           VALUES ($1, $2, $3, $4, $5, $6, $7)\n           ON CONFLICT (resource_id) DO UPDATE SET\n               connection_id = EXCLUDED.connection_id, zone_id = EXCLUDED.zone_id,\n               zone_name = EXCLUDED.zone_name, origin_hostname = EXCLUDED.origin_hostname,\n               status = 'action_required', problems = '[]', checked_at = NULL, updated_at = now()\n           RETURNING resource_id AS \"resource_id: ResourceId\", org_id AS \"org_id: OrgId\",\n                     connection_id, zone_id, zone_name, origin_hostname, status, problems,\n                     checked_at, created_by AS \"created_by: UserId\", created_at, updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "origin_hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "origin_hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "problems",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "problems"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "200e4a40fcb293220c4ab42b4edafacd618f0ccde6bb2e16e8e17bdd3bbc9fc9"
+}

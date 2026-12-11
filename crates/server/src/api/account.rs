@@ -1330,6 +1330,9 @@ pub struct ApiTokenView {
     pub last_used_at: Option<OffsetDateTime>,
     /// IP of the last use.
     pub last_used_ip: Option<String>,
+    /// The only resource the token may act on (None: every target its
+    /// permissions allow).
+    pub resource_id: Option<Uuid>,
 }
 
 impl From<db::ApiTokenRow> for ApiTokenView {
@@ -1352,6 +1355,7 @@ impl From<db::ApiTokenRow> for ApiTokenView {
             created_at: t.created_at,
             last_used_at: t.last_used_at,
             last_used_ip: t.last_used_ip,
+            resource_id: t.resource_id.map(|r| r.as_uuid()),
         }
     }
 }
@@ -1389,6 +1393,12 @@ pub struct CreateTokenRequest {
     pub instance_permissions: Vec<String>,
     /// Lifetime in days (1–365).
     pub expires_in_days: u32,
+    /// Restrict the token to one resource: it grants nothing anywhere else,
+    /// takes only resource permissions the caller holds on that resource,
+    /// and no instance permissions (e.g. an app's own token with
+    /// `custom_hostname:manage` for its customer domains).
+    #[serde(default)]
+    pub resource_id: Option<Uuid>,
     /// Re-authentication: the current password (not needed within 10
     /// minutes of signing in).
     #[serde(default)]
@@ -1507,6 +1517,52 @@ pub async fn create_token(
     if perms.is_empty() && instance.is_empty() {
         fields.push("permissions", "required", "grant at least one permission");
     }
+    let resource = match req.resource_id {
+        None => None,
+        Some(id) => {
+            let id = kubeify_core::ResourceId::from_uuid(id);
+            let target = crate::api::resources::load_resource(&state, &caller, id, false)
+                .await
+                .map(|r| crate::api::resources::resource_target(&r));
+            match target {
+                Ok(target) => {
+                    for (i, p) in req.permissions.iter().enumerate() {
+                        let Ok(p) = p.parse::<Permission>() else {
+                            continue;
+                        };
+                        if p.level() != kubeify_core::authz::ScopeLevel::Resource {
+                            fields.push(
+                                &format!("permissions/{i}"),
+                                "not_a_resource_permission",
+                                format!(
+                                    "'{}' does not act on a resource; a token limited to one resource takes resource permissions only",
+                                    p.as_str()
+                                ),
+                            );
+                        } else if !caller.actor.permissions_at(&target).contains(p) {
+                            fields.push(
+                                &format!("permissions/{i}"),
+                                "permission_not_held",
+                                format!("you do not hold '{}' on this resource", p.as_str()),
+                            );
+                        }
+                    }
+                    if !instance.is_empty() {
+                        fields.push(
+                            "instance_permissions",
+                            "not_allowed",
+                            "a token limited to one resource takes no instance permissions",
+                        );
+                    }
+                    Some(id)
+                }
+                Err(_) => {
+                    fields.push("resource_id", "not_found", "no such resource");
+                    None
+                }
+            }
+        }
+    };
     if !(1..=365).contains(&req.expires_in_days) {
         fields.push("expires_in_days", "out_of_range", "between 1 and 365 days");
     }
@@ -1525,6 +1581,7 @@ pub async fn create_token(
             permissions: &perms,
             instance_permissions: &instance,
             expires_at,
+            resource_id: resource,
         },
     )
     .await?;
@@ -1561,6 +1618,7 @@ pub async fn create_token(
             "permissions": perms,
             "instance_permissions": instance,
             "expires_at": expires_at.unix_timestamp(),
+            "resource_id": resource,
         })),
     )
     .await?;

@@ -20,6 +20,7 @@ pub mod clusters;
 pub mod common;
 pub mod containers;
 pub mod cron;
+pub mod custom_hostnames;
 pub mod databases;
 pub mod deploy_controls;
 pub mod deployments;
@@ -686,6 +687,15 @@ fn github_routes() -> OpenApiRouter<AppState> {
 fn routing_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routing::list_domains, routing::create_domain))
+        .routes(routes!(
+            custom_hostnames::get_settings,
+            custom_hostnames::put_settings,
+            custom_hostnames::delete_settings
+        ))
+        .routes(routes!(custom_hostnames::check_settings))
+        .routes(routes!(custom_hostnames::list, custom_hostnames::create))
+        .routes(routes!(custom_hostnames::get, custom_hostnames::delete))
+        .routes(routes!(custom_hostnames::check))
         .routes(routes!(
             routing::get_domain,
             routing::update_domain,

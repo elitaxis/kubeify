@@ -910,6 +910,24 @@ pub const KEYS: &[Key] = &[
         "How often a Cloudflare API call refused with 429 (rate limit) or a temporary error is retried, with backoff.",
     ),
     key(
+        "cloudflare.custom_hostnames_poll_interval",
+        Kind::Duration,
+        "60s",
+        "First wait before Kubeify asks Cloudflare again about a customer domain still being validated (doubles up to 30 minutes; active ones are checked twice a day).",
+    ),
+    key(
+        "cloudflare.custom_hostnames_per_resource",
+        Kind::Int,
+        "100",
+        "Most customer domains (Cloudflare for SaaS) one app may have (Cloudflare includes 100 per zone, then bills each).",
+    ),
+    key(
+        "cloudflare.custom_hostnames_per_org",
+        Kind::Int,
+        "1000",
+        "Most customer domains (Cloudflare for SaaS) one organization may have across its apps.",
+    ),
+    key(
         "certs.route53_endpoint",
         Kind::Str,
         "",
@@ -1383,6 +1401,13 @@ pub struct CloudflareConfig {
     pub ips_refresh_interval: Duration,
     /// Retries of rate-limited or temporarily failing calls.
     pub max_retries: u32,
+    /// First poll interval of a pending customer domain (doubles up to 30
+    /// minutes).
+    pub custom_hostnames_poll_interval: Duration,
+    /// Most customer domains per resource.
+    pub custom_hostnames_per_resource: u32,
+    /// Most customer domains per organization.
+    pub custom_hostnames_per_org: u32,
 }
 
 /// Default ACME directory (Let's Encrypt production).
@@ -2340,6 +2365,18 @@ fn build_cloudflare(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Cloudflar
             Duration::from_secs(60),
         ),
         max_retries: r.int("cloudflare.max_retries", 4, 0, 10),
+        custom_hostnames_poll_interval: r.duration(
+            "cloudflare.custom_hostnames_poll_interval",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        ),
+        custom_hostnames_per_resource: r.int(
+            "cloudflare.custom_hostnames_per_resource",
+            100,
+            1,
+            5_000,
+        ),
+        custom_hostnames_per_org: r.int("cloudflare.custom_hostnames_per_org", 1_000, 1, 50_000),
     }
 }
 

@@ -55,6 +55,7 @@ fn route(id: &str, host: &str, headers: BTreeMap<String, String>) -> HttpRoute {
         rate_limit: None,
         middlewares: Vec::new(),
         upstream: Default::default(),
+        customer_hosts: Vec::new(),
     }
 }
 

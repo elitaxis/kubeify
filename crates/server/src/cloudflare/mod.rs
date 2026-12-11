@@ -21,12 +21,15 @@
 //!   fallback).
 //! - [`dns01`]: the DNS-01 provider backed by a connection.
 //! - [`setup`]: the pre-filled "create token" links.
+//! - [`saas`]: customer domains through Cloudflare for SaaS (n79) and
+//!   their sync job.
 
 pub mod check;
 pub mod client;
 pub mod connections;
 pub mod dns01;
 pub mod ranges;
+pub mod saas;
 pub mod setup;
 
 use std::time::Duration;
@@ -64,6 +67,7 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
         stop.clone(),
         move |leadership| run(s.clone(), leadership),
     )));
+    tasks.extend(saas::start(state, stop));
     tasks
 }
 

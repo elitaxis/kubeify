@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.resource_id AS \"resource_id!: ResourceId\", s.origin_hostname, h.hostname\n           FROM custom_hostnames h\n           JOIN customer_domain_settings s ON s.resource_id = h.resource_id\n           WHERE h.state <> 'deleting' AND h.cf_id IS NOT NULL\n           ORDER BY h.hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id!: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "origin_hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "origin_hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "7f90e1d71a984518fc7deb46c511220a8637c2eebdef221f53d162215ed964cc"
+}

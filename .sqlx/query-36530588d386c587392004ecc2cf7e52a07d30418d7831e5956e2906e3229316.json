@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames\n           SET alerted = ARRAY(SELECT k FROM unnest(alerted) k WHERE k = ANY ($2))\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36530588d386c587392004ecc2cf7e52a07d30418d7831e5956e2906e3229316"
+}

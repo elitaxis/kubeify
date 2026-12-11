@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET alerted = array_append(alerted, $2)\n           WHERE id = $1 AND NOT ($2 = ANY (alerted))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b77a77f8e46c09155a25993031e3ce88d1f87d71fbdd5e3981b0b5bccc6dc7cb"
+}

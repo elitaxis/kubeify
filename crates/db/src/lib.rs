@@ -47,6 +47,7 @@ pub mod certs;
 pub mod cloudflare;
 pub mod cluster_registry;
 pub mod clusters;
+pub mod custom_hostnames;
 pub mod dedication;
 pub mod deploy;
 pub mod deploy_controls;

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT z.zone_id FROM cloudflare_saas_zones z\n           WHERE NOT EXISTS (SELECT 1 FROM customer_domain_settings s WHERE s.zone_id = z.zone_id)\n             AND NOT EXISTS (SELECT 1 FROM custom_hostnames h WHERE h.zone_id = z.zone_id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "344ce3d0211af6ef29b16a4424eb10bdef6cdb627125befcbdb4665619d7ad76"
+}

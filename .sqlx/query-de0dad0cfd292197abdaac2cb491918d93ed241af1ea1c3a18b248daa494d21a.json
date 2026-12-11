@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.resource_id AS \"id: ResourceId\"\n           FROM customer_domain_settings s\n           JOIN resources r ON r.id = s.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = en.project_id\n           WHERE r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL\n              OR p.deleted_at IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "resource_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "de0dad0cfd292197abdaac2cb491918d93ed241af1ea1c3a18b248daa494d21a"
+}

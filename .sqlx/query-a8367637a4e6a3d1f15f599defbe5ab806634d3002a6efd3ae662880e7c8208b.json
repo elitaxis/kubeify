@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET state = 'deleting', next_check_at = now(), checks = 0,\n               updated_at = now()\n           WHERE resource_id IS NULL AND state <> 'deleting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a8367637a4e6a3d1f15f599defbe5ab806634d3002a6efd3ae662880e7c8208b"
+}

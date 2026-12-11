@@ -1,0 +1,738 @@
+//! Customer domains through Cloudflare for SaaS (decision n79): the
+//! resources that have them switched on, the zones used for them, and each
+//! customer domain (a Cloudflare custom hostname) with its validation
+//! state.
+
+use kubeify_core::{OrgId, ResourceId, UserId};
+use serde_json::Value;
+use sqlx::{PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::DbError;
+
+// ------------------------------------------------------------- settings
+
+/// Customer domains switched on for a resource.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Org.
+    pub org_id: OrgId,
+    /// Connection.
+    pub connection_id: Uuid,
+    /// Cloudflare zone ID.
+    pub zone_id: String,
+    /// Zone name.
+    pub zone_name: String,
+    /// The resource's domain used as custom origin and CNAME target.
+    pub origin_hostname: String,
+    /// `ready`, `action_required`, `error`.
+    pub status: String,
+    /// `[{"kind", "message", "action_url"}]`.
+    pub problems: Value,
+    /// Last setup check.
+    pub checked_at: Option<OffsetDateTime>,
+    /// Who switched it on.
+    pub created_by: Option<UserId>,
+    /// Created.
+    pub created_at: OffsetDateTime,
+    /// Updated.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Input of [`upsert_settings`].
+#[derive(Debug, Clone)]
+pub struct NewSettings<'a> {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Org.
+    pub org_id: OrgId,
+    /// Connection.
+    pub connection_id: Uuid,
+    /// Zone ID.
+    pub zone_id: &'a str,
+    /// Zone name.
+    pub zone_name: &'a str,
+    /// Origin domain.
+    pub origin_hostname: &'a str,
+    /// Who.
+    pub created_by: Option<UserId>,
+}
+
+/// Switches customer domains on (or changes the zone/origin): the setup
+/// state starts over (`action_required` until checked).
+pub async fn upsert_settings(
+    conn: &mut PgConnection,
+    s: &NewSettings<'_>,
+) -> Result<Settings, DbError> {
+    Ok(sqlx::query_as!(
+        Settings,
+        r#"INSERT INTO customer_domain_settings
+               (resource_id, org_id, connection_id, zone_id, zone_name, origin_hostname, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (resource_id) DO UPDATE SET
+               connection_id = EXCLUDED.connection_id, zone_id = EXCLUDED.zone_id,
+               zone_name = EXCLUDED.zone_name, origin_hostname = EXCLUDED.origin_hostname,
+               status = 'action_required', problems = '[]', checked_at = NULL, updated_at = now()
+           RETURNING resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
+                     connection_id, zone_id, zone_name, origin_hostname, status, problems,
+                     checked_at, created_by AS "created_by: UserId", created_at, updated_at"#,
+        s.resource_id as ResourceId,
+        s.org_id as OrgId,
+        s.connection_id,
+        s.zone_id,
+        s.zone_name,
+        s.origin_hostname,
+        s.created_by as Option<UserId>,
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The settings of a resource.
+pub async fn get_settings<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Option<Settings>, DbError> {
+    Ok(sqlx::query_as!(
+        Settings,
+        r#"SELECT resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
+                  connection_id, zone_id, zone_name, origin_hostname, status, problems,
+                  checked_at, created_by AS "created_by: UserId", created_at, updated_at
+           FROM customer_domain_settings WHERE resource_id = $1"#,
+        resource as ResourceId,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// Settings whose setup should be checked again: not ready and not checked
+/// since `before` (oldest first, at most `limit`).
+pub async fn settings_due<'e>(
+    exec: impl PgExecutor<'e>,
+    ready_before: OffsetDateTime,
+    other_before: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<Settings>, DbError> {
+    Ok(sqlx::query_as!(
+        Settings,
+        r#"SELECT resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
+                  connection_id, zone_id, zone_name, origin_hostname, status, problems,
+                  checked_at, created_by AS "created_by: UserId", created_at, updated_at
+           FROM customer_domain_settings
+           WHERE checked_at IS NULL
+              OR (status = 'ready' AND checked_at < $1)
+              OR (status <> 'ready' AND checked_at < $2)
+           ORDER BY checked_at NULLS FIRST, resource_id
+           LIMIT $3"#,
+        ready_before,
+        other_before,
+        limit,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Records a setup check.
+pub async fn record_setup<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+    status: &str,
+    problems: &Value,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE customer_domain_settings
+           SET status = $2, problems = $3, checked_at = now(), updated_at = now()
+           WHERE resource_id = $1"#,
+        resource as ResourceId,
+        status,
+        problems,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Switches customer domains off (the caller marked the hostnames
+/// `deleting` first). Returns whether a row was removed.
+pub async fn delete_settings<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM customer_domain_settings WHERE resource_id = $1",
+        resource as ResourceId,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Settings of resources that are deleted (or in a deleted environment or
+/// project): the sync job switches them off.
+pub async fn settings_of_deleted_resources<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<ResourceId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT s.resource_id AS "id: ResourceId"
+           FROM customer_domain_settings s
+           JOIN resources r ON r.id = s.resource_id
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = en.project_id
+           WHERE r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL
+              OR p.deleted_at IS NOT NULL"#,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// How many resources use a connection for customer domains.
+pub async fn settings_using_connection<'e>(
+    exec: impl PgExecutor<'e>,
+    connection: Uuid,
+) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM customer_domain_settings WHERE connection_id = $1"#,
+        connection,
+    )
+    .fetch_one(exec)
+    .await?)
+}
+
+/// How many resources use a zone, other than `except`.
+pub async fn settings_in_zone<'e>(
+    exec: impl PgExecutor<'e>,
+    zone_id: &str,
+    except: ResourceId,
+) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM customer_domain_settings
+           WHERE zone_id = $1 AND resource_id <> $2"#,
+        zone_id,
+        except as ResourceId,
+    )
+    .fetch_one(exec)
+    .await?)
+}
+
+/// Whether some resource's customer domains use `hostname` as their
+/// origin (the domain must not go away under them).
+pub async fn origin_users<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+    hostname: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM customer_domain_settings
+                          WHERE resource_id = $1 AND origin_hostname = $2) AS "e!""#,
+        resource as ResourceId,
+        hostname,
+    )
+    .fetch_one(exec)
+    .await?)
+}
+
+// ---------------------------------------------------------------- zones
+
+/// A zone used for customer domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaasZone {
+    /// Zone ID.
+    pub zone_id: String,
+    /// Connection that set it up.
+    pub connection_id: Uuid,
+    /// Zone name.
+    pub zone_name: String,
+    /// Fallback origin.
+    pub fallback_origin: Option<String>,
+    /// Kubeify set the fallback origin.
+    pub fallback_set: bool,
+    /// The fallback origin's record, when Kubeify created it.
+    pub fallback_record_id: Option<String>,
+    /// Cloudflare's status of the fallback origin.
+    pub fallback_status: Option<String>,
+}
+
+/// A zone by ID.
+pub async fn get_zone<'e>(
+    exec: impl PgExecutor<'e>,
+    zone_id: &str,
+) -> Result<Option<SaasZone>, DbError> {
+    Ok(sqlx::query_as!(
+        SaasZone,
+        r#"SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,
+                  fallback_record_id, fallback_status
+           FROM cloudflare_saas_zones WHERE zone_id = $1"#,
+        zone_id,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// Stores what Kubeify knows about a zone's setup.
+pub async fn upsert_zone<'e>(exec: impl PgExecutor<'e>, z: &SaasZone) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO cloudflare_saas_zones
+               (zone_id, connection_id, zone_name, fallback_origin, fallback_set,
+                fallback_record_id, fallback_status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (zone_id) DO UPDATE SET
+               connection_id = EXCLUDED.connection_id, zone_name = EXCLUDED.zone_name,
+               fallback_origin = EXCLUDED.fallback_origin, fallback_set = EXCLUDED.fallback_set,
+               fallback_record_id = EXCLUDED.fallback_record_id,
+               fallback_status = EXCLUDED.fallback_status, updated_at = now()"#,
+        z.zone_id,
+        z.connection_id,
+        z.zone_name,
+        z.fallback_origin,
+        z.fallback_set,
+        z.fallback_record_id,
+        z.fallback_status,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Zones no resource and no customer domain uses any more.
+pub async fn unused_zones<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT z.zone_id FROM cloudflare_saas_zones z
+           WHERE NOT EXISTS (SELECT 1 FROM customer_domain_settings s WHERE s.zone_id = z.zone_id)
+             AND NOT EXISTS (SELECT 1 FROM custom_hostnames h WHERE h.zone_id = z.zone_id)"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Forgets a zone.
+pub async fn delete_zone<'e>(exec: impl PgExecutor<'e>, zone_id: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM cloudflare_saas_zones WHERE zone_id = $1",
+        zone_id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ hostnames
+
+/// A customer domain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomHostname {
+    /// ID.
+    pub id: Uuid,
+    /// Org.
+    pub org_id: OrgId,
+    /// Resource (None: the resource is gone; removal pending).
+    pub resource_id: Option<ResourceId>,
+    /// Connection.
+    pub connection_id: Option<Uuid>,
+    /// Zone ID.
+    pub zone_id: String,
+    /// Host name.
+    pub hostname: String,
+    /// Cloudflare's ID.
+    pub cf_id: Option<String>,
+    /// `pending`, `active`, `failed`, `deleting`.
+    pub state: String,
+    /// Cloudflare's hostname status.
+    pub cf_status: Option<String>,
+    /// Cloudflare's certificate status.
+    pub ssl_status: Option<String>,
+    /// `http` or `txt`.
+    pub ssl_method: String,
+    /// Ownership records.
+    pub ownership: Value,
+    /// Certificate validation records.
+    pub ssl_records: Value,
+    /// Cloudflare's errors.
+    pub errors: Vec<String>,
+    /// Certificate expiry.
+    pub ssl_expires_at: Option<OffsetDateTime>,
+    /// Polls since the last change.
+    pub checks: i32,
+    /// Next poll.
+    pub next_check_at: OffsetDateTime,
+    /// Last poll.
+    pub last_checked_at: Option<OffsetDateTime>,
+    /// Last poll's failure.
+    pub last_error: Option<String>,
+    /// Notifications sent.
+    pub alerted: Vec<String>,
+    /// Creator.
+    pub created_by: Option<UserId>,
+    /// Created.
+    pub created_at: OffsetDateTime,
+    /// Updated.
+    pub updated_at: OffsetDateTime,
+    /// When it became active.
+    pub activated_at: Option<OffsetDateTime>,
+}
+
+/// Input of [`insert`].
+#[derive(Debug, Clone)]
+pub struct NewCustomHostname<'a> {
+    /// ID.
+    pub id: Uuid,
+    /// Org.
+    pub org_id: OrgId,
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Connection.
+    pub connection_id: Uuid,
+    /// Zone.
+    pub zone_id: &'a str,
+    /// Host name.
+    pub hostname: &'a str,
+    /// `http` or `txt`.
+    pub ssl_method: &'a str,
+    /// Creator.
+    pub created_by: Option<UserId>,
+}
+
+/// Inserts a customer domain (state `pending`, not yet at Cloudflare). The
+/// sync job leaves it alone for two minutes, while the request that
+/// inserted it creates it at Cloudflare (it picks it up if that request
+/// died half-way).
+pub async fn insert(
+    conn: &mut PgConnection,
+    h: &NewCustomHostname<'_>,
+) -> Result<CustomHostname, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"INSERT INTO custom_hostnames
+               (id, org_id, resource_id, connection_id, zone_id, hostname, ssl_method, created_by,
+                next_check_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '2 minutes')
+           RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                     next_check_at, last_checked_at, last_error, alerted,
+                     created_by AS "created_by: UserId", created_at, updated_at, activated_at"#,
+        h.id,
+        h.org_id as OrgId,
+        h.resource_id as ResourceId,
+        h.connection_id,
+        h.zone_id,
+        h.hostname,
+        h.ssl_method,
+        h.created_by as Option<UserId>,
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+/// A customer domain by ID.
+pub async fn get<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"SELECT id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                  next_check_at, last_checked_at, last_error, alerted,
+                  created_by AS "created_by: UserId", created_at, updated_at, activated_at
+           FROM custom_hostnames WHERE id = $1"#,
+        id,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// A customer domain by host name (any org, any state).
+pub async fn by_hostname<'e>(
+    exec: impl PgExecutor<'e>,
+    hostname: &str,
+) -> Result<Option<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"SELECT id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                  next_check_at, last_checked_at, last_error, alerted,
+                  created_by AS "created_by: UserId", created_at, updated_at, activated_at
+           FROM custom_hostnames WHERE hostname = $1"#,
+        hostname,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// A resource's customer domains (newest first; `deleting` ones too).
+pub async fn list_for_resource<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Vec<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"SELECT id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                  next_check_at, last_checked_at, last_error, alerted,
+                  created_by AS "created_by: UserId", created_at, updated_at, activated_at
+           FROM custom_hostnames WHERE resource_id = $1
+           ORDER BY created_at DESC, id DESC"#,
+        resource as ResourceId,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Customer domains counted against the caps: `(this resource, this org)`
+/// (rows being removed do not count).
+pub async fn counts<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+    org: OrgId,
+) -> Result<(i64, i64), DbError> {
+    let r = sqlx::query!(
+        r#"SELECT count(*) FILTER (WHERE resource_id = $1) AS "resource!",
+                  count(*) AS "org!"
+           FROM custom_hostnames WHERE org_id = $2 AND state <> 'deleting'"#,
+        resource as ResourceId,
+        org as OrgId,
+    )
+    .fetch_one(exec)
+    .await?;
+    Ok((r.resource, r.org))
+}
+
+/// Customer domains due for a poll (at most `limit`, oldest first).
+pub async fn due<'e>(
+    exec: impl PgExecutor<'e>,
+    limit: i64,
+) -> Result<Vec<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"SELECT id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                  next_check_at, last_checked_at, last_error, alerted,
+                  created_by AS "created_by: UserId", created_at, updated_at, activated_at
+           FROM custom_hostnames WHERE next_check_at <= now()
+           ORDER BY next_check_at, id LIMIT $1"#,
+        limit,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// What Cloudflare reported for a customer domain.
+#[derive(Debug, Clone)]
+pub struct Observed<'a> {
+    /// Cloudflare's ID.
+    pub cf_id: Option<&'a str>,
+    /// Kubeify's summary state.
+    pub state: &'a str,
+    /// Hostname status.
+    pub cf_status: Option<&'a str>,
+    /// Certificate status.
+    pub ssl_status: Option<&'a str>,
+    /// Ownership records.
+    pub ownership: &'a Value,
+    /// Certificate records.
+    pub ssl_records: &'a Value,
+    /// Errors.
+    pub errors: &'a [String],
+    /// Certificate expiry.
+    pub ssl_expires_at: Option<OffsetDateTime>,
+    /// Polls since the last change.
+    pub checks: i32,
+    /// Next poll.
+    pub next_check_at: OffsetDateTime,
+}
+
+/// Records what Cloudflare reported (never revives a `deleting` row).
+/// Returns the updated row (None: deleted or being deleted meanwhile).
+pub async fn record_observed<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    o: &Observed<'_>,
+) -> Result<Option<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"UPDATE custom_hostnames SET
+               cf_id = COALESCE($2, cf_id), state = $3, cf_status = $4, ssl_status = $5,
+               ownership = $6, ssl_records = $7, errors = $8, ssl_expires_at = $9,
+               checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,
+               activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())
+                                   ELSE activated_at END,
+               updated_at = now()
+           WHERE id = $1 AND state <> 'deleting'
+           RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                     next_check_at, last_checked_at, last_error, alerted,
+                     created_by AS "created_by: UserId", created_at, updated_at, activated_at"#,
+        id,
+        o.cf_id,
+        o.state,
+        o.cf_status,
+        o.ssl_status,
+        o.ownership,
+        o.ssl_records,
+        o.errors,
+        o.ssl_expires_at,
+        o.checks,
+        o.next_check_at,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// Records a failed poll or removal (Cloudflare unreachable, token
+/// refused): the row keeps its state.
+pub async fn record_failure<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    error: &str,
+    checks: i32,
+    next_check_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames SET last_error = $2, checks = $3, next_check_at = $4,
+               last_checked_at = now(), updated_at = now()
+           WHERE id = $1"#,
+        id,
+        error,
+        checks,
+        next_check_at,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Asks for a poll now (e.g. after the customer changed DNS).
+pub async fn poll_now<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE custom_hostnames SET next_check_at = now(), checks = 0 WHERE id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Marks a customer domain for removal (the sync job removes it at
+/// Cloudflare, then the row). Returns whether it was live.
+pub async fn mark_deleting<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames SET state = 'deleting', next_check_at = now(), checks = 0,
+               updated_at = now()
+           WHERE id = $1 AND state <> 'deleting'"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Marks every customer domain of a resource for removal.
+pub async fn mark_resource_deleting<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames SET state = 'deleting', next_check_at = now(), checks = 0,
+               updated_at = now()
+           WHERE resource_id = $1 AND state <> 'deleting'"#,
+        resource as ResourceId,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// Marks customer domains whose resource is gone for removal.
+pub async fn mark_orphans_deleting<'e>(exec: impl PgExecutor<'e>) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames SET state = 'deleting', next_check_at = now(), checks = 0,
+               updated_at = now()
+           WHERE resource_id IS NULL AND state <> 'deleting'"#,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// Removes a row (after its removal at Cloudflare).
+pub async fn delete_row<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM custom_hostnames WHERE id = $1", id)
+        .execute(exec)
+        .await?;
+    Ok(())
+}
+
+/// Records a notification as sent; false when it already was.
+pub async fn mark_alerted<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    key: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames SET alerted = array_append(alerted, $2)
+           WHERE id = $1 AND NOT ($2 = ANY (alerted))"#,
+        id,
+        key,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Forgets notifications whose state ended (so they are sent again if it
+/// comes back).
+pub async fn retain_alerted<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    keys: &[String],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames
+           SET alerted = ARRAY(SELECT k FROM unnest(alerted) k WHERE k = ANY ($2))
+           WHERE id = $1"#,
+        id,
+        keys,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// One routed customer domain: `(resource, origin host name, host name)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routed {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// The resource's domain they ride on.
+    pub origin_hostname: String,
+    /// The customer's name.
+    pub hostname: String,
+}
+
+/// Customer domains the edges route: accepted by Cloudflare, not being
+/// removed, on a resource that still has customer domains switched on.
+/// (Cloudflare only sends traffic for active ones; routing the rest early
+/// avoids a gap until the next poll.)
+pub async fn routed<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Routed>, DbError> {
+    Ok(sqlx::query_as!(
+        Routed,
+        r#"SELECT h.resource_id AS "resource_id!: ResourceId", s.origin_hostname, h.hostname
+           FROM custom_hostnames h
+           JOIN customer_domain_settings s ON s.resource_id = h.resource_id
+           WHERE h.state <> 'deleting' AND h.cf_id IS NOT NULL
+           ORDER BY h.hostname"#,
+    )
+    .fetch_all(exec)
+    .await?)
+}

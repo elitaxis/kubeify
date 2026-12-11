@@ -114,6 +114,19 @@ pub fn served_names(spec: &ServerRouting, settings: &db::RoutingSettings) -> Vec
         names.extend(cp.panel_pending.iter().cloned());
         names.extend(cp.keep_sni.iter().cloned());
     }
+    // Customer domains (n79) only ever arrive through Cloudflare.
+    let customers: BTreeSet<String> = spec
+        .routes
+        .iter()
+        .flat_map(|r| r.customer_hosts.iter().cloned())
+        .chain(
+            f.http
+                .iter()
+                .chain(&f.relay)
+                .flat_map(|h| h.customer_hosts.iter().cloned()),
+        )
+        .filter(|h| !names.contains(h))
+        .collect();
     names
         .into_iter()
         .map(|h| ServedName {
@@ -121,6 +134,11 @@ pub fn served_names(spec: &ServerRouting, settings: &db::RoutingSettings) -> Vec
             sslip: sslip_name(settings, &h),
             hostname: h,
         })
+        .chain(customers.into_iter().map(|h| ServedName {
+            hostname: h,
+            proxied: true,
+            sslip: false,
+        }))
         .collect()
 }
 
@@ -348,6 +366,7 @@ mod tests {
                     https_redirect: false,
                     peer: "p".into(),
                     restricted: false,
+                    customer_hosts: Vec::new(),
                 }],
                 panel: Some(PanelForward {
                     names: vec!["panel.example.com".into()],

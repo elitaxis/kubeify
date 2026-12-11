@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE customer_domain_settings\n           SET status = $2, problems = $3, checked_at = now(), updated_at = now()\n           WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "709aaf7a97745ca92f944be57064e2c807d9341425cac115cd99451257035102"
+}

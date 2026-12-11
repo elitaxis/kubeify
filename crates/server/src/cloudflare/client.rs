@@ -1260,6 +1260,17 @@ pub struct OwnershipVerification {
     pub value: Option<String>,
 }
 
+/// A custom hostname's ownership check by HTTP (a token the origin serves).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipVerificationHttp {
+    /// URL Cloudflare fetches.
+    #[serde(default)]
+    pub http_url: Option<String>,
+    /// Body it expects.
+    #[serde(default)]
+    pub http_body: Option<String>,
+}
+
 /// A certificate validation record of a custom hostname.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationRecord {
@@ -1328,6 +1339,9 @@ pub struct CustomHostname {
     /// Ownership TXT record.
     #[serde(default)]
     pub ownership_verification: Option<OwnershipVerification>,
+    /// Ownership by HTTP token.
+    #[serde(default)]
+    pub ownership_verification_http: Option<OwnershipVerificationHttp>,
     /// Ownership check errors.
     #[serde(default)]
     pub verification_errors: Vec<String>,

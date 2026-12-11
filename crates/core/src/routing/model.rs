@@ -36,6 +36,9 @@ pub const MAX_BASIC_AUTH_USERS: usize = 20;
 pub const MAX_PATH_LEN: usize = 256;
 /// Rate limit bounds (requests per second, burst).
 pub const MAX_RATE: u32 = 100_000;
+/// Most customer domains (Cloudflare for SaaS, decision n79) one route
+/// carries.
+pub const MAX_CUSTOMER_HOSTS: usize = 5_000;
 
 /// Host names Kubeify never routes for users: its own internal names and
 /// special-use TLDs that never resolve publicly.
@@ -592,6 +595,25 @@ pub struct HttpRoute {
     /// How the edge connects to the backend.
     #[serde(default)]
     pub upstream: Upstream,
+    /// Customer domains (Cloudflare for SaaS, decision n79): more host
+    /// names the route's HTTP routers match. Cloudflare connects for them
+    /// with `hostname` as the TLS name (the custom origin) and the
+    /// customer's name as `Host`, so they get no TLS name, certificate or
+    /// passthrough of their own. Left out of the JSON when empty (no
+    /// existing document's hash changes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub customer_hosts: Vec<String>,
+}
+
+/// Validates a route's customer domains (exact names, not the route's own
+/// name, under the cap; only on an exact host name).
+fn valid_customer_hosts(hostname: &str, hosts: &[String]) -> bool {
+    hosts.is_empty()
+        || (!hostname.starts_with("*.")
+            && hosts.len() <= MAX_CUSTOMER_HOSTS
+            && hosts
+                .iter()
+                .all(|h| valid_stored_hostname(h) && !h.starts_with("*.") && h != hostname))
 }
 
 impl HttpRoute {
@@ -657,6 +679,9 @@ impl HttpRoute {
         }
         if !self.upstream.valid() {
             return bad("upstream");
+        }
+        if !valid_customer_hosts(&self.hostname, &self.customer_hosts) {
+            return bad("customer domains");
         }
         Ok(())
     }
@@ -782,6 +807,9 @@ pub struct HttpForward {
     /// See [`TlsForward::restricted`].
     #[serde(default)]
     pub restricted: bool,
+    /// The route's customer domains ([`HttpRoute::customer_hosts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub customer_hosts: Vec<String>,
 }
 
 /// The control plane's TLS names, forwarded from an edge that is not on a
@@ -842,6 +870,7 @@ impl Forwarding {
             if !valid_stored_hostname(&h.hostname)
                 || !valid_path_prefix(&h.path_prefix)
                 || !peer(&h.peer)
+                || !valid_customer_hosts(&h.hostname, &h.customer_hosts)
             {
                 return Err(format!("invalid HTTP forward {:?}", h.hostname));
             }
@@ -1135,6 +1164,7 @@ mod tests {
             rate_limit: None,
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         };
         let s = ServerRouting {
             routes: vec![
@@ -1188,6 +1218,7 @@ mod tests {
             }),
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         }
     }
 

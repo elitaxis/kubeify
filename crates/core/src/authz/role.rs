@@ -61,6 +61,7 @@ const MAINTAIN: &[Permission] = &[
     Permission::EnvWrite,
     Permission::DeployApprove,
     Permission::DomainManage,
+    Permission::CustomHostnameManage,
     Permission::TerminalOpen,
     Permission::VolumeRead,
     Permission::BackupCreate,

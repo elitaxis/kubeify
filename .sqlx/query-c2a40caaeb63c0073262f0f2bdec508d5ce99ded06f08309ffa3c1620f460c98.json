@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET next_check_at = now(), checks = 0 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c2a40caaeb63c0073262f0f2bdec508d5ce99ded06f08309ffa3c1620f460c98"
+}

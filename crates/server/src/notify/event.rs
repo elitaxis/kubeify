@@ -240,6 +240,22 @@ pub const CATALOGUE: &[KindInfo] = &[
         Audience::Org,
     ),
     kind(
+        "cloudflare.custom_hostname_failed",
+        "cloudflare",
+        "Customer domain not validated",
+        "Cloudflare stopped validating a customer domain (its CNAME or ownership record is missing for too long, or Cloudflare blocked it).",
+        Severity::Error,
+        Audience::Org,
+    ),
+    kind(
+        "cloudflare.custom_hostname_certificate",
+        "cloudflare",
+        "Customer domain certificate problem",
+        "Cloudflare could not issue, validate or renew a customer domain's certificate.",
+        Severity::Error,
+        Audience::Org,
+    ),
+    kind(
         "server.offline",
         "server",
         "Server offline",

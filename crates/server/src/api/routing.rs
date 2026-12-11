@@ -511,6 +511,7 @@ pub async fn update_domain(
     if let Some(list) = &attach {
         domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
     }
+    domains::check_origin_kept(m.conn(), &before, Some((&w.hostname, &w.path_prefix))).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
     let mut old = DomainView::from(&before);
@@ -559,6 +560,7 @@ pub async fn delete_domain(
 ) -> Result<StatusCode, ApiError> {
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::check_origin_kept(m.conn(), &d, None).await?;
     let mut old = DomainView::from(&d);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut old)).await?;
     db::delete(m.conn(), d.id).await?;

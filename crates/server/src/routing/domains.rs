@@ -969,6 +969,27 @@ pub async fn check_instance_base(
     )])
 }
 
+/// Refuses removing (or renaming, or moving off `/`) a domain that
+/// customer domains use as their origin (decision n79): Cloudflare sends
+/// them to it. `after`: the domain's new host name and path, None when it
+/// is deleted.
+pub async fn check_origin_kept(
+    conn: &mut PgConnection,
+    d: &db::Domain,
+    after: Option<(&str, &str)>,
+) -> Result<(), CoreError> {
+    if after.is_some_and(|(h, p)| h == d.hostname && p == d.path_prefix) || d.path_prefix != "/" {
+        return Ok(());
+    }
+    if kubeify_db::custom_hostnames::origin_users(&mut *conn, d.resource_id, &d.hostname).await? {
+        return Err(CoreError::Conflict(format!(
+            "'{}' is the origin of this resource's customer domains; switch customer domains off or move them to another domain first",
+            d.hostname
+        )));
+    }
+    Ok(())
+}
+
 /// Instance-wide conflicts of `w` for domain `id` of `org` (locks the names
 /// for the rest of the transaction).
 pub async fn check_conflicts(
@@ -1014,6 +1035,15 @@ pub async fn check_conflicts(
         .collect();
     for n in &new_names {
         check_ownership(conn, org, n, &settings, public_host).await?;
+        // A customer domain (n79) is never also a domain.
+        if kubeify_db::custom_hostnames::by_hostname(&mut *conn, n)
+            .await?
+            .is_some()
+        {
+            return Err(CoreError::Conflict(format!(
+                "'{n}' is a customer domain of an app (Cloudflare for SaaS); a name is either a domain or a customer domain"
+            )));
+        }
     }
     if names.iter().any(|n| {
         settings.panel_domain.as_deref() == Some(*n)

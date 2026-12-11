@@ -55,6 +55,7 @@ const MATRIX: &[(&str, [u8; 5])] = &[
     ("deploy:rollback", [1, 1, 1, 1, 0]),
     ("deploy:cancel", [1, 1, 1, 1, 0]),
     ("domain:manage", [1, 1, 1, 0, 0]),
+    ("custom_hostname:manage", [1, 1, 1, 0, 0]),
     ("log:read", [1, 1, 1, 1, 1]),
     ("terminal:open", [1, 1, 1, 0, 0]),
     ("volume:read", [1, 1, 1, 0, 0]),
@@ -442,6 +443,7 @@ fn api_tokens_are_limited_to_their_scopes() {
     let scopes = TokenScopes {
         permissions: PermissionSet::from_slice(&[Permission::DeployCreate, Permission::OrgDelete]),
         instance: InstanceScopes::NONE.with(InstancePermission::Mail),
+        resource: None,
     };
     let token = |instance_admin, role| {
         Actor::new(
@@ -734,6 +736,7 @@ fn visibility_reaches_down_to_grants_but_grants_nothing() {
                 scopes: TokenScopes {
                     permissions: PermissionSet::from_slice(perms),
                     instance: InstanceScopes::NONE,
+                    resource: None,
                 },
             },
             false,
@@ -791,6 +794,7 @@ fn server_pool_reads() {
                 scopes: TokenScopes {
                     permissions,
                     instance: InstanceScopes::NONE,
+                    resource: None,
                 },
             },
             false,
@@ -807,4 +811,59 @@ fn server_pool_reads() {
         .is_err()
     );
     assert!(authorize_pool_read(&Actor::system()).is_ok());
+}
+
+/// A token limited to one resource (decision n79) acts on that resource
+/// only, sees nothing else, and never uses instance permissions.
+#[test]
+fn resource_tokens_act_on_their_resource_only() {
+    let w = World::new();
+    let scopes = TokenScopes {
+        permissions: PermissionSet::from_slice(&[
+            Permission::CustomHostnameManage,
+            Permission::ProjectRead,
+        ]),
+        instance: InstanceScopes::NONE.with(InstancePermission::Mail),
+        resource: Some(w.r1),
+    };
+    let token = Actor::new(
+        Identity::ApiToken {
+            token_id: ApiTokenId::generate(),
+            user_id: UserId::generate(),
+            scopes,
+        },
+        true,
+        vec![Grant::builtin(w.org_scope(), BuiltinRole::Owner)],
+    );
+    for (label, target) in w.targets() {
+        let on_r1 = label == "p1/e1/r1";
+        assert_eq!(
+            authorize(&token, Permission::CustomHostnameManage, &target).is_ok(),
+            on_r1,
+            "{label}"
+        );
+        assert_eq!(visible(&token, &target), on_r1, "{label}");
+        assert!(authorize(&token, Permission::DomainManage, &target).is_err());
+    }
+    for p in InstancePermission::ALL {
+        assert!(authorize_instance(&token, *p).is_err());
+    }
+    assert!(!token.is_member_of(w.org));
+    // Never more than the user holds there.
+    let viewer = Actor::new(
+        Identity::ApiToken {
+            token_id: ApiTokenId::generate(),
+            user_id: UserId::generate(),
+            scopes,
+        },
+        false,
+        vec![Grant::builtin(w.org_scope(), BuiltinRole::Viewer)],
+    );
+    let r1 = w
+        .targets()
+        .into_iter()
+        .find(|(l, _)| *l == "p1/e1/r1")
+        .unwrap()
+        .1;
+    assert!(authorize(&viewer, Permission::CustomHostnameManage, &r1).is_err());
 }

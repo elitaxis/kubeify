@@ -254,10 +254,26 @@ pub fn host_rule(host: &str) -> String {
 }
 
 fn rule(host: &str, path: &str) -> String {
-    if path == "/" {
+    route_rule(host, &[], path)
+}
+
+/// Rule of a route's own name plus its customer domains (decision n79:
+/// Cloudflare connects with the route's name as SNI, so the certificate and
+/// the TLS options are the route's, and Traefik's domain-fronting check
+/// passes: every name of one router shares its TLS options) under `path`.
+fn route_rule(host: &str, customers: &[String], path: &str) -> String {
+    let hosts = if customers.is_empty() {
         host_rule(host)
     } else {
-        format!("{} && PathPrefix(`{path}`)", host_rule(host))
+        let all: Vec<String> = std::iter::once(host_rule(host))
+            .chain(customers.iter().map(|c| format!("Host(`{c}`)")))
+            .collect();
+        format!("({})", all.join(" || "))
+    };
+    if path == "/" {
+        hosts
+    } else {
+        format!("{hosts} && PathPrefix(`{path}`)")
     }
 }
 
@@ -565,7 +581,7 @@ pub fn edge_routing_guarded(
         let chains = middlewares(r, &spec.middlewares, mesh, cf, &mut mw);
         let svc = upstream_service_name(&r.key, r.target_port, r.upstream);
         insecure |= r.upstream.insecure_skip_verify;
-        let plain = rule(&r.hostname, &r.path_prefix);
+        let plain = route_rule(&r.hostname, &r.customer_hosts, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
         // Allowlisted: this server's own containers never pass.
         let guard = internal_match
@@ -869,7 +885,7 @@ fn forwarding_routers(
     // CDN's client headers, before they cross the mesh (the owner's
     // `meshweb` trusts what a peer sends).
     let fwd_rule = |h: &HttpForward| {
-        let plain = rule(&h.hostname, &h.path_prefix);
+        let plain = route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix);
         let mut conds: Vec<String> = guard(h.restricted)
             .into_iter()
             .map(|m| format!("!{m}"))
@@ -880,15 +896,22 @@ fn forwarding_routers(
         and_rule(&plain, &conds)
     };
     let direct_mw: Vec<&str> = cf.map(|_| STRIP_CDN_HEADERS).into_iter().collect();
-    let cf_rule =
-        |h: &HttpForward| cf.map(|m| format!("({}) && {m}", rule(&h.hostname, &h.path_prefix)));
+    let cf_rule = |h: &HttpForward| {
+        cf.map(|m| {
+            format!(
+                "({}) && {m}",
+                route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix)
+            )
+        })
+    };
     for h in &f.http {
         let prio = priority(&h.hostname, &h.path_prefix);
         let name = format!("f-{}-web", tag(&[&h.hostname, &h.path_prefix]));
         if h.https_redirect {
             routers.insert(
                 name,
-                json!({"entryPoints": ["web"], "rule": rule(&h.hostname, &h.path_prefix),
+                json!({"entryPoints": ["web"],
+                       "rule": route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix),
                        "priority": prio, "middlewares": [HTTPS_REDIRECT],
                        "service": "noop@internal"}),
             );
@@ -1283,6 +1306,7 @@ mod tests {
             rate_limit: None,
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         }
     }
 
@@ -1753,6 +1777,7 @@ mod tests {
                 https_redirect: true,
                 peer: "srv-a".into(),
                 restricted: false,
+                customer_hosts: Vec::new(),
             },
             HttpForward {
                 hostname: "plain.example.com".into(),
@@ -1760,6 +1785,7 @@ mod tests {
                 https_redirect: false,
                 peer: "srv-a".into(),
                 restricted: false,
+                customer_hosts: Vec::new(),
             },
         ];
         let c = edge_routing_guarded(&spec, None, &["172.18.0.0/16".to_owned()]);
@@ -1828,6 +1854,7 @@ mod tests {
             https_redirect: false,
             peer: "srv-a".into(),
             restricted: false,
+            customer_hosts: Vec::new(),
         };
         spec.forwarding.http = vec![fwd.clone()];
         spec.forwarding.panel = Some(PanelForward {
@@ -2306,6 +2333,7 @@ mod tests {
                 https_redirect: false,
                 peer: "srv-a".into(),
                 restricted: true,
+                customer_hosts: Vec::new(),
             },
             HttpForward {
                 hostname: "b.example.com".into(),
@@ -2313,6 +2341,7 @@ mod tests {
                 https_redirect: true,
                 peer: "srv-a".into(),
                 restricted: false,
+                customer_hosts: Vec::new(),
             },
         ];
         spec.forwarding.relay = vec![HttpForward {
@@ -2321,6 +2350,7 @@ mod tests {
             https_redirect: false,
             peer: "srv-c".into(),
             restricted: false,
+            customer_hosts: Vec::new(),
         }];
         spec.forwarding.tls = vec![TlsForward {
             hostname: "a.example.com".into(),
@@ -2372,5 +2402,59 @@ mod tests {
         // TLS passthrough is unchanged (no HTTP-level split possible).
         let tcp = c["tcp"]["routers"].to_string();
         assert!(!tcp.contains("173.245.48.0"), "{tcp}");
+    }
+
+    /// Customer domains (decision n79) join the route's HTTP routers (one
+    /// router per entrypoint, so they share its TLS options and Traefik's
+    /// domain-fronting check passes) and its port 80 forwards, never its
+    /// TLS names.
+    #[test]
+    fn customer_domains_match_the_routes_http_routers() {
+        use crate::routing::model::HttpForward;
+        let mut r = route("a-1", "shop.example.com", "/");
+        r.customer_hosts = vec!["store.alice.test".into(), "shop.bob.test".into()];
+        r.validate().unwrap();
+        let mut spec = mesh_spec(vec![r.clone()]);
+        spec.forwarding.http = vec![HttpForward {
+            hostname: "api.example.com".into(),
+            path_prefix: "/v1".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+            customer_hosts: vec!["api.carol.test".into()],
+        }];
+        let c = edge_routing(&spec, None);
+        let routers = &c["http"]["routers"];
+        let both =
+            "(Host(`shop.example.com`) || Host(`store.alice.test`) || Host(`shop.bob.test`))";
+        assert_eq!(routers["d-a1-tls"]["rule"], both);
+        assert_eq!(routers["d-a1-web"]["rule"], both);
+        assert_eq!(routers["d-a1-mesh"]["rule"], both);
+        let fwd = routers
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|v| v["service"] == peer_web_service("srv-a"))
+            .unwrap();
+        assert_eq!(
+            fwd["rule"],
+            "(Host(`api.example.com`) || Host(`api.carol.test`)) && PathPrefix(`/v1`)"
+        );
+        // No TLS name of their own.
+        assert_eq!(spec.tls_names(), ["shop.example.com"]);
+        // Validation: exact names only, never on a wildcard route.
+        let mut bad = r.clone();
+        bad.customer_hosts = vec!["*.alice.test".into()];
+        assert!(bad.validate().is_err());
+        let mut bad = r.clone();
+        bad.customer_hosts = vec!["shop.example.com".into()];
+        assert!(bad.validate().is_err());
+        let mut wild = route("w", "*.example.com", "/");
+        wild.customer_hosts = vec!["store.alice.test".into()];
+        assert!(wild.validate().is_err());
+        // An empty list stays out of the JSON (hashes of documents
+        // without customer domains do not change).
+        let plain = serde_json::to_value(route("p", "p.example.com", "/")).unwrap();
+        assert!(plain.get("customer_hosts").is_none());
     }
 }
