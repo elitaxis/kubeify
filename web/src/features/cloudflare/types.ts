@@ -28,3 +28,51 @@ export const CAPABILITIES: readonly { key: Capability; short: string }[] = [
   { key: "zone_settings", short: "Settings" },
   { key: "custom_hostnames", short: "Customer domains" },
 ]
+
+// Managed DNS records (decision n78).
+export type CloudflareDnsName = Schemas["CloudflareDnsName"]
+export type CloudflareZoneState = Schemas["CloudflareZoneState"]
+export type ProxyChoice = Schemas["CloudflareProxyChoice"]
+export type InstanceCloudflareDns = Schemas["InstanceCloudflareDns"]
+export type OrgCloudflareDns = Schemas["OrgCloudflareDns"]
+
+export function managedDnsPath(scope: CloudflareScope): string {
+  return scope.kind === "org" ? `/orgs/${scope.orgId}/cloudflare/dns` : "/instance/cloudflare/dns"
+}
+
+export const PROXY_OPTIONS: readonly { value: ProxyChoice; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "on", label: "Proxied (orange cloud)" },
+  { value: "off", label: "DNS only (grey cloud)" },
+]
+
+// What a managed name's state means, in a few words.
+export function managedNameLabel(n: CloudflareDnsName): { tone: "success" | "warning" | "danger" | "idle" | "progress"; label: string } {
+  switch (n.state) {
+    case "ok":
+      return n.proxied_live
+        ? { tone: "success", label: n.certificate === "origin_ca" ? "Proxied · origin certificate" : "Proxied" }
+        : { tone: "idle", label: "DNS only" }
+    case "waiting":
+      return { tone: "progress", label: n.proxied && !n.proxied_live ? "Turning the proxy on" : n.proxied_live && !n.proxied ? "Turning the proxy off" : "Waiting" }
+    case "conflict":
+      return { tone: "warning", label: "Records Kubeify didn’t create" }
+    case "missing_permission":
+      return { tone: "danger", label: "Permission missing" }
+    case "error":
+      return { tone: "danger", label: "Couldn’t update" }
+    default:
+      return { tone: "progress", label: "Updating" }
+  }
+}
+
+export const NAME_KIND_LABEL: Record<string, string> = {
+  domain: "App domain",
+  alias: "www alias",
+  database: "Database domain",
+  base: "Generated names",
+  ingress: "Ingress host name",
+  panel: "Panel domain",
+  panel_pending: "Next panel domain",
+  fallback: "Customer domains fallback",
+}

@@ -293,7 +293,8 @@ function Ingress({ data }: { data: RoutingSettings }) {
   )
 }
 
-// Origin protection behind Cloudflare (decision n77): with the instance behind Cloudflare, edges and the panel read
+// Origin protection behind Cloudflare (decision n77): with the instance behind Cloudflare (automatically once a record
+// Kubeify manages is proxied, n78; the switch is the override for DNS kept at Cloudflare by hand), edges and the panel read
 // visitors from Cloudflare's headers, and servers set to Auto let only Cloudflare reach ports 80 and 443 once every
 // name they answer is proxied. The exposure list says what still reveals an address.
 const ORIGIN_KEY = "/instance/origin"
@@ -330,9 +331,12 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
           }
         }}
       >
+        {origin.data?.managed_proxied ? (
+          <Status tone="success" label="Behind Cloudflare" detail="Names whose records Kubeify manages at Cloudflare are proxied: this turned on by itself." />
+        ) : null}
         <SwitchField
-          label="Behind Cloudflare"
-          description="Your names are proxied by Cloudflare. Servers then believe Cloudflare’s X-Forwarded-For, so IP allowlists, rate limits and your apps see the visitor (anyone else still can’t claim an address), and the panel reads CF-Connecting-IP. Servers whose Cloudflare-only firewall is Auto let only Cloudflare reach ports 80 and 443 once every name they answer is proxied."
+          label={origin.data?.managed_proxied ? "Also treat names Kubeify doesn’t manage as proxied" : "Behind Cloudflare"}
+          description="Turns on by itself once a record Kubeify manages through a Cloudflare connection is proxied. Turn it on yourself when you keep your names’ DNS at Cloudflare by hand: every name but sslip.io-style ones then counts as proxied. Servers believe Cloudflare’s X-Forwarded-For, so IP allowlists, rate limits and your apps see the visitor (anyone else still can’t claim an address), and the panel reads CF-Connecting-IP. Servers whose Cloudflare-only firewall is Auto let only Cloudflare reach ports 80 and 443 once every name they answer is proxied."
           checked={behind}
           onCheckedChange={(checked: boolean) => setBehind(checked)}
         />

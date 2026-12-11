@@ -16,6 +16,8 @@ import { Status, type Tone } from "@/components/ui/status"
 import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
+import { ManagedNameStatus, TakeOverButton, recordsText } from "@/features/cloudflare/managed-dns"
+import { PROXY_OPTIONS, type ProxyChoice } from "@/features/cloudflare/types"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
@@ -179,6 +181,9 @@ function DomainsPanel() {
       header: "DNS",
       hideOnNarrow: true,
       cell: (row) => {
+        // A record Kubeify manages at Cloudflare (n78): its state, no lookup needed.
+        const managed = row.cloudflare.find((n) => n.hostname === row.hostname)
+        if (managed) return <ManagedNameStatus name={managed} />
         const state = dns[row.id]
         if (state === "checking") return <Status tone="progress" label="Checking…" live />
         if (state) return <DnsResult check={state} />
@@ -529,6 +534,7 @@ function DomainDialog({
   const [users, setUsers] = useState<UserDraft[]>((domain?.basic_auth_users ?? []).map((username) => ({ username, password: "", stored: true })))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [dns, setDns] = useState<DnsCheck | "checking" | null>(null)
+  const [proxy, setProxy] = useState<ProxyChoice>(domain?.cloudflare_proxy ?? "auto")
 
   const host = hostname.trim().toLowerCase()
   const apex = host.startsWith("www.") ? host.slice(4) : host
@@ -579,7 +585,7 @@ function DomainDialog({
             .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
           upstream_scheme: scheme,
           upstream_insecure_skip_verify: scheme === "https" && insecure,
-          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id) }),
+          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id), cloudflare_proxy: proxy }),
         }
         try {
           if (domain) await api.put(`/domains/${domain.id}`, body)
@@ -643,6 +649,31 @@ function DomainDialog({
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
       <p className={styles.dialogDivider}>TLS and backend</p>
+      {isDatabase ? null : (
+        <FormField
+          label="Cloudflare proxy"
+          error={errors.cloudflare_proxy}
+          description={
+            domain?.cloudflare.length
+              ? "Kubeify manages this name’s record at Cloudflare. Proxied names get a Cloudflare origin certificate and SSL Full (strict) for this name only; DNS only uses Let’s Encrypt."
+              : "Applies when a Cloudflare connection manages this name’s zone (Settings → Cloudflare). Automatic proxies names Cloudflare’s free certificate covers."
+          }
+        >
+          <SelectInput aria-label="Cloudflare proxy" options={PROXY_OPTIONS} value={proxy} onValueChange={(next) => setProxy((next as ProxyChoice | null) ?? "auto")} />
+        </FormField>
+      )}
+      {(domain?.cloudflare ?? []).map((n) =>
+        n.state === "conflict" ? (
+          <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
+            <p>
+              {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
+            </p>
+            <TakeOverButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.state !== "ok" ? (
+          <ManagedNameStatus key={n.hostname} name={n} />
+        ) : null,
+      )}
       <SwitchField
         label="Redirect HTTP to HTTPS"
         description="Off serves plain HTTP too. Certificate challenges always work over HTTP."

@@ -11,7 +11,7 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DetailList } from "@/components/ui/detail-list"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -27,6 +27,7 @@ import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./cloudflare.module.css"
+import { ManagedDns } from "./managed-dns"
 import {
   CAPABILITIES,
   connectionPath,
@@ -123,7 +124,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
       onOpenChange={onOpenChange}
       size="lg"
       title="Connect Cloudflare"
-      description="Kubeify uses one API token for DNS-01 certificates today, and for proxied DNS records, origin certificates and customer domains as they arrive."
+      description="Kubeify uses one API token for DNS records of your domains (proxied through Cloudflare where it can), Cloudflare origin certificates, per-name SSL settings and DNS-01 certificates."
       submitLabel="Connect"
       submitDisabled={!token.trim()}
       onSubmit={async () => {
@@ -279,6 +280,29 @@ function ZoneGrants({ zone }: { zone: CloudflareZone }) {
   )
 }
 
+function ManageDnsSwitch({ scope, connection, canManage }: { scope: CloudflareScope; connection: CloudflareConnection; canManage: boolean }) {
+  const [saving, setSaving] = useState(false)
+  return (
+    <SwitchField
+      label="Manage DNS records"
+      description="Kubeify creates and updates the records of your domains in these zones (proxied where Cloudflare can), with origin certificates and SSL Full (strict) per name. Turning it off keeps the records as they are."
+      checked={connection.manage_dns}
+      disabled={!canManage || saving}
+      onCheckedChange={async (checked: boolean) => {
+        setSaving(true)
+        try {
+          await api.patch(connectionPath(connection.id), { manage_dns: checked })
+          await invalidate(connectionsPath(scope))
+        } catch (caught) {
+          notify.error("Couldn’t save", { description: errorMessage(caught) })
+        } finally {
+          setSaving(false)
+        }
+      }}
+    />
+  )
+}
+
 function ConnectionView({ scope, connection, canManage }: { scope: CloudflareScope; connection: CloudflareConnection; canManage: boolean }) {
   const [checking, setChecking] = useState(false)
   const [dialog, setDialog] = useState<"token" | "rename" | "delete" | null>(null)
@@ -328,8 +352,12 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
           </Notice>
         ) : null}
         {c.migrated_from_dns_provider ? (
-          <Notice title="Carried over from your Cloudflare DNS provider">Its token and zones moved here; certificates that used it keep working. Check it once to see its zones and permissions.</Notice>
+          <Notice title="Carried over from your Cloudflare DNS provider">
+            Its token and zones moved here; certificates that used it keep working. Check it once to see its zones and permissions.
+            {c.manage_dns ? null : " Turn on “Manage DNS records” to let Kubeify keep your domains’ records."}
+          </Notice>
         ) : null}
+        <ManageDnsSwitch scope={scope} connection={c} canManage={canManage} />
         <DetailList
           label={`About ${c.name}`}
           columns={2}
@@ -376,7 +404,11 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
           resourceName={c.name}
           resourceKind="Cloudflare connection"
           actionLabel="Disconnect"
-          consequences={["Its token is erased.", "Wildcard certificates of its zones fail to renew until another connection or DNS provider holds the zone."]}
+          consequences={[
+            "Its token is erased.",
+            "DNS records Kubeify created stay at Cloudflare as they are; Kubeify stops updating them.",
+            "Wildcard certificates of its zones fail to renew until another connection or DNS provider holds the zone.",
+          ]}
           onConfirm={async () => {
             await api.delete(connectionPath(c.id), { confirm: c.name })
             await invalidate(connectionsPath(scope))
@@ -404,7 +436,8 @@ function Connections({ scope, canManage }: { scope: CloudflareScope; canManage: 
           title="Cloudflare isn’t connected"
           action={canManage ? { label: "Connect Cloudflare", onAction: () => setConnecting(true) } : { label: "Connect Cloudflare", unavailableReason: "Ask an owner or admin to connect it." }}
         >
-          One token lets Kubeify validate wildcard certificates in your Cloudflare zones, and later manage their DNS and origin certificates.
+          One token lets Kubeify keep your domains’ DNS records at Cloudflare, proxy them, give your servers Cloudflare origin certificates and validate wildcard
+          certificates.
         </EmptyState>
       ) : (
         <div className={styles.page}>
@@ -419,6 +452,7 @@ function Connections({ scope, canManage }: { scope: CloudflareScope; canManage: 
           {items.map((c) => (
             <ConnectionView key={c.id} scope={scope} connection={c} canManage={canManage} />
           ))}
+          <ManagedDns scope={scope} />
         </div>
       )}
       {connecting ? <ConnectDialog scope={scope} open onOpenChange={(open) => setConnecting(open)} /> : null}

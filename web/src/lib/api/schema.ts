@@ -1580,6 +1580,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domains/{domain_id}/cloudflare/take-over": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lets Kubeify manage a domain's name (or its www alias) whose records it
+         *     did not create: they are rewritten to point at Kubeify (audited).
+         */
+        post: operations["takeOverDomainCloudflareRecords"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/domains/{domain_id}/dns": {
         parameters: {
             query?: never;
@@ -2540,6 +2560,47 @@ export interface paths {
          *     domain, the instance's wildcard base and other instance-owned names.
          */
         post: operations["createInstanceCloudflareConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/cloudflare/dns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The instance's own names at Cloudflare (instance admins). */
+        get: operations["getInstanceCloudflareDns"];
+        /**
+         * Changes the proxy settings of the panel domain, the ingress host name
+         *     and the generated names' wildcard (audited).
+         */
+        put: operations["updateInstanceCloudflareDns"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/cloudflare/dns/take-over": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lets Kubeify manage an instance name whose records it did not create
+         *     (they are rewritten to point at Kubeify; audited).
+         */
+        post: operations["takeOverInstanceCloudflareName"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4194,6 +4255,23 @@ export interface paths {
          *     verified, its zones and permissions checked, then stored encrypted.
          */
         post: operations["createOrgCloudflareConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/cloudflare/dns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An organization's names at Cloudflare (`provider:manage`). */
+        get: operations["getOrgCloudflareDns"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7829,7 +7907,7 @@ export interface components {
             name: string;
             /** @description Expiry (RFC 3339). */
             not_after?: string | null;
-            /** @description `acme` or `custom`. */
+            /** @description `acme`, `custom` or `origin_ca` (Cloudflare Origin CA). */
             source: string;
         };
         /** @description Certificates. */
@@ -7900,7 +7978,10 @@ export interface components {
             sans: string[];
             /** @description Serial (hex). */
             serial?: string | null;
-            /** @description `acme` or `custom`. */
+            /**
+             * @description `acme`, `custom` or `origin_ca` (a Cloudflare Origin CA certificate
+             *     for names Cloudflare proxies, issued and renewed automatically).
+             */
             source: string;
             /**
              * @description `valid`, `expiring` (under 14 days), `expired`, `issuing`, `failed`
@@ -8013,6 +8094,12 @@ export interface components {
             last_check_at?: string | null;
             /** @description Last check that found the token working. */
             last_ok_at?: string | null;
+            /**
+             * @description Kubeify manages DNS records in its zones: proxied records, origin
+             *     certificates, per-host SSL rules (decision n78). Off for
+             *     connections carried over from a DNS provider until turned on.
+             */
+            manage_dns: boolean;
             /** @description Carried over from a Cloudflare DNS provider (same ID). */
             migrated_from_dns_provider: boolean;
             /** @description Name. */
@@ -8041,6 +8128,68 @@ export interface components {
             updated_at: string;
             /** @description Zones the token sees, with what it may do on each. */
             zones: components["schemas"]["CloudflareZone"][];
+        };
+        /** @description A name whose record Kubeify manages at Cloudflare. */
+        CloudflareDnsName: {
+            /**
+             * @description Cloudflare authenticates itself to the servers for it
+             *     (Authenticated Origin Pulls on in the zone, name proxied).
+             */
+            authenticated_origin_pulls: boolean;
+            /**
+             * @description The certificate it gets: `origin_ca` (Cloudflare Origin CA) or
+             *     `acme` (Let's Encrypt).
+             */
+            certificate: string;
+            /** @description Records Kubeify did not create at the name (state `conflict`). */
+            conflicts: components["schemas"]["CloudflareDnsRecord"][];
+            /**
+             * Format: uuid
+             * @description Connection.
+             */
+            connection_id: string;
+            /** @description What is missing or why, in plain words. */
+            detail?: string | null;
+            /**
+             * Format: uuid
+             * @description The domain it belongs to (domains, www aliases, database domains).
+             */
+            domain_id?: string | null;
+            /** @description Host name (`*.base` for the generated names' wildcard). */
+            hostname: string;
+            /**
+             * @description `domain`, `alias`, `database`, `base`, `ingress`, `panel`,
+             *     `panel_pending`, `fallback`.
+             */
+            kind: string;
+            /** @description Kubeify means the name to be proxied. */
+            proxied: boolean;
+            /** @description The record is proxied at Cloudflare now. */
+            proxied_live: boolean;
+            /** @description Records Kubeify owns. */
+            records: components["schemas"]["CloudflareDnsRecord"][];
+            /** @description Kubeify's SSL Full (strict) rule covers it. */
+            ssl_strict_rule: boolean;
+            /**
+             * @description `pending`, `ok`, `waiting` (an ordering step: SSL rule or
+             *     certificate first), `conflict` (records Kubeify did not create:
+             *     take them over), `missing_permission` (the token lacks a
+             *     permission, named in `detail`), `error`.
+             */
+            state: string;
+            /** @description Last sync with Cloudflare (RFC 3339). */
+            synced_at?: string | null;
+            /** @description Zone. */
+            zone: string;
+        };
+        /** @description A record found at Cloudflare. */
+        CloudflareDnsRecord: {
+            /** @description Content. */
+            content: string;
+            /** @description Proxied. */
+            proxied: boolean;
+            /** @description `A`, `AAAA` or `CNAME`. */
+            type: string;
         };
         /**
          * @description A probe's verdict.
@@ -8086,10 +8235,20 @@ export interface components {
             prefilled: boolean;
         };
         /**
+         * @description Cloudflare's proxy for a name whose record Kubeify manages.
+         * @enum {string}
+         */
+        CloudflareProxyChoice: "auto" | "on" | "off";
+        /**
          * @description Where the ranges in force come from.
          * @enum {string}
          */
         CloudflareRangesSource: "fetched" | "built_in";
+        /** @description Take over the records at a name that Kubeify did not create. */
+        CloudflareTakeOver: {
+            /** @description The managed name in conflict (a domain's name or its www alias). */
+            hostname: string;
+        };
         /** @description How to create a token. */
         CloudflareTokenTemplate: {
             /**
@@ -8126,6 +8285,31 @@ export interface components {
             plan?: string;
             /** @description `active`, `pending`, ... */
             status?: string;
+        };
+        /** @description A zone's Cloudflare-side state. */
+        CloudflareZoneState: {
+            /**
+             * @description Authenticated Origin Pulls: `on`, `off`, `denied` (the token lacks
+             *     Zone Settings Edit), `error`, `unknown`.
+             */
+            authenticated_origin_pulls: string;
+            /** @description Why (not on). */
+            authenticated_origin_pulls_detail?: string | null;
+            /**
+             * Format: uuid
+             * @description Connection.
+             */
+            connection_id: string;
+            /** @description The zone's own SSL mode, as last read. */
+            ssl_mode?: string | null;
+            /** @description Names Kubeify's SSL rules cover. */
+            ssl_rule_hosts: string[];
+            /** @description Kubeify's SSL rules: `none`, `ok`, `missing_permission`, `error`. */
+            ssl_rules: string;
+            /** @description Why. */
+            ssl_rules_detail?: string | null;
+            /** @description Zone. */
+            zone: string;
         };
         /** @description A cluster. */
         Cluster: {
@@ -8655,6 +8839,8 @@ export interface components {
             account_id?: string | null;
             /** @description The API token (write-only). */
             api_token: string;
+            /** @description Manage DNS records in the token's zones (default true; n78). */
+            manage_dns?: boolean | null;
             /** @description Name (default `Cloudflare`, or the token's account name). */
             name?: string | null;
         };
@@ -10341,6 +10527,7 @@ export interface components {
         DomainRequest: components["schemas"]["DomainConfig"] & {
             /** @description Basic-auth users (replaces the list; empty = no basic auth). */
             basic_auth?: components["schemas"]["BasicAuthUser"][];
+            cloudflare_proxy?: components["schemas"]["CloudflareProxyChoice"] | null;
             /**
              * @description The org's named middlewares to apply, in order (replaces the list;
              *     omit to keep it). See `PUT /domains/{id}/middlewares`.
@@ -10351,6 +10538,16 @@ export interface components {
         DomainView: {
             /** @description Basic-auth user names. */
             basic_auth_users: string[];
+            /**
+             * @description The records Kubeify manages at Cloudflare for the name and its www
+             *     alias (empty: no connection holds its zone, or not synced yet).
+             */
+            cloudflare: components["schemas"]["CloudflareDnsName"][];
+            /**
+             * @description Cloudflare's proxy setting (decision n78; applies when a Cloudflare
+             *     connection manages the name's record).
+             */
+            cloudflare_proxy: components["schemas"]["CloudflareProxyChoice"];
             /** @description Compose service (null for single-workload resources). */
             component?: string | null;
             /**
@@ -11849,11 +12046,31 @@ export interface components {
             /** @description Store new variables as secrets (existing secrets stay secret). */
             secret?: boolean;
         };
+        /** @description Managed records of the instance's own names. */
+        InstanceCloudflareDns: {
+            /** @description The generated names' wildcard (`*.base`) proxy. */
+            base: components["schemas"]["CloudflareProxyChoice"];
+            /**
+             * @description The ingress host name's proxy (`auto`: DNS only, names outside
+             *     Cloudflare may point at it).
+             */
+            ingress: components["schemas"]["CloudflareProxyChoice"];
+            /**
+             * @description The instance's managed names (panel, ingress, wildcard base and
+             *     names under the instance's base).
+             */
+            names: components["schemas"]["CloudflareDnsName"][];
+            /** @description The panel domain's proxy. */
+            panel: components["schemas"]["CloudflareProxyChoice"];
+            /** @description The instance connections' zones Kubeify works in. */
+            zones: components["schemas"]["CloudflareZoneState"][];
+        };
         /** @description The instance's origin protection. */
         InstanceOriginView: {
             /**
-             * @description The instance is behind Cloudflare (`PUT /instance/routing`,
-             *     `behind_cloudflare`).
+             * @description The instance is behind Cloudflare: a record Kubeify manages is
+             *     proxied through a Cloudflare connection (n78), or the instance
+             *     setting is on (`setting_behind_cloudflare`).
              */
             behind_cloudflare: boolean;
             /** @description Cloudflare's ranges the edges trust and firewalls admit. */
@@ -11863,6 +12080,8 @@ export interface components {
              *     proxied, sslip.io-style names on).
              */
             exposures: components["schemas"]["OriginFinding"][];
+            /** @description Some record Kubeify manages is proxied at Cloudflare. */
+            managed_proxied: boolean;
             /**
              * @description Where they come from: `fetched` (Cloudflare's `/ips`, refreshed
              *     daily) or `built_in` (Kubeify's list, until a fetch succeeded).
@@ -11870,6 +12089,12 @@ export interface components {
             ranges_source: components["schemas"]["CloudflareRangesSource"];
             /** @description Every server. */
             servers: components["schemas"]["ServerOriginView"][];
+            /**
+             * @description The instance setting (`PUT /instance/routing`, `behind_cloudflare`):
+             *     an explicit override that also counts names whose DNS Kubeify does
+             *     not manage as proxied.
+             */
+            setting_behind_cloudflare: boolean;
         };
         /** @description One instance permission. */
         InstancePermissionInfo: {
@@ -13718,6 +13943,13 @@ export interface components {
              * @description Updated.
              */
             updated_at: string;
+        };
+        /** @description Managed records of an organization's names. */
+        OrgCloudflareDns: {
+            /** @description The organization's managed names. */
+            names: components["schemas"]["CloudflareDnsName"][];
+            /** @description The organization's connections' zones Kubeify works in. */
+            zones: components["schemas"]["CloudflareZoneState"][];
         };
         /** @description Response of `GET /orgs` and `GET /instance/orgs`. */
         OrgList: {
@@ -17445,6 +17677,11 @@ export interface components {
             account_id?: string | null;
             /** @description A new API token (write-only). */
             api_token?: string | null;
+            /**
+             * @description Manage DNS records in the token's zones (n78). Turning it off keeps
+             *     the records Kubeify created (it stops changing them).
+             */
+            manage_dns?: boolean | null;
             /** @description Name. */
             name?: string | null;
         };
@@ -17504,6 +17741,12 @@ export interface components {
             name?: string | null;
             /** @description Slug (references `${{ shared.<old>.X }}` must be updated by hand). */
             slug?: string | null;
+        };
+        /** @description Change the instance names' proxy settings (omitted ones stay). */
+        UpdateInstanceCloudflareDns: {
+            base?: components["schemas"]["CloudflareProxyChoice"] | null;
+            ingress?: components["schemas"]["CloudflareProxyChoice"] | null;
+            panel?: components["schemas"]["CloudflareProxyChoice"] | null;
         };
         /** @description Change instance settings (omitted fields unchanged). */
         UpdateInstanceSettingsRequest: {
@@ -18418,14 +18661,19 @@ export type SchemaCloudflareCapabilityResult = components['schemas']['Cloudflare
 export type SchemaCloudflareCapabilitySummary = components['schemas']['CloudflareCapabilitySummary'];
 export type SchemaCloudflareConnectionList = components['schemas']['CloudflareConnectionList'];
 export type SchemaCloudflareConnectionView = components['schemas']['CloudflareConnectionView'];
+export type SchemaCloudflareDnsName = components['schemas']['CloudflareDnsName'];
+export type SchemaCloudflareDnsRecord = components['schemas']['CloudflareDnsRecord'];
 export type SchemaCloudflareGrant = components['schemas']['CloudflareGrant'];
 export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges'];
 export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
 export type SchemaCloudflareOnly = components['schemas']['CloudflareOnly'];
 export type SchemaCloudflarePermission = components['schemas']['CloudflarePermission'];
+export type SchemaCloudflareProxyChoice = components['schemas']['CloudflareProxyChoice'];
 export type SchemaCloudflareRangesSource = components['schemas']['CloudflareRangesSource'];
+export type SchemaCloudflareTakeOver = components['schemas']['CloudflareTakeOver'];
 export type SchemaCloudflareTokenTemplate = components['schemas']['CloudflareTokenTemplate'];
 export type SchemaCloudflareZone = components['schemas']['CloudflareZone'];
+export type SchemaCloudflareZoneState = components['schemas']['CloudflareZoneState'];
 export type SchemaCluster = components['schemas']['Cluster'];
 export type SchemaClusterDetail = components['schemas']['ClusterDetail'];
 export type SchemaClusterEvent = components['schemas']['ClusterEvent'];
@@ -18610,6 +18858,7 @@ export type SchemaImageVulnerabilities = components['schemas']['ImageVulnerabili
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportClusterRequest = components['schemas']['ImportClusterRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
+export type SchemaInstanceCloudflareDns = components['schemas']['InstanceCloudflareDns'];
 export type SchemaInstanceOriginView = components['schemas']['InstanceOriginView'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
@@ -18716,6 +18965,7 @@ export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse
 export type SchemaOperationAccepted = components['schemas']['OperationAccepted'];
 export type SchemaOperationsSettings = components['schemas']['OperationsSettings'];
 export type SchemaOrg = components['schemas']['Org'];
+export type SchemaOrgCloudflareDns = components['schemas']['OrgCloudflareDns'];
 export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
@@ -18930,6 +19180,7 @@ export type SchemaUpdateDnsProvider = components['schemas']['UpdateDnsProvider']
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
 export type SchemaUpdateFreezeWindow = components['schemas']['UpdateFreezeWindow'];
 export type SchemaUpdateGroupRequest = components['schemas']['UpdateGroupRequest'];
+export type SchemaUpdateInstanceCloudflareDns = components['schemas']['UpdateInstanceCloudflareDns'];
 export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
 export type SchemaUpdateItem = components['schemas']['UpdateItem'];
 export type SchemaUpdateItemAction = components['schemas']['UpdateItemAction'];
@@ -22538,6 +22789,60 @@ export interface operations {
             };
         };
     };
+    takeOverDomainCloudflareRecords: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudflareTakeOver"];
+            };
+        };
+        responses: {
+            /** @description Taken over; records follow within seconds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain or managed name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is not in conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     checkDomainDns: {
         parameters: {
             query?: never;
@@ -25560,6 +25865,119 @@ export interface operations {
             };
             /** @description Invalid input, or Cloudflare refused the token (`token_refused`). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getInstanceCloudflareDns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Proxy settings, managed names and zones. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceCloudflareDns"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateInstanceCloudflareDns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateInstanceCloudflareDns"];
+            };
+        };
+        responses: {
+            /** @description Saved; records follow within seconds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceCloudflareDns"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    takeOverInstanceCloudflareName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudflareTakeOver"];
+            };
+        };
+        responses: {
+            /** @description Taken over; records follow within seconds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceCloudflareDns"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such managed instance name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is not in conflict. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30099,6 +30517,38 @@ export interface operations {
             };
             /** @description Invalid input, or Cloudflare refused the token (`token_refused`). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getOrgCloudflareDns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Managed names and zones. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgCloudflareDns"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

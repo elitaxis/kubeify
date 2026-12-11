@@ -1333,6 +1333,8 @@ pub struct NameView {
     /// `domain`, `alias`, `database`, `base`, `ingress`, `panel`,
     /// `panel_pending`, `fallback`.
     pub kind: String,
+    /// The domain it belongs to (domains, www aliases, database domains).
+    pub domain_id: Option<Uuid>,
     /// Zone.
     pub zone: String,
     /// Connection.
@@ -1385,6 +1387,7 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState]) -> NameView {
     NameView {
         hostname: n.hostname.clone(),
         kind: n.kind.clone(),
+        domain_id: n.domain_id,
         zone: n.zone_name.clone(),
         connection_id: n.connection_id,
         state: n.state.clone(),
