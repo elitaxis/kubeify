@@ -213,8 +213,8 @@ nonce=$(tr -d '\r' < "$WORK/page.h" | sed -n "s/^content-security-policy:.*'nonc
 [ -n "$nonce" ] || fail "no CSP nonce on the dashboard page"
 grep -q "<script nonce=\"$nonce\"" "$WORK/page.html" || fail "the page's scripts lack the CSP nonce"
 tr -d '\r' < "$WORK/page.h" | grep -qi '^cache-control: no-cache' || fail "dashboard pages must not be cached"
-[ "$(curl -sS --cacert "$WORK/ca.pem" -o /dev/null -w '%{http_code} %{redirect_url}' "https://localhost:$PORT/")" = "307 https://localhost:$PORT/projects" ] \
-  || fail "/ does not redirect to /projects"
+[ "$(curl -sS --cacert "$WORK/ca.pem" -o /dev/null -w '%{http_code} %{redirect_url}' "https://localhost:$PORT/")" = "307 https://localhost:$PORT/overview" ] \
+  || fail "/ does not redirect to /overview"
 
 say "repair after a container is removed"
 docker rm -f kubeify-traefik >/dev/null

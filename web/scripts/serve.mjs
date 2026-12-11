@@ -63,7 +63,7 @@ const server = http.createServer((request, response) => {
     return
   }
   if (url.pathname === "/") {
-    response.writeHead(307, { location: "/projects" })
+    response.writeHead(307, { location: "/overview" })
     response.end()
     return
   }
