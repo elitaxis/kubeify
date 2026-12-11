@@ -4082,8 +4082,10 @@ export interface paths {
          *     are dedicated to it (`reason: dedicated_targets_remain`: an instance
          *     admin releases them first, which runs the release checks and asks for
          *     the host-access acknowledgement), for the last remaining org
-         *     (`reason: only_org`), and for the default org unless
-         *     `new_default_org_id` names its successor (`reason: default_org`).
+         *     (`reason: only_org`), for the default org unless
+         *     `new_default_org_id` names its successor (`reason: default_org`), and
+         *     while customer domains of its deleted projects are still being removed
+         *     at Cloudflare (`reason: customer_domains_remain`).
          */
         delete: operations["deleteOrg"];
         options?: never;
@@ -17425,7 +17427,10 @@ export interface components {
              *     `origin_not_proxied`, `origin_pending` (Kubeify is turning the
              *     managed origin record's proxy on), `fallback_origin`,
              *     `fallback_pending`,
-             *     `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`.
+             *     `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,
+             *     `tls_unverified` (no HTTPS request through Cloudflare reached the
+             *     app yet), `ssl_full_rule` (Kubeify set SSL Full for the zone's
+             *     customer domains after a `526`), `tls_failed` (still failing).
              */
             kind: string;
             /** @description What to do, in words. */
@@ -30401,7 +30406,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`). */
+            /** @description Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), it is the default org (`reason: default_org`), or Kubeify is still removing its customer domains at Cloudflare (`reason: customer_domains_remain`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -33579,6 +33584,15 @@ export interface operations {
                     "application/json": components["schemas"]["CustomHostnameView"];
                 };
             };
+            /** @description Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it: kept as `pending` with `last_error`; Kubeify finds out in the background (adopting only a custom hostname it created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomHostnameView"];
+                };
+            };
             /** @description Missing custom_hostname:manage. */
             403: {
                 headers: {
@@ -33597,7 +33611,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it. */
+            /** @description Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it, or already has a custom hostname of that name Kubeify did not create (left alone). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -33608,15 +33622,6 @@ export interface operations {
             };
             /** @description Invalid host name. */
             422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Cloudflare could not be reached; nothing was kept. */
-            503: {
                 headers: {
                     [name: string]: unknown;
                 };

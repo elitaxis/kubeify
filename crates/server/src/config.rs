@@ -952,6 +952,12 @@ pub const KEYS: &[Key] = &[
         "Most customer domains (Cloudflare for SaaS) one organization may have across its apps.",
     ),
     key(
+        "cloudflare.custom_hostnames_probe_url",
+        Kind::Str,
+        "https://{host}/",
+        "The HTTPS request Kubeify sends to an active customer domain to check it end to end through Cloudflare (`{host}`: the customer's name). Change it only for tests.",
+    ),
+    key(
         "certs.route53_endpoint",
         Kind::Str,
         "",
@@ -1440,6 +1446,8 @@ pub struct CloudflareConfig {
     pub custom_hostnames_per_resource: u32,
     /// Most customer domains per organization.
     pub custom_hostnames_per_org: u32,
+    /// The end-to-end check's request (`{host}`: the customer's name).
+    pub custom_hostnames_probe_url: String,
 }
 
 /// Default ACME directory (Let's Encrypt production).
@@ -2432,6 +2440,23 @@ fn build_cloudflare(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Cloudflar
             5_000,
         ),
         custom_hostnames_per_org: r.int("cloudflare.custom_hostnames_per_org", 1_000, 1, 50_000),
+        custom_hostnames_probe_url: {
+            let key = "cloudflare.custom_hostnames_probe_url";
+            let default = "https://{host}/".to_owned();
+            match r.string(key) {
+                None => default,
+                Some(u)
+                    if u.contains("{host}")
+                        && (u.starts_with("https://") || u.starts_with("http://")) =>
+                {
+                    u
+                }
+                Some(_) => {
+                    r.err(key, "must be an http(s) URL containing {host}");
+                    default
+                }
+            }
+        },
     }
 }
 

@@ -376,8 +376,10 @@ pub struct DeleteOrgRequest {
 /// are dedicated to it (`reason: dedicated_targets_remain`: an instance
 /// admin releases them first, which runs the release checks and asks for
 /// the host-access acknowledgement), for the last remaining org
-/// (`reason: only_org`), and for the default org unless
-/// `new_default_org_id` names its successor (`reason: default_org`).
+/// (`reason: only_org`), for the default org unless
+/// `new_default_org_id` names its successor (`reason: default_org`), and
+/// while customer domains of its deleted projects are still being removed
+/// at Cloudflare (`reason: customer_domains_remain`).
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -385,7 +387,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), it is the default org (`reason: default_org`), or Kubeify is still removing its customer domains at Cloudflare (`reason: customer_domains_remain`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -481,6 +483,20 @@ pub async fn delete_org(
                 "the organization still has {live} project(s); delete them first"
             )),
             "projects_remain",
+        ));
+    }
+    // Customer domains (n79) of deleted projects are removed at Cloudflare
+    // in the background; their rows (and the zones set up through the
+    // org's connections) are the only record of what to remove there.
+    let (hostnames, zones) =
+        kubeify_db::custom_hostnames::left_for_org(&mut *m.conn(), org.id).await?;
+    if hostnames > 0 || zones > 0 {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "Kubeify is still removing this organization's customer domains at Cloudflare \
+                 ({hostnames} custom hostname(s), {zones} zone setup(s)); try again in a minute"
+            )),
+            "customer_domains_remain",
         ));
     }
     // Dedicated hosts never return to the shared pool by deleting their

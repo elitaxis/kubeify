@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET cf_id = $2 WHERE id = $1 AND cf_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6349f2ddbaf3dbd7352a967c4058e883923d352e2e08f41e48d2e977b978b9b8"
+}

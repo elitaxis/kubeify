@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_saas_zones SET connection_id = $2, updated_at = now() WHERE zone_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd0ca7dbfe71a972e8b15aa901685959c01d0879f40893387c98fcf2d6f90153"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE custom_hostnames SET\n               cf_id = COALESCE($2, cf_id), state = $3, cf_status = $4, ssl_status = $5,\n               ownership = $6, ssl_records = $7, errors = $8, ssl_expires_at = $9,\n               checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,\n               activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())\n                                   ELSE activated_at END,\n               updated_at = now()\n           WHERE id = $1 AND state <> 'deleting'\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                  create_requested_at, create_origin\n           FROM custom_hostnames WHERE next_check_at <= now()\n           ORDER BY next_check_at, id LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -266,21 +266,33 @@
             "name": "activated_at"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "create_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "create_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_origin"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Jsonb",
-        "Jsonb",
-        "TextArray",
-        "Timestamptz",
-        "Int4",
-        "Timestamptz"
+        "Int8"
       ]
     },
     "nullable": [
@@ -307,8 +319,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "ed80de9fd31394851bd1faca25b9d06feeed80fdf64d1f45d1347aff6932c4bc"
+  "hash": "721a5edfb596183fe02070f7573f3391209e7c2e8efa13a4a4f6df2d9aac86fa"
 }

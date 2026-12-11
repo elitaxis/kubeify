@@ -509,6 +509,32 @@ pub(crate) async fn delete(
         ))
         .into());
     }
+    // Customer domains (n79): what is still to be removed at Cloudflare
+    // through this connection keeps it (its rows are the only record). A
+    // zone's setup another connection's customer domains still use moves
+    // to that connection.
+    let left = kubeify_db::custom_hostnames::using_connection(&mut *m.conn(), c.id).await?;
+    if left > 0 {
+        return Err(CoreError::Conflict(format!(
+            "Kubeify is still removing {left} customer domain(s) at Cloudflare through this connection; try again in a minute"
+        ))
+        .into());
+    }
+    for zone in kubeify_db::custom_hostnames::zones_of_connection(&mut *m.conn(), c.id).await? {
+        match kubeify_db::custom_hostnames::other_zone_connection(&mut *m.conn(), &zone, c.id)
+            .await?
+        {
+            Some(other) => {
+                kubeify_db::custom_hostnames::move_zone(&mut *m.conn(), &zone, other).await?;
+            }
+            None => {
+                return Err(CoreError::Conflict(
+                    "Kubeify is still removing its customer domains setup (fallback origin, SSL rule) at Cloudflare through this connection; try again in a minute".into(),
+                )
+                .into());
+            }
+        }
+    }
     db::delete_connection(m.conn(), c.id).await?;
     m.commit(AuditEntry::new(
         "cloudflare_connection.delete",

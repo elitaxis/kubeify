@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,\n                  fallback_record_id, fallback_status\n           FROM cloudflare_saas_zones WHERE zone_id = $1",
+  "query": "SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,\n                  fallback_record_id, fallback_status, ssl_full_rule, ssl_full_hosts,\n                  ssl_full_state, ssl_full_detail\n           FROM cloudflare_saas_zones\n           WHERE ssl_full_rule OR cardinality(ssl_full_hosts) > 0 OR ssl_full_state <> 'none'\n           ORDER BY zone_id",
   "describe": {
     "columns": [
       {
@@ -79,12 +79,54 @@
             "name": "fallback_status"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "ssl_full_rule",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "ssl_full_rule"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ssl_full_hosts",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "ssl_full_hosts"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ssl_full_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "ssl_full_state"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "ssl_full_detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "ssl_full_detail"
+          }
+        }
       }
     ],
     "parameters": {
-      "Left": [
-        "Text"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -93,8 +135,12 @@
       true,
       false,
       true,
+      true,
+      false,
+      false,
+      false,
       true
     ]
   },
-  "hash": "540ea2f3ecacf67b77ca79ad79c806da734c0ed7ba0ce576bf4beb9f8a7932dd"
+  "hash": "2e795590445afb64a8d064296a3ff423e10cee58ee82dde825659313133df942"
 }

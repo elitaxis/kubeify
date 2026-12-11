@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO custom_hostnames\n               (id, org_id, resource_id, connection_id, zone_id, hostname, ssl_method, created_by,\n                next_check_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '2 minutes')\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at",
+  "query": "UPDATE custom_hostnames SET\n               state = 'conflict', cf_status = NULL, ssl_status = NULL, ownership = '{}',\n               ssl_records = '[]', errors = ARRAY[$2::text], checks = 0, next_check_at = $3,\n               last_checked_at = now(), last_error = NULL, updated_at = now()\n           WHERE id = $1 AND state <> 'deleting'\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin",
   "describe": {
     "columns": [
       {
@@ -266,18 +266,35 @@
             "name": "activated_at"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "create_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "create_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_origin"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
-        "Uuid",
-        "Uuid",
         "Text",
-        "Text",
-        "Text",
-        "Uuid"
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -304,8 +321,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "061e5af6e94c6e9761a0a7a16d42c8fe446577d10e87e5439ba88305e0d0183d"
+  "hash": "d28ff51929c7258e2a6c5935077c0f5c23d74b5f751a9f959ed92de88c7052d5"
 }

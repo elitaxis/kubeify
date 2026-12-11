@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at\n           FROM custom_hostnames WHERE hostname = $1",
+  "query": "INSERT INTO custom_hostnames\n               (id, org_id, resource_id, connection_id, zone_id, hostname, ssl_method, created_by,\n                next_check_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '2 minutes')\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin",
   "describe": {
     "columns": [
       {
@@ -266,11 +266,40 @@
             "name": "activated_at"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "create_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "create_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_origin"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -297,8 +326,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "9b3c05d64abb5b3979995cd1eb28bff7839257b0096b88a49ebc198abe3217a5"
+  "hash": "8c2bbf54737facfa79e40af2b74f01a1d4647a2a5ac2ef2e7151a2d88cd91625"
 }

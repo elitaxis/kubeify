@@ -432,7 +432,13 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
     // Fallback origins of zones used for customer domains (n79): Kubeify's
     // own record while the zone has none of someone else's (and until the
     // one Kubeify set is removed at Cloudflare), through the connection
-    // customer domains use. Always proxied.
+    // customer domains use. Always proxied. Its name carries this
+    // instance's tag (another instance's fallback record is not Kubeify's).
+    let saas_tag = if saas_zones.is_empty() {
+        String::new()
+    } else {
+        crate::cloudflare::saas::instance_tag(state).await?
+    };
     for z in &saas_zones {
         let wanted = z.fallback_set || (z.origin_hostname.is_some() && z.fallback_origin.is_none());
         if !wanted {
@@ -457,7 +463,7 @@ pub async fn wanted(state: &AppState) -> Result<Vec<Want>, CoreError> {
             }
         };
         push(Want {
-            hostname: crate::cloudflare::saas::fallback_name(&z.zone_name),
+            hostname: crate::cloudflare::saas::fallback_name(&saas_tag, &z.zone_name),
             kind: NameKind::Fallback,
             org_id: z.org_id,
             domain_id: None,

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname FROM custom_hostnames\n           WHERE org_id <> $2\n             AND length(hostname) > length($1) + 1\n             AND right(hostname, length($1) + 1) = '.' || $1\n             AND strpos(left(hostname, length(hostname) - length($1) - 1), '.') = 0\n           ORDER BY hostname LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c22477b496ce37dcaa2c68218274df7369f702023107d18ad78dec43155ce85e"
+}
