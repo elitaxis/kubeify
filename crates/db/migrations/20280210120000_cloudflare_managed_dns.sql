@@ -16,6 +16,7 @@ ALTER TABLE domains ADD COLUMN cloudflare_proxied BOOLEAN;
 -- Connections migrated from Cloudflare DNS providers (n76) start off, so
 -- an upgrade never creates records nobody asked for; an admin turns it on.
 ALTER TABLE cloudflare_connections ADD COLUMN manage_dns BOOLEAN NOT NULL DEFAULT TRUE;
+-- kubeify:expand-safe: only sets manage_dns, a column added just above that the previous release never reads
 UPDATE cloudflare_connections SET manage_dns = FALSE WHERE token_format = 'dns_provider';
 
 -- The instance's own names: proxy preference (NULL: automatic; the
