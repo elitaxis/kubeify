@@ -170,14 +170,12 @@ impl Auth {
     }
 }
 
-/// An absolute dashboard link (`server.public_base_url` + `path`), or the
-/// bare path when no public URL is configured.
+/// An absolute dashboard link (the effective public URL + `path`: the
+/// panel domain once one is set, see [`crate::public_url`]), or the bare
+/// path when there is no public URL.
 #[must_use]
 pub fn link(state: &AppState, path: &str) -> String {
-    format!(
-        "{}{path}",
-        state.config.server.public_base_url.as_deref().unwrap_or("")
-    )
+    format!("{}{path}", state.public_base_url().unwrap_or_default())
 }
 
 /// The audit principal for a user.

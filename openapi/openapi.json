@@ -28308,7 +28308,7 @@
           },
           "send_email": {
             "type": "boolean",
-            "description": "Email the invite (default true; needs a mail provider and\n`server.public_base_url`)."
+            "description": "Email the invite (default true; needs a mail provider and a public\nURL: the panel domain or `server.public_base_url`)."
           }
         },
         "additionalProperties": false
@@ -28663,7 +28663,7 @@
               "string",
               "null"
             ],
-            "description": "Acceptance link (`{public_base_url}/invite#token=...`), when\n`server.public_base_url` is set."
+            "description": "Acceptance link (`{public URL}/invite#token=...`; the panel domain\nonce one is set, else `server.public_base_url`), when there is one."
           },
           "email_queued": {
             "type": "boolean",
@@ -40274,7 +40274,7 @@
               "string",
               "null"
             ],
-            "description": "Register this redirect (callback) URI at the provider. Absent\nuntil `server.public_base_url` is set."
+            "description": "Register this redirect (callback) URI at the provider: on the panel\ndomain (`https://<panel>/...`) once one is set, else on\n`server.public_base_url`. Absent without either."
           },
           "settings": {
             "$ref": "#/components/schemas/ProviderSettings",

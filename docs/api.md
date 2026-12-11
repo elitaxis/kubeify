@@ -525,7 +525,9 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   [{group, role}]` (`role` up to `admin`; `owner` is refused with `422`).
   A provider with `assume_email_verified` creates new accounts but never
   links to an existing one automatically. The response shows `redirect_uri` to register at the
-  provider and `client_secret_set` (the secret is never returned; omit it
+  provider (`https://<panel domain>/api/v1/auth/oauth/<slug>/callback` once
+  a panel domain is set, else on `server.public_base_url`; a flow keeps the
+  redirect URI it started with) and `client_secret_set` (the secret is never returned; omit it
   on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`. A provider
   whose stored settings (or kind) cannot be read by this release is still
   listed (and returned by `GET`) with `settings_unreadable: true`; its

@@ -1073,6 +1073,13 @@ pub async fn update_routing_settings(
     )
     .await?;
     new.warnings = warnings;
+    // Absolute links follow the panel domain at once here; other instances
+    // on the `put_settings` notification (`public_url::listen`).
+    if next.panel_domain != before.panel_domain
+        && let Err(e) = crate::public_url::refresh(&state).await
+    {
+        tracing::warn!(error = %e, "cannot read the panel domain");
+    }
     crate::routing::kick_control_plane(&state);
     if next.route_from_any_server != before.route_from_any_server
         || next.panel_domain != before.panel_domain
@@ -1179,12 +1186,7 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
     // The panel is served on the public HTTPS port: the installer's
     // Traefik on 443, or the edge (`deploy.edge_websecure_port`) passing it
     // through when the installer's Traefik does not publish 443.
-    let port = state.config.deploy.edge_websecure_port;
-    let base = if port == 443 {
-        format!("https://{panel}")
-    } else {
-        format!("https://{panel}:{port}")
-    };
+    let base = crate::public_url::panel_base_url(panel, state.config.deploy.edge_websecure_port);
     // A one-time probe only this installation's database answers: a valid
     // certificate and a 200 from `/api/v1/ready` alone could come from any
     // server the name (or a stale DNS record) points to.

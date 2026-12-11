@@ -785,7 +785,7 @@ pub async fn passkey_options(
 ) -> Result<Json<PasskeyOptions>, ApiError> {
     let rp = passkeys_usable(&state).await?;
     let (rcr, pending) = rp
-        .webauthn
+        .webauthn()
         .start_discoverable_authentication()
         .map_err(|e| CoreError::internal(std::io::Error::other(e.to_string())))?;
     let (token, hash) = tokens::generate(tokens::CHALLENGE)?;
@@ -856,7 +856,7 @@ pub async fn passkey_verify(
     };
     let verified = async {
         let (user_uuid, cred_id) = rp
-            .webauthn
+            .webauthn()
             .identify_discoverable_authentication(&req.credential)
             .ok()?;
         let row = db::get_passkey_by_credential(&state.pool, cred_id)
@@ -867,7 +867,7 @@ pub async fn passkey_verify(
         }
         let mut key: Passkey = pk::decode(&row.credential)?;
         let result = rp
-            .webauthn
+            .webauthn()
             .finish_discoverable_authentication_v2(&req.credential, pending, &key)
             .ok()?;
         let updated = key

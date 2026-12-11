@@ -51,6 +51,8 @@ pub struct Inner {
     pub ops: crate::ops::Ops,
     /// Kubernetes mode (cluster access, reconciler wake-ups).
     pub k8s: crate::k8s::Kube,
+    /// The dashboard's effective public URL (follows the panel domain).
+    pub public_url: crate::public_url::PublicUrl,
     migrations_ok: AtomicBool,
 }
 
@@ -73,8 +75,10 @@ impl AppState {
         agents: Option<AgentHub>,
     ) -> Self {
         let auth = Auth::new(&config, metrics.clone());
+        let public_url = crate::public_url::PublicUrl::new(&config);
         Self(Arc::new(Inner {
             auth,
+            public_url,
             config,
             queue: JobQueue::new(pool.clone()),
             pool,
@@ -102,6 +106,14 @@ impl AppState {
     #[must_use]
     pub fn migrations_verified(&self) -> bool {
         self.migrations_ok.load(Ordering::Relaxed)
+    }
+
+    /// The dashboard's effective public URL (no trailing `/`): the active
+    /// panel domain's, else `server.public_base_url` (see
+    /// [`crate::public_url`]). For absolute links users follow.
+    #[must_use]
+    pub fn public_base_url(&self) -> Option<String> {
+        self.public_url.base()
     }
 
     /// Records that migrations are applied.
