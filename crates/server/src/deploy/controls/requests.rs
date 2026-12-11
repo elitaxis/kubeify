@@ -652,6 +652,27 @@ pub async fn dispatch(
                 )
                 .await?;
             }
+            // An image update whose sealed secrets are gone: during a
+            // rolling upgrade the previous release's housekeeping prunes
+            // them from a guarded request, which it takes for a finished
+            // one (Sol R4 K1). Not the image's fault: the digest set is
+            // released so the next check asks again.
+            if fail
+                && code == "invalid_snapshot"
+                && crate::deploy::image_updates::pins_of(&r.config).is_some()
+                && dc::get_request(&mut *tx, id)
+                    .await?
+                    .is_some_and(|x| x.state == "failed")
+            {
+                let key = crate::deploy::image_updates::key_of(&r.config);
+                crate::deploy::image_updates::skip_in(
+                    &mut tx,
+                    r.resource_id,
+                    &format!("skipped: {message}; the next check asks again"),
+                    key.as_deref(),
+                )
+                .await?;
+            }
             tx.commit().await.map_err(kubeify_db::DbError::from)?;
             Ok(None)
         }

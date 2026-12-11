@@ -1883,3 +1883,56 @@ async fn a_retried_image_update_job_frees_a_skipped_digest_set() {
     )
     .await;
 }
+
+/// Sol R4 K1, what the previous release still does: its housekeeping
+/// takes a guarded request for a finished one and drops its sealed
+/// secrets (its statement at 213fe913, verbatim). Approved afterwards, the
+/// request fails (`invalid_snapshot`) without starting anything, and the
+/// watch forgets the digest set, so the next check asks again.
+#[tokio::test]
+async fn an_image_update_request_pruned_by_the_previous_release_is_asked_again() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, _server, _release, _spec, id, key) =
+        requested_image_update(&s, &o, &db, &org.to_string()).await;
+    let pruned = sqlx::query(
+        "UPDATE deployment_requests SET secrets_ciphertext = NULL
+         WHERE secrets_ciphertext IS NOT NULL AND state NOT IN ('pending', 'approved')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(pruned, 1);
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{id}/approve"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "failed", "{decided}");
+    assert_eq!(decided["blocked_code"], "invalid_snapshot", "{decided}");
+    let (queued, triggered, result): (i64, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM deployments WHERE resource_id = $1 AND state <> 'succeeded'),
+                (SELECT last_triggered FROM image_update_watches WHERE resource_id = $1),
+                (SELECT last_result FROM image_update_watches WHERE resource_id = $1)",
+    )
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
+    assert_eq!(triggered, None, "the digest set is released");
+    assert_eq!(result.as_deref(), Some("skipped"));
+    let kubeify_server::deploy::ops::Outcome::AwaitingApproval { request, created } =
+        start_image_update(&s, rid, &key).await
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(created);
+    assert_ne!(request.id, id);
+}
