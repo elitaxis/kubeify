@@ -77,8 +77,9 @@ async function canvas(page: Page) {
 }
 
 test.beforeAll(async () => {
+  // An agent that runs guarded updates: older ones never update automatically.
   sql(
-    `INSERT INTO servers (id, name, status, hostname, agent_version, os_id, os_version, facts, last_seen_at) VALUES ('${serverId}', '${serverName}', 'online', '${serverName}', '0.1.0', 'debian', '13', '{"docker": {"state": "running", "version": "29.0.0"}, "memory_total_bytes": 8589934592}'::jsonb, now())`,
+    `INSERT INTO servers (id, name, status, hostname, agent_version, agent_capabilities, os_id, os_version, facts, last_seen_at) VALUES ('${serverId}', '${serverName}', 'online', '${serverName}', '0.1.0', ARRAY['host_update_guarded'], 'debian', '13', '{"docker": {"state": "running", "version": "29.0.0"}, "memory_total_bytes": 8589934592}'::jsonb, now())`,
   )
   sql(`INSERT INTO host_update_scans (server_id, scanned_at, report) VALUES ('${serverId}', now() - interval '20 minutes', $j$${JSON.stringify(report)}$j$::jsonb)`)
   const owner = await Api.as(ownerStatePath, baseURL)
