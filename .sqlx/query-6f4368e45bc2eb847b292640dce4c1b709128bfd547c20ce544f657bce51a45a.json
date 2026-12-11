@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_connections\n           SET alerted = ARRAY(SELECT a FROM unnest(alerted) AS a WHERE a = ANY ($2))\n           WHERE id = $1 AND NOT (alerted <@ $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f4368e45bc2eb847b292640dce4c1b709128bfd547c20ce544f657bce51a45a"
+}

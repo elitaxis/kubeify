@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", name, kind, zones, config, credentials,\n                  last_test_at, last_test_ok, last_test_error,\n                  created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM dns_providers WHERE id = $1",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", name, kind, zones, config, credentials,\n                  last_test_at, last_test_ok, last_test_error,\n                  created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM dns_providers WHERE id = $1 AND kind <> 'cloudflare'",
   "describe": {
     "columns": [
       {
@@ -168,5 +168,5 @@
       false
     ]
   },
-  "hash": "e1f456977681ce0d22deb9f935038752cb2b5627d386239b8f275e0df74b3d9f"
+  "hash": "e65365ee68cadf17b1e60a4c978bdda20ece544a0ada982f7df73e7f8791f7dd"
 }

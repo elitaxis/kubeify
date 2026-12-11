@@ -1,0 +1,725 @@
+//! A stateful mock of Cloudflare's API v4 for tests (n76 and later
+//! Cloudflare phases): tokens (user and account, with per-zone
+//! permissions), accounts, zones, DNS records, Origin CA certificates,
+//! rulesets, zone settings, custom hostnames with the fallback origin, and
+//! `/ips`.
+//!
+//! It mimics the behaviour Kubeify relies on: a token's permission is
+//! checked before the request body (403, code 10000), Origin CA answers a
+//! zone it cannot access with 400 code 1010, lists are page-numbered with
+//! `result_info`, and `throttle(n)` makes the next `n` requests answer 429
+//! with `Retry-After: 0`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
+use serde_json::{Value, json};
+
+/// Zone-level permissions of a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Perm {
+    /// Zone → Zone → Read (listing).
+    ZoneRead,
+    /// Zone → DNS → Edit.
+    Dns,
+    /// Zone → SSL and Certificates → Edit.
+    Ssl,
+    /// Zone → Config Rules → Edit.
+    ConfigRules,
+    /// Zone → Zone Settings → Edit.
+    ZoneSettings,
+}
+
+/// Every zone permission.
+pub const ALL_PERMS: [Perm; 5] = [
+    Perm::ZoneRead,
+    Perm::Dns,
+    Perm::Ssl,
+    Perm::ConfigRules,
+    Perm::ZoneSettings,
+];
+
+/// A token the mock knows.
+#[derive(Debug, Clone)]
+pub struct Token {
+    /// Cloudflare's token ID.
+    pub id: String,
+    /// `Some(account)`: an account-owned token.
+    pub account: Option<String>,
+    /// `active`, `disabled`, `expired`.
+    pub status: String,
+    /// RFC 3339 expiry.
+    pub expires_on: Option<String>,
+    /// Permissions per zone ID.
+    pub perms: BTreeMap<String, BTreeSet<Perm>>,
+}
+
+/// A zone.
+#[derive(Debug, Clone)]
+pub struct Zone {
+    /// ID.
+    pub id: String,
+    /// Name.
+    pub name: String,
+    /// Account ID.
+    pub account: String,
+    /// Cloudflare for SaaS enabled.
+    pub saas: bool,
+}
+
+/// Mutable state.
+#[derive(Debug, Default)]
+pub struct Inner {
+    /// Tokens by secret.
+    pub tokens: BTreeMap<String, Token>,
+    /// Accounts `(id, name)`.
+    pub accounts: Vec<(String, String)>,
+    /// Zones.
+    pub zones: Vec<Zone>,
+    /// DNS records by ID (each has `zone_id`).
+    pub records: BTreeMap<String, Value>,
+    /// Origin CA certificates by ID.
+    pub origin_certs: BTreeMap<String, Value>,
+    /// Rulesets by ID (each has `zone_id`).
+    pub rulesets: BTreeMap<String, Value>,
+    /// Zone settings `(zone, setting)` → value.
+    pub settings: BTreeMap<(String, String), Value>,
+    /// Custom hostnames by ID (each has `zone_id`).
+    pub custom_hostnames: BTreeMap<String, Value>,
+    /// Fallback origin per zone.
+    pub fallback: BTreeMap<String, String>,
+    /// `/ips` answer (`None`: 500).
+    pub ips: Option<Value>,
+    /// Requests left to answer with 429.
+    pub throttle: u32,
+    /// Every request, `METHOD path`.
+    pub calls: Vec<String>,
+    next_id: u64,
+}
+
+/// The mock (cheap to clone).
+#[derive(Debug, Clone, Default)]
+pub struct MockCloudflare {
+    /// State.
+    pub inner: Arc<Mutex<Inner>>,
+}
+
+fn ok(result: Value) -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(json!({"success": true, "errors": [], "messages": [], "result": result})),
+    )
+        .into_response()
+}
+
+fn err(status: StatusCode, code: i64, message: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({"success": false, "errors": [{"code": code, "message": message}], "messages": [], "result": null})),
+    )
+        .into_response()
+}
+
+fn denied() -> Response {
+    err(StatusCode::FORBIDDEN, 10000, "Authentication error")
+}
+
+fn page(items: Vec<Value>, q: &BTreeMap<String, String>) -> Response {
+    let per: usize = q.get("per_page").and_then(|p| p.parse().ok()).unwrap_or(20);
+    let page: usize = q
+        .get("page")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let total = items.len();
+    let pages = total.div_ceil(per.max(1)).max(1);
+    let slice: Vec<Value> = items.into_iter().skip((page - 1) * per).take(per).collect();
+    (
+        StatusCode::OK,
+        axum::Json(json!({"success": true, "errors": [], "messages": [], "result": slice,
+            "result_info": {"page": page, "per_page": per, "count": slice.len(), "total_count": total, "total_pages": pages}})),
+    )
+        .into_response()
+}
+
+impl MockCloudflare {
+    /// An empty mock.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an account.
+    pub fn account(&self, id: &str, name: &str) -> &Self {
+        self.inner
+            .lock()
+            .unwrap()
+            .accounts
+            .push((id.into(), name.into()));
+        self
+    }
+
+    /// Adds a zone (ID `zone-<name>`).
+    pub fn zone(&self, name: &str, account: &str, saas: bool) -> String {
+        let id = format!("zone-{}", name.replace('.', "-"));
+        self.inner.lock().unwrap().zones.push(Zone {
+            id: id.clone(),
+            name: name.into(),
+            account: account.into(),
+            saas,
+        });
+        id
+    }
+
+    /// Adds a token with `perms` on each of `zones` (zone IDs).
+    pub fn token(&self, secret: &str, account: Option<&str>, zones: &[(&str, &[Perm])]) {
+        let n = self.inner.lock().unwrap().tokens.len();
+        self.inner.lock().unwrap().tokens.insert(
+            secret.into(),
+            Token {
+                id: format!("tok{n}"),
+                account: account.map(Into::into),
+                status: "active".into(),
+                expires_on: None,
+                perms: zones
+                    .iter()
+                    .map(|(z, p)| ((*z).to_owned(), p.iter().copied().collect()))
+                    .collect(),
+            },
+        );
+    }
+
+    /// Changes a token.
+    pub fn edit_token(&self, secret: &str, f: impl FnOnce(&mut Token)) {
+        if let Some(t) = self.inner.lock().unwrap().tokens.get_mut(secret) {
+            f(t);
+        }
+    }
+
+    /// Makes the next `n` requests answer 429.
+    pub fn throttle(&self, n: u32) {
+        self.inner.lock().unwrap().throttle = n;
+    }
+
+    /// Requests seen so far.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().calls.clone()
+    }
+
+    /// Sets the `/ips` answer (`None`: fails).
+    pub fn set_ips(&self, v4: &[&str], v6: &[&str]) {
+        self.inner.lock().unwrap().ips =
+            Some(json!({"ipv4_cidrs": v4, "ipv6_cidrs": v6, "etag": "e1"}));
+    }
+
+    /// Serves on a free local port; returns `http://127.0.0.1:<port>`.
+    pub async fn serve(&self) -> String {
+        let app = Router::new()
+            .route("/ips", get(ips))
+            .fallback(any(dispatch))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+}
+
+async fn ips(State(m): State<MockCloudflare>) -> Response {
+    let mut i = m.inner.lock().unwrap();
+    i.calls.push("GET /ips".into());
+    match i.ips.clone() {
+        Some(v) => ok(v),
+        None => err(StatusCode::INTERNAL_SERVER_ERROR, 0, "unavailable"),
+    }
+}
+
+fn is_ipv4(s: &str) -> bool {
+    s.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+fn balanced(expr: &str) -> bool {
+    let mut depth = 0_i32;
+    for c in expr.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0 && !expr.trim().is_empty()
+}
+
+/// Routes everything except `/ips` (so per-request auth and permission
+/// checks live in one place).
+#[allow(clippy::too_many_lines)]
+async fn dispatch(
+    State(m): State<MockCloudflare>,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().trim_start_matches('/').to_owned();
+    let body: Value = {
+        let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    let mut i = m.inner.lock().unwrap();
+    i.calls.push(format!("{method} /{path}"));
+    if i.throttle > 0 {
+        i.throttle -= 1;
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "0")],
+            axum::Json(json!({"success": false, "errors": [{"code": 971, "message": "Please wait and consider throttling your request speed"}]})),
+        )
+            .into_response();
+    }
+    let secret = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    let Some(tok) = i.tokens.get(&secret).cloned() else {
+        return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
+    };
+    let seg: Vec<&str> = path.split('/').collect();
+    let can = |zone: &str, p: Perm| tok.perms.get(zone).is_some_and(|s| s.contains(&p));
+    let next_id = |i: &mut Inner, prefix: &str| {
+        i.next_id += 1;
+        format!("{prefix}{:04}", i.next_id)
+    };
+    if tok.status != "active" && !path.ends_with("tokens/verify") {
+        return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
+    }
+    let verify = || ok(json!({"id": tok.id, "status": tok.status, "expires_on": tok.expires_on}));
+    match (method.as_str(), seg.as_slice()) {
+        ("GET", ["user", "tokens", "verify"]) => {
+            if tok.account.is_some() {
+                return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
+            }
+            verify()
+        }
+        ("GET", ["accounts", acc, "tokens", "verify"]) => {
+            if tok.account.as_deref() != Some(*acc) {
+                return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
+            }
+            verify()
+        }
+        ("GET", ["accounts"]) => {
+            let mut ids: BTreeSet<String> = tok.account.iter().cloned().collect();
+            for z in &i.zones {
+                if tok.perms.contains_key(&z.id) {
+                    ids.insert(z.account.clone());
+                }
+            }
+            let items = i
+                .accounts
+                .iter()
+                .filter(|(id, _)| ids.contains(id))
+                .map(|(id, name)| json!({"id": id, "name": name}))
+                .collect();
+            page(items, &q)
+        }
+        ("GET", ["zones"]) => {
+            let items = i
+                .zones
+                .iter()
+                .filter(|z| can(&z.id, Perm::ZoneRead))
+                .filter(|z| q.get("name").is_none_or(|n| *n == z.name))
+                .map(|z| {
+                    let acc = i.accounts.iter().find(|(id, _)| *id == z.account);
+                    json!({"id": z.id, "name": z.name, "status": "active", "paused": false,
+                           "account": {"id": z.account, "name": acc.map(|a| a.1.clone()).unwrap_or_default()},
+                           "plan": {"name": "Free Website"}})
+                })
+                .collect();
+            page(items, &q)
+        }
+        (_, ["zones", zone, rest @ ..]) => {
+            let zone = (*zone).to_owned();
+            if !i.zones.iter().any(|z| z.id == zone) || !can(&zone, Perm::ZoneRead) {
+                return denied();
+            }
+            let saas = i.zones.iter().any(|z| z.id == zone && z.saas);
+            let zone_name = i
+                .zones
+                .iter()
+                .find(|z| z.id == zone)
+                .map(|z| z.name.clone())
+                .unwrap_or_default();
+            match (method.as_str(), rest) {
+                ("GET", []) => ok(json!({"id": zone, "name": zone_name, "status": "active"})),
+                // ---- DNS records
+                (_, ["dns_records", ..]) if !can(&zone, Perm::Dns) => denied(),
+                ("GET", ["dns_records"]) => {
+                    let items = i
+                        .records
+                        .values()
+                        .filter(|r| r["zone_id"] == zone.as_str())
+                        .filter(|r| q.get("name.exact").is_none_or(|n| r["name"] == n.as_str()))
+                        .filter(|r| q.get("type").is_none_or(|t| r["type"] == t.as_str()))
+                        .filter(|r| {
+                            q.get("comment.startswith").is_none_or(|c| {
+                                r["comment"]
+                                    .as_str()
+                                    .is_some_and(|x| x.starts_with(c.as_str()))
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    page(items, &q)
+                }
+                ("POST" | "PUT", ["dns_records", ..]) => {
+                    let t = body["type"].as_str().unwrap_or_default();
+                    let content = body["content"].as_str().unwrap_or_default();
+                    if body["name"].as_str().unwrap_or_default().is_empty()
+                        || (t == "A" && !is_ipv4(content))
+                    {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            9005,
+                            "Content for A record is invalid. Must be a valid IPv4 address",
+                        );
+                    }
+                    let id = match rest {
+                        ["dns_records", id] => {
+                            if !i.records.contains_key(*id) {
+                                return err(StatusCode::NOT_FOUND, 81044, "Record does not exist.");
+                            }
+                            (*id).to_owned()
+                        }
+                        _ => next_id(&mut i, "rec"),
+                    };
+                    let mut r = body.clone();
+                    r["id"] = json!(id);
+                    r["zone_id"] = json!(zone);
+                    if r.get("tags").is_none() {
+                        r["tags"] = json!([]);
+                    }
+                    i.records.insert(id, r.clone());
+                    ok(r)
+                }
+                ("PATCH", ["dns_records", id]) => match i.records.get_mut(*id) {
+                    Some(r) => {
+                        if let (Some(o), Some(b)) = (r.as_object_mut(), body.as_object()) {
+                            for (k, v) in b {
+                                o.insert(k.clone(), v.clone());
+                            }
+                        }
+                        ok(r.clone())
+                    }
+                    None => err(StatusCode::NOT_FOUND, 81044, "Record does not exist."),
+                },
+                ("DELETE", ["dns_records", id]) => match i.records.remove(*id) {
+                    Some(_) => ok(json!({"id": id})),
+                    None => err(StatusCode::NOT_FOUND, 81044, "Record does not exist."),
+                },
+                // ---- rulesets
+                (_, ["rulesets", ..]) if !can(&zone, Perm::ConfigRules) => denied(),
+                ("GET", ["rulesets", "phases", phase, "entrypoint"]) => {
+                    match i
+                        .rulesets
+                        .values()
+                        .find(|r| r["zone_id"] == zone.as_str() && r["phase"] == *phase)
+                    {
+                        Some(r) => ok(r.clone()),
+                        None => err(
+                            StatusCode::NOT_FOUND,
+                            10003,
+                            "could not find entrypoint ruleset",
+                        ),
+                    }
+                }
+                ("PUT", ["rulesets", "phases", phase, "entrypoint"]) => {
+                    let mut rules = body["rules"].as_array().cloned().unwrap_or_default();
+                    if rules
+                        .iter()
+                        .any(|r| !balanced(r["expression"].as_str().unwrap_or_default()))
+                    {
+                        return err(StatusCode::BAD_REQUEST, 20021, "invalid expression");
+                    }
+                    for r in &mut rules {
+                        if r.get("id").is_none() {
+                            r["id"] = json!(format!("rule{}", rules_len_hint()));
+                        }
+                    }
+                    let existing = i
+                        .rulesets
+                        .iter()
+                        .find(|(_, r)| r["zone_id"] == zone.as_str() && r["phase"] == *phase)
+                        .map(|(k, _)| k.clone());
+                    let id = existing.unwrap_or_else(|| next_id(&mut i, "rs"));
+                    let rs = json!({"id": id, "zone_id": zone, "name": "default", "kind": "zone", "phase": phase, "rules": rules});
+                    i.rulesets.insert(id, rs.clone());
+                    ok(rs)
+                }
+                ("POST", ["rulesets"]) => {
+                    let rules = body["rules"].as_array().cloned().unwrap_or_default();
+                    if rules
+                        .iter()
+                        .any(|r| !balanced(r["expression"].as_str().unwrap_or_default()))
+                    {
+                        return err(StatusCode::BAD_REQUEST, 20021, "invalid expression");
+                    }
+                    let phase = body["phase"].as_str().unwrap_or_default().to_owned();
+                    if i.rulesets
+                        .values()
+                        .any(|r| r["zone_id"] == zone.as_str() && r["phase"] == phase.as_str())
+                    {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            20217,
+                            "A similar configuration with rules already exists",
+                        );
+                    }
+                    let id = next_id(&mut i, "rs");
+                    let rs = json!({"id": id, "zone_id": zone, "name": body["name"], "kind": "zone", "phase": phase, "rules": rules});
+                    i.rulesets.insert(id, rs.clone());
+                    ok(rs)
+                }
+                ("DELETE", ["rulesets", id]) => match i.rulesets.remove(*id) {
+                    Some(_) => ok(Value::Null),
+                    None => err(StatusCode::NOT_FOUND, 10003, "not found"),
+                },
+                ("POST", ["rulesets", rs, "rules"]) => {
+                    if !balanced(body["expression"].as_str().unwrap_or_default()) {
+                        return err(StatusCode::BAD_REQUEST, 20021, "invalid expression");
+                    }
+                    let rid = next_id(&mut i, "rule");
+                    match i.rulesets.get_mut(*rs) {
+                        Some(set) => {
+                            let mut r = body.clone();
+                            r["id"] = json!(rid);
+                            set["rules"].as_array_mut().unwrap().push(r);
+                            ok(set.clone())
+                        }
+                        None => err(StatusCode::NOT_FOUND, 10003, "not found"),
+                    }
+                }
+                ("PATCH" | "DELETE", ["rulesets", rs, "rules", rid]) => {
+                    let is_delete = method == "DELETE";
+                    match i.rulesets.get_mut(*rs) {
+                        Some(set) => {
+                            let rules = set["rules"].as_array_mut().unwrap();
+                            let Some(pos) = rules.iter().position(|r| r["id"] == *rid) else {
+                                return err(StatusCode::NOT_FOUND, 10003, "rule not found");
+                            };
+                            if is_delete {
+                                rules.remove(pos);
+                            } else {
+                                let mut r = body.clone();
+                                r["id"] = json!(rid);
+                                rules[pos] = r;
+                            }
+                            ok(set.clone())
+                        }
+                        None => err(StatusCode::NOT_FOUND, 10003, "not found"),
+                    }
+                }
+                // ---- zone settings
+                (_, ["settings", ..]) if !can(&zone, Perm::ZoneSettings) => denied(),
+                ("GET", ["settings", s]) => {
+                    let v = i
+                        .settings
+                        .get(&(zone.clone(), (*s).to_owned()))
+                        .cloned()
+                        .unwrap_or(json!("off"));
+                    ok(json!({"id": s, "value": v, "editable": true}))
+                }
+                ("PATCH", ["settings", s]) => {
+                    let v = body["value"].clone();
+                    if *s == "tls_client_auth" && !(v == "on" || v == "off") {
+                        return err(
+                            StatusCode::BAD_REQUEST,
+                            1007,
+                            "Invalid value for zone setting tls_client_auth",
+                        );
+                    }
+                    i.settings
+                        .insert((zone.clone(), (*s).to_owned()), v.clone());
+                    ok(json!({"id": s, "value": v, "editable": true}))
+                }
+                // ---- custom hostnames
+                (_, ["custom_hostnames", ..]) if !can(&zone, Perm::Ssl) => denied(),
+                (_, ["custom_hostnames", ..]) if !saas => err(
+                    StatusCode::FORBIDDEN,
+                    1401,
+                    "This zone is not entitled to use custom hostnames (Cloudflare for SaaS is not enabled)",
+                ),
+                ("GET", ["custom_hostnames", "fallback_origin"]) => match i.fallback.get(&zone) {
+                    Some(o) => ok(json!({"origin": o, "status": "active", "errors": []})),
+                    None => err(StatusCode::NOT_FOUND, 1551, "No fallback origin"),
+                },
+                ("PUT", ["custom_hostnames", "fallback_origin"]) => {
+                    let o = body["origin"].as_str().unwrap_or_default().to_owned();
+                    i.fallback.insert(zone.clone(), o.clone());
+                    ok(json!({"origin": o, "status": "pending_deployment", "errors": []}))
+                }
+                ("DELETE", ["custom_hostnames", "fallback_origin"]) => {
+                    i.fallback.remove(&zone);
+                    ok(json!({"id": zone}))
+                }
+                ("GET", ["custom_hostnames"]) => {
+                    let items = i
+                        .custom_hostnames
+                        .values()
+                        .filter(|h| h["zone_id"] == zone.as_str())
+                        .filter(|h| {
+                            q.get("hostname")
+                                .is_none_or(|n| h["hostname"] == n.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    page(items, &q)
+                }
+                ("POST", ["custom_hostnames"]) => {
+                    let host = body["hostname"].as_str().unwrap_or_default().to_owned();
+                    if host.is_empty() || !host.contains('.') {
+                        return err(StatusCode::BAD_REQUEST, 1411, "Invalid custom hostname");
+                    }
+                    if i.custom_hostnames
+                        .values()
+                        .any(|h| h["hostname"] == host.as_str())
+                    {
+                        return err(
+                            StatusCode::CONFLICT,
+                            1406,
+                            "Duplicate custom hostname found",
+                        );
+                    }
+                    let id = next_id(&mut i, "ch");
+                    let h = json!({"id": id, "zone_id": zone, "hostname": host, "status": "pending",
+                        "ssl": {"id": format!("ssl-{id}"), "status": "pending_validation", "method": body["ssl"]["method"], "type": "dv",
+                                "validation_records": [{"txt_name": format!("_acme-challenge.{host}"), "txt_value": "tok"}]},
+                        "ownership_verification": {"type": "txt", "name": format!("_cf-custom-hostname.{host}"), "value": "own"},
+                        "custom_origin_server": body["custom_origin_server"], "custom_origin_sni": body["custom_origin_sni"],
+                        "verification_errors": []});
+                    i.custom_hostnames.insert(id, h.clone());
+                    ok(h)
+                }
+                ("GET", ["custom_hostnames", id]) => match i.custom_hostnames.get(*id) {
+                    Some(h) => ok(h.clone()),
+                    None => err(StatusCode::NOT_FOUND, 1436, "custom hostname not found"),
+                },
+                ("PATCH", ["custom_hostnames", id]) => match i.custom_hostnames.get_mut(*id) {
+                    Some(h) => {
+                        if let (Some(o), Some(b)) = (h.as_object_mut(), body.as_object()) {
+                            for (k, v) in b {
+                                o.insert(k.clone(), v.clone());
+                            }
+                        }
+                        ok(h.clone())
+                    }
+                    None => err(StatusCode::NOT_FOUND, 1436, "custom hostname not found"),
+                },
+                ("DELETE", ["custom_hostnames", id]) => match i.custom_hostnames.remove(*id) {
+                    Some(_) => ok(json!({"id": id})),
+                    None => err(StatusCode::NOT_FOUND, 1436, "custom hostname not found"),
+                },
+                _ => err(StatusCode::NOT_FOUND, 7003, "No route for the URI"),
+            }
+        }
+        // ---- Origin CA
+        ("GET", ["certificates"]) => {
+            let zone = q.get("zone_id").cloned().unwrap_or_default();
+            if !can(&zone, Perm::Ssl) {
+                return denied();
+            }
+            let zone_name = i
+                .zones
+                .iter()
+                .find(|z| z.id == zone)
+                .map(|z| z.name.clone())
+                .unwrap_or_default();
+            let items = i
+                .origin_certs
+                .values()
+                .filter(|c| {
+                    c["hostnames"].as_array().is_some_and(|h| {
+                        h.iter().any(|n| {
+                            let n = n.as_str().unwrap_or_default().trim_start_matches("*.");
+                            n == zone_name || n.ends_with(&format!(".{zone_name}"))
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            page(items, &q)
+        }
+        ("POST", ["certificates"]) => {
+            let names: Vec<String> = body["hostnames"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for n in &names {
+                let bare = n.trim_start_matches("*.");
+                let zone = i
+                    .zones
+                    .iter()
+                    .find(|z| bare == z.name || bare.ends_with(&format!(".{}", z.name)));
+                if !zone.is_some_and(|z| can(&z.id, Perm::Ssl)) {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        1010,
+                        &format!(
+                            "Failed to validate requested hostname {n}: This zone is either not part of your account, or you do not have access to it. Please contact support if using a multi-user organization."
+                        ),
+                    );
+                }
+            }
+            if !body["csr"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("BEGIN CERTIFICATE REQUEST")
+            {
+                return err(StatusCode::BAD_REQUEST, 1012, "Invalid CSR");
+            }
+            let id = next_id(&mut i, "");
+            let c = json!({"id": id, "certificate": "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n",
+                "hostnames": names, "request_type": body["request_type"], "requested_validity": body["requested_validity"],
+                "expires_on": "2041-01-01 00:00:00 +0000 UTC"});
+            i.origin_certs.insert(id, c.clone());
+            ok(c)
+        }
+        ("GET", ["certificates", id]) => match i.origin_certs.get(*id) {
+            Some(c) => ok(c.clone()),
+            None => err(StatusCode::NOT_FOUND, 1001, "certificate not found"),
+        },
+        ("DELETE", ["certificates", id]) => match i.origin_certs.get_mut(*id) {
+            Some(c) => {
+                c["revoked_at"] = json!("2026-12-11T00:00:00Z");
+                ok(json!({"id": id, "revoked_at": c["revoked_at"]}))
+            }
+            None => err(StatusCode::NOT_FOUND, 1001, "certificate not found"),
+        },
+        ("GET", ["huge"]) => {
+            let big = "x".repeat(9 * 1024 * 1024);
+            ok(json!(big))
+        }
+        _ => err(StatusCode::NOT_FOUND, 7003, "No route for the URI"),
+    }
+}
+
+fn rules_len_hint() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}

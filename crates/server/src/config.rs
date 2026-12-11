@@ -882,8 +882,32 @@ pub const KEYS: &[Key] = &[
     key(
         "certs.cloudflare_api_url",
         Kind::Str,
-        "https://api.cloudflare.com/client/v4",
-        "Cloudflare API base URL (tests only).",
+        "",
+        "Deprecated alias of `cloudflare.api_url` (used when that is not set).",
+    ),
+    key(
+        "cloudflare.api_url",
+        Kind::Str,
+        DEFAULT_CLOUDFLARE_API_URL,
+        "Cloudflare API base URL (tests point it at a mock).",
+    ),
+    key(
+        "cloudflare.check_interval",
+        Kind::Duration,
+        "24h",
+        "How often each Cloudflare connection's token, zones and permissions are checked again (also on demand from the dashboard).",
+    ),
+    key(
+        "cloudflare.ips_refresh_interval",
+        Kind::Duration,
+        "24h",
+        "How often Cloudflare's edge address ranges are fetched from its `/ips` API (the built-in list applies until the first fetch succeeds).",
+    ),
+    key(
+        "cloudflare.max_retries",
+        Kind::Int,
+        "4",
+        "How often a Cloudflare API call refused with 429 (rate limit) or a temporary error is retried, with backoff.",
     ),
     key(
         "certs.route53_endpoint",
@@ -1345,6 +1369,22 @@ pub struct DeployConfig {
     pub auto_image_scans: bool,
 }
 
+/// Default Cloudflare API base URL.
+pub const DEFAULT_CLOUDFLARE_API_URL: &str = "https://api.cloudflare.com/client/v4";
+
+/// Cloudflare connections and Cloudflare's address ranges (n76).
+#[derive(Debug, Clone)]
+pub struct CloudflareConfig {
+    /// API base URL.
+    pub api_url: String,
+    /// How often connections are re-checked.
+    pub check_interval: Duration,
+    /// How often the edge ranges are fetched.
+    pub ips_refresh_interval: Duration,
+    /// Retries of rate-limited or temporarily failing calls.
+    pub max_retries: u32,
+}
+
 /// Default ACME directory (Let's Encrypt production).
 pub const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
@@ -1361,8 +1401,6 @@ pub struct CertsConfig {
     pub propagation_timeout: Duration,
     /// Reconciler period.
     pub reconcile_interval: Duration,
-    /// Cloudflare API base URL.
-    pub cloudflare_api_url: String,
     /// Route 53 endpoint override.
     pub route53_endpoint: Option<String>,
     /// New orders per organization per hour (token refill).
@@ -1766,6 +1804,8 @@ pub struct Config {
     pub deploy: DeployConfig,
     /// Public TLS certificates.
     pub certs: CertsConfig,
+    /// Cloudflare connections.
+    pub cloudflare: CloudflareConfig,
     /// Kubernetes clusters (Phase 6).
     pub clusters: ClustersConfig,
     /// Kubeify self-update (Phase 8).
@@ -2240,6 +2280,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         );
     }
     let certs = build_certs(r);
+    let cloudflare = build_cloudflare(r, warnings);
     let clusters = build_clusters(r);
     let updates = build_updates(r);
     let notifications = build_notifications(r);
@@ -2255,10 +2296,51 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         agent,
         deploy,
         certs,
+        cloudflare,
         clusters,
         updates,
         notifications,
     })
+}
+
+fn build_cloudflare(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> CloudflareConfig {
+    let read = |r: &mut Reader<'_>, key: &str| {
+        let v = r
+            .string(key)
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())?;
+        if v.starts_with("https://") || v.starts_with("http://") {
+            Some(v)
+        } else {
+            r.err(key, format_args!("expected an http(s) URL, got '{v}'"));
+            None
+        }
+    };
+    let api_url = if r.is_set("cloudflare.api_url") {
+        read(r, "cloudflare.api_url")
+    } else if r.is_set("certs.cloudflare_api_url") {
+        warnings.push(
+            "certs.cloudflare_api_url is deprecated; set cloudflare.api_url instead".to_owned(),
+        );
+        read(r, "certs.cloudflare_api_url")
+    } else {
+        None
+    }
+    .unwrap_or_else(|| DEFAULT_CLOUDFLARE_API_URL.to_owned());
+    CloudflareConfig {
+        api_url,
+        check_interval: r.duration(
+            "cloudflare.check_interval",
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(60),
+        ),
+        ips_refresh_interval: r.duration(
+            "cloudflare.ips_refresh_interval",
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(60),
+        ),
+        max_retries: r.int("cloudflare.max_retries", 4, 0, 10),
+    }
 }
 
 fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
@@ -2416,12 +2498,6 @@ fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
     };
     let acme_directory_url = url(r, "certs.acme_directory_url", DEFAULT_ACME_DIRECTORY)
         .unwrap_or_else(|| DEFAULT_ACME_DIRECTORY.to_owned());
-    let cloudflare_api_url = url(
-        r,
-        "certs.cloudflare_api_url",
-        "https://api.cloudflare.com/client/v4",
-    )
-    .unwrap_or_else(|| "https://api.cloudflare.com/client/v4".to_owned());
     let route53_endpoint = url(r, "certs.route53_endpoint", "");
     let mut dns_resolvers = Vec::new();
     for item in r.list("certs.dns_resolvers").unwrap_or_default() {
@@ -2460,7 +2536,6 @@ fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
             Duration::from_secs(60),
             Duration::from_millis(200),
         ),
-        cloudflare_api_url,
         route53_endpoint,
         org_orders_per_hour: r.int("certs.org_orders_per_hour", 20, 1, 10_000),
         org_orders_burst: r.int("certs.org_orders_burst", 30, 1, 10_000),
@@ -3619,6 +3694,34 @@ mod tests {
     }
 
     const DB: (&str, &str) = ("KUBEIFY_DATABASE_URL", "postgres://u:hunter2@db/k");
+
+    /// n76: `cloudflare.api_url`, with the old `certs.cloudflare_api_url`
+    /// still read (and a warning) when the new key is not set.
+    #[test]
+    fn cloudflare_api_url_and_its_old_name() {
+        let l = load_from(None, &env(&[DB])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, DEFAULT_CLOUDFLARE_API_URL);
+        assert_eq!(
+            l.config.cloudflare.check_interval,
+            Duration::from_secs(86_400)
+        );
+        let old = ("KUBEIFY_CERTS_CLOUDFLARE_API_URL", "http://127.0.0.1:9/");
+        let l = load_from(None, &env(&[DB, old])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, "http://127.0.0.1:9");
+        assert!(
+            l.warnings.iter().any(|w| w.contains("deprecated")),
+            "{:?}",
+            l.warnings
+        );
+        let new = ("KUBEIFY_CLOUDFLARE_API_URL", "http://127.0.0.1:10");
+        let l = load_from(None, &env(&[DB, old, new])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, "http://127.0.0.1:10");
+        let e = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_CLOUDFLARE_API_URL", "ftp://x")]),
+        ));
+        assert!(e.iter().any(|e| e.contains("cloudflare.api_url")), "{e:?}");
+    }
 
     /// Council R4 (DS 7–8 N15): `agent.write_hold` covers the agent's
     /// never-interrupt window unless a test overrides the check.

@@ -30,6 +30,8 @@
 //!   personal settings, the event outbox and the delivery log.
 //! - [`builds`]: Git credentials, pinned SSH host keys, build results,
 //!   compose port allocations, the managed registry, org registry settings.
+//! - [`cloudflare`]: Cloudflare connections (API tokens, zones, capability
+//!   checks) and Cloudflare's edge address ranges.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
 //!
 //! All queries are compile-time checked (`sqlx::query!`). Offline query data
@@ -42,6 +44,7 @@ pub mod auth;
 pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod cloudflare;
 pub mod cluster_registry;
 pub mod clusters;
 pub mod dedication;

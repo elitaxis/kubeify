@@ -3,12 +3,12 @@
 //! behind a CDN, or use a load balancer).
 
 use std::net::IpAddr;
-use std::sync::LazyLock;
 use std::time::Duration;
 
-use ipnet::IpNet;
 use serde::Serialize;
 use utoipa::ToSchema;
+
+use crate::cloudflare::ranges::Ranges;
 
 /// Result of a DNS check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -40,9 +40,9 @@ pub fn probe_name(hostname: &str) -> String {
     }
 }
 
-/// Classifies a lookup.
+/// Classifies a lookup (`cf`: Cloudflare's edge ranges).
 #[must_use]
-pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> DnsCheck {
+pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> DnsCheck {
     let (status, message) = if resolved.is_empty() {
         (
             "unresolved",
@@ -61,7 +61,7 @@ pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> Dns
         )
     } else if resolved.iter().any(|ip| expected.contains(ip)) {
         ("ok", format!("{hostname} points at this server."))
-    } else if resolved.iter().all(is_cloudflare) {
+    } else if resolved.iter().all(|ip| cf.contains(ip)) {
         (
             "proxied",
             format!(
@@ -87,39 +87,6 @@ pub fn classify(hostname: &str, resolved: &[IpAddr], expected: &[IpAddr]) -> Dns
         status: status.to_owned(),
         message,
     }
-}
-
-/// Cloudflare's published edge ranges (<https://www.cloudflare.com/ips/>).
-const CLOUDFLARE: &[&str] = &[
-    "173.245.48.0/20",
-    "103.21.244.0/22",
-    "103.22.200.0/22",
-    "103.31.4.0/22",
-    "141.101.64.0/18",
-    "108.162.192.0/18",
-    "190.93.240.0/20",
-    "188.114.96.0/20",
-    "197.234.240.0/22",
-    "198.41.128.0/17",
-    "162.158.0.0/15",
-    "104.16.0.0/13",
-    "104.24.0.0/14",
-    "172.64.0.0/13",
-    "131.0.72.0/22",
-    "2400:cb00::/32",
-    "2606:4700::/32",
-    "2803:f800::/32",
-    "2405:b500::/32",
-    "2405:8100::/32",
-    "2a06:98c0::/29",
-    "2c0f:f248::/32",
-];
-
-static CLOUDFLARE_NETS: LazyLock<Vec<IpNet>> =
-    LazyLock::new(|| CLOUDFLARE.iter().filter_map(|n| n.parse().ok()).collect());
-
-fn is_cloudflare(ip: &IpAddr) -> bool {
-    CLOUDFLARE_NETS.iter().any(|n| n.contains(ip))
 }
 
 /// The panel check reached this installation over HTTPS through the name:
@@ -160,10 +127,10 @@ async fn resolve(name: &str) -> Vec<IpAddr> {
 }
 
 /// Resolves `hostname` (5 s at most) and compares with `expected`.
-pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
+pub async fn check(cf: &Ranges, hostname: &str, expected: &[IpAddr]) -> DnsCheck {
     let name = probe_name(hostname);
     let resolved = resolve(&name).await;
-    classify(&name, &resolved, expected)
+    classify(cf, &name, &resolved, expected)
 }
 
 /// Route from any server (decision n60): `hostname` is fine when it
@@ -174,6 +141,7 @@ pub async fn check(hostname: &str, expected: &[IpAddr]) -> DnsCheck {
 /// `proxied` (it hides the origin), with the ingress host name as the
 /// target to set.
 pub async fn check_any(
+    cf: &Ranges,
     hostname: &str,
     own: &[IpAddr],
     any: &[IpAddr],
@@ -185,12 +153,13 @@ pub async fn check_any(
         Some(i) if i != name => resolve(i).await,
         _ => Vec::new(),
     };
-    classify_any(&name, &resolved, own, any, ingress, &ingress_resolved)
+    classify_any(cf, &name, &resolved, own, any, ingress, &ingress_resolved)
 }
 
 /// The classification behind [`check_any`].
 #[must_use]
 pub fn classify_any(
+    cf: &Ranges,
     hostname: &str,
     resolved: &[IpAddr],
     own: &[IpAddr],
@@ -221,7 +190,7 @@ pub fn classify_any(
     }
     let via_ingress =
         !ingress_resolved.is_empty() && resolved.iter().all(|ip| ingress_resolved.contains(ip));
-    if resolved.iter().all(is_cloudflare) && !via_ingress {
+    if resolved.iter().all(|ip| cf.contains(ip)) && !via_ingress {
         return done(
             "proxied",
             format!(
@@ -265,9 +234,8 @@ pub fn classify_any(
 mod tests {
     use super::*;
 
-    #[test]
-    fn cloudflare_ranges_parse() {
-        assert_eq!(CLOUDFLARE_NETS.len(), CLOUDFLARE.len());
+    fn ranges() -> Ranges {
+        Ranges::builtin()
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -277,18 +245,29 @@ mod tests {
     #[test]
     fn classifies_lookups() {
         assert_eq!(
-            classify("a.example.com", &[], &[ip("198.51.99.1")]).status,
+            classify(&ranges(), "a.example.com", &[], &[ip("198.51.99.1")]).status,
             "unresolved"
         );
         assert_eq!(
-            classify("a.example.com", &[ip("198.51.99.1")], &[ip("198.51.99.1")]).status,
+            classify(
+                &ranges(),
+                "a.example.com",
+                &[ip("198.51.99.1")],
+                &[ip("198.51.99.1")]
+            )
+            .status,
             "ok"
         );
-        let m = classify("a.example.com", &[ip("198.51.99.2")], &[ip("198.51.99.1")]);
+        let m = classify(
+            &ranges(),
+            "a.example.com",
+            &[ip("198.51.99.2")],
+            &[ip("198.51.99.1")],
+        );
         assert_eq!(m.status, "mismatch");
         assert!(m.message.contains("198.51.99.2"));
         assert_eq!(
-            classify("a.example.com", &[ip("198.51.99.2")], &[]).status,
+            classify(&ranges(), "a.example.com", &[ip("198.51.99.2")], &[]).status,
             "unknown"
         );
         // Cloudflare's edge (v4 and v6) hides the origin.
@@ -297,12 +276,13 @@ mod tests {
             ip("172.67.160.200"),
             ip("2606:4700:3030::ac43:a0c8"),
         ];
-        let p = classify("a.example.com", &cf, &[ip("198.51.99.1")]);
+        let p = classify(&ranges(), "a.example.com", &cf, &[ip("198.51.99.1")]);
         assert_eq!(p.status, "proxied");
         assert!(p.message.contains("Cloudflare"));
         // One non-Cloudflare address: not just a Cloudflare proxy.
         assert_eq!(
             classify(
+                &ranges(),
                 "a.example.com",
                 &[ip("104.21.14.239"), ip("198.51.99.2")],
                 &[ip("198.51.99.1")]
@@ -310,10 +290,15 @@ mod tests {
             .status,
             "mismatch"
         );
-        let mut m = classify("a.example.com", &[ip("198.51.99.2")], &[ip("198.51.99.1")]);
+        let mut m = classify(
+            &ranges(),
+            "a.example.com",
+            &[ip("198.51.99.2")],
+            &[ip("198.51.99.1")],
+        );
         confirm_proxied(&mut m);
         assert_eq!(m.status, "proxied");
-        let mut u = classify("a.example.com", &[], &[ip("198.51.99.1")]);
+        let mut u = classify(&ranges(), "a.example.com", &[], &[ip("198.51.99.1")]);
         confirm_proxied(&mut u);
         assert_eq!(u.status, "unresolved");
         assert_eq!(
@@ -330,9 +315,18 @@ mod tests {
         let own = [ip("198.51.99.1")];
         let any = [ip("198.51.99.1"), ip("198.51.99.2")];
         let ing = Some("prod.example.com");
-        let ok = classify_any("a.example.com", &[ip("198.51.99.2")], &own, &any, ing, &[]);
+        let ok = classify_any(
+            &ranges(),
+            "a.example.com",
+            &[ip("198.51.99.2")],
+            &own,
+            &any,
+            ing,
+            &[],
+        );
         assert_eq!(ok.status, "ok", "{ok:?}");
         let cname = classify_any(
+            &ranges(),
             "a.example.com",
             &[ip("198.51.99.9")],
             &own,
@@ -343,22 +337,39 @@ mod tests {
         assert_eq!(cname.status, "ok");
         assert!(cname.message.contains("prod.example.com"));
         let cf = [ip("104.21.14.239")];
-        let p = classify_any("a.example.com", &cf, &own, &any, ing, &[]);
+        let p = classify_any(&ranges(), "a.example.com", &cf, &own, &any, ing, &[]);
         assert_eq!(p.status, "proxied");
         assert!(p.message.contains("prod.example.com"), "{p:?}");
         // Both proxied by Cloudflare the same way: the CNAME is visible.
         assert_eq!(
-            classify_any("a.example.com", &cf, &own, &any, ing, &cf).status,
+            classify_any(&ranges(), "a.example.com", &cf, &own, &any, ing, &cf).status,
             "ok"
         );
-        let m = classify_any("a.example.com", &[ip("198.51.99.7")], &own, &any, ing, &[]);
+        let m = classify_any(
+            &ranges(),
+            "a.example.com",
+            &[ip("198.51.99.7")],
+            &own,
+            &any,
+            ing,
+            &[],
+        );
         assert_eq!(m.status, "mismatch");
         assert!(m.message.contains("prod.example.com"));
-        let u = classify_any("a.example.com", &[], &own, &any, None, &[]);
+        let u = classify_any(&ranges(), "a.example.com", &[], &own, &any, None, &[]);
         assert_eq!(u.status, "unresolved");
         assert!(u.message.contains("any Kubeify server"));
         assert_eq!(
-            classify_any("a.example.com", &[ip("198.51.99.7")], &[], &[], None, &[]).status,
+            classify_any(
+                &ranges(),
+                "a.example.com",
+                &[ip("198.51.99.7")],
+                &[],
+                &[],
+                None,
+                &[]
+            )
+            .status,
             "unknown"
         );
     }

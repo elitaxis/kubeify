@@ -22,7 +22,7 @@ export interface SubnavGroup {
 
 const r = (path: string) => path as Route
 
-// The organization's settings: seven entries, two of them holding their related pages as tabs. No phone index:
+// The organization's settings: eight entries, two of them holding their related pages as tabs. No phone index:
 // the Settings overview lists them itself, with what's in each.
 export const orgSettings: SubnavGroup = {
   label: "Organization",
@@ -56,6 +56,12 @@ export const orgSettings: SubnavGroup = {
       label: "Domains and certificates",
       keywords: ["tls", "https", "ssl", "acme", "lets encrypt", "dns providers", "dns-01", "cloudflare", "route53", "wildcard", "upload certificate", "generated domains", "wildcard base"],
     },
+    {
+      href: r("/settings/cloudflare"),
+      label: "Cloudflare",
+      keywords: ["cloudflare", "api token", "dns", "proxy", "origin certificate", "zones", "connect cloudflare"],
+      permission: "provider:manage",
+    },
     { href: r("/settings/registry"), label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
   ],
 }
@@ -74,6 +80,7 @@ export const instanceSettings: SubnavGroup = {
     { href: r("/settings/instance/orgs"), label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
     { href: r("/settings/instance/network"), label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
     { href: r("/settings/instance/domains"), label: "Panel and generated domains", keywords: ["panel domain", "bootstrap port", "preview domains", "wildcard", "sslip", "traefik"] },
+    { href: r("/settings/instance/cloudflare"), label: "Cloudflare", keywords: ["cloudflare", "api token", "panel domain", "zones", "ip ranges"] },
     { href: r("/settings/instance/certificates"), label: "Certificates and ACME", keywords: ["acme", "lets encrypt", "zerossl", "eab", "tls", "panel certificate", "dns providers"] },
     { href: r("/settings/instance/registry"), label: "Registry", keywords: ["images", "garbage collection", "gc"] },
     { href: r("/settings/instance/operations"), label: "Terminals and logs", keywords: ["host shell", "recording", "log retention"] },

@@ -583,6 +583,72 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cloudflare-connections/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A Cloudflare connection (no token). */
+        get: operations["getCloudflareConnection"];
+        put?: never;
+        post?: never;
+        /**
+         * Disconnects Cloudflare (type the connection's name to confirm).
+         *     Certificates that named it fall back to the choice by zone.
+         */
+        delete: operations["deleteCloudflareConnection"];
+        options?: never;
+        head?: never;
+        /**
+         * Renames a connection or replaces its token (a new token is verified and
+         *     checked before it is stored).
+         */
+        patch: operations["updateCloudflareConnection"];
+        trace?: never;
+    };
+    "/api/v1/cloudflare-connections/{id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks a connection now: the token, its accounts and zones, and what it
+         *     may do on each zone (nothing is changed at Cloudflare).
+         */
+        post: operations["checkCloudflareConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cloudflare/token-template": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How to create a token for Kubeify: pre-filled links to Cloudflare's
+         *     "create API token" form and the permissions it needs (any signed-in
+         *     user).
+         */
+        get: operations["cloudflareTokenTemplate"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/clusters": {
         parameters: {
             query?: never;
@@ -2459,6 +2525,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instance/cloudflare-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Instance-owned Cloudflare connections (instance admins). */
+        get: operations["listInstanceCloudflareConnections"];
+        put?: never;
+        /**
+         * Connects Cloudflare to the instance (instance admins): for the panel
+         *     domain, the instance's wildcard base and other instance-owned names.
+         */
+        post: operations["createInstanceCloudflareConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/cloudflare/ip-ranges": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Cloudflare's edge address ranges in force (instance admins): fetched
+         *     daily from Cloudflare, else the built-in list.
+         */
+        get: operations["cloudflareIpRanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/default-org": {
         parameters: {
             query?: never;
@@ -4050,6 +4157,27 @@ export interface paths {
          *     now.
          */
         post: operations["uploadOrgCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/cloudflare-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An org's Cloudflare connections (`provider:manage`). */
+        get: operations["listOrgCloudflareConnections"];
+        put?: never;
+        /**
+         * Connects Cloudflare to an org (`provider:manage`): the token is
+         *     verified, its zones and permissions checked, then stored encrypted.
+         */
+        post: operations["createOrgCloudflareConnection"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7791,6 +7919,177 @@ export interface components {
             /** @description Display-name claim (default `name`, then `preferred_username`). */
             name?: string | null;
         };
+        /** @description An account a connection's token sees. */
+        CloudflareAccount: {
+            /** @description Account ID. */
+            id: string;
+            /** @description Account name. */
+            name?: string;
+        };
+        /**
+         * @description Something a connection can be used for.
+         * @enum {string}
+         */
+        CloudflareCapability: "dns_records" | "ssl_certificates" | "config_rules" | "zone_settings" | "custom_hostnames";
+        /** @description One capability on one zone. */
+        CloudflareCapabilityResult: {
+            /** @description Why, in plain words (denied, unavailable, unknown). */
+            detail?: string | null;
+            /** @description Verdict. */
+            grant: components["schemas"]["CloudflareGrant"];
+        };
+        /** @description One capability across the connection's zones. */
+        CloudflareCapabilitySummary: {
+            /** @description Capability. */
+            capability: components["schemas"]["CloudflareCapability"];
+            /** @description Zones where it is granted. */
+            granted_zones: string[];
+            /** @description Short label. */
+            label: string;
+            /** @description Zones where it is not, with the reason. */
+            missing_zones: components["schemas"]["CloudflareMissingZone"][];
+            /** @description Permission the token needs. */
+            permission: string;
+            /**
+             * @description `granted` (every zone), `partial` (some zones), `denied` (no zone;
+             *     the token lacks the permission somewhere), `unavailable` (no zone
+             *     offers it), `unknown` (not checked).
+             */
+            status: string;
+            /** @description What it unlocks. */
+            unlocks: string;
+        };
+        /** @description Connections. */
+        CloudflareConnectionList: {
+            /** @description Items. */
+            items: components["schemas"]["CloudflareConnectionView"][];
+        };
+        /** @description A Cloudflare connection (the token is never returned). */
+        CloudflareConnectionView: {
+            /** @description Accounts the token sees. */
+            accounts: components["schemas"]["CloudflareAccount"][];
+            /** @description Each capability across the zones, with what it unlocks. */
+            capabilities: components["schemas"]["CloudflareCapabilitySummary"][];
+            /** @description Created. */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Last check. */
+            last_check_at?: string | null;
+            /** @description Last check that found the token working. */
+            last_ok_at?: string | null;
+            /** @description Carried over from a Cloudflare DNS provider (same ID). */
+            migrated_from_dns_provider: boolean;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Owning org (null: instance-owned).
+             */
+            org_id?: string | null;
+            /**
+             * @description `unchecked` (not checked yet), `ok` (every capability on every
+             *     zone), `limited` (works; some capabilities or zones missing),
+             *     `failed` (Cloudflare refused the token), `error` (the check could
+             *     not complete).
+             */
+            status: string;
+            /** @description What went wrong or is missing, in plain words. */
+            status_message?: string | null;
+            /** @description When the token expires (RFC 3339; null: never or unknown). */
+            token_expires_at?: string | null;
+            /** @description `user` or `account` (who owns the token at Cloudflare). */
+            token_kind?: string | null;
+            /** @description `active`, `disabled` or `expired`. */
+            token_status?: string | null;
+            /** @description Updated. */
+            updated_at: string;
+            /** @description Zones the token sees, with what it may do on each. */
+            zones: components["schemas"]["CloudflareZone"][];
+        };
+        /**
+         * @description A probe's verdict.
+         * @enum {string}
+         */
+        CloudflareGrant: "granted" | "denied" | "unavailable" | "unknown";
+        /** @description Cloudflare's edge address ranges in force. */
+        CloudflareIpRanges: {
+            /** @description Last successful fetch. */
+            fetched_at?: string | null;
+            /** @description IPv4 ranges. */
+            ipv4: string[];
+            /** @description IPv6 ranges. */
+            ipv6: string[];
+            /** @description Last attempt. */
+            last_attempt_at?: string | null;
+            /** @description Last attempt's error. */
+            last_error?: string | null;
+            /** @description `fetched` (from Cloudflare's `/ips`) or `built_in`. */
+            source: components["schemas"]["CloudflareRangesSource"];
+        };
+        /** @description A zone where a capability is missing. */
+        CloudflareMissingZone: {
+            /** @description Why. */
+            detail?: string | null;
+            /** @description Verdict. */
+            grant: components["schemas"]["CloudflareGrant"];
+            /** @description Zone name. */
+            zone: string;
+        };
+        /** @description A permission the token needs. */
+        CloudflarePermission: {
+            /** @description Capabilities it gives (empty: needed to list zones). */
+            capabilities: components["schemas"]["CloudflareCapability"][];
+            /** @description As Cloudflare's form names it (`Zone → DNS → Edit`). */
+            label: string;
+            /** @description Whether the links fill it in (otherwise add it by hand). */
+            prefilled: boolean;
+        };
+        /**
+         * @description Where the ranges in force come from.
+         * @enum {string}
+         */
+        CloudflareRangesSource: "fetched" | "built_in";
+        /** @description How to create a token. */
+        CloudflareTokenTemplate: {
+            /**
+             * @description Opens the "create account API token" form, pre-filled (account
+             *     tokens outlive the person who created them).
+             */
+            account_token_url: string;
+            /** @description Every permission, in the form's terms. */
+            permissions: components["schemas"]["CloudflarePermission"][];
+            /**
+             * @description Opens the "create user API token" form, pre-filled (all zones of
+             *     all accounts; narrow it there if you like).
+             */
+            user_token_url: string;
+        };
+        /** @description A zone the token sees, with what it may do there. */
+        CloudflareZone: {
+            /** @description Account ID. */
+            account_id?: string;
+            /** @description Account name. */
+            account_name?: string;
+            /** @description Results per capability (`dns_records`, ...). */
+            capabilities?: {
+                [key: string]: components["schemas"]["CloudflareCapabilityResult"];
+            };
+            /**
+             * @description Cloudflare's zone ID (empty for zones carried over from a DNS
+             *     provider and not checked yet).
+             */
+            id?: string;
+            /** @description Zone name. */
+            name: string;
+            /** @description Plan name. */
+            plan?: string;
+            /** @description `active`, `pending`, ... */
+            status?: string;
+        };
         /** @description A cluster. */
         Cluster: {
             /** @description Detail for the installs. */
@@ -8309,6 +8608,18 @@ export interface components {
             source?: components["schemas"]["SourceKind"] | null;
             /** @description Volume mount name (volume backups). */
             volume?: string | null;
+        };
+        /** @description Connect Cloudflare. */
+        CreateCloudflareConnection: {
+            /**
+             * @description The account an account-owned token belongs to, when Kubeify cannot
+             *     find it on its own (optional).
+             */
+            account_id?: string | null;
+            /** @description The API token (write-only). */
+            api_token: string;
+            /** @description Name (default `Cloudflare`, or the token's account name). */
+            name?: string | null;
         };
         /** @description Create a database. */
         CreateDatabaseRequest: {
@@ -9685,6 +9996,13 @@ export interface components {
         };
         /** @description A DNS provider (credentials are never returned). */
         DnsProviderView: {
+            /**
+             * Format: uuid
+             * @description Set for `cloudflare` entries: they are Cloudflare connections (n76),
+             *     managed under `/cloudflare-connections`; this is the connection's ID
+             *     (the same as `id`).
+             */
+            cloudflare_connection_id?: string | null;
             /** @description Non-secret settings. */
             config: unknown;
             /** @description Created. */
@@ -16989,6 +17307,18 @@ export interface components {
             /** @description New name. */
             name?: string | null;
         };
+        /**
+         * @description Change a connection. A new token is verified before it replaces the
+         *     stored one.
+         */
+        UpdateCloudflareConnection: {
+            /** @description The account of an account-owned token (optional). */
+            account_id?: string | null;
+            /** @description A new API token (write-only). */
+            api_token?: string | null;
+            /** @description Name. */
+            name?: string | null;
+        };
         /** @description Change a cluster's settings (omitted fields unchanged). */
         UpdateClusterRequest: {
             /** @description StorageClass for volumes that name none (`""` clears it). */
@@ -17953,6 +18283,19 @@ export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordR
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaCloudflareAccount = components['schemas']['CloudflareAccount'];
+export type SchemaCloudflareCapability = components['schemas']['CloudflareCapability'];
+export type SchemaCloudflareCapabilityResult = components['schemas']['CloudflareCapabilityResult'];
+export type SchemaCloudflareCapabilitySummary = components['schemas']['CloudflareCapabilitySummary'];
+export type SchemaCloudflareConnectionList = components['schemas']['CloudflareConnectionList'];
+export type SchemaCloudflareConnectionView = components['schemas']['CloudflareConnectionView'];
+export type SchemaCloudflareGrant = components['schemas']['CloudflareGrant'];
+export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges'];
+export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
+export type SchemaCloudflarePermission = components['schemas']['CloudflarePermission'];
+export type SchemaCloudflareRangesSource = components['schemas']['CloudflareRangesSource'];
+export type SchemaCloudflareTokenTemplate = components['schemas']['CloudflareTokenTemplate'];
+export type SchemaCloudflareZone = components['schemas']['CloudflareZone'];
 export type SchemaCluster = components['schemas']['Cluster'];
 export type SchemaClusterDetail = components['schemas']['ClusterDetail'];
 export type SchemaClusterEvent = components['schemas']['ClusterEvent'];
@@ -17978,6 +18321,7 @@ export type SchemaContainerView = components['schemas']['ContainerView'];
 export type SchemaCopyView = components['schemas']['CopyView'];
 export type SchemaCreateAcmeCertificate = components['schemas']['CreateAcmeCertificate'];
 export type SchemaCreateBackupRequest = components['schemas']['CreateBackupRequest'];
+export type SchemaCreateCloudflareConnection = components['schemas']['CreateCloudflareConnection'];
 export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
 export type SchemaCreateDestinationRequest = components['schemas']['CreateDestinationRequest'];
 export type SchemaCreateDnsProvider = components['schemas']['CreateDnsProvider'];
@@ -18445,6 +18789,7 @@ export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
 export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
 export type SchemaUpdateCertificate = components['schemas']['UpdateCertificate'];
+export type SchemaUpdateCloudflareConnection = components['schemas']['UpdateCloudflareConnection'];
 export type SchemaUpdateClusterRequest = components['schemas']['UpdateClusterRequest'];
 export type SchemaUpdateDestinationRequest = components['schemas']['UpdateDestinationRequest'];
 export type SchemaUpdateDnsProvider = components['schemas']['UpdateDnsProvider'];
@@ -19706,6 +20051,187 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connection. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionView"];
+                };
+            };
+            /** @description No such connection (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such connection (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCloudflareConnection"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionView"];
+                };
+            };
+            /** @description No such connection (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use, or the token is already connected. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input, or Cloudflare refused the token. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connection with the new results. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionView"];
+                };
+            };
+            /** @description No such connection (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cloudflareTokenTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Links and permissions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareTokenTemplate"];
                 };
             };
         };
@@ -24829,6 +25355,115 @@ export interface operations {
             };
         };
     };
+    listInstanceCloudflareConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connections (no tokens). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createInstanceCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCloudflareConnection"];
+            };
+        };
+        responses: {
+            /** @description Connected (check results included). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use, or the token is already connected. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input, or Cloudflare refused the token (`token_refused`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cloudflareIpRanges: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The ranges. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareIpRanges"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     setDefaultOrg: {
         parameters: {
             query?: never;
@@ -29214,6 +29849,92 @@ export interface operations {
                 };
             };
             /** @description Invalid chain, key or names. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listOrgCloudflareConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connections (no tokens). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createOrgCloudflareConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCloudflareConnection"];
+            };
+        };
+        responses: {
+            /** @description Connected (check results included). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudflareConnectionView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use, or the token is already connected. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input, or Cloudflare refused the token (`token_refused`). */
             422: {
                 headers: {
                     [name: string]: unknown;

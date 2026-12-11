@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_connections SET alerted = array_append(alerted, $2)\n           WHERE id = $1 AND NOT ($2 = ANY (alerted))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f52902152ff1aa5bfc58581d0b99eba3d6f5cbf4776a70a0dfb41cf977ea7e6e"
+}

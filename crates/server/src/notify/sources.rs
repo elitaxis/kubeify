@@ -407,6 +407,59 @@ pub fn certificate_expiring(
     e
 }
 
+fn cloudflare_link(c: &kubeify_db::cloudflare::Connection) -> String {
+    match c.org_id {
+        Some(_) => "/settings/cloudflare".to_owned(),
+        None => "/settings/instance/cloudflare".to_owned(),
+    }
+}
+
+/// `cloudflare.connection_failing`.
+#[must_use]
+pub fn cloudflare_connection_failing(c: &kubeify_db::cloudflare::Connection, why: &str) -> Event {
+    let mut e = Event::new(
+        "cloudflare.connection_failing",
+        format!("Cloudflare connection {} stopped working", c.name),
+    )
+    .severity(Severity::Error)
+    .detail(format!(
+        "{}. Create a new token in Cloudflare and replace it on the connection.",
+        capitalize(why.trim_end_matches('.'))
+    ))
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.connection_failing:{}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.token_expiring`.
+#[must_use]
+pub fn cloudflare_token_expiring(c: &kubeify_db::cloudflare::Connection, days_left: i64) -> Event {
+    let when = match days_left {
+        ..=0 => "today".to_owned(),
+        1 => "within a day".to_owned(),
+        n => format!("in {n} days"),
+    };
+    let mut e = Event::new(
+        "cloudflare.token_expiring",
+        format!("Cloudflare token of connection {} expires {when}", c.name),
+    )
+    .severity(Severity::Warning)
+    .detail(
+        "Create a new token in Cloudflare (or extend this one) and replace it on the connection.",
+    )
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.token_expiring:{}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "days_left": days_left}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
 /// `certificate.expiring` for a public database whose certificate renewal
 /// or delivery keeps failing (the same event as other certificates, so the
 /// same subscriptions receive it).

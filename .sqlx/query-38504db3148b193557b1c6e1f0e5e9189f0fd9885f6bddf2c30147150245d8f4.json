@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET dns_provider_id = NULL WHERE dns_provider_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "38504db3148b193557b1c6e1f0e5e9189f0fd9885f6bddf2c30147150245d8f4"
+}

@@ -1041,10 +1041,7 @@ async fn leftover_dns01_records_are_swept() {
         &db,
         &[
             ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
-            (
-                "KUBEIFY_CERTS_CLOUDFLARE_API_URL",
-                &format!("http://{addr}"),
-            ),
+            ("KUBEIFY_CLOUDFLARE_API_URL", &format!("http://{addr}")),
         ],
     )
     .await;

@@ -1,0 +1,713 @@
+//! Cloudflare connections (decision n76): one API token each, owned by an
+//! org (`provider:manage`) or the instance (instance admins), like DNS
+//! providers. The token is write-only: it is verified on the spot, sealed
+//! with the owner's data key and never returned. Every change is audited.
+//!
+//! A connection lists the accounts and zones its token sees and, per zone,
+//! what it may do (DNS records, Origin CA certificates, configuration
+//! rules, zone settings, custom hostnames), checked without changing
+//! anything; it is re-checked daily and on demand.
+
+use axum::Json;
+use axum::extract::State;
+use http::StatusCode;
+use kubeify_core::{Error as CoreError, OrgId};
+use kubeify_db::cloudflare::{self as db, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::certs::{
+    Owner, audit_target, authorize_providers, clean_name, not_found, owner_of, rfc3339, visible,
+};
+use super::common::{ConfirmRequest, check_confirm, load_org};
+use crate::actor::Caller;
+use crate::audit::{AuditEntry, Mutation};
+use crate::cloudflare::check::{self, CapabilitySummary, ZoneEntry};
+use crate::cloudflare::connections::{self, Outcome};
+use crate::cloudflare::ranges;
+use crate::cloudflare::setup::{self, TokenTemplate};
+use crate::error::{ApiError, ApiJson, ApiPath, Problem};
+use crate::state::AppState;
+
+const KIND: &str = "cloudflare_connection";
+
+// ================================================================ views
+
+/// An account a connection's token sees.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[schema(as = CloudflareAccount)]
+pub struct AccountView {
+    /// Account ID.
+    pub id: String,
+    /// Account name.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// A Cloudflare connection (the token is never returned).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CloudflareConnectionView {
+    /// ID.
+    pub id: Uuid,
+    /// Owning org (null: instance-owned).
+    pub org_id: Option<Uuid>,
+    /// Name.
+    pub name: String,
+    /// `unchecked` (not checked yet), `ok` (every capability on every
+    /// zone), `limited` (works; some capabilities or zones missing),
+    /// `failed` (Cloudflare refused the token), `error` (the check could
+    /// not complete).
+    pub status: String,
+    /// What went wrong or is missing, in plain words.
+    pub status_message: Option<String>,
+    /// `user` or `account` (who owns the token at Cloudflare).
+    pub token_kind: Option<String>,
+    /// `active`, `disabled` or `expired`.
+    pub token_status: Option<String>,
+    /// When the token expires (RFC 3339; null: never or unknown).
+    pub token_expires_at: Option<String>,
+    /// Accounts the token sees.
+    pub accounts: Vec<AccountView>,
+    /// Zones the token sees, with what it may do on each.
+    pub zones: Vec<ZoneEntry>,
+    /// Each capability across the zones, with what it unlocks.
+    pub capabilities: Vec<CapabilitySummary>,
+    /// Carried over from a Cloudflare DNS provider (same ID).
+    pub migrated_from_dns_provider: bool,
+    /// Last check.
+    pub last_check_at: Option<String>,
+    /// Last check that found the token working.
+    pub last_ok_at: Option<String>,
+    /// Created.
+    pub created_at: String,
+    /// Updated.
+    pub updated_at: String,
+}
+
+/// Builds the view of a stored connection.
+#[must_use]
+pub fn view(c: &Connection) -> CloudflareConnectionView {
+    let zones = check::parse_zones(&c.zones);
+    let accounts: Vec<AccountView> = serde_json::from_value(c.accounts.clone()).unwrap_or_default();
+    CloudflareConnectionView {
+        id: c.id,
+        org_id: c.org_id.map(|o| o.as_uuid()),
+        name: c.name.clone(),
+        status: c.status.clone(),
+        status_message: c.last_check_error.clone(),
+        token_kind: c.token_kind.clone(),
+        token_status: c.token_status.clone(),
+        token_expires_at: c.token_expires_at.map(rfc3339),
+        accounts,
+        capabilities: check::summarize(&zones),
+        zones,
+        migrated_from_dns_provider: c.token_format == "dns_provider",
+        last_check_at: c.last_check_at.map(rfc3339),
+        last_ok_at: c.last_ok_at.map(rfc3339),
+        created_at: rfc3339(c.created_at),
+        updated_at: rfc3339(c.updated_at),
+    }
+}
+
+/// Connections.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CloudflareConnectionList {
+    /// Items.
+    pub items: Vec<CloudflareConnectionView>,
+}
+
+/// Connect Cloudflare.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCloudflareConnection {
+    /// Name (default `Cloudflare`, or the token's account name).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The API token (write-only).
+    pub api_token: String,
+    /// The account an account-owned token belongs to, when Kubeify cannot
+    /// find it on its own (optional).
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+/// Change a connection. A new token is verified before it replaces the
+/// stored one.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCloudflareConnection {
+    /// Name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A new API token (write-only).
+    #[serde(default)]
+    pub api_token: Option<String>,
+    /// The account of an account-owned token (optional).
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+/// Cloudflare's edge address ranges in force.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CloudflareIpRanges {
+    /// `fetched` (from Cloudflare's `/ips`) or `built_in`.
+    pub source: ranges::Source,
+    /// IPv4 ranges.
+    pub ipv4: Vec<String>,
+    /// IPv6 ranges.
+    pub ipv6: Vec<String>,
+    /// Last successful fetch.
+    pub fetched_at: Option<String>,
+    /// Last attempt.
+    pub last_attempt_at: Option<String>,
+    /// Last attempt's error.
+    pub last_error: Option<String>,
+}
+
+// ============================================================== helpers
+
+fn clean_token(t: &str) -> Result<String, ApiError> {
+    let t = t.trim();
+    if t.is_empty() || t.len() > 512 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::invalid_field(
+            "api_token",
+            "token_invalid",
+            "paste the API token Cloudflare showed (one line, no spaces)",
+        ));
+    }
+    Ok(t.to_owned())
+}
+
+fn clean_account(a: Option<&str>) -> Result<Option<String>, ApiError> {
+    match a.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(a) if a.len() <= 64 && a.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            Ok(Some(a.to_owned()))
+        }
+        Some(_) => Err(ApiError::invalid_field(
+            "account_id",
+            "account_invalid",
+            "a Cloudflare account ID (letters and digits)",
+        )),
+    }
+}
+
+/// Verifies a token before it is stored: refused tokens are an input
+/// error; when Cloudflare cannot be reached the connection is stored with
+/// status `error` and checked again later.
+async fn verify(state: &AppState, token: &str, account: Option<&str>) -> Result<Outcome, ApiError> {
+    let client = connections::client(state, token);
+    let deadline = tokio::time::Instant::now() + connections::INTERACTIVE_PROBE_BUDGET;
+    let out = match tokio::time::timeout(
+        connections::INTERACTIVE_PROBE_BUDGET * 2 - std::time::Duration::from_secs(5),
+        connections::inspect(&client, account, Some(deadline)),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(_) => Outcome::bare("error", Some("Cloudflare did not answer in time".into())),
+    };
+    if out.status == "failed" {
+        return Err(ApiError::invalid_field(
+            "api_token",
+            "token_refused",
+            out.error
+                .unwrap_or_else(|| "Cloudflare refused the token".into()),
+        ));
+    }
+    Ok(out)
+}
+
+async fn record(
+    conn: &mut sqlx::PgConnection,
+    c: &Connection,
+    out: &Outcome,
+) -> Result<Connection, ApiError> {
+    let zones = out
+        .zones
+        .as_ref()
+        .map(|z| serde_json::to_value(z).unwrap_or_else(|_| json!([])));
+    let token = out
+        .token
+        .as_ref()
+        .map(|(id, kind, status, exp)| db::TokenFacts {
+            id: Some(id.as_str()).filter(|s| !s.is_empty()),
+            kind: Some(kind.as_str()),
+            status: Some(status.as_str()).filter(|s| !s.is_empty()),
+            expires_at: *exp,
+        });
+    db::record_check(
+        conn,
+        c.id,
+        &c.token,
+        &db::CheckResult {
+            status: out.status,
+            error: out.error.as_deref(),
+            token,
+            accounts: out.accounts.as_ref(),
+            zones: zones.as_ref(),
+        },
+    )
+    .await?
+    .ok_or_else(|| not_found(KIND, c.id))
+}
+
+/// Finishes a check the dashboard's time budget cut short, in the
+/// background.
+fn finish_in_background(state: &AppState, c: &Connection, out: &Outcome) {
+    if out.complete {
+        return;
+    }
+    let state = state.clone();
+    let c = c.clone();
+    tokio::spawn(async move {
+        if let Err(e) = connections::check_now(&state, &c).await {
+            tracing::warn!(connection = %c.id, error = %e, "cannot finish a Cloudflare connection check");
+        }
+    });
+}
+
+/// Refuses a token that an existing connection of the same owner already
+/// holds (Cloudflare's token ID).
+async fn refuse_duplicate(
+    state: &AppState,
+    owner: Owner,
+    out: &Outcome,
+    except: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let Some((token_id, ..)) = &out.token else {
+        return Ok(());
+    };
+    if token_id.is_empty() {
+        return Ok(());
+    }
+    let existing = db::list_connections(&state.pool, owner.org()).await?;
+    if let Some(c) = existing
+        .iter()
+        .find(|c| c.token_id.as_deref() == Some(token_id.as_str()) && Some(c.id) != except)
+    {
+        return Err(CoreError::Conflict(format!(
+            "this token is already connected as \"{}\"",
+            c.name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn default_name(out: &Outcome) -> String {
+    out.accounts
+        .as_ref()
+        .and_then(|a| a.as_array())
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a[0]["name"].as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map_or_else(
+            || "Cloudflare".to_owned(),
+            |n| n.chars().take(100).collect(),
+        )
+}
+
+/// Connects a token for `owner` (verified first). Shared with the DNS
+/// provider API's `cloudflare` kind.
+pub(crate) async fn create(
+    state: &AppState,
+    caller: &Caller,
+    owner: Owner,
+    name: Option<&str>,
+    api_token: &str,
+    account_id: Option<&str>,
+) -> Result<Connection, ApiError> {
+    authorize_providers(caller, owner)?;
+    let token = clean_token(api_token)?;
+    let account = clean_account(account_id)?;
+    let explicit_name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => Some(clean_name(n)?),
+        None => None,
+    };
+    let out = verify(state, &token, account.as_deref()).await?;
+    refuse_duplicate(state, owner, &out, None).await?;
+    let name = explicit_name.unwrap_or_else(|| default_name(&out));
+    let id = Uuid::now_v7();
+    let sealed = connections::seal(state, owner.org(), id, &token)
+        .await
+        .map_err(CoreError::from)?;
+    let mut m = Mutation::begin(&state.pool, caller).await?;
+    let c = db::insert_connection(
+        m.conn(),
+        &db::NewConnection {
+            id,
+            org_id: owner.org(),
+            name: &name,
+            token: &sealed,
+            created_by: caller.user_id(),
+        },
+    )
+    .await
+    .map_err(|e| super::common::conflict_on_unique(e, KIND, "name"))?;
+    let c = record(m.conn(), &c, &out).await?;
+    m.commit(
+        AuditEntry::new(
+            "cloudflare_connection.create",
+            audit_target(owner, KIND, id, &name),
+        )
+        .metadata(json!({
+            "status": c.status,
+            "token_kind": c.token_kind,
+            "zones": connections::zone_names(&c),
+        })),
+    )
+    .await?;
+    connections::alert(state, &c).await;
+    finish_in_background(state, &c, &out);
+    Ok(c)
+}
+
+/// Loads a connection the caller may manage (404 otherwise).
+pub(crate) async fn load(
+    state: &AppState,
+    caller: &Caller,
+    id: Uuid,
+) -> Result<Option<Connection>, ApiError> {
+    let Some(c) = db::get_connection(&state.pool, id).await? else {
+        return Ok(None);
+    };
+    if !visible(caller, c.org_id) {
+        return Ok(None);
+    }
+    authorize_providers(caller, owner_of(c.org_id))?;
+    Ok(Some(c))
+}
+
+async fn load_or_404(state: &AppState, caller: &Caller, id: Uuid) -> Result<Connection, ApiError> {
+    load(state, caller, id)
+        .await?
+        .ok_or_else(|| not_found(KIND, id))
+}
+
+/// Renames a connection and/or replaces its token (verified first).
+pub(crate) async fn update(
+    state: &AppState,
+    caller: &Caller,
+    c: &Connection,
+    name: Option<&str>,
+    api_token: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<Connection, ApiError> {
+    let owner = owner_of(c.org_id);
+    let name = match name {
+        Some(n) => clean_name(n)?,
+        None => c.name.clone(),
+    };
+    let account = clean_account(account_id)?;
+    let (sealed, out) = match api_token {
+        Some(t) => {
+            let token = clean_token(t)?;
+            let out = verify(state, &token, account.as_deref()).await?;
+            refuse_duplicate(state, owner, &out, Some(c.id)).await?;
+            let sealed = connections::seal(state, c.org_id, c.id, &token)
+                .await
+                .map_err(CoreError::from)?;
+            (Some(sealed), Some(out))
+        }
+        None => (None, None),
+    };
+    let mut m = Mutation::begin(&state.pool, caller).await?;
+    let mut updated = db::update_connection(m.conn(), c.id, &name, sealed.as_deref())
+        .await
+        .map_err(|e| super::common::conflict_on_unique(e, KIND, "name"))?
+        .ok_or_else(|| not_found(KIND, c.id))?;
+    if let Some(out) = &out {
+        updated = record(m.conn(), &updated, out).await?;
+    }
+    m.commit(
+        AuditEntry::new(
+            "cloudflare_connection.update",
+            audit_target(owner, KIND, c.id, &name),
+        )
+        .diff(Some(&json!({"name": c.name})), Some(&json!({"name": name})))
+        .metadata(json!({"token_changed": api_token.is_some(), "status": updated.status})),
+    )
+    .await?;
+    if let Some(out) = &out {
+        connections::alert(state, &updated).await;
+        finish_in_background(state, &updated, out);
+    }
+    Ok(updated)
+}
+
+/// Deletes a connection (type its name to confirm).
+pub(crate) async fn delete(
+    state: &AppState,
+    caller: &Caller,
+    c: &Connection,
+    confirm: &str,
+) -> Result<(), ApiError> {
+    check_confirm(confirm, &c.name)?;
+    let mut m = Mutation::begin(&state.pool, caller).await?;
+    db::delete_connection(m.conn(), c.id).await?;
+    m.commit(AuditEntry::new(
+        "cloudflare_connection.delete",
+        audit_target(owner_of(c.org_id), KIND, c.id, &c.name),
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Checks a connection now.
+pub(crate) async fn check_connection(
+    state: &AppState,
+    caller: &Caller,
+    c: &Connection,
+) -> Result<Connection, ApiError> {
+    let updated = connections::check_interactive(state, c)
+        .await
+        .map_err(CoreError::from)?;
+    let m = Mutation::begin(&state.pool, caller).await?;
+    m.commit(
+        AuditEntry::new(
+            "cloudflare_connection.check",
+            audit_target(owner_of(c.org_id), KIND, c.id, &c.name),
+        )
+        .metadata(json!({"status": updated.status})),
+    )
+    .await?;
+    Ok(updated)
+}
+
+// ============================================================ handlers
+
+/// How to create a token for Kubeify: pre-filled links to Cloudflare's
+/// "create API token" form and the permissions it needs (any signed-in
+/// user).
+#[utoipa::path(
+    get, path = "/api/v1/cloudflare/token-template", tag = "cloudflare", operation_id = "cloudflareTokenTemplate",
+    responses((status = 200, description = "Links and permissions.", body = TokenTemplate)),
+)]
+pub async fn token_template(caller: Caller) -> Result<Json<TokenTemplate>, ApiError> {
+    let _ = caller.user_id();
+    Ok(Json(setup::template()))
+}
+
+async fn list(state: &AppState, owner: Owner) -> Result<CloudflareConnectionList, ApiError> {
+    let rows = db::list_connections(&state.pool, owner.org()).await?;
+    Ok(CloudflareConnectionList {
+        items: rows.iter().map(view).collect(),
+    })
+}
+
+/// An org's Cloudflare connections (`provider:manage`).
+#[utoipa::path(
+    get, path = "/api/v1/orgs/{org_id}/cloudflare-connections", tag = "cloudflare", operation_id = "listOrgCloudflareConnections",
+    params(("org_id" = Uuid, Path, description = "Org ID")),
+    responses(
+        (status = 200, description = "Connections (no tokens).", body = CloudflareConnectionList),
+        (status = 403, description = "Missing provider:manage.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_org(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+) -> Result<Json<CloudflareConnectionList>, ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    authorize_providers(&caller, Owner::Org(org.id))?;
+    Ok(Json(list(&state, Owner::Org(org.id)).await?))
+}
+
+/// Instance-owned Cloudflare connections (instance admins).
+#[utoipa::path(
+    get, path = "/api/v1/instance/cloudflare-connections", tag = "cloudflare", operation_id = "listInstanceCloudflareConnections",
+    responses(
+        (status = 200, description = "Connections (no tokens).", body = CloudflareConnectionList),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_instance(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<CloudflareConnectionList>, ApiError> {
+    authorize_providers(&caller, Owner::Instance)?;
+    Ok(Json(list(&state, Owner::Instance).await?))
+}
+
+/// Connects Cloudflare to an org (`provider:manage`): the token is
+/// verified, its zones and permissions checked, then stored encrypted.
+#[utoipa::path(
+    post, path = "/api/v1/orgs/{org_id}/cloudflare-connections", tag = "cloudflare", operation_id = "createOrgCloudflareConnection",
+    params(("org_id" = Uuid, Path, description = "Org ID")),
+    request_body = CreateCloudflareConnection,
+    responses(
+        (status = 201, description = "Connected (check results included).", body = CloudflareConnectionView),
+        (status = 403, description = "Missing provider:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name in use, or the token is already connected.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input, or Cloudflare refused the token (`token_refused`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_org(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateCloudflareConnection>,
+) -> Result<(StatusCode, Json<CloudflareConnectionView>), ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    let c = create(
+        &state,
+        &caller,
+        Owner::Org(org.id),
+        req.name.as_deref(),
+        &req.api_token,
+        req.account_id.as_deref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(view(&c))))
+}
+
+/// Connects Cloudflare to the instance (instance admins): for the panel
+/// domain, the instance's wildcard base and other instance-owned names.
+#[utoipa::path(
+    post, path = "/api/v1/instance/cloudflare-connections", tag = "cloudflare", operation_id = "createInstanceCloudflareConnection",
+    request_body = CreateCloudflareConnection,
+    responses(
+        (status = 201, description = "Connected (check results included).", body = CloudflareConnectionView),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name in use, or the token is already connected.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input, or Cloudflare refused the token (`token_refused`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_instance(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<CreateCloudflareConnection>,
+) -> Result<(StatusCode, Json<CloudflareConnectionView>), ApiError> {
+    let c = create(
+        &state,
+        &caller,
+        Owner::Instance,
+        req.name.as_deref(),
+        &req.api_token,
+        req.account_id.as_deref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(view(&c))))
+}
+
+/// A Cloudflare connection (no token).
+#[utoipa::path(
+    get, path = "/api/v1/cloudflare-connections/{id}", tag = "cloudflare", operation_id = "getCloudflareConnection",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    responses(
+        (status = 200, description = "The connection.", body = CloudflareConnectionView),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<CloudflareConnectionView>, ApiError> {
+    Ok(Json(view(&load_or_404(&state, &caller, id).await?)))
+}
+
+/// Renames a connection or replaces its token (a new token is verified and
+/// checked before it is stored).
+#[utoipa::path(
+    patch, path = "/api/v1/cloudflare-connections/{id}", tag = "cloudflare", operation_id = "updateCloudflareConnection",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    request_body = UpdateCloudflareConnection,
+    responses(
+        (status = 200, description = "Updated.", body = CloudflareConnectionView),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name in use, or the token is already connected.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input, or Cloudflare refused the token.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn patch(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateCloudflareConnection>,
+) -> Result<Json<CloudflareConnectionView>, ApiError> {
+    let c = load_or_404(&state, &caller, id).await?;
+    let updated = update(
+        &state,
+        &caller,
+        &c,
+        req.name.as_deref(),
+        req.api_token.as_deref(),
+        req.account_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(view(&updated)))
+}
+
+/// Disconnects Cloudflare (type the connection's name to confirm).
+/// Certificates that named it fall back to the choice by zone.
+#[utoipa::path(
+    delete, path = "/api/v1/cloudflare-connections/{id}", tag = "cloudflare", operation_id = "deleteCloudflareConnection",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    request_body = ConfirmRequest,
+    responses(
+        (status = 204, description = "Deleted."),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn remove(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<StatusCode, ApiError> {
+    let c = load_or_404(&state, &caller, id).await?;
+    delete(&state, &caller, &c, &req.confirm).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Checks a connection now: the token, its accounts and zones, and what it
+/// may do on each zone (nothing is changed at Cloudflare).
+#[utoipa::path(
+    post, path = "/api/v1/cloudflare-connections/{id}/check", tag = "cloudflare", operation_id = "checkCloudflareConnection",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    responses(
+        (status = 200, description = "The connection with the new results.", body = CloudflareConnectionView),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn check(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<CloudflareConnectionView>, ApiError> {
+    let c = load_or_404(&state, &caller, id).await?;
+    Ok(Json(view(&check_connection(&state, &caller, &c).await?)))
+}
+
+/// Cloudflare's edge address ranges in force (instance admins): fetched
+/// daily from Cloudflare, else the built-in list.
+#[utoipa::path(
+    get, path = "/api/v1/instance/cloudflare/ip-ranges", tag = "cloudflare", operation_id = "cloudflareIpRanges",
+    responses(
+        (status = 200, description = "The ranges.", body = CloudflareIpRanges),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn ip_ranges(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<CloudflareIpRanges>, ApiError> {
+    authorize_providers(&caller, Owner::Instance)?;
+    let stored = db::ip_ranges(&state.pool).await?;
+    let current = ranges::current(&state.pool).await;
+    Ok(Json(CloudflareIpRanges {
+        source: current.source,
+        ipv4: current.ipv4().map(ToString::to_string).collect(),
+        ipv6: current.ipv6().map(ToString::to_string).collect(),
+        fetched_at: stored.as_ref().map(|r| rfc3339(r.fetched_at)),
+        last_attempt_at: stored.as_ref().map(|r| rfc3339(r.last_attempt_at)),
+        last_error: stored.and_then(|r| r.last_error),
+    }))
+}

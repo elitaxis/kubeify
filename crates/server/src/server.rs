@@ -276,6 +276,7 @@ impl Server {
         tasks.extend(crate::backup::start(&state, &background));
         tasks.extend(crate::routing::start(&state, &background));
         tasks.extend(crate::certs::start(&state, &background));
+        tasks.extend(crate::cloudflare::start(&state, &background));
         tasks.extend(crate::k8s::reconcile::start(&state, &background));
         tasks.extend(crate::clusters::start(&state, &background));
         tasks.extend(crate::hostmaint::start(&state, &background));

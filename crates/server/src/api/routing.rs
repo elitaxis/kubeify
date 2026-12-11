@@ -613,8 +613,9 @@ pub(crate) async fn dns_check(
         || crate::k8s::deploy::target(state, environment)
             .await?
             .is_some();
+    let cf = crate::cloudflare::ranges::current(&state.pool).await;
     if !settings.route_from_any_server || cluster {
-        return Ok(dns::check(hostname, &own).await);
+        return Ok(dns::check(&cf, hostname, &own).await);
     }
     let mut any = own.clone();
     for s in crate::routing::ingress_servers(state).await? {
@@ -622,7 +623,14 @@ pub(crate) async fn dns_check(
     }
     any.sort();
     any.dedup();
-    Ok(dns::check_any(hostname, &own, &any, settings.ingress_hostname.as_deref()).await)
+    Ok(dns::check_any(
+        &cf,
+        hostname,
+        &own,
+        &any,
+        settings.ingress_hostname.as_deref(),
+    )
+    .await)
 }
 
 #[utoipa::path(
@@ -1139,6 +1147,7 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
     // Route from any server (n60): every app server's edge forwards the
     // panel domain to the control plane too.
     let settings = db::settings(&state.pool).await.ok();
+    let cf = crate::cloudflare::ranges::current(&state.pool).await;
     let mut dns = match settings.filter(|s| s.route_from_any_server) {
         Some(s) => {
             let mut any = expected.clone();
@@ -1149,9 +1158,9 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
             }
             any.sort();
             any.dedup();
-            dns::check_any(panel, &expected, &any, s.ingress_hostname.as_deref()).await
+            dns::check_any(&cf, panel, &expected, &any, s.ingress_hostname.as_deref()).await
         }
-        None => dns::check(panel, &expected).await,
+        None => dns::check(&cf, panel, &expected).await,
     };
     // Valid for the switch: a valid (or expiring) certificate that every
     // control-plane Traefik confirmed it serves.

@@ -1,5 +1,6 @@
 //! Public TLS certificates (Phase 5, D12): ACME settings and accounts, DNS
-//! providers, certificates (private keys arrive here already encrypted),
+//! providers (Route 53, RFC 2136; Cloudflare rows left by a previous
+//! release are ignored, they are [`crate::cloudflare`] connections now), certificates (private keys arrive here already encrypted),
 //! HTTP-01 challenge tokens, the names each Traefik routes over TLS, the
 //! distribution state per Traefik, and raised expiry alerts.
 
@@ -270,7 +271,7 @@ pub async fn get_dns_provider<'e>(
         r#"SELECT id, org_id AS "org_id: OrgId", name, kind, zones, config, credentials,
                   last_test_at, last_test_ok, last_test_error,
                   created_by AS "created_by: UserId", created_at, updated_at
-           FROM dns_providers WHERE id = $1"#,
+           FROM dns_providers WHERE id = $1 AND kind <> 'cloudflare'"#,
         id
     )
     .fetch_optional(exec)
@@ -287,7 +288,7 @@ pub async fn list_dns_providers<'e>(
         r#"SELECT id, org_id AS "org_id: OrgId", name, kind, zones, config, credentials,
                   last_test_at, last_test_ok, last_test_error,
                   created_by AS "created_by: UserId", created_at, updated_at
-           FROM dns_providers WHERE org_id IS NOT DISTINCT FROM $1
+           FROM dns_providers WHERE org_id IS NOT DISTINCT FROM $1 AND kind <> 'cloudflare'
            ORDER BY lower(name), id"#,
         org_id as Option<OrgId>
     )
@@ -344,8 +345,14 @@ pub async fn set_dns_provider_test<'e>(
     Ok(())
 }
 
-/// Deletes a provider.
+/// Deletes a provider and clears certificates that named it.
 pub async fn delete_dns_provider(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    sqlx::query!(
+        "UPDATE certificates SET dns_provider_id = NULL WHERE dns_provider_id = $1",
+        id
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(sqlx::query!("DELETE FROM dns_providers WHERE id = $1", id)
         .execute(conn)
         .await?

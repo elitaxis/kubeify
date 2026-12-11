@@ -1575,6 +1575,238 @@
         }
       }
     },
+    "/api/v1/cloudflare-connections/{id}": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "A Cloudflare connection (no token).",
+        "operationId": "getCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Disconnects Cloudflare (type the connection's name to confirm).\nCertificates that named it fall back to the choice by zone.",
+        "operationId": "deleteCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Renames a connection or replaces its token (a new token is verified and\nchecked before it is stored).",
+        "operationId": "updateCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/check": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Checks a connection now: the token, its accounts and zones, and what it\nmay do on each zone (nothing is changed at Cloudflare).",
+        "operationId": "checkCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connection with the new results.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare/token-template": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "How to create a token for Kubeify: pre-filled links to Cloudflare's\n\"create API token\" form and the permissions it needs (any signed-in\nuser).",
+        "operationId": "cloudflareTokenTemplate",
+        "responses": {
+          "200": {
+            "description": "Links and permissions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareTokenTemplate"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clusters": {
       "get": {
         "tags": [
@@ -8556,6 +8788,127 @@
         }
       }
     },
+    "/api/v1/instance/cloudflare-connections": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Instance-owned Cloudflare connections (instance admins).",
+        "operationId": "listInstanceCloudflareConnections",
+        "responses": {
+          "200": {
+            "description": "Connections (no tokens).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Connects Cloudflare to the instance (instance admins): for the panel\ndomain, the instance's wildcard base and other instance-owned names.",
+        "operationId": "createInstanceCloudflareConnection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Connected (check results included).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token (`token_refused`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/ip-ranges": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Cloudflare's edge address ranges in force (instance admins): fetched\ndaily from Cloudflare, else the built-in list.",
+        "operationId": "cloudflareIpRanges",
+        "responses": {
+          "200": {
+            "description": "The ranges.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareIpRanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/default-org": {
       "put": {
         "tags": [
@@ -14053,6 +14406,120 @@
           },
           "422": {
             "description": "Invalid chain, key or names.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/cloudflare-connections": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "An org's Cloudflare connections (`provider:manage`).",
+        "operationId": "listOrgCloudflareConnections",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Connections (no tokens).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Connects Cloudflare to an org (`provider:manage`): the token is\nverified, its zones and permissions checked, then stored encrypted.",
+        "operationId": "createOrgCloudflareConnection",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Connected (check results included).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token (`token_refused`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -26880,6 +27347,420 @@
         },
         "additionalProperties": false
       },
+      "CloudflareAccount": {
+        "type": "object",
+        "description": "An account a connection's token sees.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Account ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Account name."
+          }
+        }
+      },
+      "CloudflareCapability": {
+        "type": "string",
+        "description": "Something a connection can be used for.",
+        "enum": [
+          "dns_records",
+          "ssl_certificates",
+          "config_rules",
+          "zone_settings",
+          "custom_hostnames"
+        ]
+      },
+      "CloudflareCapabilityResult": {
+        "type": "object",
+        "description": "One capability on one zone.",
+        "required": [
+          "grant"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, in plain words (denied, unavailable, unknown)."
+          },
+          "grant": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "Verdict."
+          }
+        }
+      },
+      "CloudflareCapabilitySummary": {
+        "type": "object",
+        "description": "One capability across the connection's zones.",
+        "required": [
+          "capability",
+          "label",
+          "permission",
+          "unlocks",
+          "status",
+          "granted_zones",
+          "missing_zones"
+        ],
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/CloudflareCapability",
+            "description": "Capability."
+          },
+          "granted_zones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Zones where it is granted."
+          },
+          "label": {
+            "type": "string",
+            "description": "Short label."
+          },
+          "missing_zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareMissingZone"
+            },
+            "description": "Zones where it is not, with the reason."
+          },
+          "permission": {
+            "type": "string",
+            "description": "Permission the token needs."
+          },
+          "status": {
+            "type": "string",
+            "description": "`granted` (every zone), `partial` (some zones), `denied` (no zone;\nthe token lacks the permission somewhere), `unavailable` (no zone\noffers it), `unknown` (not checked)."
+          },
+          "unlocks": {
+            "type": "string",
+            "description": "What it unlocks."
+          }
+        }
+      },
+      "CloudflareConnectionList": {
+        "type": "object",
+        "description": "Connections.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareConnectionView"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "CloudflareConnectionView": {
+        "type": "object",
+        "description": "A Cloudflare connection (the token is never returned).",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "accounts",
+          "zones",
+          "capabilities",
+          "migrated_from_dns_provider",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareAccount"
+            },
+            "description": "Accounts the token sees."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareCapabilitySummary"
+            },
+            "description": "Each capability across the zones, with what it unlocks."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_check_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check."
+          },
+          "last_ok_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check that found the token working."
+          },
+          "migrated_from_dns_provider": {
+            "type": "boolean",
+            "description": "Carried over from a Cloudflare DNS provider (same ID)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Owning org (null: instance-owned)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`unchecked` (not checked yet), `ok` (every capability on every\nzone), `limited` (works; some capabilities or zones missing),\n`failed` (Cloudflare refused the token), `error` (the check could\nnot complete)."
+          },
+          "status_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong or is missing, in plain words."
+          },
+          "token_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the token expires (RFC 3339; null: never or unknown)."
+          },
+          "token_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`user` or `account` (who owns the token at Cloudflare)."
+          },
+          "token_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`active`, `disabled` or `expired`."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Updated."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareZone"
+            },
+            "description": "Zones the token sees, with what it may do on each."
+          }
+        }
+      },
+      "CloudflareGrant": {
+        "type": "string",
+        "description": "A probe's verdict.",
+        "enum": [
+          "granted",
+          "denied",
+          "unavailable",
+          "unknown"
+        ]
+      },
+      "CloudflareIpRanges": {
+        "type": "object",
+        "description": "Cloudflare's edge address ranges in force.",
+        "required": [
+          "source",
+          "ipv4",
+          "ipv6"
+        ],
+        "properties": {
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last successful fetch."
+          },
+          "ipv4": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 ranges."
+          },
+          "ipv6": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv6 ranges."
+          },
+          "last_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last attempt."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last attempt's error."
+          },
+          "source": {
+            "$ref": "#/components/schemas/CloudflareRangesSource",
+            "description": "`fetched` (from Cloudflare's `/ips`) or `built_in`."
+          }
+        }
+      },
+      "CloudflareMissingZone": {
+        "type": "object",
+        "description": "A zone where a capability is missing.",
+        "required": [
+          "zone",
+          "grant"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why."
+          },
+          "grant": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "Verdict."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone name."
+          }
+        }
+      },
+      "CloudflarePermission": {
+        "type": "object",
+        "description": "A permission the token needs.",
+        "required": [
+          "label",
+          "capabilities",
+          "prefilled"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareCapability"
+            },
+            "description": "Capabilities it gives (empty: needed to list zones)."
+          },
+          "label": {
+            "type": "string",
+            "description": "As Cloudflare's form names it (`Zone → DNS → Edit`)."
+          },
+          "prefilled": {
+            "type": "boolean",
+            "description": "Whether the links fill it in (otherwise add it by hand)."
+          }
+        }
+      },
+      "CloudflareRangesSource": {
+        "type": "string",
+        "description": "Where the ranges in force come from.",
+        "enum": [
+          "fetched",
+          "built_in"
+        ]
+      },
+      "CloudflareTokenTemplate": {
+        "type": "object",
+        "description": "How to create a token.",
+        "required": [
+          "user_token_url",
+          "account_token_url",
+          "permissions"
+        ],
+        "properties": {
+          "account_token_url": {
+            "type": "string",
+            "description": "Opens the \"create account API token\" form, pre-filled (account\ntokens outlive the person who created them)."
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflarePermission"
+            },
+            "description": "Every permission, in the form's terms."
+          },
+          "user_token_url": {
+            "type": "string",
+            "description": "Opens the \"create user API token\" form, pre-filled (all zones of\nall accounts; narrow it there if you like)."
+          }
+        }
+      },
+      "CloudflareZone": {
+        "type": "object",
+        "description": "A zone the token sees, with what it may do there.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "Account ID."
+          },
+          "account_name": {
+            "type": "string",
+            "description": "Account name."
+          },
+          "capabilities": {
+            "type": "object",
+            "description": "Results per capability (`dns_records`, ...).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CloudflareCapabilityResult"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "Cloudflare's zone ID (empty for zones carried over from a DNS\nprovider and not checked yet)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Zone name."
+          },
+          "plan": {
+            "type": "string",
+            "description": "Plan name."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `pending`, ..."
+          }
+        }
+      },
       "Cluster": {
         "type": "object",
         "description": "A cluster.",
@@ -28067,6 +28948,34 @@
               "null"
             ],
             "description": "Volume mount name (volume backups)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateCloudflareConnection": {
+        "type": "object",
+        "description": "Connect Cloudflare.",
+        "required": [
+          "api_token"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account an account-owned token belongs to, when Kubeify cannot\nfind it on its own (optional)."
+          },
+          "api_token": {
+            "type": "string",
+            "description": "The API token (write-only)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name (default `Cloudflare`, or the token's account name)."
           }
         },
         "additionalProperties": false
@@ -30858,6 +31767,14 @@
           "updated_at"
         ],
         "properties": {
+          "cloudflare_connection_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Set for `cloudflare` entries: they are Cloudflare connections (n76),\nmanaged under `/cloudflare-connections`; this is the connection's ID\n(the same as `id`)."
+          },
           "config": {
             "description": "Non-secret settings."
           },
@@ -45927,6 +46844,34 @@
         },
         "additionalProperties": false
       },
+      "UpdateCloudflareConnection": {
+        "type": "object",
+        "description": "Change a connection. A new token is verified before it replaces the\nstored one.",
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account of an account-owned token (optional)."
+          },
+          "api_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new API token (write-only)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateClusterRequest": {
         "type": "object",
         "description": "Change a cluster's settings (omitted fields unchanged).",
@@ -48123,7 +49068,11 @@
     },
     {
       "name": "certificates",
-      "description": "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."
+      "description": "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Route 53, RFC 2136; credentials encrypted and write-only; `cloudflare` entries are Cloudflare connections, see the `cloudflare` tag). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."
+    },
+    {
+      "name": "cloudflare",
+      "description": "Cloudflare connections (n76): one API token each (org: `provider:manage`; instance: instance admins), verified on the spot, encrypted and write-only. A connection lists the accounts and zones its token sees and, per zone, which capabilities it has (DNS records, Origin CA certificates, configuration rules, zone settings, custom hostnames), checked without changing anything, daily and on demand. DNS-01 uses the connection holding a name's zone. Also: the pre-filled \"create token\" links and Cloudflare's edge address ranges. Guide: `docs/api.md` (Cloudflare)."
     },
     {
       "name": "clusters",

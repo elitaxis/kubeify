@@ -147,6 +147,8 @@ export async function start() {
     // No image scans after deploys or on schedule (an agent would pull Trivy and download its ~2 GB database).
     // "Scan again" in the dashboard still queues one, which the security spec relies on.
     KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS: process.env.KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS ?? "false",
+    // Never Cloudflare's real API from tests (the `/ips` refresh, connection checks).
+    KUBEIFY_CLOUDFLARE_API_URL: process.env.KUBEIFY_CLOUDFLARE_API_URL ?? "http://127.0.0.1:9",
     KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE: writeSelfupdateFixture(path.join(stateDir, "selfupdate")).publicKey,
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })

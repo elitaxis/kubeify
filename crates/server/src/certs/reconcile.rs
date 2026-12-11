@@ -95,14 +95,14 @@ pub fn set_digest(certs: &[&Certificate]) -> String {
 }
 
 /// `*.<instance wildcard base>` when the base is set and an instance DNS
-/// provider holds its zone (DNS-01 for the wildcard is possible).
+/// provider or Cloudflare connection holds its zone (DNS-01 for the wildcard is possible).
 pub async fn preview_base_wildcard(state: &AppState) -> Option<String> {
     let base = kubeify_db::routing::settings(&state.pool)
         .await
         .ok()?
         .preview_base_domain?;
     let wildcard = format!("*.{base}");
-    let providers = db::list_dns_providers(&state.pool, None).await.ok()?;
+    let providers = acme::sources(state, None).await.ok()?;
     acme::pick_provider(&super::dns::challenge_name(&wildcard), &providers)?;
     Some(wildcard)
 }

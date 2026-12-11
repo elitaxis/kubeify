@@ -15,6 +15,7 @@ pub mod auth_admin;
 pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod cloudflare;
 pub mod clusters;
 pub mod common;
 pub mod containers;
@@ -101,7 +102,8 @@ use crate::state::AppState;
         (name = "cron", description = "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."),
         (name = "github", description = "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."),
         (name = "routing", description = "Routing (Phase 5): domains of resources (several per resource, path prefixes, target port, HTTP→HTTPS and www↔apex redirects, request/response headers, basic auth, IP allowlists, rate limits), DNS hints, the panel domain and bootstrap port (D8), preview domains (wildcard base or sslip.io-style names) and each server's routing state. Requires an authenticated caller; writes need `domain:manage` (domains), instance admin (instance settings) or `settings:manage` (org settings). Guide: `docs/api.md` (Domains screens)."),
-        (name = "certificates", description = "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."),
+        (name = "certificates", description = "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Route 53, RFC 2136; credentials encrypted and write-only; `cloudflare` entries are Cloudflare connections, see the `cloudflare` tag). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."),
+        (name = "cloudflare", description = "Cloudflare connections (n76): one API token each (org: `provider:manage`; instance: instance admins), verified on the spot, encrypted and write-only. A connection lists the accounts and zones its token sees and, per zone, which capabilities it has (DNS records, Origin CA certificates, configuration rules, zone settings, custom hostnames), checked without changing anything, daily and on demand. DNS-01 uses the connection holding a name's zone. Also: the pre-filled \"create token\" links and Cloudflare's edge address ranges. Guide: `docs/api.md` (Cloudflare)."),
         (name = "clusters", description = "Kubernetes clusters (Phase 6): k3s provisioned on servers of the pool (control-plane and worker nodes, embedded etcd, HA with 3+ control-plane nodes; the API server, kubelet, etcd and flannel bound to the mesh) or existing clusters imported with a kubeconfig (validated, encrypted, nodes read-only); nodes (cordon, drain through the Eviction API, add, remove), k3s upgrades node by node with rollback, Kubeify's cluster installs (Traefik, ServiceLB/MetalLB, Longhorn), operations and events, and the environment ↔ cluster binding. Reads need `instance:servers` or `server:read`; changes need `instance:servers`; binding an environment needs `settings:manage` on it."),
         (name = "kubernetes", description = "Kubernetes-mode resources (Phase 6): status (pods, restarts, drift, node pressure in plain language), the generated YAML per object, validated override patches (JSON Patch or merge patch; runtime policy re-checked; server-side dry run), pods (restart), pod logs (including a crashed container's previous run), events, PersistentVolumeClaims with a read-only file browser, and CronJob run history. Terminals into pods use `GET /resources/{id}/terminal`; stored logs and the live tail use `/resources/{id}/logs`. Guide: `docs/api.md` (Kubernetes resource screens)."),
         (name = "backups", description = "Backups (Phase 7): backup destinations (S3-compatible, SFTP, local disk, another server over the mesh), workload backups of databases and volumes, restores, and Kubeify self-backups of the control plane (instance admins) with the offline recovery key. Guide: `docs/api.md` (Backups screens)."),
@@ -764,6 +766,19 @@ fn certs_routes() -> OpenApiRouter<AppState> {
             certs::delete_provider
         ))
         .routes(routes!(certs::test_provider))
+        .routes(routes!(cloudflare::token_template))
+        .routes(routes!(cloudflare::list_org, cloudflare::create_org))
+        .routes(routes!(
+            cloudflare::list_instance,
+            cloudflare::create_instance
+        ))
+        .routes(routes!(
+            cloudflare::get,
+            cloudflare::patch,
+            cloudflare::remove
+        ))
+        .routes(routes!(cloudflare::check))
+        .routes(routes!(cloudflare::ip_ranges))
 }
 
 /// The public GitHub webhook receiver (signature-authenticated).

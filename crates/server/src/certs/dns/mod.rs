@@ -1,10 +1,12 @@
 //! DNS-01 providers: put the `_acme-challenge` TXT record in place, remove
 //! it afterwards, and test the credentials.
 //!
-//! Built in: Cloudflare (API token), Route 53 (access keys, optionally
-//! assuming a role; hosted zone found by name or configured), RFC 2136
-//! (dynamic update signed with TSIG, for BIND, Knot, PowerDNS and most
-//! self-hosted servers). **Adding a provider**: implement [`DnsProvider`]
+//! Built in: Route 53 (access keys, optionally assuming a role; hosted
+//! zone found by name or configured), RFC 2136 (dynamic update signed with
+//! TSIG, for BIND, Knot, PowerDNS and most self-hosted servers). Cloudflare
+//! is a Cloudflare connection (n76, [`crate::cloudflare::dns01`]); the
+//! `cloudflare` kind stays in [`Kind`] because the DNS provider API still
+//! accepts it (creating a connection). **Adding a provider**: implement [`DnsProvider`]
 //! in a new module, add its kind to [`Kind`], its credential/config
 //! validation to [`ProviderSpec::validate`] and its constructor to
 //! [`build`]; the API, storage (encrypted credentials), zone matching,
@@ -13,7 +15,6 @@
 //! Credentials are stored encrypted with the owner's data key (org or
 //! instance) and are write-only in the API.
 
-pub mod cloudflare;
 pub mod propagation;
 pub mod rfc2136;
 pub mod route53;
@@ -80,7 +81,7 @@ pub trait DnsProvider: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// Cloudflare.
+    /// Cloudflare (accepted by the API, stored as a Cloudflare connection).
     Cloudflare,
     /// Amazon Route 53.
     Route53,
@@ -194,11 +195,9 @@ pub fn build(
     cfg: &CertsConfig,
 ) -> Result<Arc<dyn DnsProvider>, DnsError> {
     match spec.kind {
-        Kind::Cloudflare => Ok(Arc::new(cloudflare::Cloudflare::new(
-            &cfg.cloudflare_api_url,
-            str_field(&spec.credentials, "api_token").unwrap_or_default(),
-            zones,
-        ))),
+        Kind::Cloudflare => Err(DnsError::Config(
+            "Cloudflare DNS is a Cloudflare connection now (Settings → Cloudflare)".into(),
+        )),
         Kind::Route53 => Ok(Arc::new(route53::Route53::new(
             route53::Settings::from_spec(spec, cfg.route53_endpoint.as_deref())?,
             zones,

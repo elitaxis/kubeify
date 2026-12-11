@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ipv4, ipv6, etag, fetched_at, changed_at, last_attempt_at, last_error\n           FROM cloudflare_ip_ranges WHERE id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ipv4",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "ipv4"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ipv6",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "ipv6"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "etag",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "etag"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "fetched_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "fetched_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "changed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "changed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "last_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "last_attempt_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_ip_ranges",
+            "name": "last_error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "3c7e5fdd27adf5e045208457e5fcfcb33459007b333ef0f348007e53a6d95a77"
+}
