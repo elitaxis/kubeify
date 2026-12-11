@@ -18,7 +18,7 @@
   max-width: 60ch;
   color: var(--color-text-3);
   font-size: var(--text-xs);
-  line-height: var(--leading-xs);
+  line-height: 1.125rem;
 }
 
 .error {
@@ -210,8 +210,16 @@
   transition: background-color var(--duration-base) ease;
 }
 
+.switch:hover:not([data-disabled]) {
+  background: var(--color-text-2);
+}
+
 .switch[data-checked] {
   background: var(--color-ink);
+}
+
+.switch[data-checked]:hover:not([data-disabled]) {
+  background: var(--color-ink-hover);
 }
 
 .switch[data-disabled] {
@@ -244,11 +252,13 @@
   align-self: start;
   isolation: isolate;
   display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-sm);
-  background: var(--color-surface);
+  background: var(--color-bg-sunken);
 }
 
 .segmentIndicator {
@@ -259,8 +269,8 @@
   width: var(--segmented-control-indicator-width);
   height: var(--segmented-control-indicator-height);
   border-radius: var(--radius-xs);
-  background: var(--color-fill-hover);
-  box-shadow: inset 0 0 0 1px var(--color-border-strong);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-border-strong);
   transition-property: top, left, width, height;
   transition-duration: var(--duration-base);
   transition-timing-function: var(--ease-out);
@@ -511,6 +521,14 @@
   background: var(--color-surface);
   color: var(--color-ink-text);
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease;
+}
+
+.checkbox:hover:not([data-disabled]),
+.radio:hover:not([data-disabled]) {
+  border-color: var(--color-text);
 }
 
 .radio {

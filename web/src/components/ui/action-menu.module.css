@@ -8,12 +8,15 @@
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   transform-origin: var(--transform-origin);
-  transition: opacity var(--duration-fast) ease;
+  transition:
+    opacity var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
 }
 
 .menu[data-starting-style],
 .menu[data-ending-style] {
   opacity: 0;
+  scale: 0.98;
 }
 
 .item {

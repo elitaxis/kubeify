@@ -1,7 +1,7 @@
 "use client"
 
 import { useShortcut } from "@ui-sdk/react/shortcuts"
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, ChevronRight, CornerDownLeft, Database, FileText, FolderGit2, GitBranch, HardDrive, History, Layers, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2 } from "lucide-react"
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, ChevronRight, CornerDownLeft, Database, FileText, FolderGit2, GitBranch, HardDrive, History, Layers, Maximize2, Minimize2, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -17,6 +17,7 @@ import { Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
+import { Hint } from "@/components/ui/tooltip"
 import { activityHref } from "@/features/activity/model"
 import { ActivityPreview } from "@/features/activity/project-activity"
 import { useFreezeStatus } from "@/features/deploy-controls/freeze"
@@ -47,6 +48,7 @@ import { toNode, useReferenceEdges, useTileAddresses } from "./data"
 import type { CanvasNode } from "./model"
 import { applyPendingFocus, findVisible, visible, type PendingFocus } from "./focus"
 import { PanelShell } from "./panel-shell"
+import { usePanelResize, type PanelKind } from "./panel-resize"
 import { PhoneList } from "./phone-list"
 import { ResourcePanel } from "./resource-panel"
 import { EnvironmentSwitcher, ProjectSwitcher, type EnvironmentChoice } from "./switchers"
@@ -267,6 +269,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
 
   // Focus that has to wait for the next render (the panel heading after opening, a tile after closing).
   const pendingFocus = useRef<PendingFocus>(null)
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const panelRef = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     applyPendingFocus(pendingFocus)
@@ -512,18 +515,28 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   }, [phone, activityOpen, openId, addOpen, router, href])
 
   // Panel width, for Fit and for the table's right edge.
-  const [inset, setInset] = useState(0)
+  const activePanelKind: PanelKind | null = open ? "resource" : addOpen && addQuery ? "add" : activityOpen && !phone ? "activity" : null
+  const [measuredInset, setMeasuredInset] = useState(0)
   useEffect(() => {
     const el = panelRef.current
-    if (!el || phone || (!openId && !activityOpen && !addOpen)) {
-      setInset(0)
+    if (!el || phone || !activePanelKind) {
+      setMeasuredInset(0)
       return
     }
-    const observer = new ResizeObserver(() => setInset(el.offsetWidth))
+    const observer = new ResizeObserver(() => setMeasuredInset(el.offsetWidth))
     observer.observe(el)
-    setInset(el.offsetWidth)
+    setMeasuredInset(el.offsetWidth)
     return () => observer.disconnect()
-  }, [phone, openId, activityOpen, addOpen])
+  }, [phone, activePanelKind])
+  const resize = usePanelResize({
+    kind: activePanelKind,
+    enabled: !phone && activePanelKind !== null,
+    stageRef: rootRef,
+    panelRef,
+    measuredWidth: measuredInset,
+  })
+  const inset = phone || !activePanelKind ? 0 : resize.maximized ? resize.stageWidth : (resize.width ?? measuredInset)
+  const toggleMaximize = useCallback(() => resize.setMaximized((current) => !current), [resize])
 
   // Links from inside the panel stay in the panel.
   const links = useMemo<ResourceLinks>(
@@ -607,7 +620,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           router.push(canvasHref(project.id, { environment: created.slug }), { scroll: false })
         }}
       />
-      <div className={styles.root} data-bleed="" style={{ "--panel-w": `${inset}px` } as CSSProperties}>
+      <div ref={rootRef} className={styles.root} data-bleed="" data-resizing={resize.resizing ? "" : undefined} style={{ "--panel-w": `${inset}px` } as CSSProperties}>
         <div className={styles.stage} inert={modal || undefined} data-stage="">
           <h1 className="visually-hidden" tabIndex={-1} data-canvas-heading="">
             {project.name}, {selected.name}
@@ -621,7 +634,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               {addOpen && !phone && ghost ? (
                 // The resource being added shows on the empty canvas (the add panel is the call to action now).
                 <div className={styles.desktopOnly}>
-                  <ProjectCanvas label={`${heading}, canvas`} nodes={[]} edges={[]} openId={null} onOpen={() => undefined} insetRight={inset} resetKey={selected.id} ghost={ghost} />
+                  <ProjectCanvas label={`${heading}, canvas`} nodes={[]} edges={[]} openId={null} onOpen={() => undefined} insetRight={inset} resizing={resize.resizing} resetKey={selected.id} ghost={ghost} />
                 </div>
               ) : null}
               {!phone ? (
@@ -666,7 +679,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
             ) : (
               <div className={styles.desktopOnly}>
                 {view === "canvas" ? (
-                  <ProjectCanvas label={`${heading}, canvas`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} insetRight={inset} resetKey={selected.id} ghost={addOpen ? ghost : null} />
+                  <ProjectCanvas label={`${heading}, canvas`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} insetRight={inset} resizing={resize.resizing} resetKey={selected.id} ghost={addOpen ? ghost : null} />
                 ) : (
                   <CanvasTable label={`Resources in ${selected.name}`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} />
                 )}
@@ -736,7 +749,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           )}
         </div>
         {open ? (
-          <PanelShell ref={panelRef} kind="resource" labelledBy="resource-panel-title" modal={modal}>
+          <PanelShell ref={panelRef} kind="resource" labelledBy="resource-panel-title" modal={modal} resize={resize}>
             <ResourcePanel
               key={open.id}
               pendingFocus={pendingFocus}
@@ -747,6 +760,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                 headingId: "resource-panel-title",
                 onClose: closePanel,
                 expandHref: resourceHref(open.id, tab === "overview" ? undefined : tab),
+                maximized: resize.maximized,
+                onToggleMaximize: toggleMaximize,
                 backLabel: `${project.name} / ${selected.name}`,
                 tabHref: (next) => href({ tab: next, deployment: null }),
               }}
@@ -754,7 +769,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
             />
           </PanelShell>
         ) : addOpen && addQuery ? (
-          <PanelShell ref={panelRef} kind="add" labelledBy="add-panel-title" modal={phone}>
+          <PanelShell ref={panelRef} kind="add" labelledBy="add-panel-title" modal={phone} resize={resize}>
             <AddPanel
               query={addQuery}
               project={project}
@@ -765,6 +780,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               phone={phone}
               setStep={setAddStep}
               close={closeAdd}
+              maximized={resize.maximized}
+              onToggleMaximize={toggleMaximize}
               switchEnvironment={replaceEnvironment}
               setGhost={setGhost}
               finish={finishAdd}
@@ -772,7 +789,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
             />
           </PanelShell>
         ) : activityOpen && !phone ? (
-          <PanelShell ref={panelRef} kind="activity" labelledBy="activity-panel-title" modal={false}>
+          <PanelShell ref={panelRef} kind="activity" labelledBy="activity-panel-title" modal={false} resize={resize}>
             <div className={styles.activityHead}>
               <h2 id="activity-panel-title" tabIndex={-1} className={styles.activityTitle} data-panel-heading="">
                 Activity
@@ -780,11 +797,22 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               <span className={styles.quiet}>
                 <span translate="no">{project.name}</span> · all environments
               </span>
-              <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={closePanel}>
-                <svg viewBox="0 0 24 24" aria-hidden="true" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
-              </button>
+              <div className={styles.activityActions}>
+                <Hint
+                  hint={resize.maximized ? "Restore panel size" : "Maximize panel"}
+                  side="bottom"
+                  className={buttonClass({ variant: "ghost", iconOnly: true })}
+                  aria-label={resize.maximized ? "Restore panel" : "Maximize panel"}
+                  aria-pressed={resize.maximized}
+                  onClick={toggleMaximize}
+                  data-panel-maximize=""
+                >
+                  {resize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+                </Hint>
+                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={closePanel}>
+                  <X aria-hidden="true" />
+                </Hint>
+              </div>
             </div>
             <div className={styles.activityBody}>
               <ProjectRequests orgId={project.org_id} projectId={project.id} id="panel-approvals" />

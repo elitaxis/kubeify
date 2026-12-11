@@ -1,9 +1,10 @@
 "use client"
 
-import { ArrowLeft, FolderGit2, GitBranch, X } from "lucide-react"
+import { ArrowLeft, FolderGit2, GitBranch, Maximize2, Minimize2, X } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { FormField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
+import { Hint } from "@/components/ui/tooltip"
 import { notify } from "@/components/ui/toast"
 import { AddList, buildItems, type AddItem } from "@/features/create/add-list"
 import { DetectCard, detectionBlock, type Detection } from "@/features/create/detect"
@@ -78,7 +79,17 @@ const idleFlow: FlowState = { phase: "idle", bound: null, steps: [], failed: nul
 
 // The add panel with sample data: the ranked list, and a repository with what detection found (Railpack, a
 // Dockerfile, or nothing to build). Deploy shows the Resume state a failed step leaves.
-export function CreateMock({ onClose, onGhost }: { onClose: () => void; onGhost: (draft: GhostDraft | null) => void }) {
+export function CreateMock({
+  onClose,
+  onGhost,
+  maximized = false,
+  onToggleMaximize,
+}: {
+  onClose: () => void
+  onGhost: (draft: GhostDraft | null) => void
+  maximized?: boolean
+  onToggleMaximize?: () => void
+}) {
   const now = useNow(60_000) || Date.UTC(2026, 11, 6, 12)
   const repos = useMemo(() => sampleRepos(now), [now])
   const [query, setQuery] = useState("")
@@ -104,12 +115,27 @@ export function CreateMock({ onClose, onGhost }: { onClose: () => void; onGhost:
           {repo ? "Deploy from GitHub" : "New resource"}
         </h2>
         <span className={styles.panelWhere}>in production</span>
-        <span className={styles.panelHint} aria-hidden="true">
-          <kbd>esc</kbd> {repo ? "back" : "close"}
-        </span>
-        <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close" onClick={onClose}>
-          <X aria-hidden="true" />
-        </button>
+        <div className={styles.panelWindow}>
+          <span className={styles.panelHint} aria-hidden="true">
+            <kbd>esc</kbd> {repo ? "back" : "close"}
+          </span>
+          {onToggleMaximize ? (
+            <Hint
+              hint={maximized ? "Restore panel size" : "Maximize panel"}
+              side="bottom"
+              className={buttonClass({ variant: "ghost", iconOnly: true })}
+              aria-label={maximized ? "Restore panel" : "Maximize panel"}
+              aria-pressed={maximized}
+              onClick={onToggleMaximize}
+              data-panel-maximize=""
+            >
+              {maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+            </Hint>
+          ) : null}
+          <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close" onClick={onClose}>
+            <X aria-hidden="true" />
+          </Hint>
+        </div>
       </div>
       {repo ? (
         <SampleRepoForm key={repo.full_name} repo={repo} onGhost={onGhost} />

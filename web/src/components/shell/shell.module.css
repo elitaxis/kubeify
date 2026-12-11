@@ -103,6 +103,7 @@
   font-weight: var(--weight-semibold);
   text-align: left;
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
 }
 
 .org > :first-child {
@@ -176,7 +177,13 @@
   width: 2.5rem;
   height: 2rem;
   color: var(--color-text-3);
-  transition: color var(--duration-fast) ease;
+  transition:
+    color var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
+}
+
+.railItem:active .railIcon {
+  scale: 0.96;
 }
 
 .railIcon svg {
@@ -378,6 +385,7 @@
   color: var(--color-text);
   font: inherit;
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
 }
 
 /* In the labeled sidebar the account shows the name and address beside the avatar. */
@@ -472,12 +480,15 @@ button.accountButton:hover,
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   transform-origin: var(--transform-origin);
-  transition: opacity var(--duration-fast) ease;
+  transition:
+    opacity var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
 }
 
 .menu[data-starting-style],
 .menu[data-ending-style] {
   opacity: 0;
+  scale: 0.98;
 }
 
 .menuLabel {
@@ -833,5 +844,11 @@ button.accountButton:hover,
 @media (max-width: 56.25rem), (pointer: coarse) {
   .menuItem {
     height: var(--control-height);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .railItem:active .railIcon {
+    scale: 1;
   }
 }

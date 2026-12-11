@@ -21,11 +21,17 @@
   transition:
     background-color var(--duration-fast) ease,
     border-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
+    color var(--duration-fast) ease,
+    translate var(--duration-fast) ease;
 }
 
-.button:hover {
+.button:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+  border-color: var(--color-control-edge);
   background: var(--color-fill-hover);
+}
+
+.button:active:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+  translate: 0 0.5px;
 }
 
 .button:focus-visible {
@@ -39,7 +45,7 @@
   color: var(--color-ink-text);
 }
 
-.primary:hover {
+.primary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
   border-color: var(--color-ink-hover);
   background: var(--color-ink-hover);
 }
@@ -50,7 +56,8 @@
   color: var(--color-text-2);
 }
 
-.ghost:hover {
+.ghost:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+  border-color: transparent;
   background: var(--color-fill-hover);
   color: var(--color-text);
 }
@@ -61,7 +68,7 @@
   color: var(--color-danger-text);
 }
 
-.danger:hover {
+.danger:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
   border-color: var(--color-danger-hover);
   background: var(--color-danger-hover);
 }
@@ -70,9 +77,14 @@
   color: var(--color-bad-text);
 }
 
+.dangerSecondary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+  border-color: color-mix(in srgb, var(--color-bad) 45%, var(--color-border-strong));
+  background: color-mix(in srgb, var(--color-bad) 6%, var(--color-surface));
+}
+
 .sm {
   height: 1.75rem;
-  padding: 0 var(--space-2);
+  padding: 0 0.625rem;
 }
 
 .lg {
@@ -166,4 +178,10 @@
 
 :global([data-controls="ruled"]) .button kbd {
   border-radius: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button:active:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+    translate: none;
+  }
 }

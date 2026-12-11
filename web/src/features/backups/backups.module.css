@@ -206,7 +206,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-bg-sunken);
-  color: var(--color-danger-text);
+  color: var(--color-bad-text);
   font-family: var(--font-mono);
   font-size: var(--text-mono);
   white-space: pre-wrap;
@@ -295,6 +295,13 @@
   font-size: var(--text-mono);
   line-height: var(--leading-mono, 20px);
   resize: vertical;
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.code:hover {
+  border-color: var(--color-text-2);
 }
 
 .code:focus-visible {

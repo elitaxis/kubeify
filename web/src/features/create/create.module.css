@@ -53,6 +53,25 @@
   margin-left: auto;
 }
 
+.panelWindow {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: auto;
+}
+
+.panelHint {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  margin-right: var(--space-1);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
 .quiet {
   color: var(--color-text-3);
   font-weight: var(--weight-regular);
@@ -198,6 +217,7 @@
   color: var(--color-text);
   font-size: var(--text-sm);
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
 }
 
 /* Highlighted: fill, full-strength icon and the ↵ cue, like the palette. No side bar. */
@@ -464,6 +484,19 @@
   font-size: var(--text-mono);
   line-height: 1.65;
   resize: vertical;
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.code:hover {
+  border-color: var(--color-text-2);
+}
+
+.code:focus-visible {
+  border-color: var(--color-text);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--color-text);
 }
 
 /* Groups of fields that are disabled together (Variables opens again on its own after the server refused it). */
@@ -486,10 +519,18 @@
   align-items: center;
   gap: var(--space-2);
   min-height: 2.75rem;
+  margin-inline: calc(var(--space-2) * -1);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
   color: var(--color-text);
   font-size: var(--text-sm);
   list-style: none;
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.fold summary:hover {
+  background: var(--color-fill-hover);
 }
 
 .fold summary::-webkit-details-marker {

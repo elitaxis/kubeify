@@ -1,6 +1,6 @@
 "use client"
 
-import { Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Play, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
+import { ArrowUpRight, Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Minimize2, Play, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { createContext, use, useEffect, useMemo, useState, type ReactNode } from "react"
@@ -16,6 +16,7 @@ import { PageHeader, type TrailItem } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { Hint } from "@/components/ui/tooltip"
 import { notify } from "@/components/ui/toast"
 import { shortImage } from "@/features/canvas/model"
 import { ReleaseDialog, RollbackDialog as ReleaseRollbackDialog } from "@/features/deploy-controls/trigger"
@@ -163,6 +164,9 @@ export interface PanelChrome {
   onClose: () => void
   // The full page of the open tab.
   expandHref: Route
+  // In-place maximize toggle beside the canvas (desktop only).
+  maximized?: boolean
+  onToggleMaximize?: () => void
   // Phones: the full-screen panel's way back ("larchwood / production").
   backLabel: string
   tabHref: (tab: string) => Route
@@ -307,12 +311,38 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
             </h2>
             {actions ? <div className={styles.panelActions}>{actions}</div> : null}
             <div className={styles.panelWindow}>
-              <Link href={panel.expandHref} className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label={`Open ${resource.name} as a page`}>
-                <Maximize2 aria-hidden="true" />
-              </Link>
-              <button type="button" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close panel" aria-keyshortcuts="Escape" onClick={panel.onClose}>
+              {panel.onToggleMaximize ? (
+                <Hint
+                  hint={panel.maximized ? "Restore panel size" : "Maximize panel"}
+                  side="bottom"
+                  className={buttonClass({ variant: "ghost", iconOnly: true })}
+                  aria-label={panel.maximized ? "Restore panel" : "Maximize panel"}
+                  aria-pressed={panel.maximized}
+                  onClick={panel.onToggleMaximize}
+                  data-panel-maximize=""
+                >
+                  {panel.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+                </Hint>
+              ) : null}
+              <Hint
+                hint="Open as a page"
+                side="bottom"
+                render={<Link href={panel.expandHref} />}
+                className={buttonClass({ variant: "ghost", iconOnly: true })}
+                aria-label={`Open ${resource.name} as a page`}
+              >
+                <ArrowUpRight aria-hidden="true" />
+              </Hint>
+              <Hint
+                hint="Close (Esc)"
+                side="bottom"
+                className={buttonClass({ variant: "ghost", iconOnly: true })}
+                aria-label="Close panel"
+                aria-keyshortcuts="Escape"
+                onClick={panel.onClose}
+              >
                 <X aria-hidden="true" />
-              </button>
+              </Hint>
             </div>
           </div>
           <div className={styles.panelMeta}>

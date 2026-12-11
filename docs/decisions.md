@@ -2385,8 +2385,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   ordinary package updates (always present on a Debian host; the server's
   Updates tab lists them), destinations failing their connection test,
   notification channel failures. The sidebar section, the sub-navigation
-  item (Settings' lists, Instance ›) and the tab (Backups, a server, a
-  resource) that lead to an item carry a dot: red for a problem, amber for a
+  item (Settings' list and its overview rows, where the Instance row adds
+  up the instance's pages) and the tab (Backups, a server, a resource)
+  that lead to an item carry a dot: red for a problem, amber for a
   warning; the link's name adds "— N items need attention". The dot that
   used to mark Projects while approvals waited is one of these items now.
 

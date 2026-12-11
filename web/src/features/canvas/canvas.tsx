@@ -32,6 +32,8 @@ export interface ProjectCanvasProps {
   onOpen: (id: string, how: "pointer" | "keyboard" | "arrow") => void
   // Width the panel covers on the right; Fit uses what's left.
   insetRight: number
+  // True while the user actively drags the panel edge: keeps canvas refit responsive without transition lag.
+  resizing?: boolean
   // A new value (another environment) fits again.
   resetKey?: string
   // The resource being added, as a dashed tile right of the others. It's left out of the layout and of Fit, so
@@ -39,7 +41,7 @@ export interface ProjectCanvasProps {
   ghost?: GhostDraft | null
 }
 
-export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight, resetKey, ghost }: ProjectCanvasProps) {
+export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight, resizing = false, resetKey, ghost }: ProjectCanvasProps) {
   const area = useRef<HTMLDivElement>(null)
   const tiles = useRef(new Map<string, HTMLButtonElement>())
   const [heights, setHeights] = useState<Record<string, number>>({})
@@ -256,7 +258,7 @@ export function ProjectCanvas({ label, nodes, edges, openId, onOpen, insetRight,
         <div
           className={styles.world}
           data-canvas-world=""
-          data-animate={animate ? "" : undefined}
+          data-animate={animate && !resizing ? "" : undefined}
           style={{ transform: `translate(${offsetX}px, ${offsetY}px) scale(${zoom})` }}
         >
           <svg className={styles.edges} width={Math.max(1, layout.width)} height={Math.max(1, layout.height)} aria-hidden="true" focusable="false">

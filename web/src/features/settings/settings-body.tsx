@@ -1,60 +1,85 @@
 "use client"
 
-import type { Route } from "next"
 import { usePathname } from "next/navigation"
-import { useMemo, type ReactNode } from "react"
+import { createContext, use, useMemo, type ReactNode } from "react"
 import { ResourceTabs } from "@/components/ui/resource-tabs"
-import { SubnavBody, SubnavStep } from "@/features/shared/subnav"
+import { SubnavBody } from "@/features/shared/subnav"
 import { useWorkspace } from "@/lib/workspace"
-import { accountNav, currentItem, instanceHome, instanceSettings, isInstancePath, orgSettings, visibleItems } from "./nav"
+import { accountNav, currentItem, instanceSettings, orgSettings, visibleItems, type SubnavGroup } from "./nav"
 import styles from "./settings.module.css"
 
-// Every settings page renders inside this. Organization pages get the organization's list (and, for instance
-// admins, a step into the instance's own list); pages grouped under one entry (Members and Roles; Security's
-// runtime policy, audit log and terminal sessions) get their siblings as tabs above the content.
-export function SettingsBody({ children }: { children: ReactNode }) {
-  const pathname = usePathname()
-  const { instanceAdmin } = useWorkspace()
-  return instanceAdmin && isInstancePath(pathname) ? <InstanceBody>{children}</InstanceBody> : <OrgBody pathname={pathname}>{children}</OrgBody>
-}
+// True when a persistent Next.js layout (SettingsShell / AccountShell) already renders the left subnav.
+const InsideSubnavContext = createContext(false)
 
-function OrgBody({ pathname, children }: { pathname: string; children: ReactNode }) {
+// One list for every settings page: the organization's group, then the instance's for instance admins.
+function useSettingsGroups(): SubnavGroup[] {
   const { permissions, instanceAdmin } = useWorkspace()
-  const items = useMemo(() => visibleItems(orgSettings.items, permissions.can), [permissions])
-  const current = currentItem(items, pathname)
-  const tabs = current?.tabs && current.tabs.length > 1 ? current.tabs : null
-  const tab = tabs ? currentItem(tabs, pathname) : undefined
-  return (
-    <SubnavBody
-      label="Settings"
-      groups={[{ label: orgSettings.label, items }]}
-      indexHref={"/settings" as Route}
-      // The overview lists the same places, with what's in them, so phones don't get the list twice.
-      phoneIndexNav={false}
-      after={instanceAdmin ? <SubnavStep href={instanceHome} label="Instance" direction="into" /> : null}
-    >
-      {tabs && tab ? (
-        <ResourceTabs label={current?.label ?? "Settings"} tabs={tabs.map((item) => ({ value: item.href, label: item.label, href: item.href }))} value={tab.href}>
-          {(value) => (value === tab.href ? <div className={styles.tabContent}>{children}</div> : null)}
-        </ResourceTabs>
-      ) : (
-        children
-      )}
-    </SubnavBody>
+  return useMemo(
+    () => [{ ...orgSettings, items: visibleItems(orgSettings.items, permissions.can) }, ...(instanceAdmin ? [instanceSettings] : [])],
+    [permissions, instanceAdmin],
   )
 }
 
-function InstanceBody({ children }: { children: ReactNode }) {
+// Persistent layout for all /settings/* pages, the instance's included: keeps the left navigation column
+// mounted and motionless across every route and tab switch.
+export function SettingsShell({ children }: { children: ReactNode }) {
+  const groups = useSettingsGroups()
   return (
-    <SubnavBody label="Instance settings" groups={[instanceSettings]} indexHref={instanceHome} before={<SubnavStep href={"/settings" as Route} label="Settings" direction="up" />}>
-      {children}
+    <InsideSubnavContext value={true}>
+      <SubnavBody label="Settings" groups={groups}>
+        {children}
+      </SubnavBody>
+    </InsideSubnavContext>
+  )
+}
+
+// Persistent layout for all /account/* pages.
+export function AccountShell({ children }: { children: ReactNode }) {
+  return (
+    <InsideSubnavContext value={true}>
+      <SubnavBody label="Account" groups={[accountNav]}>
+        {children}
+      </SubnavBody>
+    </InsideSubnavContext>
+  )
+}
+
+// The page's item tabs (Members and Roles, Security's three) around its content, when its item has them.
+function ItemTabs({ groups, children }: { groups: readonly SubnavGroup[]; children: ReactNode }) {
+  const pathname = usePathname()
+  const current = currentItem(
+    groups.flatMap((group) => group.items),
+    pathname,
+  )
+  const tabs = current?.tabs && current.tabs.length > 1 ? current.tabs : null
+  const tab = tabs ? currentItem(tabs, pathname) : undefined
+  if (!tabs || !tab) return <div className={styles.bodyContent}>{children}</div>
+  return (
+    <ResourceTabs label={current?.label ?? "Settings"} tabs={tabs.map((item) => ({ value: item.href, label: item.label, href: item.href }))} value={tab.href}>
+      {(value) => (value === tab.href ? <div className={styles.tabContent}>{children}</div> : null)}
+    </ResourceTabs>
+  )
+}
+
+// Every settings page renders inside this. Inside SettingsShell it renders only the item's tabs (if any) and
+// body content; outside the shell it falls back to rendering the full SubnavBody.
+export function SettingsBody({ children }: { children: ReactNode }) {
+  const insideShell = use(InsideSubnavContext)
+  const groups = useSettingsGroups()
+  const body = <ItemTabs groups={groups}>{children}</ItemTabs>
+  if (insideShell) return body
+  return (
+    <SubnavBody label="Settings" groups={groups}>
+      {body}
     </SubnavBody>
   )
 }
 
 export function AccountBody({ children }: { children: ReactNode }) {
+  const insideShell = use(InsideSubnavContext)
+  if (insideShell) return <div className={styles.bodyContent}>{children}</div>
   return (
-    <SubnavBody label="Account" groups={[accountNav]} indexHref={"/account" as Route}>
+    <SubnavBody label="Account" groups={[accountNav]}>
       {children}
     </SubnavBody>
   )

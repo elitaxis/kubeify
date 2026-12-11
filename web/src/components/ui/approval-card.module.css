@@ -87,5 +87,6 @@
 
   .actions > * {
     flex: 1;
+    border-color: var(--color-border-strong);
   }
 }

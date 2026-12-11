@@ -16,11 +16,14 @@ export interface SubnavGroup {
   // Unlabeled groups show no heading (the organization's list on the Settings index).
   label?: string
   items: SubnavItem[]
+  // The page that lists this group on phones, where the side list is hidden everywhere else.
+  phoneIndex?: Route
 }
 
 const r = (path: string) => path as Route
 
-// The organization's settings: seven entries, two of them holding their related pages as tabs.
+// The organization's settings: seven entries, two of them holding their related pages as tabs. No phone index:
+// the Settings overview lists them itself, with what's in each.
 export const orgSettings: SubnavGroup = {
   label: "Organization",
   items: [
@@ -57,12 +60,13 @@ export const orgSettings: SubnavGroup = {
   ],
 }
 
-// Where the instance's own settings start, from the organization's list and its overview.
+// Where the instance's own settings start: the Settings overview's "Instance" row, and on phones their list.
 export const instanceHome = r("/settings/instance/overview")
 
-// Instance settings (instance admins): their own list under one "Instance" entry, so they never mix with the org's.
+// Instance settings (instance admins): a group of their own below the organization's, in the same list.
 export const instanceSettings: SubnavGroup = {
   label: "Instance",
+  phoneIndex: instanceHome,
   items: [
     { href: instanceHome, label: "Overview", keywords: ["version", "about", "commit", "build"] },
     { href: r("/settings/instance"), label: "Sign-in and registration", keywords: ["registration", "2fa", "two-factor", "passkeys"] },
@@ -87,6 +91,7 @@ export const instanceSettings: SubnavGroup = {
 
 export const accountNav: SubnavGroup = {
   label: "Account",
+  phoneIndex: r("/account"),
   items: [
     { href: r("/account"), label: "Profile", keywords: ["name", "email"] },
     { href: r("/account/preferences"), label: "Preferences", keywords: ["appearance", "theme", "dark mode", "light mode", "keyboard shortcuts", "single-key shortcuts"] },
@@ -95,10 +100,6 @@ export const accountNav: SubnavGroup = {
     { href: r("/account/tokens"), label: "API tokens", keywords: ["token", "cli", "automation"] },
     { href: r("/account/notifications"), label: "Notifications", keywords: ["email", "alerts", "mute"] },
   ],
-}
-
-export function isInstancePath(pathname: string): boolean {
-  return pathname === "/settings/instance" || pathname.startsWith("/settings/instance/")
 }
 
 function matches(pathname: string, href: string): boolean {

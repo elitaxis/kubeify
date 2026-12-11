@@ -73,8 +73,9 @@
 .section[data-layout="aside"] .description {
   display: block;
   max-width: 32ch;
-  margin-top: 2px;
+  margin-top: var(--space-1);
   color: var(--color-text-2);
+  line-height: var(--leading-sm);
 }
 
 .section[data-layout="aside"] .actions {

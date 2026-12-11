@@ -1,11 +1,13 @@
-/* A tabbed settings page's content: the same 40px between blocks as the sub-nav body gives its own. */
-.tabContent {
+/* A tabbed or single-section settings page's content: 40px between blocks, steady width. */
+.tabContent,
+.bodyContent {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 
-.tabContent > * + * {
+.tabContent > * + *,
+.bodyContent > * + * {
   margin-top: var(--space-7);
 }
 
