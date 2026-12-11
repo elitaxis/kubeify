@@ -15,10 +15,11 @@ import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
+import { OriginFindings } from "@/features/shared/origin-findings"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { PanelCheck, RoutingSettings } from "@/lib/api/types"
+import type { InstanceOrigin, PanelCheck, RoutingSettings } from "@/lib/api/types"
 import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "@/features/shared/screens.module.css"
 
@@ -54,6 +55,7 @@ function RoutingSettingsPanel() {
         onPending={() => settings.reload()}
       />
       <Ingress key={`ingress-${settings.data.ingress_hostname ?? ""}-${settings.data.route_from_any_server}`} data={settings.data} />
+      <Cloudflare key={`cloudflare-${settings.data.behind_cloudflare}`} data={settings.data} />
       <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
     </div>
   )
@@ -286,6 +288,73 @@ function Ingress({ data }: { data: RoutingSettings }) {
           </Button>
         </div>
       </form>
+    </Section>
+  )
+}
+
+// Origin protection behind Cloudflare (decision n77): with the instance behind Cloudflare, edges and the panel read
+// visitors from Cloudflare's headers, and servers set to Auto let only Cloudflare reach ports 80 and 443 once every
+// name they answer is proxied. The exposure list says what still reveals an address.
+const ORIGIN_KEY = "/instance/origin"
+
+function Cloudflare({ data }: { data: RoutingSettings }) {
+  const [behind, setBehind] = useState(data.behind_cloudflare)
+  const origin = useApi<InstanceOrigin>(ORIGIN_KEY)
+  return (
+    <Section
+      id="cloudflare"
+      title="Cloudflare"
+      layout="aside"
+      description="Hide your servers’ addresses behind Cloudflare’s proxy (orange cloud), and let only Cloudflare reach ports 80 and 443."
+    >
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          try {
+            await save({ behind_cloudflare: behind })
+            notify.success(behind ? "Behind Cloudflare" : "Not behind Cloudflare", { description: "Every server’s edge router restarts once, within seconds." })
+            await invalidate(KEY)
+            await invalidate(ORIGIN_KEY)
+          } catch (caught) {
+            notify.error("Couldn’t save", { description: errorMessage(caught) })
+          }
+        }}
+      >
+        <SwitchField
+          label="Behind Cloudflare"
+          description="Your names are proxied by Cloudflare. Servers then believe Cloudflare’s X-Forwarded-For, so IP allowlists, rate limits and your apps see the visitor (anyone else still can’t claim an address), and the panel reads CF-Connecting-IP. Servers whose Cloudflare-only firewall is Auto let only Cloudflare reach ports 80 and 443 once every name they answer is proxied."
+          checked={behind}
+          onCheckedChange={(checked: boolean) => setBehind(checked)}
+        />
+        <div className={styles.formActions}>
+          <Button type="submit" variant="primary" disabled={behind === data.behind_cloudflare}>
+            Save
+          </Button>
+        </div>
+      </form>
+      {origin.error ? (
+        <LoadError error={origin.error} onRetry={() => origin.reload()} what="origin exposure" />
+      ) : origin.data ? (
+        <div className={styles.subBlock}>
+          <DetailList
+            label="Cloudflare-only firewall per server"
+            items={origin.data.servers.map((s) => ({
+              term: s.server_name,
+              value: (
+                <Status
+                  tone={s.cloudflare_only_active ? "success" : "idle"}
+                  label={s.cloudflare_only_active ? "Only Cloudflare on 80/443" : "Open to everyone"}
+                  detail={s.cloudflare_only_active ? undefined : s.blockers[0]?.message}
+                />
+              ),
+            }))}
+          />
+          {origin.data.exposures.length ? <OriginFindings findings={origin.data.exposures} label="What reveals the instance" /> : null}
+        </div>
+      ) : (
+        <SkeletonLines lines={3} label="Loading origin exposure…" />
+      )}
     </Section>
   )
 }
