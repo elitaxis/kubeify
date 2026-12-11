@@ -171,8 +171,10 @@ each with a warning in the log.
 
 The check runs outside the migration lock, on its own connection, so it
 never holds up a starting instance or another instance's migrations
-(Sol R4 L4). Only one instance runs it at a time: it takes a
-non-blocking advisory lock (`kubeify.index_repair`), and an instance that
+(Sol R4 L4). It is a schema change, so only an instance that runs
+migrations (`database.run_migrations`, the default) checks; with
+migrations turned off nothing is built (Sol R5). Only one instance runs
+it at a time: it takes a non-blocking advisory lock (`kubeify.index_repair`), and an instance that
 does not get it skips the check. Each statement runs with `lock_timeout =
 30s` (a concurrent build waits for transactions that started before it;
 one that stays open past that makes the build fail rather than wait) and
