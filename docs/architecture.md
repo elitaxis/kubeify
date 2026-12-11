@@ -3017,24 +3017,33 @@ and a capped log. At most one unfinished run per server (unique index).
 - **Per item**:
   - *Package items* (OS packages, kernel, Docker, containerd, WireGuard,
     Tailscale): `HostUpdateApply` with the exact versions. The agent
-    resolves the transaction, snapshots the installed packages (name and
-    architecture), saves the versions it replaces or removes as package
-    files, takes the package manager's lock and reports `write_started`
-    right before its first change (drain, packages) — from then on
-    neither cancellation, the write deadline nor the 2 h timeout stops it,
-    and the run waits for its answer within `agent.write_hold` (n46) —
-    installs exactly the resolved transaction, checks that nothing else
-    changed, checks the Engine (Docker/containerd) and restarts drained
-    workloads; on failure it puts every changed package back itself (the
-    control plane may be down while Docker restarts) and verifies the
-    result (`rolled_back`, or `rollback_incomplete` with the packages that
-    are not back). The control plane then verifies (agent reconnected
-    within 10 minutes, Docker, workloads, edge) and on a regression sends
-    the rollback (`allow_downgrade` with the earlier state per package and
-    architecture; saved files when present, else the exact repository
-    version; missing packages reinstalled, new ones removed; verified the
-    same way). The kernel item only stages the package;
-    `reboot_required` is reported.
+    snapshots the installed packages (the set of versions per name and
+    architecture: install-only kernels have several; a dpkg package that
+    is not fully installed carries its state), resolves the transaction,
+    saves the versions it replaces or removes as package files, downloads
+    the packages into the package manager's cache, takes the package
+    manager's lock, and under it checks that dpkg was not interrupted and
+    that the installed packages are still the snapshot it resolved against
+    (otherwise it releases the lock and resolves again, at most three
+    times, then `state_changed` with nothing changed). It reports
+    `write_started` right before its first change (drain, packages) —
+    from then on neither cancellation, the write deadline nor the 2 h
+    timeout stops it, and the run waits for its answer within
+    `agent.write_hold` (n46) — installs exactly the resolved transaction
+    from the cache, checks that nothing else changed, checks the Engine
+    (Docker/containerd) and restarts drained workloads; on failure it puts
+    every changed version back itself in one transaction (the control
+    plane may be down while Docker restarts) and verifies the result
+    against the snapshot taken under the lock (`rolled_back`, or
+    `rollback_incomplete` with the packages that are not back). The
+    control plane then verifies (agent reconnected within 10 minutes,
+    Docker, workloads, edge) and on a regression sends the rollback
+    (`allow_downgrade` with the earlier and the updated version per
+    package and architecture; saved files when present, else the exact
+    repository version; missing packages reinstalled, new versions
+    removed; verified the same way). The kernel item only stages the
+    package; `reboot_required` is reported. Package-manager processes run
+    in their own process group; a timeout kills the whole group.
   - *Docker / containerd in Docker mode*: drained (below).
   - *k3s*: the cluster's node-by-node upgrade (`clusters::upgrade::start`:
     control plane first, drain, new binary, Ready, uncordon; a failing node

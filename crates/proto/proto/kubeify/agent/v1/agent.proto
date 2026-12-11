@@ -2069,8 +2069,14 @@ message PackageState {
   string name = 1;
   // Architecture (`amd64`, `x86_64`, `all`, `noarch`; empty: any).
   string arch = 2;
-  // Installed version (empty: not installed).
+  // The version installed before the update (empty: none).
   string version = 3;
+  // The version the update installed (the change's `to_version`; empty:
+  // it removed `version`). With `version`: back at exactly `version`;
+  // alone: this version removed again, any other version of the package
+  // stays (a new package, or a kernel version beside the others). Both
+  // empty: the package is not installed.
+  string updated_version = 4;
 }
 
 message PackageChange {
