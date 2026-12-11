@@ -1,0 +1,387 @@
+//! Authenticated Origin Pulls (decision n78) against the pinned edge
+//! Traefik: a name Cloudflare proxies (in the document's `client_auth`)
+//! accepts only TLS connections that present a client certificate signed
+//! by the origin-pull CA (here a test CA standing in for Cloudflare's, as
+//! `cloudflare.origin_pull_ca_file` would); a grey-cloud name on the same
+//! edge, and the edge's catch-all, keep accepting everyone. Through a
+//! second edge that passes the name's TLS through to its owner over the
+//! mesh (route from any server, n60) the certificate is checked end to end
+//! by the owner. The routers, TLS options and static arguments are the
+//! product's own.
+//! Needs Docker; skipped without the CLI.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::print_stderr, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::process::Command;
+use std::time::Duration;
+
+use kubeify_agent::docker::edge::{Layout, MeshLayout, traefik_args};
+use kubeify_core::routing::forward::{self, OwnedRoute};
+use kubeify_core::routing::model::{Forwarding, MeshIngress, Peer};
+use kubeify_core::routing::origin::CloudflareOrigin;
+use kubeify_core::routing::traefik as render;
+use kubeify_core::routing::{HttpRoute, ServerRouting, Upstream, WwwRedirect};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+};
+
+fn docker(args: &[&str]) -> (bool, String) {
+    let out = Command::new("docker").args(args).output().unwrap();
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), s)
+}
+
+fn must(args: &[&str]) -> String {
+    let (ok, out) = docker(args);
+    assert!(ok, "docker {args:?}: {out}");
+    out
+}
+
+struct Cleanup {
+    containers: Vec<String>,
+    networks: Vec<String>,
+}
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for c in &self.containers {
+            let _ = docker(&["rm", "-f", c]);
+        }
+        for n in &self.networks {
+            let _ = docker(&["network", "rm", n]);
+        }
+    }
+}
+
+/// A network with a `/24` of its own (`10.<second>.x.0/24`); its prefix.
+fn network(name: &str, second: u8) -> String {
+    let seed = uuid::Uuid::now_v7().as_u128();
+    for i in 0..20_u128 {
+        let x = ((seed >> 8) + i * 37) % 250 + 2;
+        let subnet = format!("10.{second}.{x}.0/24");
+        if docker(&["network", "create", "--subnet", &subnet, name]).0 {
+            return subnet.trim_end_matches(".0/24").to_owned();
+        }
+    }
+    panic!("no free 10.{second}.x.0/24 subnet");
+}
+
+/// Creates an edge publishing 443 on localhost, loads `files`, joins the
+/// mesh at `mesh_ip` and starts it; returns the published port.
+fn start_edge(
+    name: &str,
+    layout: &Layout,
+    network: &str,
+    mesh: (&str, &str),
+    files: &[(&str, String)],
+) -> u16 {
+    let mut args: Vec<String> = [
+        "create",
+        "--name",
+        name,
+        "--network",
+        network,
+        "-p",
+        "127.0.0.1::443",
+        kubeify_server::config::DEFAULT_EDGE_IMAGE,
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    args.extend(traefik_args(layout));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    must(&refs);
+    must(&["network", "connect", "--ip", mesh.1, mesh.0, name]);
+    let tmp = tempfile::tempdir().unwrap();
+    let dynamic = tmp.path().join("dynamic");
+    std::fs::create_dir_all(&dynamic).unwrap();
+    for (f, body) in files {
+        std::fs::write(dynamic.join(f), body).unwrap();
+    }
+    must(&[
+        "cp",
+        &format!("{}/.", tmp.path().display()),
+        &format!("{name}:/etc/kubeify-edge/"),
+    ]);
+    must(&["start", name]);
+    let out = must(&["port", name, "443/tcp"]);
+    out.lines()
+        .find_map(|l| l.strip_prefix("127.0.0.1:"))
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or_else(|| panic!("published port: {out}"))
+}
+
+fn route(id: &str, host: &str) -> HttpRoute {
+    HttpRoute {
+        id: id.into(),
+        key: "app".into(),
+        network: String::new(),
+        hostname: host.into(),
+        path_prefix: "/".into(),
+        strip_prefix: false,
+        target_port: 80,
+        https_redirect: false,
+        www_redirect: WwwRedirect::None,
+        request_headers: BTreeMap::new(),
+        response_headers: BTreeMap::new(),
+        basic_auth: Vec::new(),
+        ip_allowlist: Vec::new(),
+        rate_limit: None,
+        middlewares: Vec::new(),
+        upstream: Upstream::default(),
+    }
+}
+
+/// A CA and a client certificate it signed (PEM: CA, client chain + key).
+fn ca_and_client(name: &str) -> (String, String) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name.push(DnType::CommonName, name);
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, &ca_key);
+    let key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.distinguished_name
+        .push(DnType::CommonName, format!("{name} client"));
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = leaf.signed_by(&key, &issuer).unwrap();
+    (
+        ca_cert.pem(),
+        format!("{}{}", cert.pem(), key.serialize_pem()),
+    )
+}
+
+/// `GET https://<host>/` at the edge's published port, with `identity`
+/// (PEM certificate and key) as the client certificate: the status, or the
+/// error.
+async fn get(host: &str, port: u16, identity: Option<&str>) -> Result<u16, String> {
+    let mut b = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(10))
+        .resolve(host, SocketAddr::from(([127, 0, 0, 1], port)));
+    if let Some(id) = identity {
+        b = b.identity(reqwest::Identity::from_pem(id.as_bytes()).unwrap());
+    }
+    b.build()
+        .unwrap()
+        .get(format!("https://{host}:{port}/"))
+        .send()
+        .await
+        .map(|r| r.status().as_u16())
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxied_names_require_cloudflares_client_certificate() {
+    if Command::new("docker").arg("version").output().is_err() {
+        eprintln!("docker CLI unavailable; skipping");
+        return;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tag = &uuid::Uuid::now_v7().simple().to_string()[20..];
+    let (net, mesh, edge, edge_b, app) = (
+        format!("kaop-{tag}"),
+        format!("kaop-mesh-{tag}"),
+        format!("kaop-edge-{tag}"),
+        format!("kaop-edge-b-{tag}"),
+        format!("kaop-whoami-{tag}"),
+    );
+    let mut cleanup = Cleanup {
+        containers: vec![edge.clone(), edge_b.clone(), app.clone()],
+        networks: Vec::new(),
+    };
+    must(&["network", "create", &net]);
+    cleanup.networks.push(net.clone());
+    let mesh_base = network(&mesh, 252);
+    cleanup.networks.push(mesh.clone());
+    let a_mesh: std::net::IpAddr = format!("{mesh_base}.10").parse().unwrap();
+    let b_mesh: std::net::IpAddr = format!("{mesh_base}.11").parse().unwrap();
+    let trusted = vec![format!("{a_mesh}/32"), format!("{b_mesh}/32")];
+    must(&[
+        "run",
+        "-d",
+        "--name",
+        &app,
+        "--network",
+        &net,
+        "mirror.gcr.io/traefik/whoami:v1.11.0",
+    ]);
+
+    let (ca, client) = ca_and_client("Test origin pull CA");
+    let (_, stranger) = ca_and_client("Someone else");
+    let cloudflare = CloudflareOrigin {
+        ranges: vec!["198.41.128.0/17".into()],
+        firewall_only: false,
+        client_auth: vec!["proxied.example.com".into()],
+        origin_pull_ca: Some(ca),
+    };
+    cloudflare.validate().unwrap();
+    let spec = ServerRouting {
+        routes: vec![
+            route("dproxied", "proxied.example.com"),
+            route("dgrey", "grey.example.com"),
+        ],
+        mesh: Some(MeshIngress {
+            address: a_mesh,
+            trusted: trusted.clone(),
+        }),
+        cloudflare: Some(cloudflare.clone()),
+        ..ServerRouting::default()
+    };
+    // Edge B owns nothing: it passes A's names through (n60). The
+    // client-certificate requirement is not its to apply (it does not
+    // terminate TLS for them).
+    let owned: Vec<OwnedRoute> = ["proxied.example.com", "grey.example.com"]
+        .iter()
+        .map(|h| OwnedRoute {
+            owner: "srv-a".into(),
+            hostname: (*h).to_owned(),
+            path_prefix: "/".into(),
+            https_redirect: false,
+            www_redirect: WwwRedirect::None,
+            restricted: false,
+        })
+        .collect();
+    let plan = forward::plan(
+        "srv-b",
+        &owned,
+        &std::collections::BTreeSet::from(["srv-a".to_owned(), "srv-b".to_owned()]),
+    );
+    let spec_b = ServerRouting {
+        mesh: Some(MeshIngress {
+            address: b_mesh,
+            trusted: trusted.clone(),
+        }),
+        forwarding: Forwarding {
+            peers: vec![Peer {
+                key: "srv-a".into(),
+                address: a_mesh,
+            }],
+            tls: plan.tls,
+            http: plan.http,
+            relay: plan.relay,
+            panel: None,
+        },
+        cloudflare: Some(CloudflareOrigin {
+            client_auth: Vec::new(),
+            origin_pull_ca: None,
+            ..cloudflare.clone()
+        }),
+        ..ServerRouting::default()
+    };
+    let services = serde_json::json!({"http": {"services": render::http_services(
+        "app", &[(80, Upstream::default())], std::slice::from_ref(&app))}});
+    let layout = |ip: std::net::IpAddr| Layout {
+        http: true,
+        web: 80,
+        websecure: Some(443),
+        mesh: Some(MeshLayout {
+            address: ip,
+            trusted: trusted.clone(),
+        }),
+        cloudflare: cloudflare.ranges.clone(),
+        ..Layout::default()
+    };
+    let port = start_edge(
+        &edge,
+        &layout(a_mesh),
+        &net,
+        (&mesh, &a_mesh.to_string()),
+        &[
+            (
+                "kubeify-routing.yml",
+                render::to_file(&render::edge_routing(&spec, None)),
+            ),
+            ("app.yml", render::to_file(&services)),
+        ],
+    );
+    let port_b = start_edge(
+        &edge_b,
+        &layout(b_mesh),
+        &net,
+        (&mesh, &b_mesh.to_string()),
+        &[(
+            "kubeify-routing.yml",
+            render::to_file(&render::edge_routing(&spec_b, None)),
+        )],
+    );
+
+    // The grey name answers everyone (retried while Traefik loads).
+    let mut grey = Err(String::new());
+    for _ in 0..50 {
+        grey = get("grey.example.com", port, None).await;
+        if grey == Ok(200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(grey, Ok(200), "grey name without a client certificate");
+    // The TLS options are loaded (no error on the routers).
+    let routers = must(&[
+        "exec",
+        &edge,
+        "wget",
+        "-q",
+        "-O",
+        "-",
+        "http://127.0.0.1:9180/api/http/routers/d-dproxied-tls@file",
+    ]);
+    assert!(
+        routers.contains(render::CLOUDFLARE_CLIENT_AUTH) && !routers.contains("\"error\""),
+        "{routers}"
+    );
+
+    // The proxied name: only with the origin-pull CA's client certificate.
+    let mut with = Err(String::new());
+    for _ in 0..20 {
+        with = get("proxied.example.com", port, Some(&client)).await;
+        if with == Ok(200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(with, Ok(200), "proxied name with Cloudflare's certificate");
+    let without = get("proxied.example.com", port, None).await;
+    assert!(
+        without.is_err(),
+        "proxied name without a certificate: {without:?}"
+    );
+    let wrong = get("proxied.example.com", port, Some(&stranger)).await;
+    assert!(
+        wrong.is_err(),
+        "proxied name with another CA's certificate: {wrong:?}"
+    );
+    // Still served for grey names and unknown ones (the catch-all's
+    // default options) without a certificate.
+    assert_eq!(get("grey.example.com", port, None).await, Ok(200));
+    let unknown = get("unknown.example.com", port, None).await;
+    assert!(matches!(unknown, Ok(404)), "{unknown:?}");
+
+    // Through edge B (TLS passed through to A's meshsecure): A checks the
+    // certificate end to end.
+    let mut via_b = Err(String::new());
+    for _ in 0..30 {
+        via_b = get("proxied.example.com", port_b, Some(&client)).await;
+        if via_b == Ok(200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        via_b,
+        Ok(200),
+        "passed through with Cloudflare's certificate"
+    );
+    let without_b = get("proxied.example.com", port_b, None).await;
+    assert!(
+        without_b.is_err(),
+        "passed through without a certificate: {without_b:?}"
+    );
+    let wrong_b = get("proxied.example.com", port_b, Some(&stranger)).await;
+    assert!(wrong_b.is_err(), "{wrong_b:?}");
+    assert_eq!(get("grey.example.com", port_b, None).await, Ok(200));
+}

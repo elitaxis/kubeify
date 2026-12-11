@@ -2148,6 +2148,11 @@ document, behind-Cloudflare and the DNS hint, conflict and take-over,
 a DNS-only token, leaving the proxy (Let's Encrypt ordered, waits),
 removal and revocation, `manage_dns`, deep names, instance names through
 the instance connection only, a zone listing that comes back empty.
+Against the pinned edge Traefik (`tests/cloudflare_aop.rs`, Docker): a
+proxied name answers only with a client certificate from the origin-pull CA
+(inline in the TLS options), a grey name and unknown names on the same edge
+answer everyone, and through a second edge passing the name through over
+the mesh (n60) the owner checks the certificate end to end.
 
 ## Kubernetes access contract (Phase 6, shared)
 

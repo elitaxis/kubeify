@@ -3381,7 +3381,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the panel on the same edge keep the default options and direct
     visitors are unaffected. Passthrough (n60) is untouched: the owner's
     edge asks for the certificate end to end, through the forwarding
-    edge. Wildcard routes (`HostRegexp`) cannot carry per-host options
+    edge (`tests/cloudflare_aop.rs` checks both paths, and grey and
+    unknown names, against the pinned Traefik). Wildcard routes
+    (`HostRegexp`) cannot carry per-host options
     and are not checked (limit); the panel domain is not checked either
     (the installer's Traefik). Agents of earlier releases ignore the new
     fields; both are left out when empty (unchanged hashes).
