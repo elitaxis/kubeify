@@ -100,11 +100,16 @@ async fn tolerates_migrations_from_a_newer_release() {
     assert!(report.applied.is_empty());
 }
 
-/// Sol R3 F4: an index an interrupted `CREATE INDEX CONCURRENTLY` left
-/// invalid (which `IF NOT EXISTS` skips, also after sqlx recorded the
-/// migration as applied) is built again by the next migration run.
+/// Sol R3 F4 / R4 L4: an index an interrupted `CREATE INDEX CONCURRENTLY`
+/// left invalid (which `IF NOT EXISTS` skips, also after sqlx recorded the
+/// migration as applied), or one that is missing, is built again by the
+/// background repair after startup, not under the migration lock; only one
+/// instance repairs at a time (the others skip, never wait).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_concurrent_indexes_are_built_again() {
+async fn invalid_or_missing_concurrent_indexes_are_built_again() {
+    use kubeify_db::LockKey;
+    use kubeify_db::migrate::repair_concurrent_indexes;
+
     init_tracing();
     let db = TestDatabase::migrated().await.unwrap();
     let valid = |name: &'static str| {
@@ -136,25 +141,74 @@ async fn invalid_concurrent_indexes_are_built_again() {
         .unwrap();
         assert_eq!(valid(name).await, Some(false));
     }
+    // And one dropped (by hand, or a rebuild that failed after the drop).
+    sqlx::query("DROP INDEX deployment_requests_open_all_idx")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Migrations no longer repair (no wait under the migration lock).
     let report = run_migrations(&db.pool, Duration::from_secs(30))
         .await
         .unwrap();
     assert!(report.applied.is_empty());
+    assert_eq!(valid("resources_org_live_idx").await, Some(false));
+    // Another instance repairing: this one skips at once.
+    let key = LockKey::INDEX_REPAIR;
+    let mut holder = db.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(5), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(r.skipped && r.rebuilt.is_empty(), "{r:?}");
+    assert_eq!(valid("resources_org_live_idx").await, Some(false));
+    sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    // A transaction writing the table that started before the rebuild and
+    // stays open: the concurrent drop and build wait for it, at most
+    // `lock_timeout`, then fail (logged; the next start tries again)
+    // instead of hanging.
+    let mut old = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE resources IN ROW EXCLUSIVE MODE")
+        .execute(&mut *old)
+        .await
+        .unwrap();
+    let r = repair_concurrent_indexes(
+        &db.pool,
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(!r.skipped);
+    assert_eq!(r.failed, ["resources_org_live_idx"], "{r:?}");
+    old.rollback().await.unwrap();
+    // Nothing in the way: every one is built again.
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(30), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
     for name in [
         "resources_org_live_idx",
         "deployment_requests_org_pending_idx",
+        "deployment_requests_open_all_idx",
     ] {
         assert_eq!(valid(name).await, Some(true), "{name}");
     }
-    // A missing one is left alone (not this check's business).
-    sqlx::query("DROP INDEX resources_org_live_idx")
-        .execute(&db.pool)
+    // A second run finds nothing to do.
+    let r = repair_concurrent_indexes(&db.pool, Duration::from_secs(30), Duration::from_secs(600))
         .await
         .unwrap();
-    run_migrations(&db.pool, Duration::from_secs(30))
-        .await
-        .unwrap();
-    assert_eq!(valid("resources_org_live_idx").await, None);
+    assert!(r.rebuilt.is_empty() && r.failed.is_empty(), "{r:?}");
 }
 
 /// The mesh store's port moved from 8447 (the managed registry's port too)
