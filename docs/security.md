@@ -2733,27 +2733,55 @@ DNS credentials.
   owner points it at the zone.
 - **Who.** Switching on/off and choosing the zone and origin need
   `domain:manage` on the resource; the connection must be the resource's
-  org's (instance connections: instance admins only). Customer domains need
+  org's (instance connections: instance admins, and on a single-org
+  instance that org's members for zones its own connections lack — the
+  same rule as n78's DNS names). Each customer domain is created, polled
+  and removed through its settings' connection only. Customer domains need
   `custom_hostname:manage` (reads also `resource:read`). Caps per resource
   and org bound what a leaked app token can cost at Cloudflare ($0.10 per
   domain beyond 100). Every change is audited.
-- **Cloudflare objects.** Kubeify only removes what it created: custom
-  hostnames of its rows, the fallback origin only while it is still the one
-  Kubeify set, and its fallback record through n78's reconciler (its own
-  record IDs or marker; a foreign record at that name is a conflict and is
-  never changed). Switching customer domains on lets the chosen
-  connection write that one record even when it does not manage DNS
-  otherwise. Removal is retried until Cloudflare confirms it; deleting an app
-  removes its customer domains there; deleting an org does not (documented
-  limit).
+- **Cloudflare objects.** Kubeify only adopts, changes or removes what
+  this instance created, by proof, never by name alone:
+  - *Custom hostnames*: Cloudflare's ID as answered to Kubeify's create.
+    Without one (a lost answer, a crash), the moment and custom origin of
+    the create are recorded before the call, and a custom hostname found
+    under the name is Kubeify's only when Cloudflare created it after that
+    moment (2 min clock skew) with that custom origin and validation
+    method; otherwise the row is a `conflict` and Cloudflare's object is
+    never touched (custom metadata, a better marker, is Enterprise-only).
+  - *Fallback origin*: its name carries this installation's ID
+    (`kubeify-saas-fallback-<id>.<zone>`); a fallback origin is Kubeify's
+    only when it names that record and the record there is Kubeify's (n78's
+    marker, not a reconciler conflict). Another instance's or the owner's is
+    used and never changed or removed.
+  - *SSL rule*: only rules whose `ref` starts with this instance's
+    `kubeify_saas_full_<id>_` (see "SSL mode").
+  Switching customer domains on lets the chosen connection write the one
+  fallback record even when it does not manage DNS otherwise. Removal is
+  retried until Cloudflare confirms it, and the rows are the only record of
+  what to remove: neither their connection nor their org can be deleted
+  meanwhile (`409`, foreign keys `RESTRICT` as a backstop); a zone setup
+  another connection's customer domains still use moves to that
+  connection. Deleting an app or an org's projects removes their customer
+  domains at Cloudflare.
 - **Visitors' addresses.** Customer traffic always comes from Cloudflare;
   customer names count as proxied for the Cloudflare-only firewall, and the
   instance is behind Cloudflare once a managed record (Kubeify's fallback
   record included) is proxied, else the setup check asks for "Behind
   Cloudflare" (n77) so allowlists and rate limits see the visitor.
 - **SSL mode.** Kubeify's per-host Full (strict) rules (n78) never cover
-  customer names (their `Host`), and Kubeify never writes a weaker rule for
-  them: they follow the zone's own SSL mode (n79).
+  customer names (their `Host`). The setup is `unverified` until an HTTPS
+  request to an active customer domain went through Cloudflare to the app
+  (sent from the control plane through the outbound guard: the customer's
+  name may resolve anywhere; no redirects, the body unread, only answers
+  carrying Cloudflare's `cf-ray` count). A `526` there means Cloudflare
+  validates Full (strict) against the customer's `Host`, which no
+  certificate of the app's can match; Kubeify then writes its own rule
+  `ssl: full` for exactly this instance's customer domains of that zone
+  (`http.host in {…}`), never the zone's mode or other names, notifies the
+  org and audits it. Full still encrypts Cloudflare → origin; what it gives
+  up is the name check, for names Cloudflare only routes to the app's own
+  domain (the custom origin) anyway.
 
 ## Cloudflare connections (n76)
 

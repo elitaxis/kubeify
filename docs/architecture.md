@@ -2145,7 +2145,8 @@ longer keep it (a second org): those are forgotten.
 connection lists (`org_names_unmanaged`).
 
 **Cloudflare for SaaS (n79).** `wanted` adds `NameKind::Fallback`
-(`kubeify-saas-fallback.<zone>`, always proxied, no SSL rule, no
+(`kubeify-saas-fallback-<instance tag>.<zone>`, `saas::instance_tag`: the
+first 8 hex digits of the installation ID; always proxied, no SSL rule, no
 certificate, no ordering) for each `cloudflare_saas_zones` row that has no
 fallback origin of someone else's (`custom_hostnames::fallback_zones`),
 and forces `auto` to proxied for domains that are customer domains'
@@ -2215,18 +2216,43 @@ through.
   origin that requires Cloudflare's client certificate (n78), so the
   router keeps its TLS options.
 - **Lifecycle** (`cloudflare::saas`). Create: row committed under the
-  hostname locks, then `POST custom_hostnames` in the request (failure
-  removes the row); the answer's records and statuses are stored
-  (`observe`). The `cloudflare_saas` leader polls due rows (`next_delay`:
+  hostname locks; `create_requested_at`/`create_origin` recorded
+  (`mark_create_requested`, first attempt kept), then `POST
+  custom_hostnames` in the request. Cloudflare's refusal removes the row;
+  a duplicate answer (409, or code 1406) is resolved by `find_ours` /
+  `created_by_kubeify` (adopt only Kubeify's, else `conflict`, nothing
+  kept); an unclear outcome (transient error, a database failure after
+  the answer) keeps the row (`202`) for the job, which resolves it the
+  same way. The answer's records and statuses are stored (`observe`,
+  which records `cf_id` even on a row being removed so its removal finds
+  it). Removal of a row without `cf_id` but with a recorded create looks
+  the name up by proof first and waits up to 15 minutes for a create
+  still in flight. The `cloudflare_saas` leader polls due rows (`next_delay`:
   pending `poll_interval·2^n` ≤ 30 min, active 12 h, failed 6 h, final
   never), alerts once per failed state, removes `deleting` rows at
   Cloudflare (retry with backoff), disables settings of deleted resources,
   re-checks setups (10 min while action is needed, daily when ready) and
-  cleans up zones nothing uses (`delete_fallback_origin` only while it is
-  Kubeify's, then the zone row; the managed DNS reconciler removes the
-  record).
-- **Fallback origin** (`saas::ensure_fallback`). One of someone else's is
-  used and never touched. Without one, the zone row says so; n78's
+  cleans up zones nothing uses (this instance's `ssl: full` rules, then
+  `delete_fallback_origin` only while it names this instance's own record,
+  then the zone row; the managed DNS reconciler removes the record).
+  `sync_full_rules` keeps each zone's `kubeify_saas_full_<tag>_<n>` rules
+  (`full_rules`, chunked like n78's) on the zone's customer domains with
+  a Cloudflare ID.
+- **End-to-end check** (`saas::verify_tls`, part of every setup check
+  without blocking problems): `GET cloudflare.custom_hostnames_probe_url`
+  (`https://{host}/`) through `notify::net::guarded_request` for up to
+  three active customer domains; `Probe::classify`: no `cf-ray` → not
+  through Cloudflare yet, `526` → `want_full_rule` (zone
+  `ssl_full_rule`, notification + audit the first time, rule written,
+  asked again), other `52x`/`530` → reported, anything else → verified
+  (`customer_domain_settings.tls_verified_at`). The setup status is
+  `ready` only when verified, else `unverified`; a customer domain turning
+  active makes its setup due.
+- **Fallback origin** (`saas::ensure_fallback`). One of someone else's
+  (another name, or this instance's name over a record Kubeify did not
+  create: `own_fallback_records`) is used and never touched. Kubeify's own
+  is recorded as set before the `PUT` (an unclear answer keeps it so). The
+  zone row keeps the connection that set it up while it works. Without one, the zone row says so; n78's
   reconciler then keeps the proxied record `kubeify-saas-fallback.<zone>`
   (CNAME to the ingress host name, else the origin domain) through the
   settings' connection, and the next setup check (made due by the
