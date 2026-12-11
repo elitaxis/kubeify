@@ -165,7 +165,25 @@ fn session_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::sign_in_options))
 }
 
+/// Authenticated routes outside the areas [`authenticated_router`] adds.
+/// Built from one function per area: a single chain of two hundred
+/// `.routes(...)` calls had a 1.5 MB stack frame in debug builds (every
+/// intermediate router gets its own slot), enough to overflow a 2 MiB
+/// thread that starts the server (a test's main thread).
 fn authenticated_routes() -> OpenApiRouter<AppState> {
+    account_routes()
+        .merge(org_routes())
+        .merge(org_admin_routes())
+        .merge(instance_routes())
+        .merge(server_routes())
+        .merge(cluster_routes())
+        .merge(resource_routes())
+        .merge(deployment_routes())
+        .merge(variable_routes())
+}
+
+/// The caller's own account, instance sign-in settings and permissions.
+fn account_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
         .routes(routes!(account::get_account, account::update_account))
@@ -204,6 +222,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(me::my_permissions))
         .routes(routes!(me::permission_catalog))
+}
+
+/// Orgs, attention, projects and environments.
+fn org_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(orgs::list_orgs, orgs::create_org))
         .routes(routes!(orgs::get_org, orgs::update_org, orgs::delete_org))
         .routes(routes!(orgs::list_instance_orgs))
@@ -227,6 +250,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             projects::delete_environment
         ))
         .routes(routes!(projects::restore_environment))
+}
+
+/// Deploy controls, members, audit and instance keys.
+fn org_admin_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         // Deploy controls (Phase 4).
         .routes(routes!(
             deploy_controls::get_protection,
@@ -287,6 +315,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(instance::test_mail))
         .routes(routes!(instance::rotate_keys))
+}
+
+/// Self-backups and self-update.
+fn instance_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(
             self_backup::get_settings,
             self_backup::update_settings
@@ -307,6 +340,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(self_update::rollback))
         .routes(routes!(self_update::list_agents))
         .routes(routes!(self_update::get_agent, self_update::update_agent))
+}
+
+/// Servers, join tokens, host maintenance and image scans.
+fn server_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(servers::list_servers))
         .routes(routes!(
             servers::get_server,
@@ -357,6 +395,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(hostmaint::get_disk))
         .routes(routes!(hostmaint::plan_prune))
         .routes(routes!(hostmaint::execute_prune))
+}
+
+/// Kubernetes clusters and the mesh.
+fn cluster_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         // Kubernetes clusters (Phase 6).
         .routes(routes!(
             clusters::list_clusters,
@@ -392,6 +435,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(mesh::get_server_mesh))
         .routes(routes!(mesh::rotate_server_mesh_key))
         .routes(routes!(mesh::get_server_firewall))
+}
+
+/// Resources, Kubernetes-mode resources and image updates.
+fn resource_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(resources::server_ports))
         .routes(routes!(resources::set_port_range))
         .routes(routes!(
@@ -432,6 +480,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             image_updates::set_image_updates
         ))
         .routes(routes!(image_updates::check_image_updates))
+}
+
+/// Deployments, builds and the managed registry.
+fn deployment_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(deployments::deploy_resource))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
@@ -468,6 +521,11 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(builds::ensure_managed_registry))
         .routes(routes!(builds::run_registry_gc, builds::plan_registry_gc))
+}
+
+/// Variables and variable groups.
+fn variable_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(
             variables::list_environment_variables,
             variables::create_environment_variable
