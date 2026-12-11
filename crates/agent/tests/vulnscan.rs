@@ -5,9 +5,14 @@
 //! already on the server.
 //!
 //! Needs Docker and, the first time, the internet (the scanner image and a
-//! ~2 GB vulnerability database in the `kubeify-vulndb` volume, kept for
-//! later runs). Skipped (with a message) when either is missing, unless
+//! ~2 GB vulnerability database in the `kubeify-vulndb` volume). Skipped
+//! (with a message) when either is missing, unless
 //! `KUBEIFY_REQUIRE_DOCKER=1`.
+//!
+//! A database volume this test creates is removed when it ends (CI's
+//! leftover check counts it), unless `KUBEIFY_TEST_KEEP_VULNDB=1`: set it
+//! once on a workstation to keep the database for later runs. A volume
+//! that was there before is left alone.
 
 // Integration tests are test code: panicking on failure is the point.
 #![allow(
@@ -19,6 +24,7 @@
 
 use std::process::Command;
 
+use kubeify_agent::docker::vulnscan::DB_VOLUME;
 use kubeify_agent::docker::{Report, Runtime};
 use kubeify_core::vulnscan::{self, Severity, Summary};
 use kubeify_proto::agent::v1 as pb;
@@ -41,6 +47,32 @@ fn skip(why: &str) {
         "required: {why}"
     );
     eprintln!("{why}; skipping");
+}
+
+/// Removes the database volume when the test ends if this run created it
+/// (see the header).
+struct DbVolume {
+    remove: bool,
+}
+
+impl DbVolume {
+    fn guard() -> Self {
+        let existed = docker(&["volume", "inspect", DB_VOLUME]);
+        let keep = std::env::var("KUBEIFY_TEST_KEEP_VULNDB").as_deref() == Ok("1");
+        Self {
+            remove: !existed && !keep,
+        }
+    }
+}
+
+impl Drop for DbVolume {
+    fn drop(&mut self) {
+        // A scanner container left behind (a bug the test reports) keeps
+        // the volume in use: the leftover check then shows both.
+        if self.remove && !docker(&["volume", "rm", "-f", DB_VOLUME]) {
+            eprintln!("could not remove the {DB_VOLUME} volume");
+        }
+    }
 }
 
 struct Quiet;
@@ -70,6 +102,7 @@ async fn scans_an_old_image_offline_with_the_cached_database() {
     if !docker(&["pull", "-q", OLD_IMAGE]) {
         return skip("cannot pull the test image (offline?)");
     }
+    let _db = DbVolume::guard();
     let state = tempfile::tempdir().unwrap();
     let socket = std::env::var("DOCKER_HOST")
         .ok()
