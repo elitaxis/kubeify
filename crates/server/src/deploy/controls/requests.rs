@@ -14,6 +14,11 @@
 //!  finds it stopped (`resource_stopped`, an image update's: skipped) → stale
 //! ```
 //!
+//! An image update's request is stored as `pending_guarded` /
+//! `approved_guarded` (read as `pending` / `approved`, Sol R4 K1): states
+//! the previous release's approval endpoint and dispatcher never match, so
+//! during a rolling upgrade only upgraded instances approve or start it.
+//!
 //! A finished request (anything but pending or approved) keeps its metadata
 //! for the audit trail; housekeeping drops its sealed secret bundle.
 //!
@@ -224,6 +229,10 @@ pub async fn create(
             ttl_seconds: settings.request_ttl_seconds,
             pending_exposure: exposure.as_ref(),
             only_if_running: n.only_if_running,
+            // An image update's request (Sol R4 K1): the previous release
+            // neither approves nor starts it (it would pull the tag as it is
+            // by then, not the checked digest).
+            guarded: crate::deploy::image_updates::pins_of(&n.source.config).is_some(),
         },
     )
     .await
@@ -601,20 +610,21 @@ pub async fn dispatch(
                                 .metadata(json!({"code": code, "message": m})),
                         )
                         .await?;
+                        // An image update that never ran: its watch may
+                        // start the same digests again (Sol R3 F1), released
+                        // with the request's end (Sol R4 L2).
+                        if crate::deploy::image_updates::pins_of(&r.config).is_some() {
+                            let key = crate::deploy::image_updates::key_of(&r.config);
+                            crate::deploy::image_updates::skip_in(
+                                &mut tx,
+                                r.resource_id,
+                                &m,
+                                key.as_deref(),
+                            )
+                            .await?;
+                        }
                     }
                     tx.commit().await.map_err(kubeify_db::DbError::from)?;
-                    // An image update that never ran: its watch may start
-                    // the same digests again (Sol R3 F1).
-                    if crate::deploy::image_updates::pins_of(&r.config).is_some() {
-                        let key = crate::deploy::image_updates::key_of(&r.config);
-                        crate::deploy::image_updates::skipped(
-                            state,
-                            r.resource_id,
-                            &m,
-                            key.as_deref(),
-                        )
-                        .await;
-                    }
                     return Ok(None);
                 }
                 Blocked::Wait(c, m) => (c.to_owned(), m, false),
@@ -639,6 +649,27 @@ pub async fn dispatch(
                     actor,
                     AuditEntry::new(action, audit_target(&r, slug))
                         .metadata(json!({"code": code, "message": message})),
+                )
+                .await?;
+            }
+            // An image update whose sealed secrets are gone: during a
+            // rolling upgrade the previous release's housekeeping prunes
+            // them from a guarded request, which it takes for a finished
+            // one (Sol R4 K1). Not the image's fault: the digest set is
+            // released so the next check asks again.
+            if fail
+                && code == "invalid_snapshot"
+                && crate::deploy::image_updates::pins_of(&r.config).is_some()
+                && dc::get_request(&mut *tx, id)
+                    .await?
+                    .is_some_and(|x| x.state == "failed")
+            {
+                let key = crate::deploy::image_updates::key_of(&r.config);
+                crate::deploy::image_updates::skip_in(
+                    &mut tx,
+                    r.resource_id,
+                    &format!("skipped: {message}; the next check asks again"),
+                    key.as_deref(),
                 )
                 .await?;
             }
@@ -737,6 +768,23 @@ async fn try_dispatch(
             return Err(Blocked::Stale(
                 crate::deploy::image_updates::CONFIGURATION_CHANGED,
                 m,
+            ));
+        }
+        // A scale completed while the request waited (it keeps the
+        // release): starting the request would put the old count back (Sol
+        // R4 L1). Stale; the watch's next check asks with the count running
+        // then.
+        let applied = db::applied_replicas(&mut *conn, locked.id)
+            .await
+            .map_err(db_fail)?
+            .unwrap_or(r.replicas);
+        if applied != r.replicas {
+            return Err(Blocked::Stale(
+                crate::deploy::image_updates::REPLICAS_CHANGED,
+                format!(
+                    "skipped: the resource was scaled to {applied} replicas since the image update was checked (it was requested with {}); the next check asks again",
+                    r.replicas
+                ),
             ));
         }
     }

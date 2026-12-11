@@ -2072,7 +2072,9 @@ pub async fn prune_deployments<'e>(
                                  WHERE w.resource_id = $1
                                    AND d.id IN (w.release_id, w.deployment_id, w.standby_release_id))
                  AND NOT EXISTS (SELECT 1 FROM deployment_requests q
-                                 WHERE q.resource_id = $1 AND q.state IN ('pending', 'approved')
+                                 WHERE q.resource_id = $1
+                                   AND q.state IN ('pending', 'approved', 'pending_guarded',
+                                                   'approved_guarded')
                                    AND d.id IN (q.rollback_to, q.release_id,
                                                 q.source_deployment_id, q.base_deployment_id))
                  AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s

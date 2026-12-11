@@ -158,13 +158,27 @@ deadlock or a unique violation) leaves the index behind marked invalid
 it, and `IF NOT EXISTS` skips it on a retry. If sqlx recorded the
 migration as failed, the next start runs it again; if it recorded success
 (the build broke after the statement returned, or the index was marked
-invalid later), it never would. So every migration run, still under the
-migration lock, checks the index of each applied `-- no-transaction`
-migration that builds one with `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT
-EXISTS <name>`: an invalid one is dropped (`DROP INDEX CONCURRENTLY`) and
-built again from its migration, with a warning in the log. If that build
-fails too, the server still starts (queries work without the index, only
-slower) and logs an error naming the index. Recover by hand during a quiet
+invalid later), it never would. An index can also be missing entirely
+(dropped by hand, or a rebuild that failed after its drop). So a few
+seconds after each start, a background task checks the index of each
+applied `-- no-transaction` migration that builds one with `CREATE
+[UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS <name>` (unless a later
+migration drops it on purpose; while a newer release's migrations are
+applied, missing ones are left alone, as one of those may drop it): an
+invalid one is dropped (`DROP INDEX
+CONCURRENTLY`) and built again from its migration, a missing one is built,
+each with a warning in the log.
+
+The check runs outside the migration lock, on its own connection, so it
+never holds up a starting instance or another instance's migrations
+(Sol R4 L4). Only one instance runs it at a time: it takes a
+non-blocking advisory lock (`kubeify.index_repair`), and an instance that
+does not get it skips the check. Each statement runs with `lock_timeout =
+30s` (a concurrent build waits for transactions that started before it;
+one that stays open past that makes the build fail rather than wait) and
+`statement_timeout = 30min`. A failure never stops the server (queries
+work without the index, only slower): it is logged as an error naming the
+index, and the next start tries again. Recover by hand during a quiet
 period:
 
 ```sql
@@ -196,7 +210,14 @@ long scan doesn't hold an exclusive lock.
 
 **Add a state/enum value**: states are `TEXT` + `CHECK`, not Postgres enums.
 Widen the `CHECK` in release N; start *writing* the new value only in N+1, so
-release N-1 never reads a value it doesn't understand.
+release N-1 never reads a value it doesn't understand. The exception is a
+state written at once **so that** release N-1 does not match it: automatic
+host update runs wait as `queued_guarded` (n70) and image updates'
+deployment requests as `pending_guarded` / `approved_guarded` (n68), so an
+older instance's scheduler, approval endpoint or dispatcher never starts
+them through a path without their safeguards. Such a migration says what
+the previous release still does with the rows (lists them, at most) and a
+test runs the previous release's statements against one.
 
 **New job kinds**: a job kind is part of the schema contract. Old workers
 ignore kinds they have no handler for (they only claim registered kinds), so

@@ -406,33 +406,34 @@ pub fn is_containerd_store(driver_status: &[Vec<String>]) -> bool {
     })
 }
 
-/// Reads [`Store`] from the Engine.
+/// Reads [`Store`] from the Engine (`/version`, `/info`, read with bounds
+/// like every Engine answer of a scan), and its root directory.
 ///
 /// # Errors
 ///
-/// Why not (Docker unreachable, no API version).
-async fn store(docker: &Docker) -> Result<Store, String> {
-    let version = docker.version().await.map_err(|e| {
-        format!(
-            "cannot read Docker's version: {}",
-            super::docker_message(&e)
-        )
-    })?;
+/// Why not (Docker unreachable or not answering, no API version).
+async fn store(socket: &str, cancel: &CancellationToken) -> Result<(Store, String), String> {
+    let version: bollard::models::SystemVersion =
+        super::engine_http::get_json(socket, "/version", "scan_failed", cancel)
+            .await
+            .map_err(|e| format!("cannot read Docker's version: {}", e.message))?;
     let api = version
         .api_version
         .as_deref()
         .and_then(parse_api_version)
         .ok_or_else(|| "Docker did not report its API version".to_owned())?;
-    let info = docker.info().await.map_err(|e| {
-        format!(
-            "cannot read Docker's image store: {}",
-            super::docker_message(&e)
-        )
-    })?;
-    Ok(Store {
-        api,
-        containerd: is_containerd_store(info.driver_status.as_deref().unwrap_or_default()),
-    })
+    let info: bollard::models::SystemInfo =
+        super::engine_http::get_json(socket, "/info", "scan_failed", cancel)
+            .await
+            .map_err(|e| format!("cannot read Docker's image store: {}", e.message))?;
+    Ok((
+        Store {
+            api,
+            containerd: is_containerd_store(info.driver_status.as_deref().unwrap_or_default()),
+        },
+        info.docker_root_dir
+            .unwrap_or_else(|| "/var/lib/docker".into()),
+    ))
 }
 
 /// The platform image of `inspect` (inspected with `manifests=1`) to scan
@@ -675,16 +676,18 @@ pub async fn scan(
         "database",
         "checking the vulnerability database",
     );
+    // The image store decides how an image's platform image is found.
+    let (store, root) = match store(rt.socket(), cancel).await {
+        Ok(s) => s,
+        Err(why) => {
+            out.reports = all("unavailable", &why);
+            return Ok(out);
+        }
+    };
     let mut info = db_info(&docker, scanner, limits, cancel).await;
     let max_age = Duration::from_secs(u64::from(cmd.db_max_age_seconds));
     let stale = info.updated_at.is_empty() || older_than(&info.downloaded_at, max_age);
     if cmd.db_max_age_seconds > 0 && stale {
-        let root = docker
-            .info()
-            .await
-            .ok()
-            .and_then(|i| i.docker_root_dir)
-            .unwrap_or_else(|| "/var/lib/docker".into());
         let (_, free) = crate::facts::disk(Path::new(&root));
         if free != 0 && free < DB_SPACE {
             out.db_error = format!(
@@ -719,14 +722,6 @@ pub async fn scan(
         return Ok(out);
     }
 
-    // The image store decides how an image's platform image is found.
-    let store = match store(&docker).await {
-        Ok(s) => s,
-        Err(why) => {
-            out.reports = all("unavailable", &why);
-            return Ok(out);
-        }
-    };
     let base = rt.state_dir().join("vulnscan");
     let mut java_tried = false;
     let n = u32::try_from(cmd.images.len()).unwrap_or(1).max(1);
@@ -767,16 +762,24 @@ async fn scan_one(
     java_tried: &mut bool,
     cancel: &CancellationToken,
 ) -> pb::ImageScanReport {
-    let inspect = match docker.inspect_image(image).await {
+    // Read with bounds (Sol R4 F3); Docker not answering is `unavailable`.
+    let inspect: bollard::models::ImageInspect = match super::engine_http::get_json(
+        socket,
+        &format!("/images/{}/json", super::engine_http::encode_name(image)),
+        "scan_failed",
+        cancel,
+    )
+    .await
+    {
         Ok(i) => i,
-        Err(e) if super::docker_status(&e) == Some(404) => {
+        Err(e) if e.code == super::engine_http::NOT_FOUND => {
             return report(image, "failed", "the image is not on this server");
         }
         Err(e) => {
             return report(
                 image,
-                "failed",
-                format!("inspecting the image: {}", super::docker_message(&e)),
+                status_of(e.code),
+                format!("inspecting the image: {}", e.message),
             );
         }
     };
@@ -1144,6 +1147,11 @@ mod tests {
             "Fatal error\trun error: boom"
         );
         assert_eq!(last_error(""), "the scanner failed");
+        // Docker not answering is not the image's failure (Sol R4 F3).
+        assert_eq!(status_of("docker_unavailable"), "unavailable");
+        assert_eq!(status_of("scan_unavailable"), "unavailable");
+        assert_eq!(status_of(super::super::engine_http::NOT_FOUND), "failed");
+        assert_eq!(status_of("scan_failed"), "failed");
         assert!(older_than("", Duration::from_secs(60)));
         assert!(older_than("2020-01-01T00:00:00Z", Duration::from_secs(60)));
         let now = time::OffsetDateTime::now_utc()

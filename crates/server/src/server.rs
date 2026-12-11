@@ -142,6 +142,13 @@ impl Server {
 
         let (events, hub_task) = EventHub::spawn(pool.clone(), background.clone());
         tasks.push(hub_task);
+        // Invalid or missing concurrent indexes are built again in the
+        // background, outside the migration lock (Sol R4 L4): never holds
+        // up this start or another instance's migrations.
+        tasks.push(tokio::spawn(repair_indexes(
+            pool.clone(),
+            background.clone(),
+        )));
 
         let agents = if !config.agent.enabled {
             tracing::info!("agent endpoints disabled (agent.enabled=false)");
@@ -472,6 +479,33 @@ pub async fn migrate_scoped(
         tracing::info!("database schema is up to date");
     }
     Ok(())
+}
+
+/// Checks the concurrent indexes once, shortly after startup (see
+/// [`kubeify_db::migrate::repair_concurrent_indexes`]); stops with the
+/// server.
+async fn repair_indexes(pool: PgPool, stop: CancellationToken) {
+    let run = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        match kubeify_db::migrate::repair_concurrent_indexes(
+            &pool,
+            kubeify_db::migrate::INDEX_REPAIR_LOCK_TIMEOUT,
+            kubeify_db::migrate::INDEX_REPAIR_STATEMENT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(r) if !r.failed.is_empty() => tracing::error!(
+                failed = ?r.failed,
+                "some concurrent indexes could not be built again (see docs/migrations.md)"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot check the concurrent indexes"),
+        }
+    };
+    tokio::select! {
+        () = run => {}
+        () = stop.cancelled() => {}
+    }
 }
 
 /// Resolves this instance's stable ID: `server.instance_id` if set, else

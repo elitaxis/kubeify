@@ -203,12 +203,6 @@ async fn migrate_locked(
     // `tokio::spawn` (sqlx documents `run_direct` as the workaround).
     let outcome = migrator.run_direct(None, conn, false).await;
     let after = applied_versions(conn).await;
-    // Still under the lock (no build of ours runs elsewhere).
-    if outcome.is_ok()
-        && let Ok(done) = &after
-    {
-        repair_concurrent_indexes(conn, &migrator, done).await;
-    }
     let _unlocked = sqlx::query_scalar!(
         r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
         key.namespace,
@@ -252,18 +246,91 @@ pub fn concurrent_index(sql: &str) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// Rebuilds the indexes of applied concurrent-index migrations that
-/// Postgres marks invalid (Sol R3 F4): an interrupted `CREATE INDEX
+/// How long [`repair_concurrent_indexes`] waits for a lock (a `DROP INDEX
+/// CONCURRENTLY` or `CREATE INDEX CONCURRENTLY` waiting for transactions
+/// that started before it) before it gives up until the next start.
+pub const INDEX_REPAIR_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one rebuild may run.
+pub const INDEX_REPAIR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// What [`repair_concurrent_indexes`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexRepair {
+    /// Another instance holds the repair lock: nothing checked.
+    pub skipped: bool,
+    /// Indexes built again.
+    pub rebuilt: Vec<String>,
+    /// Indexes that could not be built (logged with the reason).
+    pub failed: Vec<String>,
+}
+
+/// Builds again the indexes of applied concurrent-index migrations that
+/// are invalid or missing (Sol R3 F4, R4 L4): an interrupted `CREATE INDEX
 /// CONCURRENTLY` leaves an invalid index behind that `IF NOT EXISTS` then
-/// skips, also when sqlx already recorded the migration as applied. Each
-/// is dropped concurrently and built again from its migration; a failure
-/// is logged with the manual recovery (`docs/migrations.md`) and does not
-/// stop the start (queries work without the index, only slower).
-async fn repair_concurrent_indexes(
+/// skips, also when sqlx already recorded the migration as applied; an
+/// index dropped by hand, or whose rebuild failed after the drop, is
+/// missing. An index a later migration drops on purpose is left alone.
+///
+/// Runs after startup, outside the migration lock, on its own connection
+/// (so it never holds up another instance's migrations): at most one
+/// instance at a time (a non-blocking advisory lock; the others skip), each
+/// statement bounded by `lock_timeout` / `statement_timeout`. A failure is
+/// logged with the manual recovery (`docs/migrations.md`) and returned;
+/// queries work without the index, only slower, and the next start tries
+/// again.
+///
+/// # Errors
+///
+/// Connecting or taking the lock failed.
+pub async fn repair_concurrent_indexes(
+    pool: &PgPool,
+    lock_timeout: Duration,
+    statement_timeout: Duration,
+) -> Result<IndexRepair, DbError> {
+    let mut conn = PgConnection::connect_with(&pool.connect_options()).await?;
+    let result = repair_on(&mut conn, lock_timeout, statement_timeout).await;
+    // Closing releases the advisory lock.
+    if let Err(e) = conn.close().await {
+        tracing::debug!(error = %e, "closing index repair connection failed");
+    }
+    result
+}
+
+async fn repair_on(
     conn: &mut PgConnection,
-    migrator: &Migrator,
-    applied: &HashSet<i64>,
-) {
+    lock_timeout: Duration,
+    statement_timeout: Duration,
+) -> Result<IndexRepair, DbError> {
+    let key = LockKey::INDEX_REPAIR;
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !got {
+        tracing::debug!("another instance is checking the concurrent indexes");
+        return Ok(IndexRepair {
+            skipped: true,
+            ..IndexRepair::default()
+        });
+    }
+    // Plain integers (milliseconds): no injection.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET lock_timeout = {}; SET statement_timeout = {}",
+        lock_timeout.as_millis().max(1),
+        statement_timeout.as_millis().max(1)
+    )))
+    .execute(&mut *conn)
+    .await?;
+    let applied = applied_versions(conn).await?;
+    let migrator = migrator();
+    // A newer release migrated the database: one of its migrations may drop
+    // an index on purpose that this binary does not know about, so only
+    // invalid indexes are rebuilt then, not missing ones.
+    let known: HashSet<i64> = migrator.iter().map(|m| m.version).collect();
+    let newer = applied.iter().any(|v| !known.contains(v));
+    let mut out = IndexRepair::default();
     for m in migrator
         .iter()
         .filter(|m| m.no_tx && applied.contains(&m.version))
@@ -271,6 +338,9 @@ async fn repair_concurrent_indexes(
         let Some(index) = concurrent_index(m.sql.as_str()) else {
             continue;
         };
+        if dropped_later(&migrator, m.version, &index) {
+            continue;
+        }
         let valid: Result<Option<bool>, _> = sqlx::query_scalar(
             "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
              WHERE c.relname = $1 AND c.relnamespace = current_schema()::regnamespace",
@@ -278,19 +348,19 @@ async fn repair_concurrent_indexes(
         .bind(&index)
         .fetch_optional(&mut *conn)
         .await;
-        match valid {
-            Ok(Some(false)) => {}
-            Ok(_) => continue,
+        let what = match valid {
+            Ok(Some(true)) => continue,
+            Ok(Some(false)) => {
+                "an interrupted concurrent build left this index invalid; building it again"
+            }
+            Ok(None) if newer => continue,
+            Ok(None) => "this index is missing; building it again",
             Err(e) => {
                 tracing::warn!(index, error = %e, "cannot check whether an index is valid");
                 continue;
             }
-        }
-        tracing::warn!(
-            index,
-            migration = m.version,
-            "an interrupted concurrent build left this index invalid; building it again"
-        );
+        };
+        tracing::warn!(index, migration = m.version, "{what}");
         let rebuilt = async {
             // `index` is letters, digits and underscores only.
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -302,15 +372,47 @@ async fn repair_concurrent_indexes(
         }
         .await;
         match rebuilt {
-            Ok(_) => tracing::info!(index, "index built again"),
-            Err(e) => tracing::error!(
-                index,
-                migration = m.version,
-                error = %e,
-                "cannot build the invalid index again; queries that need it are slow until it is (see docs/migrations.md, \"Interrupted concurrent index builds\")"
-            ),
+            Ok(_) => {
+                tracing::info!(index, "index built again");
+                out.rebuilt.push(index);
+            }
+            Err(e) => {
+                tracing::error!(
+                    index,
+                    migration = m.version,
+                    error = %e,
+                    "cannot build the index again; queries that need it are slow until it is (the next start tries again; see docs/migrations.md, \"Interrupted concurrent index builds\")"
+                );
+                out.failed.push(index);
+            }
         }
     }
+    let _unlocked: Result<bool, _> = sqlx::query_scalar("SELECT pg_advisory_unlock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .fetch_one(&mut *conn)
+        .await;
+    Ok(out)
+}
+
+/// Whether a migration after `version` drops `index` (then its absence is
+/// intended).
+fn dropped_later(migrator: &Migrator, version: i64, index: &str) -> bool {
+    migrator.iter().filter(|m| m.version > version).any(|m| {
+        let code = m
+            .sql
+            .as_str()
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .replace('"', "");
+        code.split(';').any(|stmt| {
+            let words: Vec<&str> = stmt.split_whitespace().collect();
+            words.starts_with(&["drop", "index"]) && words.contains(&index)
+        })
+    })
 }
 
 async fn applied_versions(conn: &mut PgConnection) -> Result<HashSet<i64>, DbError> {
@@ -859,6 +961,8 @@ mod tests {
             "jobs_running_fairness_idx",
             "resources_org_live_idx",
             "deployment_requests_org_pending_idx",
+            "deployment_requests_open_all_idx",
+            "deployment_requests_org_undecided_idx",
         ] {
             assert!(found.iter().any(|f| f == want), "{want}: {found:?}");
         }

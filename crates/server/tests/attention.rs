@@ -1202,3 +1202,191 @@ async fn vulnerability_announcements_reach_a_server_that_runs_the_image_later() 
     let all = found().await;
     assert_eq!(all.len(), 4, "{all:?}");
 }
+
+/// Sol R4 L6: scan results are ordered by the scanner's vulnerability
+/// database. A server whose database is older than the one behind the
+/// stored results cannot replace them (nor reset what resources were told):
+/// a newer database's results with a fixable critical finding, then an
+/// older database's without it, keep the first; announcements follow only
+/// the accepted result. An equal or newer database replaces them.
+#[tokio::test]
+async fn an_older_vulnerability_database_never_replaces_fresher_results() {
+    use kubeify_core::vulnscan::{Counts, Finding, Severity, Summary};
+    use kubeify_db::vulnscan::Wanted;
+    use kubeify_proto::agent::v1 as pb;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let server_a = add_server(&db, "core-1", true).await;
+    let server_b = add_server(&db, "core-2", true).await;
+    let env = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Alpha", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    )["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE vuln_scan_policy SET enabled = false")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reference = format!("registry.example.com/alpha/app@{D1}");
+    let platform = format!("sha256:{}", "cd".repeat(32));
+    for server in [server_a, server_b] {
+        sqlx::query(
+            "INSERT INTO image_scan_targets (image_digest, server_id, image_ref, state)
+             VALUES ($1, $2, $3, 'pending')",
+        )
+        .bind(D1)
+        .bind(server.as_uuid())
+        .bind(&reference)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let a = app(&o, &env, "app-a", server_a).await;
+    release_of(&db, &a, &reference).await;
+    let found = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action = 'vulnerability.found'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let stored = || async {
+        sqlx::query_as::<_, (i32, Option<time::OffsetDateTime>)>(
+            "SELECT fixable_critical, db_updated_at FROM image_vuln_scans WHERE scan_key = $1",
+        )
+        .bind(&platform)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let vulnerable = Summary {
+        counts: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        fixable: Counts {
+            critical: 1,
+            ..Counts::default()
+        },
+        findings: vec![Finding {
+            id: "CVE-2026-0002".into(),
+            severity: Severity::Critical,
+            package: "openssl".into(),
+            installed: "3.0.0".into(),
+            fixed: Some("3.0.1".into()),
+            source: "os".into(),
+            title: None,
+            url: None,
+        }],
+        ..Summary::default()
+    };
+    let report = pb::ImageScanReport {
+        image: reference.clone(),
+        status: "ok".into(),
+        image_id: format!("sha256:{}", "ef".repeat(32)),
+        platform: "linux/amd64".into(),
+        platform_digest: platform.clone(),
+        platform_digest_kind: "manifest".into(),
+        ..pb::ImageScanReport::default()
+    };
+    let wanted = Wanted {
+        image_digest: D1.into(),
+        image_ref: reference.clone(),
+        generation: 0,
+    };
+    let at = |t: i64| time::OffsetDateTime::from_unix_timestamp(t).unwrap();
+    let newer = at(1_796_882_400);
+    let older = at(1_796_709_600);
+    let state = s.state();
+
+    // Server A, newer database: the critical finding is stored and told.
+    let ok = kubeify_server::vulnscan::store_ok(
+        state,
+        server_a.as_uuid(),
+        uuid::Uuid::now_v7(),
+        &wanted,
+        &report,
+        &vulnerable,
+        ("0.60.0", Some(newer)),
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert_eq!(stored().await, (1, Some(newer)));
+    assert_eq!(found().await, 1);
+
+    // Server B, older database, finds nothing: ignored.
+    let ok = kubeify_server::vulnscan::store_ok(
+        state,
+        server_b.as_uuid(),
+        uuid::Uuid::now_v7(),
+        &wanted,
+        &report,
+        &Summary::default(),
+        ("0.58.0", Some(older)),
+    )
+    .await
+    .unwrap();
+    assert!(!ok, "an older database's results are ignored");
+    assert_eq!(stored().await, (1, Some(newer)));
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM image_vuln_announcements WHERE scan_key = $1")
+            .bind(&platform)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1, "what resources were told is not reset");
+    // Unknown database age: ignored too.
+    let ok = kubeify_server::vulnscan::store_ok(
+        state,
+        server_b.as_uuid(),
+        uuid::Uuid::now_v7(),
+        &wanted,
+        &report,
+        &Summary::default(),
+        ("", None),
+    )
+    .await
+    .unwrap();
+    assert!(!ok);
+    // The same findings again with the same database: accepted, nobody is
+    // told twice.
+    let ok = kubeify_server::vulnscan::store_ok(
+        state,
+        server_b.as_uuid(),
+        uuid::Uuid::now_v7(),
+        &wanted,
+        &report,
+        &vulnerable,
+        ("0.60.0", Some(newer)),
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert_eq!(found().await, 1);
+    // A newer database that no longer finds it: stored.
+    let newest = at(1_796_968_800);
+    let ok = kubeify_server::vulnscan::store_ok(
+        state,
+        server_b.as_uuid(),
+        uuid::Uuid::now_v7(),
+        &wanted,
+        &report,
+        &Summary::default(),
+        ("0.60.0", Some(newest)),
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert_eq!(stored().await, (0, Some(newest)));
+}

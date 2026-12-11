@@ -1497,3 +1497,442 @@ async fn an_image_update_skipped_before_it_ran_releases_its_digests() {
         again.config
     );
 }
+
+/// An image update's request in a protected environment, as the watch
+/// starts it: (resource, server, release, spec, request ID, watch key).
+async fn requested_image_update(
+    s: &kubeify_server::server::RunningServer,
+    o: &Api,
+    db: &TestDatabase,
+    org: &str,
+) -> (
+    uuid::Uuid,
+    uuid::Uuid,
+    uuid::Uuid,
+    Value,
+    uuid::Uuid,
+    String,
+) {
+    let (rid, server, spec) = watched_image_resource(o, db, org, true).await;
+    let release = insert_release(db, rid, server, 1, &spec, 2).await;
+    let checked = format!("sha256:{}", "e".repeat(64));
+    let key = format!("={checked}");
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result, last_triggered)
+         SELECT id, org_id, true, 'update_found', $2 FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .bind(&key)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let request = start_image_update(s, rid, &key).await;
+    let kubeify_server::deploy::ops::Outcome::AwaitingApproval { request, .. } = request else {
+        panic!("a protected environment asks for approval");
+    };
+    (rid, server, release, spec, request.id, key)
+}
+
+/// Starts the image update of `key` (`=sha256:eee…`) on `rid` as the watch
+/// does.
+async fn start_image_update(
+    s: &kubeify_server::server::RunningServer,
+    rid: uuid::Uuid,
+    key: &str,
+) -> kubeify_server::deploy::ops::Outcome {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::image_updates::{ImagePin, request_key};
+    use kubeify_server::deploy::ops::{self, Request};
+
+    let state = s.state();
+    let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+        .await
+        .unwrap()
+        .unwrap();
+    let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    let req = Request {
+        only_if_running: true,
+        idempotency_key: Some(request_key(key)),
+        image_pins: vec![ImagePin {
+            service: None,
+            image: "nginx:stable".into(),
+            digest: key.trim_start_matches('=').to_owned(),
+        }],
+        image_update_key: Some(key.to_owned()),
+        ..Request::new(Trigger::Deploy)
+    };
+    ops::start(state, &caller, &r, &p, &e, req).await.unwrap()
+}
+
+/// Sol R4 K1: an image update's request waits in states the previous
+/// release's approval endpoint and dispatcher never match (its statements
+/// at 213fe913, verbatim), so during a rolling upgrade an older instance
+/// cannot approve it or start it through its `deploy.run` path, which
+/// pulls the tag as it is then. The API still shows it as pending, and
+/// this release approves it.
+#[tokio::test]
+async fn an_image_update_request_is_invisible_to_the_previous_release() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (_rid, _server, _release, _spec, id, _key) =
+        requested_image_update(&s, &o, &db, &org.to_string()).await;
+    let stored: String = sqlx::query_scalar("SELECT state FROM deployment_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "pending_guarded");
+    let shown = expect(
+        &o.get(&format!("/api/v1/deployment-requests/{id}")).await,
+        200,
+    );
+    assert_eq!(shown["state"], "pending", "{shown}");
+
+    // The previous release, in a transaction rolled back afterwards.
+    let mut tx = db.pool.begin().await.unwrap();
+    // Its approve endpoint decides only `pending` requests (`check_open`:
+    // `r.state != "pending"` refuses); its cancel and expiry move only
+    // `pending` / `approved` ones.
+    let old_state: String =
+        sqlx::query_scalar("SELECT state FROM deployment_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_ne!(old_state, "pending", "an older instance would approve it");
+    let decided = sqlx::query(
+        "UPDATE deployment_requests
+         SET state = $2, decided_at = now(), decided_by = $3, decided_label = $4,
+             decision_reason = $5, superseded_by = $6
+         WHERE id = $1 AND state IN ('pending', 'approved')",
+    )
+    .bind(id)
+    .bind("approved")
+    .bind(None::<uuid::Uuid>)
+    .bind("old")
+    .bind(None::<String>)
+    .bind(None::<uuid::Uuid>)
+    .execute(&mut *tx)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(decided, 0, "an older instance would decide it");
+    // Approved (by this release): its dispatcher neither lists nor starts
+    // it, nor marks it.
+    sqlx::query(
+        "UPDATE deployment_requests SET state = 'approved_guarded', decided_at = now(),
+                expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let expired: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM deployment_requests
+         WHERE state IN ('pending', 'approved') AND expires_at <= now()
+         ORDER BY expires_at LIMIT $1",
+    )
+    .bind(200_i64)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!expired.contains(&id), "an older instance would expire it");
+    sqlx::query(
+        "UPDATE deployment_requests SET expires_at = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let waiting: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM deployment_requests
+         WHERE state = 'approved' AND expires_at > now()
+         ORDER BY decided_at NULLS FIRST, created_at LIMIT $1",
+    )
+    .bind(100_i64)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!waiting.contains(&id), "an older dispatcher would start it");
+    for (what, sql) in [
+        (
+            "mark_dispatched",
+            "UPDATE deployment_requests
+             SET state = 'dispatched', deployment_id = $2, error_code = NULL, error_message = NULL
+             WHERE id = $1 AND state = 'approved'",
+        ),
+        (
+            "note_dispatch",
+            "UPDATE deployment_requests
+             SET error_code = 'x', error_message = 'y',
+                 state = CASE WHEN true THEN 'failed' ELSE state END
+             WHERE id = $1 AND state = 'approved' AND $2::uuid IS NOT NULL",
+        ),
+    ] {
+        let n = sqlx::query(sql)
+            .bind(id)
+            .bind(uuid::Uuid::now_v7())
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, 0, "an older dispatcher would {what} it");
+    }
+    tx.rollback().await.unwrap();
+
+    // This release approves it (a second member; the system requested it).
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{id}/approve"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert!(
+        decided["state"] == "dispatched" || decided["state"] == "approved",
+        "{decided}"
+    );
+    let stored: String = sqlx::query_scalar("SELECT state FROM deployment_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        stored == "dispatched" || stored == "approved_guarded",
+        "{stored}"
+    );
+    let open = expect(
+        &o.get(&format!(
+            "/api/v1/orgs/{org}/deployment-requests?state=pending"
+        ))
+        .await,
+        200,
+    );
+    assert!(
+        !open.to_string().contains(&id.to_string()),
+        "no longer pending: {open}"
+    );
+}
+
+/// Sol R4 L1: a scale that completes while an image update waits for
+/// approval keeps the release, but approving must not put the old count
+/// back: the request goes stale (`replicas_changed`), nothing is queued,
+/// the watch forgets the digest set, and the next check asks again with
+/// the count running then.
+#[tokio::test]
+async fn an_image_update_approved_after_a_scale_does_not_undo_it() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, _server, release, _spec, id, key) =
+        requested_image_update(&s, &o, &db, &org.to_string()).await;
+    let replicas: i32 =
+        sqlx::query_scalar("SELECT replicas FROM deployment_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(replicas, 2);
+    // A completed scale to 4 (a scale keeps the release).
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, image_digest, config,
+                                  config_hash, secrets_ciphertext, replicas, release_id)
+         SELECT gen_random_uuid(), d.org_id, d.project_id, d.environment_id, d.resource_id,
+                d.server_id, 2, 'scale', 'succeeded', now(), d.image, d.image_digest, d.config,
+                d.config_hash, d.secrets_ciphertext, 4, d.id
+         FROM deployments d WHERE d.id = $1",
+    )
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{id}/approve"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "stale", "{decided}");
+    assert_eq!(decided["blocked_code"], "replicas_changed", "{decided}");
+    let (queued, triggered, result, held): (i64, Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM deployments WHERE resource_id = $2 AND state <> 'succeeded'),
+                    (SELECT last_triggered FROM image_update_watches WHERE resource_id = $2),
+                    (SELECT last_result FROM image_update_watches WHERE resource_id = $2),
+                    (SELECT idempotency_key FROM deployment_requests WHERE id = $1)",
+        )
+        .bind(id)
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0, "no deploy of 2 replicas");
+    assert_eq!(triggered, None, "the digest set is released");
+    assert_eq!(result.as_deref(), Some("skipped"));
+    assert_eq!(held, None, "the stale request frees its key");
+    // The next check: a new request, with the 4 replicas running now.
+    let kubeify_server::deploy::ops::Outcome::AwaitingApproval { request, created } =
+        start_image_update(&s, rid, &key).await
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(created);
+    assert_ne!(request.id, id);
+    assert_eq!(request.replicas, 4);
+}
+
+/// Sol R4 L2: the retry path. A deployment an earlier attempt ended as
+/// skipped (`configuration_changed`) but whose digest set it never freed
+/// (the attempt died in between, before the skip and the end shared a
+/// transaction): the job's retry, finding the deployment finished, frees
+/// it instead of exiting with the digest set stuck as rolled out.
+#[tokio::test]
+async fn a_retried_image_update_job_frees_a_skipped_digest_set() {
+    use kubeify_core::DeploymentId;
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::deploy::ImageUpdateDeployJob;
+    use kubeify_server::deploy::image_updates::request_key;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    let release = insert_release(&db, rid, server, 1, &spec, 2).await;
+    let key = format!("={}", format_args!("sha256:{}", "e".repeat(64)));
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result, last_triggered)
+         SELECT id, org_id, true, 'update_found', $2 FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .bind(&key)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // What the crashed attempt left: the deployment ended, the key held.
+    let skipped = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, finished_at, image, config, config_hash,
+                                  secrets_ciphertext, replicas, idempotency_key, error_code,
+                                  error_message)
+         SELECT $1, d.org_id, d.project_id, d.environment_id, d.resource_id, d.server_id, 2,
+                'deploy', 'cancelled', now(), d.image,
+                d.config || jsonb_build_object('image_update',
+                    jsonb_build_object('base', d.id, 'key', $3::text, 'pins', '[]'::jsonb)),
+                'x', d.secrets_ciphertext, 2, $4, 'configuration_changed', 'skipped: …'
+         FROM deployments d WHERE d.id = $2",
+    )
+    .bind(skipped)
+    .bind(release)
+    .bind(&key)
+    .bind(request_key(&key))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    s.state()
+        .queue
+        .enqueue(
+            &ImageUpdateDeployJob {
+                deployment_id: DeploymentId::from_uuid(skipped),
+            },
+            EnqueueOptions::new(),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        "the retry to free the digest set",
+        Duration::from_secs(30),
+        || {
+            let pool = db.pool.clone();
+            async move {
+                let (triggered, held): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT (SELECT last_triggered FROM image_update_watches WHERE resource_id = $1),
+                        (SELECT idempotency_key FROM deployments WHERE id = $2)",
+            )
+            .bind(rid)
+            .bind(skipped)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+                triggered.is_none() && held.is_none()
+            }
+        },
+    )
+    .await;
+}
+
+/// Sol R4 K1, what the previous release still does: its housekeeping
+/// takes a guarded request for a finished one and drops its sealed
+/// secrets (its statement at 213fe913, verbatim). Approved afterwards, the
+/// request fails (`invalid_snapshot`) without starting anything, and the
+/// watch forgets the digest set, so the next check asks again.
+#[tokio::test]
+async fn an_image_update_request_pruned_by_the_previous_release_is_asked_again() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, _server, _release, _spec, id, key) =
+        requested_image_update(&s, &o, &db, &org.to_string()).await;
+    let pruned = sqlx::query(
+        "UPDATE deployment_requests SET secrets_ciphertext = NULL
+         WHERE secrets_ciphertext IS NOT NULL AND state NOT IN ('pending', 'approved')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(pruned, 1);
+    let decided = expect(
+        &o.post(
+            &format!("/api/v1/deployment-requests/{id}/approve"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(decided["state"], "failed", "{decided}");
+    assert_eq!(decided["blocked_code"], "invalid_snapshot", "{decided}");
+    let (queued, triggered, result): (i64, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM deployments WHERE resource_id = $1 AND state <> 'succeeded'),
+                (SELECT last_triggered FROM image_update_watches WHERE resource_id = $1),
+                (SELECT last_result FROM image_update_watches WHERE resource_id = $1)",
+    )
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
+    assert_eq!(triggered, None, "the digest set is released");
+    assert_eq!(result.as_deref(), Some("skipped"));
+    let kubeify_server::deploy::ops::Outcome::AwaitingApproval { request, created } =
+        start_image_update(&s, rid, &key).await
+    else {
+        panic!("a protected environment asks for approval");
+    };
+    assert!(created);
+    assert_ne!(request.id, id);
+}

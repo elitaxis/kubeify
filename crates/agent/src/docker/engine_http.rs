@@ -32,6 +32,25 @@ pub fn encode(v: &str) -> String {
     out
 }
 
+/// Percent-encodes an image reference for a request path, as the Engine's
+/// router expects it (`/images/<name>/json`): the reference's own
+/// characters (`/`, `:`, `@`) stay, anything else is encoded.
+#[must_use]
+pub fn encode_name(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'/' | b':' | b'@') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The code of an error answer `404 Not Found`.
+pub const NOT_FOUND: &str = "not_found";
+
 /// Bounds on reading an Engine answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Read {
@@ -66,8 +85,8 @@ fn cancelled() -> RuntimeError {
 /// # Errors
 ///
 /// `docker_unavailable` when the Engine cannot be reached or stops
-/// answering; `code` with the Engine's message for an error answer;
-/// `cancelled`.
+/// answering; [`NOT_FOUND`] for a 404, else `code`, with the Engine's
+/// message for an error answer; `cancelled`.
 pub async fn get(
     socket: &str,
     path_and_query: &str,
@@ -124,7 +143,11 @@ pub async fn get(
         .and_then(|v| v["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| String::from_utf8_lossy(&body).trim().to_owned());
     Err(RuntimeError::new(
-        code,
+        if status == http::StatusCode::NOT_FOUND {
+            NOT_FOUND
+        } else {
+            code
+        },
         format!("Docker answered {}: {message}", status.as_u16()),
     ))
 }
@@ -437,5 +460,49 @@ mod tests {
             "%7B%22os%22%3A%22linux%22%2C%22architecture%22%3A%22arm%22%2C%22variant%22%3A%22v7%22%7D"
         );
         assert_eq!(encode("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(
+            encode_name("ghcr.io/o/app:1.2@sha256:abc"),
+            "ghcr.io/o/app:1.2@sha256:abc"
+        );
+        assert_eq!(encode_name("a b?c#d"), "a%20b%3Fc%23d");
+    }
+
+    /// Sol R4 F3: a missing image is told apart from Docker not
+    /// answering (the scan reports `failed` for the first, `unavailable`
+    /// for the second).
+    #[tokio::test]
+    async fn not_found_and_unreachable_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let socket = engine(
+            dir.path(),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 30\r\n\r\n",
+            vec![br#"{"message":"No such image: x"}"#.to_vec()],
+            Duration::ZERO,
+        )
+        .await;
+        let e = get_json::<serde_json::Value>(&socket, "/images/x/json", "scan_failed", &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, NOT_FOUND);
+        assert!(e.message.contains("No such image"), "{}", e.message);
+        // Headers, then the connection drops mid-body.
+        let dir2 = tempfile::tempdir().unwrap();
+        let socket = engine(
+            dir2.path(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n",
+            vec![b"{".to_vec()],
+            Duration::ZERO,
+        )
+        .await;
+        let e = get_json::<serde_json::Value>(&socket, "/version", "scan_failed", &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "docker_unavailable", "{}", e.message);
+        let gone = format!("unix://{}", dir2.path().join("none.sock").display());
+        let e = get_json::<serde_json::Value>(&gone, "/info", "scan_failed", &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "docker_unavailable");
     }
 }

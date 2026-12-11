@@ -189,7 +189,7 @@ pub async fn release<'e>(
            ), q AS (
                UPDATE deployment_requests SET idempotency_key = NULL
                 WHERE resource_id = $1 AND idempotency_key = $3
-                  AND state NOT IN ('pending', 'approved')
+                  AND state NOT IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')
            ), w AS (
                UPDATE image_update_watches SET last_triggered = NULL, updated_at = now()
                 WHERE resource_id = $1 AND last_triggered = $2

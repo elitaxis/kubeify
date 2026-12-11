@@ -686,7 +686,12 @@ the resource's registry credentials) and starts a normal `Deploy` with an
 `image_update` origin when the digest changed. Its deployment (the running
 release re-pinned to the checked digests) runs as a `deploy.image_update`
 job: the same handler as `deploy.run`, under a kind control planes before
-image updates do not claim.
+image updates do not claim. In a protected environment its deployment
+request waits as `pending_guarded` / `approved_guarded` (shown as pending /
+approved), states an older instance's approval endpoint and dispatcher
+never match; a dispatch re-checks the release, the watched tags and the
+running replica count under the resource lock, and a skip releases the
+digest set in the transaction that ends the request or deployment.
 
 ```mermaid
 sequenceDiagram

@@ -645,7 +645,15 @@ pub struct DeploymentRequest {
     /// Not dispatched when the resource is stopped by then (an image
     /// update's request).
     pub only_if_running: bool,
+    /// Stored as `pending_guarded` / `approved_guarded` (an image update's
+    /// request, Sol R4 K1): states the previous release's approval endpoint
+    /// and dispatcher never match. [`Self::state`] reads `pending` /
+    /// `approved` for them.
+    pub guarded: bool,
 }
+
+/// The stored states of open requests (guarded included).
+pub const OPEN_STATES: [&str; 4] = ["pending", "approved", "pending_guarded", "approved_guarded"];
 
 impl DeploymentRequest {
     /// Waiting for approvals or for dispatch.
@@ -714,6 +722,8 @@ pub struct NewDeploymentRequest<'a> {
     pub pending_exposure: Option<&'a Value>,
     /// Not dispatched when the resource is stopped by then.
     pub only_if_running: bool,
+    /// Waits as `pending_guarded` (see [`DeploymentRequest::guarded`]).
+    pub guarded: bool,
 }
 
 /// Inserts a request with the next number (call with the resource locked).
@@ -727,11 +737,12 @@ pub async fn insert_request(
                release_id, source_deployment_id, image, image_digest, config, config_hash,
                secrets_ciphertext, replicas, base_deployment_id, diff, override_freeze, reason,
                idempotency_key, requested_by, requested_label, expires_at, pending_exposure,
-               only_if_running)
+               only_if_running, state)
            VALUES ($1, $2, $3, $4, $5,
                (SELECT COALESCE(MAX(number), 0) + 1 FROM deployment_requests WHERE resource_id = $5),
                $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-               $23, $24, $25, now() + make_interval(secs => $26), $27, $28)"#,
+               $23, $24, $25, now() + make_interval(secs => $26), $27, $28,
+               CASE WHEN $29 THEN 'pending_guarded' ELSE 'pending' END)"#,
         r.id,
         r.org_id as OrgId,
         r.project_id as ProjectId,
@@ -760,6 +771,7 @@ pub async fn insert_request(
         f64::from(r.ttl_seconds),
         r.pending_exposure,
         r.only_if_running,
+        r.guarded,
     )
     .execute(conn)
     .await?;
@@ -775,7 +787,10 @@ pub async fn get_request<'e>(
         DeploymentRequest,
         r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
                   environment_id AS "environment_id: EnvironmentId", resource_id AS "resource_id: ResourceId",
-                  number, trigger, state, required_approvals, approver_role_id, origin,
+                  number, trigger,
+                  CASE state WHEN 'pending_guarded' THEN 'pending'
+                             WHEN 'approved_guarded' THEN 'approved' ELSE state END AS "state!",
+                  required_approvals, approver_role_id, origin,
                   rollback_to AS "rollback_to: DeploymentId", release_id AS "release_id: DeploymentId",
                   source_deployment_id AS "source_deployment_id: DeploymentId", image, image_digest,
                   config, config_hash, secrets_ciphertext, replicas,
@@ -783,7 +798,8 @@ pub async fn get_request<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure, only_if_running
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running,
+                  state IN ('pending_guarded', 'approved_guarded') AS "guarded!"
            FROM deployment_requests WHERE id = $1"#,
         id,
     )
@@ -823,7 +839,8 @@ pub async fn request_by_key<'e>(
 pub async fn release_request_key<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
         r#"UPDATE deployment_requests SET idempotency_key = NULL
-           WHERE id = $1 AND state NOT IN ('pending', 'approved')"#,
+           WHERE id = $1
+             AND state NOT IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')"#,
         id,
     )
     .execute(e)
@@ -838,7 +855,8 @@ pub async fn release_request_key<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result
 pub async fn prune_request_secrets<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
     Ok(sqlx::query!(
         r#"UPDATE deployment_requests SET secrets_ciphertext = NULL
-           WHERE secrets_ciphertext IS NOT NULL AND state NOT IN ('pending', 'approved')"#,
+           WHERE secrets_ciphertext IS NOT NULL
+             AND state NOT IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')"#,
     )
     .execute(e)
     .await?
@@ -870,7 +888,10 @@ pub async fn list_requests<'e>(
         DeploymentRequest,
         r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
                   environment_id AS "environment_id: EnvironmentId", resource_id AS "resource_id: ResourceId",
-                  number, trigger, state, required_approvals, approver_role_id, origin,
+                  number, trigger,
+                  CASE state WHEN 'pending_guarded' THEN 'pending'
+                             WHEN 'approved_guarded' THEN 'approved' ELSE state END AS "state!",
+                  required_approvals, approver_role_id, origin,
                   rollback_to AS "rollback_to: DeploymentId", release_id AS "release_id: DeploymentId",
                   source_deployment_id AS "source_deployment_id: DeploymentId", image, image_digest,
                   config, config_hash, NULL::bytea AS "secrets_ciphertext?", replicas,
@@ -878,13 +899,16 @@ pub async fn list_requests<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message, pending_exposure, only_if_running
+                  superseded_by, error_code, error_message, pending_exposure, only_if_running,
+                  state IN ('pending_guarded', 'approved_guarded') AS "guarded!"
            FROM deployment_requests
            WHERE org_id = $1
              AND ($2::uuid IS NULL OR project_id = $2)
              AND ($3::uuid IS NULL OR environment_id = $3)
              AND ($4::uuid IS NULL OR resource_id = $4)
-             AND (cardinality($5::text[]) = 0 OR state = ANY($5))
+             AND (cardinality($5::text[]) = 0
+                  OR CASE state WHEN 'pending_guarded' THEN 'pending'
+                                WHEN 'approved_guarded' THEN 'approved' ELSE state END = ANY($5))
            ORDER BY created_at DESC, id DESC
            LIMIT $6"#,
         org as OrgId,
@@ -938,7 +962,7 @@ pub async fn awaiting_decision<'e>(
                   dr.approver_role_id, dr.requested_by AS "requested_by: UserId"
            FROM deployment_requests dr
            JOIN resources r ON r.id = dr.resource_id
-           WHERE dr.org_id = $1 AND dr.state = 'pending'
+           WHERE dr.org_id = $1 AND dr.state IN ('pending', 'pending_guarded')
              AND dr.requested_by IS DISTINCT FROM $2
              AND NOT EXISTS (SELECT 1 FROM deployment_approvals a
                              WHERE a.request_id = dr.id AND a.user_id = $2)
@@ -959,7 +983,8 @@ pub async fn open_requests<'e>(
 ) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT id FROM deployment_requests
-           WHERE resource_id = $1 AND state IN ('pending', 'approved')
+           WHERE resource_id = $1
+             AND state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')
            ORDER BY created_at, id"#,
         resource as ResourceId,
     )
@@ -971,7 +996,8 @@ pub async fn open_requests<'e>(
 pub async fn due_expired<'e>(e: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT id FROM deployment_requests
-           WHERE state IN ('pending', 'approved') AND expires_at <= now()
+           WHERE state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')
+             AND expires_at <= now()
            ORDER BY expires_at LIMIT $1"#,
         limit,
     )
@@ -986,7 +1012,7 @@ pub async fn approved_waiting<'e>(
 ) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT id FROM deployment_requests
-           WHERE state = 'approved' AND expires_at > now()
+           WHERE state IN ('approved', 'approved_guarded') AND expires_at > now()
            ORDER BY decided_at NULLS FIRST, created_at LIMIT $1"#,
         limit,
     )
@@ -995,7 +1021,8 @@ pub async fn approved_waiting<'e>(
 }
 
 /// Moves a request to a decided state (`approved`, `rejected`,
-/// `cancelled`, `expired`, `superseded`) if it is still open.
+/// `cancelled`, `expired`, `superseded`) if it is still open (an approved
+/// guarded request stays guarded: `approved_guarded`).
 pub async fn decide_request(
     conn: &mut PgConnection,
     id: Uuid,
@@ -1007,9 +1034,12 @@ pub async fn decide_request(
     let (user, label) = by.map_or((None, None), |(u, l)| (u, Some(l)));
     let n = sqlx::query!(
         r#"UPDATE deployment_requests
-           SET state = $2, decided_at = now(), decided_by = $3, decided_label = $4,
+           SET state = CASE WHEN $2 = 'approved' AND state = 'pending_guarded'
+                            THEN 'approved_guarded' ELSE $2 END,
+               decided_at = now(), decided_by = $3, decided_label = $4,
                decision_reason = $5, superseded_by = $6
-           WHERE id = $1 AND state IN ('pending', 'approved')"#,
+           WHERE id = $1
+             AND state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')"#,
         id,
         state,
         user as Option<UserId>,
@@ -1034,7 +1064,7 @@ pub async fn mark_dispatched(
     let n = sqlx::query!(
         r#"UPDATE deployment_requests
            SET state = 'dispatched', deployment_id = $2, error_code = NULL, error_message = NULL
-           WHERE id = $1 AND state = 'approved'"#,
+           WHERE id = $1 AND state IN ('approved', 'approved_guarded')"#,
         id,
         deployment as DeploymentId,
     )
@@ -1065,7 +1095,7 @@ pub async fn mark_stale(
     let n = sqlx::query!(
         r#"UPDATE deployment_requests
            SET state = 'stale', error_code = $2, error_message = $3
-           WHERE id = $1 AND state = 'approved'"#,
+           WHERE id = $1 AND state IN ('approved', 'approved_guarded')"#,
         id,
         code,
         message,
@@ -1089,7 +1119,7 @@ pub async fn note_dispatch(
         r#"UPDATE deployment_requests
            SET error_code = $2, error_message = $3,
                state = CASE WHEN $4 THEN 'failed' ELSE state END
-           WHERE id = $1 AND state = 'approved'"#,
+           WHERE id = $1 AND state IN ('approved', 'approved_guarded')"#,
         id,
         code,
         message,

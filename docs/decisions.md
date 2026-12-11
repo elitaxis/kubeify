@@ -2500,10 +2500,29 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   control planes before image updates do not claim: their `deploy.run`
   worker knows nothing of the pins and would pull the tag (or rebuild a
   stack) during a rolling upgrade; deployments started when a request is
-  approved use it too. It runs the **replicas running now** (Sol review R3
+  approved use it too. Its deployment request waits as `pending_guarded`,
+  then `approved_guarded` (Sol review R4 K1; migration
+  `20280128120000`), states the previous release's approval endpoint
+  (which decides `pending` requests only) and housekeeping dispatcher
+  (which starts `approved` ones only, through `deploy.run`) never match;
+  the API, the UI and notifications show them as `pending` / `approved`,
+  and only upgraded instances approve, start, expire or cancel one. Like
+  `queued_guarded` host runs (n70), this release writes the states at
+  once. During a rolling upgrade the previous release still lists such a
+  request under its stored state and its housekeeping, seeing a finished
+  request, drops its sealed secrets (the request then fails at dispatch,
+  `invalid_snapshot`, and is asked for again by the next check) and may
+  free its idempotency key: neither starts anything. A test runs the
+  previous release's approval and dispatch statements (213fe913) against
+  a guarded request. It runs the **replicas running now** (Sol review R3
   B3): those of the resource's latest successful deployment that ran
   containers (the release, or a completed scale, restart or start of it),
-  never a count saved but not deployed. At start, when an approved request
+  never a count saved but not deployed; a request also checks this when
+  it is dispatched, under the resource lock (Sol review R4 L1): a scale
+  completed while it waited for approval makes it `stale`
+  (`replicas_changed`, "skipped" on the watch, the digest set released),
+  never a deploy that puts the old count back, and the next check asks
+  again with the count running then. At start, when an approved request
   is dispatched and again when the deploy job runs, one check applies (Sol
   review R3 F1): the release it was made from must still be **the**
   current release (a redeploy of the same snapshot is another release) and
@@ -2513,7 +2532,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   release keeps running, the watch shows **skipped**, and the digest set
   is released: the watch forgets it was started and the skipped request's
   or deployment's idempotency key is freed, so the next check starts it
-  again against the release running then. An
+  again against the release running then. The release, the watch's
+  "skipped" and the key happen in the transaction that ends the deployment
+  or request, and only when that transaction ended it (Sol review R4 L2):
+  a crash in between cannot leave the digest set marked as rolled out; a
+  retried deploy job that finds its deployment already skipped and still
+  holding its key frees it. An
   image update's deployment request keeps `only_if_running`: dispatched
   after approval onto a resource stopped meanwhile, it is not started; the
   request goes `stale` (`resource_stopped`, audited
@@ -2771,13 +2795,17 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     are per image digest and server (`image_scan_targets`, which point at
     the results, `image_vuln_scans` by `scan_key`); a resource shows what
     its server's latest scan of each image found.
-  - **Engine reads are bounded** (Sol review R3 F3): JSON answers at most
-    8 MiB, error messages cut at 64 KiB, every part of an answer within
+  - **Engine reads are bounded** (Sol review R3 F3, R4 F3): every Engine
+    answer a scan reads (the image inspections, `/version`, `/info`) comes
+    through one client: JSON answers at most 8 MiB, error messages cut at
+    64 KiB, the answer's headers within 60 s and every later part within
     60 s, all of it stopped on cancellation. An image export writes at
     most twice the image's size plus 1 GiB (or the command's
     `export_max_bytes`) and stops when Docker sends nothing for 60 s; the
-    partial archive is removed. Docker not answering (or not in time) is
-    `unavailable`, not a failed image.
+    partial archive is removed. Docker not answering (or not in time),
+    also for the first inspection of an image, is `unavailable`
+    (`docker_unavailable`), not a failed image; an image the Engine does
+    not have (404) is `failed`.
   - **Limits.** One scan at a time per server (the agent's lock and the
     control plane's per-server queue), at most four images per command,
     1 CPU, 2 GiB memory and a quarter of the default CPU weight, so
@@ -2815,7 +2843,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     installed, fixed version, ID, title, advisory link), most severe first
     and fixable first within a severity. A vulnerability counts once per
     image even when several packages carry it; it is fixable when any of
-    them has a fixed version. A rescan replaces the row. Images no current
+    them has a fixed version. A rescan replaces the row, **unless its
+    vulnerability database is older** than the stored results' (Sol review
+    R4 L6): servers refresh their databases independently, and a lagging
+    one could otherwise bring back fixed findings, hide new ones and reset
+    what resources were told. The agent reports the database's build time
+    (`trivy version --format json`, `VulnerabilityDB.UpdatedAt`) with every
+    batch; a result is stored when its database is as new or newer
+    (results of an unknown database age never replace dated ones), and an
+    ignored one changes nothing but its server's target state (logged).
+    Announcements (below) follow only a stored result. Images no current
     release runs are deleted 30 days after their last scan (a rollback
     target scanned again on deploy), and results nothing points at with
     them, so the tables follow what runs, not history.

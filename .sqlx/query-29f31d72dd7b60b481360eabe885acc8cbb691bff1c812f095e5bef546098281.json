@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployment_requests\n           SET state = CASE WHEN $2 = 'approved' AND state = 'pending_guarded'\n                            THEN 'approved_guarded' ELSE $2 END,\n               decided_at = now(), decided_by = $3, decided_label = $4,\n               decision_reason = $5, superseded_by = $6\n           WHERE id = $1\n             AND state IN ('pending', 'approved', 'pending_guarded', 'approved_guarded')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29f31d72dd7b60b481360eabe885acc8cbb691bff1c812f095e5bef546098281"
+}
