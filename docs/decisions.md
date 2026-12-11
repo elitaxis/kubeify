@@ -2593,13 +2593,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     **write deadline**, the open window's end (none for a person's run
     started outside a window). The deadline bounds the **start of the
     actual change** (Sol R3 P1): the agent resolves the transaction, saves
-    rollback packages, then takes the package manager's lock (apt: it holds
-    dpkg's `lock-frontend` itself, and its apt commands run with apt's own
-    locking off, so apt never waits for a lock after the check; dnf: rpm's
-    lock cannot be held across dnf, so the agent waits until it is free),
-    checks that the drain can run and nothing was cancelled, checks the
-    deadline, and only then reports `write_started` and begins (drain,
-    packages). A lock still held by another program at the deadline, a
+    rollback packages, **downloads the transaction's packages into the
+    package manager's cache** (apt `--download-only`, dnf `install
+    --downloadonly`; Sol R4 P1), then takes the package manager's lock
+    (apt: it holds dpkg's `lock-frontend` itself, and its apt commands run
+    with apt's own locking off, so apt never waits for a lock after the
+    check; dnf: rpm's lock cannot be held across dnf, so the agent waits
+    until it is free), checks dpkg's state and that the installed packages
+    did not change (below), checks that the drain can run and nothing was
+    cancelled, checks the deadline, and only then reports `write_started`
+    and begins (drain, packages). The install reads the cache only (apt
+    `--no-download`, dnf `-C`), so no download happens after the deadline
+    check. *Residual*: dnf only saw rpm's lock free and cannot hold it, so
+    another rpm client can still start between the check and dnf's own
+    lock (dnf then waits for it); a package the repository changed between
+    the download and the install is not in the cache, so the install fails
+    before changing anything rather than fetching it; dnf 4 may still read
+    a local (`file://`) repository under `-C`, which is not a download. A lock still held by another program at the deadline, a
     deadline passed while waiting, or a cancellation before that point
     answers `window_closed` / `cancelled` with the host untouched and
     `write_started` never recorded; the run is cancelled the same way.
@@ -2644,7 +2654,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Removals and exact rollbacks** (Sol R3 B2, P2). The resolved
     transaction can remove packages (an obsoleting or conflicting
     package). An **automatic run refuses any removal** before any change
-    (`removal_refused`; a `replacing` row of a package the transaction
+    (except an older kernel pruned past `installonly_limit`, below;
+    `removal_refused`; a `replacing` row of a package the transaction
     also installs is its old version, not a removal). A person's run lists
     the removals in its log and goes ahead only when the agent saved a
     package file of every removed package's installed version
@@ -2673,6 +2684,64 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     missing now (it is not rejected as "not installed"). A resumed apply
     reports and restores against its first attempt's snapshot (kept with
     the run's saved packages for 7 days).
+  - **The baseline is taken under the lock** (Sol R4 K2). The agent
+    snapshots the installed packages, resolves its transaction, saves and
+    downloads, then takes the package manager's lock and snapshots again:
+    when anything changed in between (`unattended-upgrades`, a person's
+    `apt upgrade`), it releases the lock and resolves again, at most three
+    times in all, then fails `state_changed` with the host untouched. The
+    snapshot taken under the lock by the attempt that writes is the
+    rollback baseline (saved with the run only once it reports
+    `write_started`), so a rollback never attributes another program's
+    update to this run and never undoes it.
+  - **Installed state is a set of versions** (Sol R4 K3). Per name and
+    architecture the snapshot holds every installed version: install-only
+    RPMs (kernels, `installonly_limit`) have several. A transaction's
+    `Removing` rows — including a kernel dnf prunes past the limit — are
+    removals; a `replacing` row is the old version of a package the
+    transaction installs (an upgrade) unless nothing installs that package
+    (obsoleted: a removal). Changes are reported per version for such a
+    package (`from` only: removed; `to` only: added), the control plane's
+    `restore` carries both the earlier and the updated version, and the
+    rollback puts a pruned kernel back beside the others and removes the
+    new one; verification compares the sets. Only the versions a
+    transaction replaces or removes are saved (not every installed
+    kernel). An automatic run may remove exactly one kind of package: an
+    older kernel pruned past `installonly_limit` (otherwise every kernel
+    security update on an RHEL-family host at its default limit would be
+    refused); like any removal it needs that kernel's package file saved
+    first (`removal_unrestorable` otherwise; repositories that dropped the
+    old kernel make the update a person's job).
+  - **dpkg states** (Sol R4 K4). Only a fully installed package (`ii`, or
+    held `hi`, without the reinstall-required flag) counts as installed at
+    its version; half-installed, unpacked, half-configured or
+    triggers-pending packages are listed with their state, so a restore
+    that unpacked the old version but failed to configure it is
+    `rollback_incomplete`, never `rolled_back`. Held packages stay in the
+    snapshot. Because apt runs with its own locking off under the agent's
+    lock, which also skips apt's "dpkg was interrupted" check, the agent
+    checks under the lock itself: a journal in `/var/lib/dpkg/updates/` or
+    anything `dpkg --audit` lists refuses the update (`dpkg_interrupted`,
+    host untouched; run `dpkg --configure -a`), and a restore is not
+    attempted while the journal is pending. apt's `Conf` rows are read
+    with the rest of the simulation: one for a package the transaction
+    does not install (left unpacked earlier) refuses it
+    (`transaction_unexpected`), and in a restore it is an extra change.
+  - **One restore transaction** (Sol R4 L5). Install (an exact version: a
+    saved file or the repository's), downgrade and removal are resolved
+    together: apt in one `apt-get install` (`NAME=VER` / files, `NAME-`);
+    dnf 4 through a `dnf shell` script (`install …`, `remove …`, `run`),
+    dnf 5 through `dnf do --action=install … --action=remove …`, both with
+    `installonly_limit=0` so nothing is pruned (checked in AlmaLinux 9
+    and Fedora 42 containers with a package at its install-only limit).
+    The simulated transaction must do exactly the plan — each install at
+    its version and architecture, each removal, a `replacing` row only for
+    the old version of a package put back, `Conf` only for a package put
+    back — or nothing runs.
+  - **Process groups.** Package-manager processes run in their own
+    process group; a command that exceeds its own timeout (45 minutes for
+    a package operation) is killed with the whole group, so no maintainer
+    script keeps running on its own.
   - **Agents and rolling upgrades** (Sol R2 #1). The safeguards above need
     agent support, advertised as the capability `host_update_guarded`; an
     older agent ignores the new command fields. Automatic runs start only
@@ -2702,6 +2771,20 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     older leader may start one as a `host_update.run` job, which an older
     worker runs with the older release's safeguards — the ones that
     release offered when the person confirmed the plan.
+    **Downgrading the control plane** (Sol R4 L3): a `queued_guarded` row
+    is invisible to the previous release's scheduler and cancel path, but
+    its entry in the unique index still keeps that release from queueing
+    any run on the server. Before rolling back to a release without it,
+    turn automatic security updates off and cancel the waiting automatic
+    runs; when the older release already runs, cancel them in SQL (`UPDATE
+    host_update_runs SET state = 'cancelled', cancel_requested_at =
+    coalesce(cancel_requested_at, now()), finished_at = now(), error_code
+    = 'downgraded' WHERE state = 'queued_guarded'`; such a run never
+    changed the host). Both are in `docs/install.md` (Rollback). The
+    migration builds its two partial indexes in its transaction, not
+    `CONCURRENTLY`: `host_update_runs` holds one row per update or reboot
+    run (hundreds, not millions), so the build holds the table's lock for
+    milliseconds, and only host-maintenance writers wait.
   - **Once per set.** The run's package set (names and target versions) is
     recorded per server; a set that was tried (failed, rolled back,
     cancelled) is not tried again automatically, so a broken update does

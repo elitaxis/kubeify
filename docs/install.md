@@ -1387,6 +1387,46 @@ a known single host; `--force --reason "…"` overrides (audited when the
 control plane answers). A down control plane therefore needs `--force
 --reason "…"`.
 
+**Rolling back past automatic security updates.** Automatic host updates
+wait to start in the run state `queued_guarded`, which releases before
+automatic security updates (1.2 and earlier) do not know: they never start
+such a run, cannot cancel it, and its row keeps them from queueing any
+other update or reboot on that server (decision n70). Before `kubeify
+rollback` (or a rolling downgrade of several control-plane hosts) to such
+a release:
+
+1. turn automatic security updates off — Settings → Security updates, and
+   any server or cluster that turns them on for itself
+   (`PUT /host-maintenance/policy` `{"auto_security_updates": false}`,
+   `PUT /servers/{id}/maintenance-policy`,
+   `PUT /clusters/{id}/maintenance-policy`) — so no new run is queued;
+2. cancel the automatic runs still waiting: on each server's Updates tab
+   (`POST /servers/{id}/updates/runs/{run}/cancel`), or with the statement
+   below, which touches only them (a person's waiting runs can stay: the
+   older release runs those);
+3. then roll back.
+
+If the older release is already running, cancel them in the database
+(bundled Postgres; with an external database, run the statement with
+`psql` against it):
+
+```sh
+docker exec -i kubeify-postgres psql -U kubeify kubeify <<'SQL'
+UPDATE host_update_runs
+   SET state = 'cancelled',
+       cancel_requested_at = coalesce(cancel_requested_at, now()),
+       finished_at = now(),
+       error_code = 'downgraded',
+       error_message = 'cancelled for a rollback to a release without guarded runs'
+ WHERE state = 'queued_guarded';
+SQL
+```
+
+Such a run never changed the host (a run that began is `running`), so
+cancelling it loses nothing: its packages are offered again by detection.
+Once the newer release runs again, automatic updates can be turned back
+on.
+
 **Several control-plane hosts.** Each host is updated in turn; a host's
 update checks only that host's own agent. Contract migrations run once
 every control-plane host and instance runs the new release; the control
