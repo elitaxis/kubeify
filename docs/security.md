@@ -2427,10 +2427,43 @@ What changes in exposure:
   Cloudflare's. `cloudflare_origin.rs` checks the direct, forwarded and
   passed-through paths, the forged headers and per-visitor rate limits
   against real Traefik. Residual risk: anyone can reach the origin from
-  Cloudflare's network (Workers) with headers of their choice; until
-  Authenticated Origin Pulls (planned for phase B, n78) require Cloudflare's
-  client certificate, an allowlist behind Cloudflare is only as strong as
-  Cloudflare's own `X-Forwarded-For`.
+  Cloudflare's network (Workers) with headers of their choice; an
+  allowlist behind Cloudflare is only as strong as Cloudflare's own
+  `X-Forwarded-For` (Authenticated Origin Pulls, below, prove the
+  connection is Cloudflare's, not whose request it carries).
+- **Managed Cloudflare records, origin certificates and origin pulls
+  (n78).** Kubeify changes only DNS records it created (stored IDs and its
+  `Managed by Kubeify` comment, A/AAAA/CNAME only); another record at a
+  name blocks the name (`conflict`) until someone with `domain:manage` (an
+  org's name) or instance settings (the instance's) takes it over,
+  audited. Every record change is audited as a system entry
+  (`cloudflare.dns.sync`, `.remove`). An org's names are managed only with
+  that org's connections (the instance's only under the instance's
+  wildcard base), so one org cannot make another's or the instance's
+  token write records. Records are deleted only for names that are gone
+  while their zone is still listed by their connection: a token that
+  stops working or a zone listing that comes back empty never removes
+  records. Kubeify's configuration rules (`ref kubeify_ssl_strict_*`) are
+  changed one at a time through the rule endpoints; other rules in the
+  `http_config_settings` entry point and the zone's own SSL mode are never
+  touched. Origin CA private keys are generated on the control plane and
+  sealed with the owner's data key like every certificate key; Cloudflare
+  only receives the CSR; certificates no proxied name needs are revoked.
+  An Origin CA certificate is only trusted by Cloudflare, so it never
+  serves a name that is not proxied (a DNS only name, or one leaving the
+  proxy, gets Let's Encrypt first). Authenticated Origin Pulls: the zone's
+  global `tls_client_auth` is turned on, and each edge requires a client
+  certificate signed by Cloudflare's origin-pull CA
+  (`origin-pull.cloudflare.net`, built in, `cloudflare.origin_pull_ca_file`
+  to replace it) for the names it terminates that Cloudflare proxies, by
+  SNI: a direct connection to such a name (bypassing Cloudflare) fails the
+  TLS handshake, while grey-cloud names on the same edge, passthrough to
+  their owner (which checks end to end) and the panel are unaffected.
+  Cloudflare's global certificate is shared by every Cloudflare customer:
+  it proves the connection comes from Cloudflare, not from this account
+  (per-zone certificates are a possible follow-up). Not covered: wildcard
+  routes (`HostRegexp` carries no per-host TLS options) and the panel
+  domain (installer's Traefik).
 - **Named middlewares (n61) and HTTPS backends (n62).** Typed fields only,
   validated in the API and again by the agent; no raw Traefik options and no
   template characters reach a file. A forward-auth address must be an

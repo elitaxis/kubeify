@@ -708,7 +708,9 @@ through `prod.example.com`:
    app domain → `CNAME prod.example.com`. Cloudflare's proxy (orange cloud)
    is fine: Cloudflare connects with the app's name as SNI, which is all
    the edges need; keep Cloudflare's SSL mode at *Full (strict)* once the
-   certificates are issued.
+   certificates are issued. With a [Cloudflare connection](#cloudflare)
+   holding the zone, Kubeify creates and maintains all of these records
+   itself (and the per-name SSL settings).
 2. *Settings → Instance → Domains → Ingress*: keep *Route from any server*
    on and set *Ingress host name* to `prod.example.com`. Domain dialogs then
    say "CNAME to prod.example.com", and the DNS check accepts names that
@@ -919,11 +921,12 @@ keeps its self-signed certificate.
 
 Two parts: a **Cloudflare connection** (an API token) that Kubeify uses for
 every zone the token can see, and **origin protection**, which hides your
-servers' addresses behind Cloudflare's proxy. Today the connection gives
-DNS-01 certificates (wildcards) in those zones; proxied DNS records,
-Cloudflare origin certificates, per-host SSL rules and customer domains
-(Cloudflare for SaaS) build on the same connection as they arrive. Origin
-protection works with or without a connection.
+servers' addresses behind Cloudflare's proxy. With a connection Kubeify
+keeps your domains' DNS records itself — proxied through Cloudflare where
+it can, with a Cloudflare origin certificate and SSL Full (strict) for each
+of those names — and validates wildcard certificates (DNS-01) in those
+zones; customer domains (Cloudflare for SaaS) build on the same connection.
+Origin protection works with or without a connection.
 
 ### Connecting Cloudflare
 
@@ -965,6 +968,70 @@ provider into a connection with the same name, owner, token and zones; no
 action needed. Its first check (within a day, or *Check now*) lists its
 zones and permissions. Certificates that named the provider keep using it.
 
+### Managed DNS records, origin certificates and per-host SSL
+
+Once a connection holds a zone, every name in it gets its DNS record from
+Kubeify within seconds ([n78](decisions.md#n78)): app and compose domains
+(and their www aliases), public databases' domains, the panel domain, the
+ingress host name and, with route from any server, one wildcard record for
+the generated names. An organization's names use its own connections; the
+instance's names (panel domain, ingress host name, generated names'
+wildcard) use instance connections. *Settings → Cloudflare* lists every
+managed name with its state and records, and each zone's SSL rules and
+authenticated origin pulls; the Domains tab shows the state of each domain
+in its DNS column.
+
+- **Proxied by default.** A name in a connected zone is proxied (orange
+  cloud) when Cloudflare's free certificate covers it: the zone itself and
+  one level below it (`app.example.com`). Deeper names
+  (`a.b.example.com`) stay DNS only, since proxying them needs Cloudflare's
+  Advanced Certificate Manager; choose *Proxied* in the domain's dialog if
+  you have it. Database domains are always DNS only. The ingress host name
+  is DNS only unless you choose otherwise (*Settings → Cloudflare*, instance):
+  names outside your Cloudflare account may point at it.
+- **What a proxied name gets.** Its record points at your servers (a CNAME
+  to the ingress host name in the same zone, otherwise their addresses), a
+  **Cloudflare Origin CA certificate** (the key never leaves Kubeify;
+  15-year validity by default, renewed and revoked automatically), and
+  **SSL Full (strict) for that name only**: Kubeify adds its own
+  configuration rules (`kubeify_ssl_strict_…`) and never changes the zone's
+  SSL mode or rules someone else made. The record turns orange only after
+  the rule and the certificate are in place, so the name never answers with
+  an error in between.
+- **Authenticated origin pulls.** Kubeify turns on Cloudflare's
+  authenticated origin pulls for zones with proxied names, and your servers
+  then accept HTTPS connections for those names only from Cloudflare (it
+  presents a client certificate only Cloudflare has). Names that are not
+  proxied, on the same server, are unaffected. Turn it off with
+  `cloudflare.authenticated_origin_pulls = false`; the CA Kubeify checks
+  against is Cloudflare's `origin-pull.cloudflare.net` (built in, valid until
+  November 2029; `cloudflare.origin_pull_ca_file` replaces it).
+- **Turning the proxy off** for a name (*DNS only* in its dialog) first gets
+  it a Let's Encrypt certificate and stops requiring Cloudflare's client
+  certificate, then turns the cloud grey; the name says "Turning the proxy
+  off" meanwhile.
+- **Records Kubeify didn't create.** If a name already has an A, AAAA or
+  CNAME record you made, Kubeify leaves it alone and the domain shows
+  "Records Kubeify didn't create" with *Take over records* (audited): then
+  Kubeify rewrites them to point at your servers. Kubeify never touches
+  other records (TXT, MX, …) or other names.
+- **Removing a domain** removes Kubeify's records for it. Turning off
+  *Manage DNS records* on a connection (or disconnecting it) keeps every
+  record as it is; Kubeify just stops updating them.
+- **Missing permissions** are named on each domain: without *DNS Edit*
+  nothing is created; without *SSL and Certificates Edit* names get Let's
+  Encrypt certificates; without *Config Rules Edit* names stay DNS only
+  (unless the zone's own SSL mode is already Full or Full (strict)); without
+  *Zone Settings Edit* there are no authenticated origin pulls.
+- **Upgrading from a Cloudflare DNS provider**: the migrated connection does
+  not manage records until you turn on *Manage DNS records* on it, so the
+  upgrade itself changes nothing in your zones.
+
+Configuration: `cloudflare.dns_interval` (60s; changes apply at once),
+`cloudflare.authenticated_origin_pulls` (true),
+`cloudflare.origin_pull_ca_file`, `cloudflare.origin_ca_validity_days`
+(5475; 7, 30, 90, 365, 730, 1095 or 5475).
+
 **Cloudflare's addresses.** The control plane fetches Cloudflare's edge
 address ranges (`api.cloudflare.com/client/v4/ips`, no token) once a day
 and falls back to a built-in list (a fetched list is used only when every
@@ -987,9 +1054,12 @@ With Cloudflare's proxy (orange cloud) in front of your names, visitors see
 Cloudflare's addresses, not your servers'. Two things make that hold
 ([n77](decisions.md#n77)):
 
-1. **Tell Kubeify the instance is behind Cloudflare.** *Settings → Domains
-   → Behind Cloudflare* (`PUT /api/v1/instance/routing`
-   `{"behind_cloudflare": true}`). Every server's edge then trusts
+1. **Kubeify knows the instance is behind Cloudflare** as soon as a record
+   it manages through a connection is proxied (see above). If you keep your
+   DNS at Cloudflare yourself, turn on *Settings → Domains → Behind
+   Cloudflare* (`PUT /api/v1/instance/routing` `{"behind_cloudflare":
+   true}`): every name Kubeify does not manage then counts as proxied.
+   Every server's edge then trusts
    `X-Forwarded-For` from Cloudflare's address ranges only, so IP
    allowlists, rate limits (a domain's own and named middlewares) and your
    apps see the visitor, not Cloudflare; a client that does not come from
@@ -1034,9 +1104,11 @@ another join port; the edge then owns 443. The join and dashboard ports
 still reveal the host, so put apps that must stay hidden on other servers.
 
 **Limits.** Anyone can send requests from Cloudflare's network (Cloudflare
-Workers) with headers of their choice, so until Authenticated Origin Pulls
-are in place an IP allowlist behind Cloudflare is only as strong as
-Cloudflare's own `X-Forwarded-For`. Kubernetes environments' ingress does
+Workers) with headers of their choice; authenticated origin pulls (above)
+prove a connection comes from Cloudflare, not from whom, so an IP allowlist
+behind Cloudflare is only as strong as Cloudflare's own `X-Forwarded-For`.
+Authenticated origin pulls are not checked for wildcard domains
+(`*.example.com` routes) or the panel domain. Kubernetes environments' ingress does
 not trust Cloudflare's headers yet (allowlists there see Cloudflare's
 addresses), and Kubernetes nodes' 80/443 are never restricted. Cloudflare's
 ranges are the ones described under

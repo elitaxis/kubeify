@@ -123,7 +123,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `clusters`, `kube_access` | **Phase 6**: Kubernetes clusters (provisioned k3s, imports, nodes, upgrades, Kubeify's cluster installs, the `clusters` health leader) and the one way to a `kube::Client` (see [Kubernetes clusters](#kubernetes-clusters-phase-6-clusters-half)) |
 | `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Route 53/RFC 2136 and Cloudflare connections, with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
-| `cloudflare` | **n76**: Cloudflare connections (one API token per org or instance): the API client (`client`: token verification, accounts, zones, DNS records, Origin CA, rulesets, zone settings, custom hostnames, `/ips`), the per-zone capability check (`check`), sealing, daily re-checks and alerts (`connections`, `cloudflare` leader), DNS-01 through a connection (`dns01`), Cloudflare's address ranges (`ranges`), the "create token" links (`setup`). See [Cloudflare connections](#cloudflare-connections-n76) |
+| `cloudflare` | **n76**: Cloudflare connections (one API token per org or instance): the API client (`client`: token verification, accounts, zones, DNS records, Origin CA, rulesets, zone settings, custom hostnames, `/ips`), the per-zone capability check (`check`), sealing, daily re-checks and alerts (`connections`, `cloudflare` leader), DNS-01 through a connection (`dns01`), Cloudflare's address ranges (`ranges`), the "create token" links (`setup`); **n78**: managed DNS records, per-host SSL rules and Authenticated Origin Pulls (`plan` pure, `dns` leader `cloudflare_dns`), the proxied-names view routing and certificates read (`proxied`), Origin CA certificates (`origin_ca`). See [Cloudflare connections](#cloudflare-connections-n76) and [Managed DNS records](#managed-dns-records-n78) |
 | `routing` | **Phase 5**: domains, redirects, middlewares, generated and preview names, the per-server routing documents for each edge |
 | `github` | **Phase 4**: GitHub Apps (manifest flow), installations, webhooks, auto-deploys, pull request previews, commit statuses |
 | `k8s` | **Phase 6**: the Kubernetes renderer, server-side apply, override patches, the reconciler |
@@ -1651,10 +1651,13 @@ published ports; installs already list 80/443.
 
 ```text
  routing_settings.behind_cloudflare ─┐   routing::origin::cloudflare_ranges (state.cloudflare_ranges:
- servers.cloudflare_only ────────────┤       the n76 list; NOTIFY kubeify_cloudflare_ips → ranges_changed → kick_all)
+   or a managed record proxied (n78) │       the n76 list; NOTIFY kubeify_cloudflare_ips → ranges_changed → kick_all)
+ servers.cloudflare_only ────────────┤
  the document's names (own, forwarded,│
-   panel), proxied? (name_proxied)  ──┴─▶ origin::plan ─▶ ServerRouting.cloudflare
-                                                         { ranges, firewall_only }
+   panel), proxied? (name_proxied:   │
+   managed record's state, n78)    ──┴─▶ origin::plan ─▶ ServerRouting.cloudflare
+                                                         { ranges, firewall_only,
+                                                           client_auth, origin_pull_ca (n78) }
  agent: edge static args  --entrypoints.{web,websecure,meshsecure}.forwardedheaders.trustedips
         edge routers      d-<id>-tls / -web (… && !ClientIP(cf), strip CF-Connecting-IP …)
                           d-<id>-tls-cf / -web-cf (… && ClientIP(cf), sanitize X-Forwarded-*,
@@ -2002,9 +2005,9 @@ action).
    capability results, status, last check, alerts sent)
         │                    │                         │
         ▼                    ▼                         ▼
-   DNS-01 (certs::acme   leader `cloudflare`:       later phases: managed DNS
-   Dns01Source)          daily re-check, alerts,    records, Origin CA, per-host
-                         /ips → cloudflare_ip_ranges SSL rules, custom hostnames
+   DNS-01 (certs::acme   leader `cloudflare`:       managed DNS records, Origin
+   Dns01Source)          daily re-check, alerts,    CA, per-host SSL rules, AOP
+                         /ips → cloudflare_ip_ranges (n78, below); custom hostnames
 ```
 
 **Data** (`20280201120000_cloudflare_connections.sql`):
@@ -2087,6 +2090,64 @@ change nothing), write-only and sealed tokens, permissions, audit, failing
 and expiring alerts (once each), the DNS provider API bridge, DNS-01
 through a connection, both migration halves and resealing, the ranges
 refresh.
+
+## Managed DNS records (n78)
+
+```text
+ domains (+ www aliases, public databases), panel domain, ingress host name,
+ generated names' wildcard ─▶ cloudflare::dns::wanted ─▶ plan::pick_zone (owner's connections,
+   │                                                     manage_dns on, longest zone)
+   │ routing::kick / kick_all ─▶ wake (CloudflareDns)    plan::proxied (auto: Universal SSL covers it)
+   ▼                                                     plan::records (CNAME to the ingress name, or A/AAAA)
+ leader `cloudflare_dns` pass (cloudflare.dns_interval, on wake)
+   upsert cloudflare_dns_names (wanted: proxied, records, cert_mode)
+   names gone ─▶ delete Kubeify's records (zone still listed) / forget
+   per zone: tls_client_auth on ─▶ SSL rules (http_config_settings, rule endpoints)
+             ─▶ per name: GET dns_records?name.exact ─▶ plan::classify (ours / conflicts)
+                ─▶ ordering gates (rule or strict zone, certificate delivered;
+                   leaving: trusted certificate delivered, client_auth dropped)
+                ─▶ plan::changes ─▶ record_sync (records, proxied_live) ─▶ audit
+   proxied_live changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
+ certs leader: Proxied::origin_target ─▶ origin_ca certificate rows ─▶ cert.issue
+   (cloudflare::origin_ca::issue: local key, CSR → POST /certificates) ─▶ selection
+   (select::Proxy: Origin CA only for proxied names) ─▶ cert.distribute
+```
+
+**Data** (`20280210120000_cloudflare_managed_dns.sql`): `domains.cloudflare_proxied`
+(NULL auto), `cloudflare_connections.manage_dns` (off for migrated ones),
+`cloudflare_name_prefs` (panel, ingress, base), `cloudflare_dns_names` (one
+row per managed name: kind, owner, domain, connection, zone, wanted proxy
+and records, state and detail, Kubeify's records with their IDs,
+`proxied_live`, conflicts, `take_over`, `cert_mode`), `cloudflare_zone_state`
+(AOP, the zone's SSL mode, Kubeify's rules and the names they cover),
+`certificates.cloudflare_cert_id` and the source `origin_ca` (widened `NOT
+VALID`, validated by `…120001`).
+
+**Readers.** `cloudflare::proxied::Proxied` (one query: names and zones with
+AOP on) answers "managed?", "proxied now?", "client certificate required?"
+and "which Origin CA certificate?" for `routing::origin` (n77's hooks
+`behind_cloudflare`, `name_proxied`, `client_auth_names`), `certs::reconcile`
+and `certs::status`. `kubeify_core::routing::traefik::client_auth_options`
+turns the section's `client_auth` into Traefik TLS options by router rule
+host names.
+
+**Reuse.** `cloudflare::dns::ensure_record` / `remove_record` manage a
+Kubeify-owned record set outside the reconciler (Cloudflare for SaaS's
+fallback origin, n79); `wanted` is where a name the reconciler keeps is
+added.
+
+**Tests.** Unit: zone choice by owner, Universal SSL coverage and the
+proxy default, records (CNAME vs addresses), classification of foreign
+records, in-place changes and delete-before-create, SSL rule chunks, the
+proxied view, certificate selection with Origin CA, client-auth rendering
+and validation, the bundled CA's fingerprint. Integration
+(`tests/cloudflare_dns.rs`, mock Cloudflare with a signing Origin CA, real
+Postgres and leader loops): record, SSL rule (another rule kept), AOP,
+Origin CA certificate, ordering of the proxy, `client_auth` in the
+document, behind-Cloudflare and the DNS hint, conflict and take-over,
+a DNS-only token, leaving the proxy (Let's Encrypt ordered, waits),
+removal and revocation, `manage_dns`, deep names, instance names through
+the instance connection only, a zone listing that comes back empty.
 
 ## Kubernetes access contract (Phase 6, shared)
 
