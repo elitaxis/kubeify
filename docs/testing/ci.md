@@ -89,8 +89,8 @@ Dev and test jobs in CI set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
 keeping `file:line` in panic backtraces.
 
 The binaries for the image smoke test and the installer tests use the
-`ci-release` profile (`Cargo.toml`). It is release without `opt-level = 3`
-(uses `opt-level = 1`), fat LTO and single codegen unit, and keeps
+`ci-release` profile (`Cargo.toml`). It is release without optimization
+(`opt-level = 0`, 256 codegen units), fat LTO and single codegen unit, and keeps
 `panic = "unwind"`, stripping and disabled debug assertions:
 `cargo xtask dist --dev --profile ci-release`. The `containers` job pins
 `SOURCE_DATE_EPOCH=0` for this dev build so cached C dependencies (`ring`,

@@ -507,7 +507,7 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
-      # The ci-release profile (Cargo.toml) is release without opt-level 3, fat
+      # The ci-release profile (Cargo.toml) is release without optimization, fat
       # LTO and one codegen unit: these binaries only feed the smoke tests below.
       # Pinning SOURCE_DATE_EPOCH=0 on this dev build avoids busting cached C
       # dependencies (ring, aws-lc-sys, zstd-sys) on every commit timestamp.
