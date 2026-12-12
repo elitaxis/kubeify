@@ -135,7 +135,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
           # No cache restore/save in release builds (clean runner policy at top).
           use-cache: false
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: ${{ env.CARGO_ZIGBUILD }}
       - name: Reproducible release build (embeds the minisign public key)
