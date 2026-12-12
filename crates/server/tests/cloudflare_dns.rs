@@ -3424,3 +3424,194 @@ async fn round4_strict_rules_outlive_a_lost_config_rules_permission() {
     assert_eq!(n["ssl_strict_rule"], true, "{n}");
     fx.s.shutdown().await;
 }
+
+// ======================================================= review round 5
+
+/// Review round 5, Sol H2: Cloudflare's zone answer may omit the optional
+/// `paused` field. Such an answer is no evidence that the zone is not
+/// paused: with the last observation expired, a rewrite of an orange name
+/// waits (nothing written) until an answer says so.
+#[tokio::test]
+async fn round5_a_zone_answer_without_paused_is_no_evidence() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, "app.kbtest.net").await;
+    fx.live("app.kbtest.net").await;
+    let content = |fx: &R4| fx.m.records_named("app.kbtest.net")[0]["content"].clone();
+    assert_eq!(content(&fx), "203.0.113.10");
+
+    // The observation expires; Cloudflare's answers carry no pause flag.
+    fx.m.inner.lock().unwrap().zone_without_paused = true;
+    fx.sql("UPDATE cloudflare_zone_state SET zone_status_at = now() - interval '1 hour'")
+        .await;
+    fx.sql("UPDATE cloudflare_connections SET last_check_at = now() - interval '2 hours'")
+        .await;
+    expect(
+        &fx.api
+            .put(
+                &format!("/api/v1/servers/{}/routing", fx.node),
+                json!({"public_address": "203.0.113.20"}),
+            )
+            .await,
+        200,
+    );
+    dns_pass(&fx.s).await;
+    fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+        .await;
+    dns_pass(&fx.s).await;
+    assert_eq!(content(&fx), "203.0.113.10", "nothing written");
+    let n = name_state(&fx.api, &did, "app.kbtest.net").await.unwrap();
+    assert_eq!(n["state"], "waiting", "{n}");
+
+    // An answer that says the zone is not paused: the rewrite goes through.
+    fx.m.inner.lock().unwrap().zone_without_paused = false;
+    fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+        .await;
+    dns_pass(&fx.s).await;
+    assert_eq!(content(&fx), "203.0.113.20");
+    fx.s.shutdown().await;
+}
+
+/// Review round 5, Sol H2: zone evidence is checked against the time of
+/// each write, not the start of the pass. The observation has a few
+/// seconds left when the pass starts; the first rewrite takes longer than
+/// that, so the second name's rewrite (later in the same pass) is skipped.
+#[tokio::test]
+async fn round5_zone_evidence_expiring_mid_pass_stops_later_writes() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let fx = r4(m, zone).await;
+    add_domain(&fx.api, &fx.res, "app1.kbtest.net").await;
+    add_domain(&fx.api, &fx.res, "app2.kbtest.net").await;
+    fx.live("app1.kbtest.net").await;
+    fx.live("app2.kbtest.net").await;
+    let content = |fx: &R4, h: &str| fx.m.records_named(h)[0]["content"].clone();
+
+    // 8 s of evidence left; the first record write takes 12 s; no refresh
+    // can renew it.
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        i.fail_zone_reads = true;
+        i.slow_record_writes = (1, Duration::from_secs(12));
+    }
+    fx.sql("UPDATE cloudflare_connections SET last_check_at = now() - interval '2 hours'")
+        .await;
+    fx.sql(
+        "UPDATE cloudflare_zone_state
+         SET zone_status_at = now() - interval '5 minutes' + interval '8 seconds'",
+    )
+    .await;
+    expect(
+        &fx.api
+            .put(
+                &format!("/api/v1/servers/{}/routing", fx.node),
+                json!({"public_address": "203.0.113.20"}),
+            )
+            .await,
+        200,
+    );
+    dns_pass(&fx.s).await;
+    let new: Vec<&str> = ["app1.kbtest.net", "app2.kbtest.net"]
+        .into_iter()
+        .filter(|h| content(&fx, h) == "203.0.113.20")
+        .collect();
+    assert_eq!(
+        new.len(),
+        1,
+        "only the write made while the evidence was fresh: {new:?}"
+    );
+    for h in ["app1.kbtest.net", "app2.kbtest.net"] {
+        assert_eq!(fx.m.records_named(h).len(), 1);
+        assert_eq!(fx.m.records_named(h)[0]["proxied"], true);
+    }
+    fx.s.shutdown().await;
+}
+
+/// Review round 5, Sol H4: without SSL and Certificates Edit, the wanted
+/// names' associations are read at most 50 per pass. Reads rotate over
+/// every name (one found without an association keeps its read time), so
+/// names past the first 50 are read within a bounded number of passes, and
+/// until a name has been read the edges require no client certificate for
+/// it: here the last name carries someone else's association, which the
+/// edges must never refuse.
+#[tokio::test]
+async fn round5_association_reads_rotate_over_every_wanted_host() {
+    const N: usize = 55;
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    m.set_setting(&zone, "tls_client_auth", json!("on"));
+    // Kubeify's own certificate is refused while the names go live, so no
+    // association of Kubeify's exists anywhere.
+    m.refuse_aop();
+    let last = format!("h{:02}.kbtest.net", N - 1);
+    let theirs = m.add_foreign_aop(&zone, &last);
+    let fx = r4(m, zone).await;
+    let hosts: Vec<String> = (0..N).map(|i| format!("h{i:02}.kbtest.net")).collect();
+    for h in &hosts {
+        add_domain(&fx.api, &fx.res, h).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        deliver(&fx.db).await;
+        dns_pass(&fx.s).await;
+        if hosts.iter().all(|h| {
+            fx.m.records_named(h)
+                .first()
+                .is_some_and(|r| r["proxied"] == true)
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the names never went live"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // The token keeps SSL and Certificates Read only.
+    let zone = fx.zone.clone();
+    fx.m.edit_token("tok", |t| {
+        let p = t.perms.get_mut(&zone).unwrap();
+        p.remove(&Perm::Ssl);
+        p.insert(Perm::SslRead);
+    });
+    fx.m.inner.lock().unwrap().aop_refused = false;
+    fx.recheck().await;
+    let mut found = false;
+    for _ in 0..4 {
+        fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+            .await;
+        dns_pass(&fx.s).await;
+        let doc = document(&fx.s, fx.node).await;
+        assert!(
+            !edge_requires(&doc, &last),
+            "the edge never refuses the other certificate of {last} (status {:?})",
+            fx.aop_status(&last).await
+        );
+        if fx.aop_status(&last).await.as_deref() == Some("foreign") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "{last} read within a bounded number of passes");
+    let doc = document(&fx.s, fx.node).await;
+    assert!(
+        edge_requires(&doc, "h00.kbtest.net"),
+        "a name read without any association keeps the shared certificate"
+    );
+    let hosts_state: Value =
+        sqlx::query_scalar("SELECT aop_hosts FROM cloudflare_zone_state WHERE zone_id = $1")
+            .bind(&fx.zone)
+            .fetch_one(&fx.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(hosts_state[&last]["foreign"], theirs.as_str());
+    fx.s.shutdown().await;
+}

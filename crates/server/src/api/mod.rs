@@ -814,6 +814,7 @@ fn certs_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(cloudflare_dns::approve_wildcard_rule))
         .routes(routes!(cloudflare_dns::take_over_origin_pull))
         .routes(routes!(cloudflare_dns::set_zone_strict))
+        .routes(routes!(cloudflare_dns::resolve_fallback_review))
         .routes(routes!(cloudflare_dns::reset_ownership))
 }
 

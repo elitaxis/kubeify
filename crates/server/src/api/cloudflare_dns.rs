@@ -122,6 +122,45 @@ pub struct InstanceCloudflareDns {
     pub names: Vec<NameView>,
     /// The instance connections' zones Kubeify works in.
     pub zones: Vec<ZoneStateView>,
+    /// Fallback origins of the instance connections kept for review.
+    pub fallback_reviews: Vec<FallbackReviewView>,
+}
+
+/// A customer domains fallback origin kept for review (Sol r5): no
+/// resource uses the zone any more, and the setting names Kubeify's
+/// record, but Kubeify never got Cloudflare's answer proving it made the
+/// setting (someone may have set the same one since). Kubeify never
+/// removes it by itself: the connection's managers say "This is ours —
+/// remove it" or "Not ours — forget it".
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = CloudflareFallbackReview)]
+pub struct FallbackReviewView {
+    /// Connection that set up the zone.
+    pub connection_id: Uuid,
+    /// Zone ID.
+    pub zone_id: String,
+    /// Zone name.
+    pub zone_name: String,
+    /// The fallback origin (Kubeify's record name): send it back with the
+    /// choice.
+    pub fallback_origin: String,
+}
+
+async fn fallback_reviews(
+    state: &AppState,
+    conns: &[Uuid],
+) -> Result<Vec<FallbackReviewView>, ApiError> {
+    Ok(crate::cloudflare::saas::fallback_reviews(state)
+        .await?
+        .into_iter()
+        .filter(|z| conns.contains(&z.connection_id))
+        .map(|z| FallbackReviewView {
+            connection_id: z.connection_id,
+            zone_id: z.zone_id,
+            zone_name: z.zone_name,
+            fallback_origin: z.fallback_origin.unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Change the instance names' proxy settings (omitted ones stay).
@@ -146,6 +185,8 @@ pub struct OrgCloudflareDns {
     pub names: Vec<NameView>,
     /// The organization's connections' zones Kubeify works in.
     pub zones: Vec<ZoneStateView>,
+    /// Fallback origins of the organization's connections kept for review.
+    pub fallback_reviews: Vec<FallbackReviewView>,
 }
 
 fn not_in_conflict(host: &str) -> ApiError {
@@ -170,10 +211,12 @@ async fn instance_view(state: &AppState) -> Result<InstanceCloudflareDns, ApiErr
         .filter(|n| n.org_id.is_none())
         .map(|n| name_view(n, &zones, origins.contains(&n.hostname)))
         .collect();
+    let fallback_reviews = fallback_reviews(state, &instance_conns).await?;
     Ok(InstanceCloudflareDns {
         panel: ProxyChoice::from_pref(prefs.panel),
         ingress: ProxyChoice::from_pref(prefs.ingress),
         base: ProxyChoice::from_pref(prefs.base),
+        fallback_reviews,
         names,
         zones: zones
             .iter()
@@ -321,7 +364,9 @@ pub async fn get_org(
         .filter(|n| n.org_id == Some(org.id))
         .map(|n| name_view(n, &zones, origins.contains(&n.hostname)))
         .collect();
+    let fallback_reviews = fallback_reviews(&state, &conns).await?;
     Ok(Json(OrgCloudflareDns {
+        fallback_reviews,
         names,
         zones: zones
             .iter()
@@ -832,6 +877,104 @@ pub async fn set_zone_strict(
         zone: zone.name,
         ssl_mode: mode,
     }))
+}
+
+/// The owner's choice for a fallback origin kept for review.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareFallbackReviewChoice)]
+pub struct FallbackReviewRequest {
+    /// `ours`: Kubeify made this setting; it is removed at Cloudflare (while
+    /// it still names the record shown), then Kubeify removes its record.
+    /// `not_ours`: someone else's; Kubeify forgets the setting and its
+    /// record, both stay at Cloudflare.
+    pub decision: String,
+    /// The `fallback_origin` shown: the choice applies only while it is
+    /// unchanged (else `409`).
+    pub fallback_origin: String,
+}
+
+/// Resolves a fallback origin kept for review (Sol r5): Kubeify cannot tell
+/// whether it made the setting, so it never removes it by itself. "This is
+/// ours — remove it" removes it at Cloudflare and then Kubeify's record;
+/// "Not ours — forget it" leaves the setting and the record at Cloudflare
+/// and forgets both. The connection's managers; audited.
+#[utoipa::path(
+    post, path = "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/fallback-origin", tag = "cloudflare", operation_id = "resolveCloudflareFallbackReview",
+    params(("id" = Uuid, Path, description = "Connection ID"), ("zone_id" = String, Path, description = "Cloudflare zone ID")),
+    request_body = FallbackReviewRequest,
+    responses(
+        (status = 204, description = "Resolved."),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Not kept for review (any more), the fallback origin changed since it was shown, Cloudflare refused or cannot be read (`ours`), or a Cloudflare pass is running (`reason: operation_running`, `not_ours`; try again).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid decision.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn resolve_fallback_review(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath((id, zone_id)): ApiPath<(Uuid, String)>,
+    ApiJson(req): ApiJson<FallbackReviewRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let c = super::cloudflare::load(&state, &caller, id)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_connection",
+            id: id.to_string(),
+        })?;
+    let ours = match req.decision.as_str() {
+        "ours" => true,
+        "not_ours" => false,
+        _ => {
+            return Err(ApiError::invalid_field(
+                "decision",
+                "invalid",
+                "`ours` or `not_ours`",
+            ));
+        }
+    };
+    let z = crate::cloudflare::saas::review_row(&state, &c, &zone_id, &req.fallback_origin).await?;
+    let meta = |left: bool| {
+        json!({"zone_id": z.zone_id, "zone": z.zone_name, "fallback_origin": req.fallback_origin,
+               "left_at_cloudflare": left})
+    };
+    if ours {
+        crate::cloudflare::saas::remove_reviewed_fallback(&state, &c, &z).await?;
+        let m = Mutation::begin(&state.pool, &caller).await?;
+        m.commit(
+            AuditEntry::new("cloudflare.fallback_origin.remove", connection_target(&c))
+                .metadata(meta(false)),
+        )
+        .await?;
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
+    // Not ours: the record is released (Kubeify stops changing it and
+    // forgets it, it stays at Cloudflare) and the zone row goes, with no
+    // DNS pass in between (one could otherwise see the record no longer
+    // wanted and remove it).
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::fence_exclusive(m.conn()).await? {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(
+                "Kubeify is talking to Cloudflare right now (a DNS or customer domains pass); nothing changed. Try again in a minute.".into(),
+            ),
+            "operation_running",
+        ));
+    }
+    db::release_name(
+        m.conn(),
+        &req.fallback_origin,
+        "a fallback origin someone else set names this record (the owner said so): Kubeify left both at Cloudflare",
+    )
+    .await?;
+    kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), &z.zone_id).await?;
+    m.commit(
+        AuditEntry::new("cloudflare.fallback_origin.forget", connection_target(&c))
+            .metadata(meta(true)),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// Reset this installation's Cloudflare ownership.

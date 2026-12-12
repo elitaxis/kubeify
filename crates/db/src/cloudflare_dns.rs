@@ -1204,9 +1204,34 @@ pub struct OwnershipReset {
 /// ever works under the old marker or with forgotten IDs after a reset.
 /// Release it with [`WriterFence::release`]; dropped without (a cancelled
 /// pass), its connection is closed, which ends the lock.
+///
+/// Acquisition is cancellation-safe (Sol r5): a caller that gives up while
+/// the lock is still awaited (an API request's time budget) closes the
+/// connection instead of returning it to the pool. Returned, it would be
+/// drained with the lock request still pending, get the lock once the
+/// reset ended, and sit in the pool holding it with nobody left to release
+/// it.
 #[derive(Debug)]
 pub struct WriterFence {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+/// A pooled connection closed (never returned to the pool) when dropped
+/// before [`Closing::keep`].
+struct Closing(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl Closing {
+    fn keep(mut self) -> Option<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.0.take()
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
 }
 
 impl WriterFence {
@@ -1216,18 +1241,17 @@ impl WriterFence {
     ///
     /// Database errors.
     pub async fn acquire(pool: &sqlx::PgPool) -> Result<Self, DbError> {
-        let mut conn = pool.acquire().await?;
+        let mut guard = Closing(Some(pool.acquire().await?));
         let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
-        if let Err(e) = sqlx::query("SELECT pg_advisory_lock_shared($1, $2)")
-            .bind(key.namespace)
-            .bind(key.id)
-            .execute(&mut *conn)
-            .await
-        {
-            drop(conn.detach());
-            return Err(e.into());
+        if let Some(conn) = guard.0.as_mut() {
+            // Cancelled or failed here: `guard` closes the connection.
+            sqlx::query("SELECT pg_advisory_lock_shared($1, $2)")
+                .bind(key.namespace)
+                .bind(key.id)
+                .execute(&mut **conn)
+                .await?;
         }
-        Ok(Self { conn: Some(conn) })
+        Ok(Self { conn: guard.keep() })
     }
 
     /// Ends the pass: unlocks (the connection goes back to the pool), or
@@ -1262,6 +1286,34 @@ impl Drop for WriterFence {
 /// `lock_timeout`).
 pub const RESET_WAIT: &str = "20s";
 
+/// Takes the [`WriterFence`] lock exclusively for the rest of the
+/// transaction: waits (up to [`RESET_WAIT`]) for running DNS and customer
+/// domain passes, and none starts before the transaction ends. False:
+/// still held by a pass after that (nothing taken; the caller rolls back).
+/// Run it inside a transaction.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn fence_exclusive(conn: &mut sqlx::PgConnection) -> Result<bool, DbError> {
+    sqlx::query("SET LOCAL lock_timeout = '20s'")
+        .execute(&mut *conn)
+        .await?;
+    let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
+    match sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *conn)
+        .await
+    {
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => Ok(false),
+        r => {
+            r?;
+            Ok(true)
+        }
+    }
+}
+
 /// Gives this installation a new marker and forgets every Cloudflare
 /// object ID it stored (a database cloned from another installation, Opus
 /// L-e): the copied installation's records, rules, client certificates,
@@ -1294,20 +1346,8 @@ pub const RESET_WAIT: &str = "20s";
 pub async fn reset_ownership(
     conn: &mut sqlx::PgConnection,
 ) -> Result<Option<OwnershipReset>, DbError> {
-    sqlx::query("SET LOCAL lock_timeout = '20s'")
-        .execute(&mut *conn)
-        .await?;
-    let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
-    match sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-        .bind(key.namespace)
-        .bind(key.id)
-        .execute(&mut *conn)
-        .await
-    {
-        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => return Ok(None),
-        r => {
-            r?;
-        }
+    if !fence_exclusive(&mut *conn).await? {
+        return Ok(None);
     }
     // Every customer domain row is locked first: no operation can take a
     // lease until this commits, and none holds one now (an operation

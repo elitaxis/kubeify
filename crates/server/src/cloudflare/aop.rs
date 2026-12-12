@@ -192,6 +192,19 @@ pub const REFUSED: &str = "refused";
 /// information), and it shows "origin pull unverified".
 pub const UNVERIFIED: &str = "unverified";
 
+/// Read without the permission to change it (Sol r5 H4): Cloudflare has
+/// no association for the host name. Kept with its read time, so reads
+/// rotate over every wanted name instead of starting again with the same
+/// ones.
+pub const NONE: &str = "none";
+/// Not read (recently enough) without the permission to change it (Sol r5
+/// H4): unknown, like [`UNVERIFIED`], so the edges require no client
+/// certificate for the name until a read says what is there.
+pub const UNREAD: &str = "unread";
+/// How long a read finding no association counts ([`NONE`]); older, the
+/// name is [`UNREAD`] until read again.
+const NONE_FRESH: i64 = 3600;
+
 /// Host names whose association Kubeify cannot read ([`UNVERIFIED`]).
 #[must_use]
 pub fn unverified_hosts(zs: &ZoneState) -> BTreeSet<String> {
@@ -202,13 +215,25 @@ pub fn unverified_hosts(zs: &ZoneState) -> BTreeSet<String> {
         .collect()
 }
 
+/// Host names whose association Kubeify has not read recently enough
+/// ([`UNREAD`]).
+#[must_use]
+pub fn unread_hosts(zs: &ZoneState) -> BTreeSet<String> {
+    host_entries(zs)
+        .into_iter()
+        .filter(|(_, e)| e.status == UNREAD)
+        .map(|(h, _)| h)
+        .collect()
+}
+
 /// Host names with no association of Kubeify's that Kubeify would write
-/// one for only on fresh authority: refused or unverified ones (Sol r4 H3).
+/// one for only on fresh authority: refused, unverified, or only read
+/// without the permission to write (Sol r4 H3, r5 H4).
 #[must_use]
 pub fn retry_hosts(zs: &ZoneState) -> BTreeSet<String> {
     host_entries(zs)
         .into_iter()
-        .filter(|(_, e)| e.status == REFUSED || e.status == UNVERIFIED)
+        .filter(|(_, e)| matches!(e.status.as_str(), REFUSED | UNVERIFIED | NONE | UNREAD))
         .map(|(h, _)| h)
         .collect()
 }
@@ -370,14 +395,22 @@ where
             .filter(|(_, e)| e.status == UNVERIFIED)
             .map(|(h, _)| h)
             .collect();
+        let unread = states.values().filter(|e| e.status == UNREAD).count();
+        let unread = if unread == 0 {
+            String::new()
+        } else {
+            format!(
+                " Origin pull not verified yet for {unread} name(s): Kubeify reads their per-hostname origin-pull associations in turns, and the servers require no client certificate for them until it has."
+            )
+        };
         zs.aop_detail = Some(if unverified.is_empty() {
             format!(
-                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used (any Cloudflare customer can present it)",
+                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used (any Cloudflare customer can present it).{unread}",
                 s.zone.name
             )
         } else {
             format!(
-                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used. Origin pull unverified for {}: the token cannot read their per-hostname origin-pull associations (give it Zone → SSL and Certificates → Read or Edit), so the servers require no client certificate for them",
+                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used. Origin pull unverified for {}: the token cannot read their per-hostname origin-pull associations (give it Zone → SSL and Certificates → Read or Edit), so the servers require no client certificate for them.{unread}",
                 s.zone.name,
                 unverified
                     .iter()
@@ -417,7 +450,8 @@ where
             states.get(h).is_some_and(|e| {
                 (e.status == FOREIGN && !s.take_over.contains_key(h))
                     || (e.status == REFUSED && !(s.drift && s.retry.contains(h)))
-                    || (e.status == UNVERIFIED && !s.retry.contains(h))
+                    || (matches!(e.status.as_str(), UNVERIFIED | NONE | UNREAD)
+                        && !s.retry.contains(h))
             })
         };
         for c in &mut certs {
@@ -588,7 +622,10 @@ where
                         // someone else's → stays so. One unverified until
                         // now that turns out someone else's is `foreign`.
                         match remote {
-                            Some(c) if !ours.contains(&c) && e.status == UNVERIFIED => {
+                            Some(c)
+                                if !ours.contains(&c)
+                                    && matches!(e.status.as_str(), UNVERIFIED | NONE | UNREAD) =>
+                            {
                                 Some(HostEntry {
                                     cert: String::new(),
                                     status: FOREIGN.into(),
@@ -732,10 +769,16 @@ where
 
 /// Reads the wanted names' associations without the permission to change
 /// them (Sol r4 H4): someone else's becomes [`FOREIGN`], Kubeify's own stays
-/// as it is, none is forgotten (Cloudflare's shared certificate applies),
-/// and one Kubeify cannot read is [`UNVERIFIED`] (on a refusal, or a failed
+/// as it is, one without any is [`NONE`] (kept with its read time), and
+/// one Kubeify cannot read is [`UNVERIFIED`] (on a refusal, or a failed
 /// first read). Names no longer wanted keep Kubeify's own entries (they
 /// cannot be removed without Edit) and lose the rest.
+///
+/// At most [`MAX_STATUS_READS`] reads per pass, least recently read first
+/// (never read: first), so every wanted name is read within a bounded
+/// number of passes (Sol r5 H4). A wanted name not read yet, or whose last
+/// read found nothing more than [`NONE_FRESH`] ago, is [`UNREAD`]: unknown,
+/// so the edges require no client certificate for it.
 async fn read_only(
     s: &Sync<'_>,
     want: &BTreeSet<String>,
@@ -755,7 +798,19 @@ async fn read_only(
         .map(|h| (states.get(h).map_or(0, |e| e.checked), h.clone()))
         .collect();
     reads.sort();
+    let unknown = |checked: i64| HostEntry {
+        cert: String::new(),
+        status: UNREAD.into(),
+        checked,
+        foreign: None,
+    };
     for (_, h) in reads.into_iter().take(MAX_STATUS_READS) {
+        let none = HostEntry {
+            cert: String::new(),
+            status: NONE.into(),
+            checked: now,
+            foreign: None,
+        };
         match s.client.hostname_client_auth(&s.zone.id, &h).await {
             Ok(a) => match a.cert_id.filter(|c| !c.is_empty()) {
                 Some(c) if !ours.contains(&c) => {
@@ -781,16 +836,16 @@ async fn read_only(
                     );
                 }
                 None => {
-                    states.remove(&h);
+                    states.insert(h.clone(), none);
                 }
             },
             Err(CfError::NotFound(_)) => {
-                states.remove(&h);
+                states.insert(h.clone(), none);
             }
             Err(e) => {
                 let refused = matches!(e, CfError::Forbidden(_) | CfError::Auth(_));
                 tracing::debug!(zone = %s.zone.name, hostname = %h, error = %e, "cannot read a host name's origin-pull association");
-                if refused || !states.contains_key(&h) {
+                if refused {
                     states.insert(
                         h.clone(),
                         HostEntry {
@@ -800,8 +855,28 @@ async fn read_only(
                             foreign: None,
                         },
                     );
+                    continue;
+                }
+                // Tried: next in line after the others (a failing read
+                // never holds every batch).
+                match states.get_mut(&h) {
+                    Some(e) if e.cert.is_empty() && e.status != FOREIGN => *e = unknown(now),
+                    Some(e) => e.checked = now,
+                    None => {
+                        states.insert(h.clone(), unknown(now));
+                    }
                 }
             }
+        }
+    }
+    // What was not read (recently enough) is unknown.
+    for h in want {
+        match states.get_mut(h) {
+            None => {
+                states.insert(h.clone(), unknown(0));
+            }
+            Some(e) if e.status == NONE && now - e.checked > NONE_FRESH => e.status = UNREAD.into(),
+            Some(_) => {}
         }
     }
 }

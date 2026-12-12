@@ -195,8 +195,9 @@ pub struct ZoneEntry {
     pub status: String,
     /// Cloudflare is paused for the zone (it serves the records DNS only,
     /// whatever their proxy status: Sol H2). None: not known (an entry
-    /// stored before Kubeify read the flag): the entry's status then is no
-    /// evidence the zone proxies anything (Sol r4 H2).
+    /// stored before Kubeify read the flag, or an answer without it): the
+    /// entry's status then is no evidence the zone proxies anything (Sol r4
+    /// H2, r5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     /// Account ID.
@@ -221,7 +222,7 @@ impl ZoneEntry {
             id: z.id.clone(),
             name: z.name.to_ascii_lowercase(),
             status: z.status.clone(),
-            paused: Some(z.paused),
+            paused: z.paused,
             account_id: z.account.id.clone(),
             account_name: z.account.name.clone(),
             plan: z.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),

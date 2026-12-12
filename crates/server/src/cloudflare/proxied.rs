@@ -251,8 +251,10 @@ impl Proxied {
             // require none (the name shows a trust conflict). Likewise when
             // Kubeify cannot read the association at all (Sol r4 H4: unknown
             // never breaks a live site; the name shows "origin pull
-            // unverified").
-            (Some(super::aop::FOREIGN | super::aop::UNVERIFIED), _) => Vec::new(),
+            // unverified"), or has not read it recently enough (Sol r5 H4).
+            (Some(super::aop::FOREIGN | super::aop::UNVERIFIED | super::aop::UNREAD), _) => {
+                Vec::new()
+            }
             (Some("active"), Some(own)) if !customers => vec![own],
             (Some("active" | "initializing" | "pending_deployment"), Some(own)) if z.global_on => {
                 vec![own, AopCa::Shared]

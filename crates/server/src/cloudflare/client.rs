@@ -1155,9 +1155,11 @@ pub struct Zone {
     /// Plan.
     #[serde(default)]
     pub plan: Option<ZonePlan>,
-    /// Paused (Cloudflare serves DNS only).
+    /// Paused (Cloudflare serves DNS only). None: the answer did not say
+    /// (the field is optional in Cloudflare's API): unknown, never
+    /// evidence that the zone is not paused (Sol r5 H2).
     #[serde(default)]
-    pub paused: bool,
+    pub paused: Option<bool>,
 }
 
 /// Filter of [`Client::dns_records`].

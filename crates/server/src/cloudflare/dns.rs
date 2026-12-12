@@ -1063,14 +1063,24 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
         }
         if protected && !status_fresh(&zs) {
             match client.zone(&zone.id).await {
-                Ok(z) => {
-                    zs.zone_status = Some(if z.paused {
-                        "paused".to_owned()
-                    } else {
-                        z.status
-                    });
-                    zs.zone_status_at = Some(now);
-                }
+                Ok(z) => match z.paused {
+                    Some(p) => {
+                        zs.zone_status = Some(if p { "paused".to_owned() } else { z.status });
+                        zs.zone_status_at = Some(OffsetDateTime::now_utc());
+                    }
+                    // Not active: Cloudflare proxies nothing there, paused
+                    // or not.
+                    None if z.status != "active" => {
+                        zs.zone_status = Some(z.status);
+                        zs.zone_status_at = Some(OffsetDateTime::now_utc());
+                    }
+                    // Active, but without the (optional) pause flag: no
+                    // evidence (Sol r5 H2). The last observation stays and
+                    // ages like after a failed read.
+                    None => {
+                        tracing::debug!(zone = %zone.name, "a zone's answer did not say whether it is paused");
+                    }
+                },
                 Err(e) => {
                     tracing::debug!(zone = %zone.name, error = %e, "cannot read a zone's status");
                 }
@@ -2237,6 +2247,11 @@ fn expression_names(expr: &str, host: &str) -> bool {
     expr.contains(&format!("\"{host}\""))
 }
 
+/// Part of a name's detail when Kubeify does not create a record because
+/// its connection may no longer provision it (Sol r4/r5 H6; the customer
+/// domains setup reports it as a blocking problem).
+pub const NOT_CREATED_AGAIN: &str = "Kubeify does not create it again";
+
 /// What a name's sync needs besides the name.
 struct NameCtx<'a> {
     zone: &'a ZoneEntry,
@@ -2512,9 +2527,9 @@ async fn sync_name(
             host,
             &Synced {
                 state: "blocked",
-                detail: Some(
-                    "no record at Cloudflare, and Kubeify does not create it again: the connection holding this zone's customer domains setup may no longer provision anything for it (see the customer domains setup)",
-                ),
+                detail: Some(&format!(
+                    "no record at Cloudflare, and {NOT_CREATED_AGAIN}: the connection holding this zone's customer domains setup may no longer provision anything for it (see the customer domains setup)",
+                )),
                 records: &json!([]),
                 proxied_live: false,
                 conflicts: &json!([]),
@@ -2645,7 +2660,22 @@ async fn sync_name(
         return Ok(changed);
     }
     let comment = plan::comment(ctx.marker, want.kind);
-    let changes = plan::changes(host, &desired, proxied, &comment, &sorted.ours);
+    let mut changes = plan::changes(host, &desired, proxied, &comment, &sorted.ours);
+    // Every planned create needs the right to create (Sol r5 H6): a
+    // fallback record set missing some of its records is not completed
+    // through a connection no longer eligible; the records still there are
+    // updated or removed as usual.
+    let held_creates =
+        !want.may_create && changes.iter().any(|c| matches!(c, Change::Create { .. }));
+    if held_creates {
+        changes.retain(|c| !matches!(c, Change::Create { .. }));
+        if waiting.is_none() {
+            blocked = true;
+            waiting = Some(format!(
+                "some of its records are missing at Cloudflare, and {NOT_CREATED_AGAIN}: the connection holding this zone's customer domains setup may no longer provision anything for it (see the customer domains setup)"
+            ));
+        }
+    }
     // Every protected write (Sol r4 H2): creating, rewriting or adding a
     // proxied record — on a name already orange too — needs the zone read
     // as active and not paused within the last few minutes. A paused zone
@@ -2656,7 +2686,7 @@ async fn sync_name(
         Change::Create { record } | Change::Update { record, .. } => record.proxied == Some(true),
         Change::Delete { .. } => false,
     });
-    if protected_write && !ctx.zone_active {
+    if protected_write && !zone_active_now(ctx) {
         let known = ctx
             .zone_state
             .zone_status
@@ -2776,7 +2806,14 @@ async fn sync_name(
 fn status_known(ctx: &NameCtx<'_>) -> bool {
     ctx.zone_state
         .zone_status_at
-        .is_some_and(|t| t > ctx.now - ZONE_STATUS_RECHECK)
+        .is_some_and(|t| t > OffsetDateTime::now_utc() - ZONE_STATUS_RECHECK)
+}
+
+/// The zone is active and not paused by an observation that is still fresh
+/// *now*, at the write (Sol r5 H2: the pass's start time does not count;
+/// earlier work in the pass may have used up the rest of the window).
+fn zone_active_now(ctx: &NameCtx<'_>) -> bool {
+    ctx.zone_active && status_known(ctx)
 }
 
 async fn record_error(
@@ -3174,6 +3211,10 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState], customers: bool) -> NameView 
                 n.hostname
             ))
         }
+        _ if z.is_some_and(|z| super::aop::unread_hosts(z).contains(&n.hostname)) => Some(format!(
+            "Origin pull not verified yet: the token can only read per-hostname origin-pull associations, and Kubeify has not read {}'s recently (it reads them in turns, a few dozen per pass), so its servers require no client certificate for it until it has.",
+            n.hostname
+        )),
         _ => None,
     };
     let list = |v: &Value| -> Vec<String> {

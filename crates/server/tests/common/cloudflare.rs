@@ -113,6 +113,12 @@ pub struct Inner {
     pub fallback_without_times: bool,
     /// Zone reads (`GET /zones/{id}`) fail (503).
     pub fail_zone_reads: bool,
+    /// Zone answers (`GET /zones`, `GET /zones/{id}`) omit the optional
+    /// `paused` field.
+    pub zone_without_paused: bool,
+    /// The next `n` DNS record writes (`POST`/`PUT`) are answered only
+    /// after the given delay (`(n, delay)`).
+    pub slow_record_writes: (u32, std::time::Duration),
     /// DNS record IDs whose `PUT` is refused (400).
     pub refuse_record_updates: BTreeSet<String>,
     /// Record listings under a name (`name.endswith`) fail (400).
@@ -696,6 +702,21 @@ async fn dispatch(
             .unwrap_or_default();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
+    let delay = {
+        let mut i = m.inner.lock().unwrap();
+        if matches!(method.as_str(), "POST" | "PUT")
+            && path.contains("/dns_records")
+            && i.slow_record_writes.0 > 0
+        {
+            i.slow_record_writes.0 -= 1;
+            Some(i.slow_record_writes.1)
+        } else {
+            None
+        }
+    };
+    if let Some(d) = delay {
+        tokio::time::sleep(d).await;
+    }
     let mut i = m.inner.lock().unwrap();
     i.calls.push(format!("{method} /{path}"));
     if i.throttle > 0 {
@@ -762,9 +783,13 @@ async fn dispatch(
                 .filter(|z| q.get("name").is_none_or(|n| *n == z.name))
                 .map(|z| {
                     let acc = i.accounts.iter().find(|(id, _)| *id == z.account);
-                    json!({"id": z.id, "name": z.name, "status": z.status, "paused": z.paused,
+                    let mut v = json!({"id": z.id, "name": z.name, "status": z.status, "paused": z.paused,
                            "account": {"id": z.account, "name": acc.map(|a| a.1.clone()).unwrap_or_default()},
-                           "plan": {"name": "Free Website"}})
+                           "plan": {"name": "Free Website"}});
+                    if i.zone_without_paused {
+                        v.as_object_mut().map(|o| o.remove("paused"));
+                    }
+                    v
                 })
                 .collect();
             page(items, &q)
@@ -792,6 +817,9 @@ async fn dispatch(
                         .find(|z| z.id == zone)
                         .map(|z| (z.status.clone(), z.paused))
                         .unwrap_or_default();
+                    if i.zone_without_paused {
+                        return ok(json!({"id": zone, "name": zone_name, "status": status}));
+                    }
                     ok(json!({"id": zone, "name": zone_name, "status": status, "paused": paused}))
                 }
                 // ---- DNS records
