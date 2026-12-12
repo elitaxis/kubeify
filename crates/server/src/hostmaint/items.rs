@@ -62,6 +62,9 @@ pub struct ScanReport {
     /// Edge image repository digests.
     #[serde(default)]
     pub edge_repo_digests: Vec<String>,
+    /// Installer-managed Traefik image, independent of the workload edge.
+    #[serde(default)]
+    pub control_plane_traefik_image: String,
     /// Problems.
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -94,6 +97,7 @@ impl From<&pb::HostUpdatesReport> for ScanReport {
             k3s_version: r.k3s_version.clone(),
             edge_image: r.edge_image.clone(),
             edge_repo_digests: r.edge_repo_digests.clone(),
+            control_plane_traefik_image: r.control_plane_traefik_image.clone(),
             warnings: r.warnings.clone(),
             os_id: r.os_id.clone(),
         }
@@ -136,7 +140,7 @@ pub struct PackageView {
 #[schema(as = UpdateItem)]
 pub struct UpdateItemView {
     /// `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`,
-    /// `wireguard`, `tailscale`, `agent`.
+    /// `control_plane_traefik`, `wireguard`, `tailscale`, `agent`.
     pub component: String,
     /// Display name.
     pub label: String,
@@ -183,6 +187,8 @@ pub struct Context {
     pub agent_latest: Option<String>,
     /// The pinned edge image.
     pub edge_image: String,
+    /// Control-plane Traefik in a newer verified Kubeify release.
+    pub control_plane_traefik: Option<String>,
     /// Cluster membership.
     pub cluster: Option<ClusterContext>,
 }
@@ -196,6 +202,33 @@ fn tag_of(reference: &str) -> Option<String> {
     let name = reference.split('@').next().unwrap_or(reference);
     let last = name.rsplit('/').next().unwrap_or(name);
     last.split_once(':').map(|(_, t)| t.to_owned())
+}
+
+fn image_label(reference: &str, digests: &[String]) -> String {
+    let tag = tag_of(reference);
+    match digest_of(reference).or_else(|| digests.first().and_then(|d| digest_of(d))) {
+        Some(d) => tag.map_or_else(|| short_digest(d), |t| format!("{t} ({})", short_digest(d))),
+        None => tag.unwrap_or_else(|| "untagged".into()),
+    }
+}
+
+/// Digest equality also covers a registry mirror or a tag alias.
+pub(super) fn matches_image(current: &str, digests: &[String], target: &str) -> bool {
+    current == target
+        || digest_of(target).is_some_and(|d| {
+            digest_of(current) == Some(d) || digests.iter().any(|rd| digest_of(rd) == Some(d))
+        })
+}
+
+fn newer_image(current: &str, target: &str) -> bool {
+    let version = |image| {
+        let tag = tag_of(image)?;
+        let tag = tag.trim_start_matches('v');
+        semver::Version::parse(tag)
+            .ok()
+            .or_else(|| semver::Version::parse(&format!("{tag}.0")).ok())
+    };
+    matches!((version(current), version(target)), (Some(a), Some(b)) if a > b)
 }
 
 fn short_digest(d: &str) -> String {
@@ -389,37 +422,70 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
 
     // Traefik (the edge, when this server runs one).
     if !report.edge_image.is_empty() && !ctx.edge_image.is_empty() {
-        let pinned = digest_of(&ctx.edge_image);
-        let up_to_date = report.edge_image == ctx.edge_image
-            || pinned.is_some_and(|d| {
-                report
-                    .edge_repo_digests
-                    .iter()
-                    .any(|rd| digest_of(rd) == Some(d))
-            });
-        let label = |r: &str, digests: &[String]| -> String {
-            let tag = tag_of(r).unwrap_or_else(|| "untagged".into());
-            match digest_of(r).or_else(|| digests.first().and_then(|d| digest_of(d))) {
-                Some(d) => format!("{tag} ({})", short_digest(d)),
-                None => tag,
-            }
-        };
+        let ahead = newer_image(&report.edge_image, &ctx.edge_image);
+        let up_to_date = ahead
+            || matches_image(
+                &report.edge_image,
+                &report.edge_repo_digests,
+                &ctx.edge_image,
+            );
         let latest_tag = tag_of(&ctx.edge_image);
         items.push(UpdateItemView {
             component: Component::Traefik.as_str().into(),
             label: Component::Traefik.label().into(),
-            current: Some(label(&report.edge_image, &report.edge_repo_digests)),
-            latest: Some(label(&ctx.edge_image, &[])),
+            current: Some(image_label(&report.edge_image, &report.edge_repo_digests)),
+            latest: Some(image_label(&ctx.edge_image, &[])),
             update_available: !up_to_date,
             security_updates: 0,
             changelog_url: latest_tag
                 .as_deref()
                 .and_then(|t| changelog_url(Component::Traefik, t, distro)),
             affects_workloads: false,
-            action: if up_to_date { ItemAction::None } else { ItemAction::Update },
-            note: (!up_to_date).then(|| {
-                "Recreates the edge router with the pinned image; HTTP traffic to this server pauses for a few seconds.".into()
-            }),
+            action: if up_to_date {
+                ItemAction::None
+            } else {
+                ItemAction::Update
+            },
+            note: if ahead {
+                Some("The running edge router is newer than the configured image.".into())
+            } else if up_to_date {
+                None
+            } else {
+                Some("Recreating the edge router pauses HTTP traffic for a few seconds.".into())
+            },
+            packages: Vec::new(),
+            target: None,
+        });
+    }
+
+    // The installer's proxy can be the only Traefik on a control plane.
+    // A host routing push cannot update it. Only offer a signed self-update.
+    let proxy = &report.control_plane_traefik_image;
+    if !proxy.is_empty() {
+        let target = ctx
+            .control_plane_traefik
+            .as_deref()
+            .filter(|image| !matches_image(proxy, &[], image) && !newer_image(proxy, image));
+        items.push(UpdateItemView {
+            component: "control_plane_traefik".into(),
+            label: "Traefik (control plane)".into(),
+            current: Some(image_label(proxy, &[])),
+            latest: Some(image_label(target.unwrap_or(proxy), &[])),
+            update_available: target.is_some(),
+            security_updates: 0,
+            changelog_url: target
+                .and_then(tag_of)
+                .as_deref()
+                .and_then(|t| changelog_url(Component::Traefik, t, distro)),
+            affects_workloads: false,
+            action: if target.is_some() {
+                ItemAction::SelfUpdate
+            } else {
+                ItemAction::None
+            },
+            note: Some(
+                "The control-plane proxy updates with Kubeify in Settings → Updates.".into(),
+            ),
             packages: Vec::new(),
             target: None,
         });
@@ -535,7 +601,7 @@ mod tests {
             agent_version: "0.1.0".into(),
             agent_latest: Some("0.2.0".into()),
             edge_image: "mirror.gcr.io/library/traefik:v3.5@sha256:new".into(),
-            cluster: None,
+            ..Context::default()
         };
         let items = build(&report(), &ctx);
         let names: Vec<_> = items.iter().map(|i| i.component.as_str()).collect();
@@ -566,6 +632,65 @@ mod tests {
         assert_eq!(agent.action, ItemAction::SelfUpdate);
         // No WireGuard or Tailscale installed: not listed.
         assert!(!names.contains(&"wireguard"));
+    }
+
+    #[test]
+    fn edge_tracks_the_release_and_never_offers_a_downgrade() {
+        let inputs: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/release/release.json")).unwrap();
+        let pin = &inputs["dependencies"]["traefik"];
+        let image = crate::config::DEFAULT_EDGE_IMAGE;
+        assert_eq!(tag_of(image).as_deref(), pin["tag"].as_str());
+        assert_eq!(digest_of(image), pin["digest"].as_str());
+        let ctx = Context {
+            edge_image: image.into(),
+            ..Context::default()
+        };
+        let edge = |r| {
+            build(&r, &ctx)
+                .into_iter()
+                .find(|i| i.component == "traefik")
+                .unwrap()
+        };
+        let mut r = report();
+        r.edge_image = "mirror.gcr.io/library/traefik:v3.5@sha256:old".into();
+        let upgrade = edge(r.clone());
+        assert_eq!(upgrade.action, ItemAction::Update);
+        assert!(upgrade.update_available);
+        assert_eq!(
+            upgrade.changelog_url.unwrap(),
+            format!(
+                "https://github.com/traefik/traefik/releases/tag/{}",
+                pin["tag"].as_str().unwrap()
+            )
+        );
+        r.edge_image = image.into();
+        assert!(!edge(r.clone()).update_available);
+        r.edge_image = "mirror.gcr.io/library/traefik:v99.0.0@sha256:ahead".into();
+        assert!(!edge(r).update_available);
+    }
+
+    #[test]
+    fn installer_traefik_is_a_separate_self_update_even_without_an_edge() {
+        let mut r = ScanReport {
+            control_plane_traefik_image: "docker.io/library/traefik@sha256:old".into(),
+            ..ScanReport::default()
+        };
+        let ctx = Context {
+            control_plane_traefik: Some("docker.io/library/traefik:v3.8.0@sha256:new".into()),
+            edge_image: crate::config::DEFAULT_EDGE_IMAGE.into(),
+            ..Context::default()
+        };
+        let items = build(&r, &ctx);
+        assert!(!items.iter().any(|i| i.component == "traefik"));
+        let proxy = items
+            .iter()
+            .find(|i| i.component == "control_plane_traefik")
+            .unwrap();
+        assert_eq!(proxy.action, ItemAction::SelfUpdate);
+        assert!(proxy.update_available);
+        r.control_plane_traefik_image = "mirror.example/traefik@sha256:new".into();
+        assert!(!build(&r, &ctx).iter().any(|i| i.update_available));
     }
 
     #[test]

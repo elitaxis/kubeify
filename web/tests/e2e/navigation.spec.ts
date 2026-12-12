@@ -7,7 +7,7 @@ test("the root redirects to Overview", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible()
 })
 
-test("the sidebar holds exactly the five sections, in order", async ({ page }) => {
+test("the sidebar holds all sections, in order", async ({ page }) => {
   await page.goto("/projects")
   const nav = page.getByRole("navigation", { name: "Main" })
   await expect(nav.getByRole("link")).toHaveText(sections.map((s) => s.label))

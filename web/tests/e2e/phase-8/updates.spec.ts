@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs"
+import { mkdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { expect, test, type Page } from "@playwright/test"
@@ -21,6 +21,10 @@ const serverName = unique("e2e-p8-host")
 const runOk = randomUUID()
 const runBack = randomUUID()
 
+const release = JSON.parse(readFileSync(path.resolve(__dirname, "../../../../deploy/release/release.json"), "utf8")) as {
+  dependencies: { traefik: { repository: string; tag: string; digest: string } }
+}
+const traefik = release.dependencies.traefik
 const report = {
   package_manager: "apt",
   packages: [
@@ -41,9 +45,10 @@ const report = {
   reboot_required: true,
   reboot_reasons: ["updated packages need a reboot: libc6, systemd"],
   k3s_version: "",
-  edge_image: "",
-  edge_repo_digests: [],
-  warnings: [],
+  edge_image: "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2",
+  edge_repo_digests: ["mirror.gcr.io/library/traefik@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2"],
+  control_plane_traefik_image: `${traefik.repository}@${traefik.digest}`,
+  warnings: ["APT kept back 1 update including libc6 (security). Check package holds, phased rollouts and dependency conflicts on the server."],
   os_id: "debian",
 }
 
@@ -157,6 +162,7 @@ test("Updates lists items with current and available versions, security quietly,
   const os = table.getByRole("row").filter({ hasText: "OS packages" })
   await expect(os).toContainText("3 packages")
   await expect(os).toContainText("2 security fixes")
+  await expect(page.getByText(/APT kept back 1 update including libc6/)).toBeVisible()
   const docker = table.getByRole("row").filter({ hasText: "Docker Engine" })
   await expect(docker).toContainText("5:29.0.0-1~debian.13~trixie")
   await expect(docker).toContainText("5:29.1.3-1~debian.13~trixie")
@@ -167,6 +173,34 @@ test("Updates lists items with current and available versions, security quietly,
   await expect(page.getByText("A reboot is pending")).toBeVisible()
   await expect(page.getByText("Kubeify never reboots on its own.")).toBeVisible()
   await review(page, "server-updates", shots)
+})
+
+test("a stale Traefik edge offers the pinned upgrade separately from the installer proxy", async ({ page }) => {
+  await open(page)
+  const table = page.getByRole("table", { name: `Updates for ${serverName}` })
+  const edge = table.getByRole("row").filter({ hasText: "v3.5 (16acb89c6db3)" })
+  await expect(edge).toContainText(`${traefik.tag} (${traefik.digest.slice(7, 19)})`)
+  await expect(edge.getByRole("link", { name: /Release notes/ })).toHaveAttribute("href", `https://github.com/traefik/traefik/releases/tag/${traefik.tag}`)
+  const control = table.getByRole("row").filter({ hasText: "Traefik (control plane)" })
+  await expect(control).toContainText("Settings → Updates")
+  await expect(control.getByRole("button", { name: /Update…/ })).toHaveCount(0)
+  await edge.getByRole("button", { name: "Update… Traefik" }).click()
+  const dialog = page.getByRole("dialog", { name: "Update Traefik" })
+  await expect(dialog.getByRole("list", { name: "What changes, in order" })).toContainText(`traefik:${traefik.tag}@${traefik.digest}`)
+  await expect(dialog.getByRole("button", { name: "Update now" })).toBeEnabled()
+})
+
+test("APT security fixes can be reviewed without selecting ordinary upgrades", async ({ page }) => {
+  await open(page)
+  await page.getByRole("button", { name: "Update… OS packages" }).click()
+  const dialog = page.getByRole("dialog", { name: "Update OS packages" })
+  await expect(dialog.getByRole("group", { name: "OS packages (apt)" })).toBeVisible()
+  await dialog.getByRole("button", { name: "Select security fixes only" }).click()
+  await expect(dialog.getByRole("checkbox", { name: "base-files" })).not.toBeChecked()
+  await expect(dialog.getByRole("checkbox", { name: "libssl3t64" })).toBeChecked()
+  await expect(dialog.getByRole("checkbox", { name: "openssh-server" })).toBeChecked()
+  await expect(dialog.getByRole("list", { name: "What changes, in order" })).toContainText("2 packages")
+  await expect(dialog.getByRole("button", { name: "Update now" })).toBeEnabled()
 })
 
 test("a Docker update shows the plan and needs the server's name typed", async ({ page }) => {

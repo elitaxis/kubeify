@@ -177,12 +177,11 @@ pub fn weekly(windows: &[kubeify_db::hostmaint::Window]) -> Vec<window::WeeklyWi
 
 /// The newest Kubeify release on the configured channel (self-update's
 /// verified releases), if any.
-pub async fn agent_latest(state: &AppState) -> Option<String> {
+async fn latest_release(state: &AppState) -> Option<kubeify_db::self_update::Release> {
     let settings = kubeify_db::self_update::settings(&state.pool).await.ok()?;
     let releases = kubeify_db::self_update::releases(&state.pool).await.ok()?;
     releases
         .into_iter()
         .filter(|r| settings.channel == "beta" || r.channel == "stable")
-        .map(|r| r.version)
-        .max_by(|a, b| kubeify_core::hostmaint::version::compare_release(a, b))
+        .max_by(|a, b| kubeify_core::hostmaint::version::compare_release(&a.version, &b.version))
 }

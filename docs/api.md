@@ -313,6 +313,31 @@ stable `code` and, for auth flows, a machine-readable `reason`.
 - A `401` on any route means "signed out" → go to `/login`. A `403` with
   `reason: two_factor_setup_required` → go to the 2FA enrollment screen.
 
+### AI chat
+
+These routes require a signed-in browser session. Each person chooses their
+own provider and model in **AI chat → Model settings**.
+
+- `GET /account/ai` returns `provider`, `model`, `base_url` and `has_api_key`.
+  `PUT /account/ai` accepts `openrouter` or `openai_compatible`, a model ID,
+  the compatible service's base URL and an optional write-only `api_key`.
+  Omit the key to keep it for the same provider and URL. Switching providers
+  or URLs clears it. To remove it directly, send `clear_api_key: true`.
+- `GET /orgs/{org_id}/chats` returns recent summaries with `mine` marking
+  the author's own threads. `GET /orgs/{org_id}/chats/{id}` returns the
+  transcript. Reading other members' threads requires org-wide `member:read`.
+  Every reader must still have access to the resources and server pool
+  consulted in the conversation.
+- `POST /orgs/{org_id}/chats` takes `content` (1–8000 characters) and
+  optional `chat_id`. Omit the ID to start a chat. Only the author can
+  continue one. The reply includes the full updated transcript. After 50
+  turns, start a new chat. Concurrent replies to the same version return
+  `409` for the second writer. Allow up to 125 seconds for a provider turn.
+- The assistant can propose a deploy, start, stop or restart. Show the
+  actual resource and environment to the author for confirmation and call
+  the normal [deployment endpoints](../openapi/openapi.json) only after
+  confirmation. A proposal alone never starts a job.
+
 ### First visit: setup
 
 1. `GET /setup` → `{available, status}`. `status: available` → show the
@@ -1550,7 +1575,7 @@ detections that change nothing are dry runs.
 
 | Route | Purpose |
 |---|---|
-| `GET /servers/{id}/updates` | `ServerUpdates`: `scanned_at`, `scan_error`, `package_manager` (`apt`/`dnf`), `items` (`UpdateItem`: `component` — `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`, `wireguard`, `tailscale`, `agent` —, `label`, `current`, `latest`, `update_available`, `security_updates`, `changelog_url`, `affects_workloads`, `action` — `update`, `self_update` (the agent updates with Kubeify's release process), `none` —, `note`, `packages` with per-package `security`, `advisories`, `url`, and `target` for k3s), `reboot_required` + `reboot_reasons`, kernels, `warnings`, the `windows` that apply (`window_source`: `server`, `cluster`, `none`) and `active_run`; `security_updates` (all items) and `automatic` (`enabled`, `include_docker`, `source`, `has_window`, `last_run_id`, `last_run_state` of the last automatic run). |
+| `GET /servers/{id}/updates` | `ServerUpdates`: `scanned_at`, `scan_error`, `package_manager` (`apt`/`dnf`), `items` (`UpdateItem`: `component` — `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`, `control_plane_traefik`, `wireguard`, `tailscale`, `agent` —, `label`, `current`, `latest`, `update_available`, `security_updates`, `changelog_url`, `affects_workloads`, `action` — `update`, `self_update` (the agent and control-plane proxy update with Kubeify's release process), `none` —, `note`, `packages` with per-package `security`, `advisories`, `url`, and `target` for k3s), `reboot_required` + `reboot_reasons`, kernels, `warnings`, the `windows` that apply (`window_source`: `server`, `cluster`, `none`) and `active_run`; `security_updates` (all items) and `automatic` (`enabled`, `include_docker`, `source`, `has_window`, `last_run_id`, `last_run_state` of the last automatic run). |
 | `POST /servers/{id}/updates/detect` | Detects now (refreshes the package lists on the server) → `ServerUpdates`. Audited (`host_update.detect`). `503` when the agent is unreachable. Detection also runs every `detect_interval_minutes`. |
 | `POST /servers/{id}/updates/plan` | Dry run of `{items, os_packages?}` → `{items (exact packages and versions), plan: {stop_order, restarts_docker, cluster_upgrade, reboot_after, reboots, confirm_required, notes}, confirm_text}`. `items: ["all"]` = every item with `action: update`. `412` before the first detection; `422` codes: `unknown_item`, `nothing_to_update`, `self_update_item`, `unknown_package`. |
 | `GET/POST /servers/{id}/updates/runs` | History (`?limit=`, newest first, without logs) / start or schedule: `{items, os_packages?, when?: now\|window, confirm?}` → `201 HostUpdateRun`. `confirm` (the server's name) is required when the plan says `confirm_required` (Docker, containerd, k3s). `409 reason: run_active` (one unfinished run per server); `422` `confirmation_mismatch`, `no_maintenance_window`. |
@@ -1615,9 +1640,13 @@ The server's **Updates** tab (`/servers/{id}/updates`):
   its own"). The table: item (with a one-line note on what applying it
   does), installed, available — security fixes as a quiet count ("2
   security fixes"), not a badge —, release notes, and **Update…** per item.
-  The agent row says "With Kubeify" when a newer release exists.
-- **Update dialog**: OS packages as a checklist (all checked; each shows
-  `current → latest` and "security"), then the plan in order, the
+  The agent and control-plane Traefik rows say "With Kubeify" when a newer
+  release updates them. The workload edge has its own Traefik update.
+- **Update dialog**: OS packages as a checklist with security updates first
+  and all packages checked. The OS-only dialog offers **Select security
+  fixes only** for a mix of routine and security upgrades. Each package
+  shows `current → latest` and a security label where applicable. The
+  dialog then shows the plan in order, the
   workloads that stop (in order; they start in reverse) and the plan's
   notes, **Now** or **In the maintenance window** (disabled without one),
   and the server's name typed when the plan needs it.

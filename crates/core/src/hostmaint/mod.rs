@@ -78,8 +78,12 @@ pub fn changelog_url(component: Component, latest: &str, distro: Distro) -> Opti
                 latest.replace('+', "%2B")
             )
         }),
-        Component::Traefik => (!up.is_empty())
-            .then(|| format!("https://github.com/traefik/traefik/releases/tag/v{up}")),
+        Component::Traefik => (!up.is_empty()).then(|| {
+            format!(
+                "https://github.com/traefik/traefik/releases/tag/v{}",
+                up.trim_start_matches('v')
+            )
+        }),
         Component::Tailscale => Some("https://tailscale.com/changelog".into()),
         Component::Wireguard => Some("https://git.zx2c4.com/wireguard-tools/log/".into()),
         Component::Agent => Some("https://github.com/elitaxis/kubeify/releases".into()),

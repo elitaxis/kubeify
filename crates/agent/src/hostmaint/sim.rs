@@ -406,6 +406,18 @@ impl SimHost {
                 }
                 out(0, s, "")
             }
+            ["apt-get", "-s", "-q", "--with-new-pkgs", "upgrade"] => {
+                let rows = f
+                    .candidates
+                    .iter()
+                    .filter(|(n, (v, _))| {
+                        f.installed.get(*n).is_some_and(|cur| cur != v)
+                            && !f.status.get(*n).is_some_and(|st| st.starts_with('h'))
+                    })
+                    .map(|(n, (v, _))| (n.clone(), Op::Set(v.clone())))
+                    .collect();
+                Self::simulate(f, &rows, false)
+            }
             ["apt", "list", "--upgradable"] => {
                 let mut s = String::from("Listing...\n");
                 for (n, (c, suite)) in &f.candidates {
@@ -480,7 +492,7 @@ impl SimHost {
                     .collect();
                 if argv.contains(&"-s") {
                     let rows = Self::plan(f, &items, &argv, false, false);
-                    return Self::simulate(f, &rows, false, &argv);
+                    return Self::simulate(f, &rows, false);
                 }
                 Self::apt_install(f, &argv, &items)
             }
@@ -540,7 +552,7 @@ impl SimHost {
         let shell = *verb == "shell";
         if argv.contains(&"--assumeno") {
             let rows = Self::plan(f, &items, argv, true, false);
-            let mut o = Self::simulate(f, &rows, true, argv);
+            let mut o = Self::simulate(f, &rows, true);
             // dnf 4's shell answers "no" with exit status 0.
             if shell && o.code == Some(1) {
                 o.code = Some(0);
@@ -716,7 +728,7 @@ impl SimHost {
 
     /// A simulated transaction (apt with its summary line and `Conf` rows,
     /// dnf as a transaction table answered "no").
-    fn simulate(f: &SimState, rows: &Rows, dnf: bool, argv: &[&str]) -> Output {
+    fn simulate(f: &SimState, rows: &Rows, dnf: bool) -> Output {
         let cmp = |a: &str, b: &str| {
             if dnf {
                 kubeify_core::hostmaint::version::compare_rpm(a, b)
@@ -766,7 +778,14 @@ impl SimHost {
             text.push_str("\nTransaction Summary\n");
             return out(1, text, "Operation aborted.\n");
         }
-        let _ = argv;
+        let kept = f
+            .candidates
+            .iter()
+            .filter(|(name, (v, _))| {
+                f.installed.get(*name).is_some_and(|cur| cur != v)
+                    && !rows.iter().any(|(n, _)| n == *name)
+            })
+            .count();
         let removed = rows.iter().filter(|r| r.1 == Op::Remove).count();
         let sets: Vec<(&String, &String)> = rows
             .iter()
@@ -784,14 +803,15 @@ impl SimHost {
             .filter(|(n, v)| f.installed.get(*n).is_some_and(|cur| cmp(v, cur).is_lt()))
             .count();
         text.push_str(&format!(
-            "{} upgraded, {new} newly installed, {down} downgraded, {removed} to remove and 0 not upgraded.\n",
+            "{} upgraded, {new} newly installed, {down} downgraded, {removed} to remove and {kept} not upgraded.\n",
             sets.len() - new - down
         ));
         for (n, op) in rows {
             match (f.installed.get(n), op) {
                 (Some(cur), Op::Remove) => text.push_str(&format!("Remv {n} [{cur}]\n")),
                 (Some(cur), Op::Set(v)) => {
-                    text.push_str(&format!("Inst {n} [{cur}] ({v} Sim:13/stable [amd64])\n"));
+                    let suite = f.candidates.get(n).map_or("stable", |(_, s)| s.as_str());
+                    text.push_str(&format!("Inst {n} [{cur}] ({v} Sim:13/{suite} [amd64])\n"));
                 }
                 (None, Op::Set(v)) => {
                     text.push_str(&format!("Inst {n} ({v} Sim:13/stable [amd64])\n"));

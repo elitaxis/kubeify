@@ -2927,7 +2927,7 @@ mechanics to that process.
  agent (root, D5)                         control plane
  ───────────────                          ─────────────
  HostUpdatesScan  ◀── leader: every detect_interval, or POST …/detect
-   apt list --upgradable / dnf check-update + updateinfo --security
+   apt-get -s --with-new-pkgs upgrade / dnf check-update + updateinfo --security
    installed tracked packages, kernels, reboot state, k3s, edge image
                   ──▶ host_update_scans → Updates list (+ k3s catalogue,
                       pinned edge image, newest Kubeify release)
@@ -2955,10 +2955,17 @@ The agent drives the host's package manager through a `Host` trait
 Parsers and version ordering are pure code in
 `kubeify_core::hostmaint`:
 
-- **apt**: `apt list --upgradable` gives name, candidate, suites and the
-  installed version. A candidate is a **security update** when one of its
-  suites ends in `-security` (Debian and Ubuntu publish security fixes only
-  there). Installed versions come from `dpkg-query`.
+- **apt**: `apt-get -s --with-new-pkgs upgrade` previews the upgrades
+  apt would apply while respecting holds and phased rollouts. Only installed
+  packages appear as targets. A warning identifies packages that apt
+  kept back, listing security fixes first when available. The agent resolves new dependencies when
+  applying the selected versions. If simulation fails, detection falls
+  back to `apt list --upgradable` with a warning. A candidate from any
+  `-security` suite or Debian's legacy `/updates` suite counts as a
+  **security update**. The dashboard lists these first and lets an operator
+  select just the security fixes in OS packages. After installation, the
+  agent checks each requested version against the configured packages in
+  `dpkg-query`.
 - **dnf**: `dnf check-update` (exit 100 = updates) and `dnf updateinfo
   list --security` (dnf4 and dnf5 layouts); a package named by a security
   advisory is flagged and carries the advisory IDs (linked to the
@@ -2973,7 +2980,9 @@ Parsers and version ordering are pure code in
   installer configured. k3s: the node's version against the pinned
   catalogue (`kubeify_core::cluster::k3s`; the next target is at most one
   minor version up). Traefik: the edge container's image digest against
-  the pinned `deploy.edge_image`. Agent: the server's agent version against
+  the pinned `deploy.edge_image`, which defaults to the release's Traefik
+  tag and digest. The installer's control-plane Traefik appears separately
+  and updates with a newer verified Kubeify release. Agent: the server's agent version against
   the newest verified release (`self_update_releases`).
 - Changelog links: Docker release notes per major, containerd/k3s/Traefik
   GitHub releases, the distribution's security tracker or advisory page.
@@ -3050,7 +3059,8 @@ and a capped log. At most one unfinished run per server (unique index).
     gets its previous binary back). The run waits for the cluster
     operation.
   - *Traefik*: the server's routing is pushed again (`routing::repush`), so
-    the edge converges to the pinned image; verification checks it serves.
+    the edge converges to the pinned image. A fresh agent report verifies the
+    image after the health check. A changed configuration requires a new plan.
     Nothing to roll back to (the image is pinned by the release).
   - *Agent*: not run here (self-update).
 - **Failure**: the run ends `rolled_back` (previous versions restored and

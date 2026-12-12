@@ -748,7 +748,7 @@ pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreE
             return Ok(());
         }
         // Pushes may overlap: the agent applies only growing revisions.
-        return push(state, server, rec.revision, &doc.spec).await;
+        return push(state, server, rec.revision, &doc.spec, false).await;
     }
     // Other instances keep bumping: the newest of them pushes.
     tracing::debug!(server = %server, "routing changed concurrently; leaving the push to the newer sync");
@@ -762,8 +762,12 @@ pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreE
 ///
 /// # Errors
 ///
-/// Database errors (a failed push is recorded on the routing row).
+/// Database errors or an unsuccessful push (also recorded on the routing row).
 pub async fn repush(state: &AppState, server: ServerId) -> Result<(), CoreError> {
+    push_current(state, server, true).await
+}
+
+async fn push_current(state: &AppState, server: ServerId, force: bool) -> Result<(), CoreError> {
     let seen = db::server_routing(&state.pool, server)
         .await?
         .map_or(0, |r| r.revision);
@@ -778,7 +782,7 @@ pub async fn repush(state: &AppState, server: ServerId) -> Result<(), CoreError>
     let revision = record_document(&state.pool, server, seen, &doc)
         .await?
         .map_or(seen, |r| r.revision);
-    push(state, server, revision, &doc.spec).await
+    push(state, server, revision, &doc.spec, force).await
 }
 
 /// The per-server sync lock of this instance. Gates nobody holds or waits
@@ -803,8 +807,14 @@ async fn push(
     server: ServerId,
     revision: i64,
     spec: &ServerRouting,
+    force: bool,
 ) -> Result<(), CoreError> {
     let Some(hub) = state.agents.as_ref() else {
+        if force {
+            return Err(CoreError::Unavailable(
+                "agents are disabled on this control plane".into(),
+            ));
+        }
         return Ok(());
     };
     let mut spec = spec.clone();
@@ -820,7 +830,9 @@ async fn push(
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(60),
         timeout: Some(Duration::from_secs(180)),
-        idempotency_key: Some(format!("routing:{server}:{revision}:{bucket}")),
+        // An explicit repush must reach the agent even if this revision
+        // was already delivered with an earlier edge image.
+        idempotency_key: (!force).then(|| format!("routing:{server}:{revision}:{bucket}")),
         requested_by: "routing".to_owned(),
     };
     match hub.run(server, &cmd, &opts).await {
@@ -845,10 +857,16 @@ async fn push(
                 .error_message
                 .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str()));
             db::record_error(&state.pool, server, &msg).await?;
+            if force {
+                return Err(CoreError::Unavailable(msg));
+            }
             Ok(())
         }
         Err(e) => {
             db::record_error(&state.pool, server, &e.to_string()).await?;
+            if force {
+                return Err(CoreError::Unavailable(e.to_string()));
+            }
             Ok(())
         }
     }
@@ -967,7 +985,7 @@ pub fn kick_after_deploy(
             .ok()
             .flatten()
             .is_some_and(|r| r.warnings.iter().any(|w| w.contains(&network)));
-        if waiting && let Err(e) = repush(&s, server).await {
+        if waiting && let Err(e) = push_current(&s, server, false).await {
             tracing::warn!(server = %server, error = %e, "routing push failed");
         }
     });

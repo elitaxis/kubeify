@@ -13,6 +13,66 @@
     "version": "1.3.0"
   },
   "paths": {
+    "/api/v1/account/ai": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Personal settings. The API key is write-only.",
+        "operationId": "getChatSettings",
+        "responses": {
+          "200": {
+            "description": "Current settings, or defaults when unset.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSettings"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Set a provider and model. Changing destination discards the old key.",
+        "operationId": "saveChatSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatSettingsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSettings"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid provider, model or key.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/email/resend": {
       "post": {
         "tags": [
@@ -14073,6 +14133,183 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/chats": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Lists up to 100 recent personal and 100 recent team chats, subject to read access.",
+        "operationId": "listChats",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Chat summaries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Starts or continues the signed-in user's chat. Provider errors leave it unchanged.",
+        "operationId": "sendChatMessage",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendChatMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated thread.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatThread"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Another user's chat is read-only.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inaccessible chat.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Concurrent modification or full transcript.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid message or missing configuration.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Provider unavailable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/chats/{id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Reads a thread only if the caller can still read all data used to answer it.",
+        "operationId": "getChat",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Chat ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Transcript.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatThread"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inaccessible chat.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/deployment-requests": {
       "get": {
         "tags": [
@@ -26844,6 +27081,205 @@
           }
         },
         "additionalProperties": false
+      },
+      "ChatAction": {
+        "type": "object",
+        "description": "The dashboard asks for confirmation and uses the ordinary resource API,\nwhich re-checks access, freezes, approvals and audit requirements.",
+        "required": [
+          "operation",
+          "resource_id",
+          "resource_name"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/ChatOperation"
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "resource_name": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatList": {
+        "type": "object",
+        "required": [
+          "chats"
+        ],
+        "properties": {
+          "chats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatSummary"
+            }
+          }
+        }
+      },
+      "ChatMessage": {
+        "type": "object",
+        "required": [
+          "role",
+          "content",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ChatRole"
+          }
+        }
+      },
+      "ChatOperation": {
+        "type": "string",
+        "enum": [
+          "restart",
+          "start",
+          "stop",
+          "deploy"
+        ]
+      },
+      "ChatProvider": {
+        "type": "string",
+        "enum": [
+          "openrouter",
+          "openai_compatible"
+        ]
+      },
+      "ChatRole": {
+        "type": "string",
+        "enum": [
+          "user",
+          "assistant"
+        ]
+      },
+      "ChatSettings": {
+        "type": "object",
+        "required": [
+          "provider",
+          "model",
+          "has_api_key"
+        ],
+        "properties": {
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_api_key": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ChatProvider"
+          }
+        }
+      },
+      "ChatSettingsInput": {
+        "type": "object",
+        "required": [
+          "provider",
+          "model"
+        ],
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Leave unset to preserve the key at the same endpoint."
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compatible provider's base URL including any /v1 prefix."
+          },
+          "clear_api_key": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ChatProvider"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChatSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "owner_id",
+          "owner_name",
+          "title",
+          "updated_at",
+          "mine"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "owner_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "owner_name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ChatThread": {
+        "type": "object",
+        "required": [
+          "chat",
+          "messages"
+        ],
+        "properties": {
+          "chat": {
+            "$ref": "#/components/schemas/ChatSummary"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            }
+          }
+        }
       },
       "CheckStatus": {
         "type": "string",
@@ -43584,6 +44020,26 @@
           }
         }
       },
+      "SendChatMessage": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "chat_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Omit to start a new thread."
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "Server": {
         "type": "object",
         "description": "A managed server.",
@@ -46195,7 +46651,7 @@
           },
           "component": {
             "type": "string",
-            "description": "`os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`,\n`wireguard`, `tailscale`, `agent`."
+            "description": "`os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`,\n`control_plane_traefik`, `wireguard`, `tailscale`, `agent`."
           },
           "current": {
             "type": [
@@ -48061,6 +48517,10 @@
     {
       "name": "auth",
       "description": "First-admin setup, sign-in (password, second factor, passkeys, OAuth/OIDC), sign-up, email verification, password reset, the current session."
+    },
+    {
+      "name": "chat",
+      "description": "AI chat using personal provider settings. Requires a browser session. Only the owner can add messages to an organization thread."
     },
     {
       "name": "account",

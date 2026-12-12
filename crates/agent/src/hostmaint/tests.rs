@@ -62,6 +62,65 @@ async fn scan_flags_security_and_reports_tracked_versions() {
     assert!(host.calls().iter().all(|c| !c.contains(" install ")));
 }
 
+#[test]
+fn successful_apt_command_requires_the_selected_version_to_be_configured() {
+    let targets = [Target {
+        name: "apt".into(),
+        version: Some("3.0.4".into()),
+    }];
+    for package in ["apt\tamd64\t3.0.3\tii \n", "apt\tamd64\t3.0.4\tiF \n"] {
+        assert!(missing_apt_target(&targets, &pkg::parse_snapshot(package)).is_some());
+    }
+    assert!(
+        missing_apt_target(&targets, &pkg::parse_snapshot("apt\tamd64\t3.0.4\tii \n")).is_none()
+    );
+}
+
+#[tokio::test]
+async fn apt_security_upgrade_respects_holds_and_refreshes_the_remaining_candidates() {
+    let host = FakeHost::apt()
+        .with("apt", "3.0.3", Some(("3.0.4", "stable-security")))
+        .with("held", "1", Some(("2", "stable-security")))
+        .with("other", "1", Some(("2", "stable")));
+    host.edit(|s| {
+        s.status.insert("held".into(), "hi ".into());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let before = hm.scan(None, true, String::new()).await;
+    assert_eq!(before.packages.len(), 2);
+    let warnings = before.warnings.join(" ");
+    assert!(warnings.contains("held (security)"), "{warnings}");
+    assert!(!warnings.contains("other"), "{warnings}");
+    let security: Vec<_> = before
+        .packages
+        .iter()
+        .filter(|p| p.security)
+        .map(|p| target(&p.name, &p.candidate))
+        .collect();
+    assert_eq!(security, vec![target("apt", "3.0.4")]);
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: security,
+                run_id: "apt-security".into(),
+                rollback_on_failure: true,
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("apt"), "3.0.4");
+    assert_eq!(host.version("held"), "1");
+    assert_eq!(host.version("other"), "1");
+    let after = hm.scan(None, false, String::new()).await;
+    assert_eq!(after.packages.len(), 1);
+    assert_eq!(after.packages[0].name, "other");
+}
+
 #[tokio::test]
 async fn dnf_scan_uses_advisories() {
     let host = FakeHost::dnf()
