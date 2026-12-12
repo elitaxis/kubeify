@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_saas_zones\n           SET fallback_set = FALSE, fallback_record_id = NULL, fallback_created_at = NULL,\n               fallback_updated_at = NULL, fallback_attempt = NULL, fallback_attempt_at = NULL,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "49ff3599075834c62a78f71a13ddae4186f2a6e7ffbefa92677de813e30a7c94"
+}

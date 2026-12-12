@@ -142,6 +142,10 @@ pub struct Want {
     /// under the base), whose certificates must be in place before its
     /// proxy changes.
     pub covers: Vec<String>,
+    /// Kubeify may create its record when there is none (Sol r4 H6: a
+    /// fallback origin record whose connection is no longer eligible is
+    /// kept while it exists, never created again).
+    pub may_create: bool,
 }
 
 /// A zone a connection holds.
@@ -764,23 +768,29 @@ pub fn explicit_wildcard(want: &Want) -> bool {
 /// explicit wildcard route `wildcard` (`*.base`): every name under the
 /// base, at any depth, with an A/AAAA/CNAME record Kubeify does not own
 /// now (Sol H7: by the records Cloudflare has, never by Kubeify's local
-/// rows — a name whose row is a `conflict` has someone else's records):
-/// not marked with this installation's `marker` and not among `owned`
-/// (the record IDs Kubeify stored for this zone and connection). The
-/// wildcard's own records are not counted. Sorted, unique.
+/// rows — a name whose row is a `conflict` has someone else's records).
+/// Ownership is per connection (Sol r4 H7): a record counts as the
+/// wildcard's own only when its ID is among `owned` (the IDs Kubeify stored
+/// for this zone and connection), or it carries this installation's
+/// `marker` and is not among `held` (the IDs stored for this zone through
+/// another connection: another owner's name, which needs approval like any
+/// other). The wildcard's own records are not counted. Sorted, unique.
 #[must_use]
 pub fn wildcard_overlap(
     wildcard: &str,
     found: &[DnsRecord],
     marker: &str,
     owned: &BTreeSet<String>,
+    held: &BTreeSet<String>,
 ) -> Vec<String> {
     let base = wildcard.trim_start_matches("*.");
     let suffix = format!(".{base}");
     let mut out: Vec<String> = found
         .iter()
         .filter(|r| managed_type(&r.record_type))
-        .filter(|r| !owned.contains(&r.id) && r.owner(marker) != MarkOwner::Ours)
+        .filter(|r| {
+            !owned.contains(&r.id) && (r.owner(marker) != MarkOwner::Ours || held.contains(&r.id))
+        })
         .map(|r| r.name.trim_end_matches('.').to_ascii_lowercase())
         .filter(|n| n != wildcard && n.ends_with(&suffix))
         .collect();
@@ -859,7 +869,7 @@ mod tests {
             id: format!("id-{name}"),
             name: name.into(),
             status: "active".into(),
-            paused: false,
+            paused: Some(false),
             account_id: "a".into(),
             account_name: "A".into(),
             plan: "Free Website".into(),
@@ -898,6 +908,7 @@ mod tests {
             keep_proxied: false,
             adopted_grey: false,
             covers: Vec::new(),
+            may_create: true,
         }
     }
 
@@ -1500,11 +1511,23 @@ mod tests {
         ];
         let owned: BTreeSet<String> = ["1".to_owned()].into();
         assert_eq!(
-            wildcard_overlap("*.apps.example.com", &found, MARK, &owned),
+            wildcard_overlap("*.apps.example.com", &found, MARK, &owned, &BTreeSet::new()),
             [
                 "api.team.apps.example.com",
                 "grafana.apps.example.com",
                 "kube.apps.example.com"
+            ]
+        );
+        // Sol r4 H7: a marked record another connection holds (another
+        // owner's name of this installation) is overlap too.
+        let held: BTreeSet<String> = ["7".to_owned()].into();
+        assert_eq!(
+            wildcard_overlap("*.apps.example.com", &found, MARK, &owned, &held),
+            [
+                "api.team.apps.example.com",
+                "grafana.apps.example.com",
+                "kube.apps.example.com",
+                "marked.apps.example.com"
             ]
         );
     }

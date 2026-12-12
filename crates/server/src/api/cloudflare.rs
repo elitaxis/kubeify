@@ -601,8 +601,15 @@ impl Leftovers {
     ) -> Result<SaasZoneLeft, ApiError> {
         let fallback = kubeify_db::custom_hostnames::get_zone(&mut *conn, &zone)
             .await?
-            .filter(|z| z.fallback_set)
-            .and_then(|z| z.fallback_origin);
+            .and_then(|z| {
+                // Kubeify's setting, or one an attempt whose answer was
+                // lost may have made (Sol r4).
+                if z.fallback_set {
+                    z.fallback_origin
+                } else {
+                    z.fallback_attempt
+                }
+            });
         Ok((zone, name, fallback))
     }
 

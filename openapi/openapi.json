@@ -29711,8 +29711,11 @@
             "description": "Zone name."
           },
           "paused": {
-            "type": "boolean",
-            "description": "Cloudflare is paused for the zone (it serves the records DNS only,\nwhatever their proxy status: Sol H2)."
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Cloudflare is paused for the zone (it serves the records DNS only,\nwhatever their proxy status: Sol H2). None: not known (an entry\nstored before Kubeify read the flag): the entry's status then is no\nevidence the zone proxies anything (Sol r4 H2)."
           },
           "plan": {
             "type": "string",
@@ -48561,7 +48564,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet, or some customer domains are not verified), `ssl_full_rule`\n(Kubeify set SSL Full for the customer domains Cloudflare refused\nunder Full (strict), or cannot), `tls_failed` (still failing),\n`connection_not_eligible` (new customer domains are refused through\nthe connection), `origin_ip_restrictions` (the origin domain's IP\nallowlist or rate limit also admits Cloudflare's shared trust)."
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`, `fallback_unconfirmed`, `fallback_record_missing`\n(the fallback origin names Kubeify's record, which is gone, and the\nconnection may not create it again),\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet, or some customer domains are not verified), `ssl_full_rule`\n(Kubeify set SSL Full for the customer domains Cloudflare refused\nunder Full (strict), or cannot), `tls_failed` (still failing),\n`connection_not_eligible` (new customer domains are refused through\nthe connection), `origin_ip_restrictions` (the origin domain's IP\nallowlist or rate limit also admits Cloudflare's shared trust)."
           },
           "message": {
             "type": "string",

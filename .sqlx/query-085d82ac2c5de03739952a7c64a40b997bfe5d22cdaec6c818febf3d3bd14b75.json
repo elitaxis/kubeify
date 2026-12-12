@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,\n                  fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at\n           FROM cloudflare_saas_zones WHERE zone_id = $1",
+  "query": "SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,\n                  fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at,\n                  fallback_attempt, fallback_attempt_at\n           FROM cloudflare_saas_zones WHERE zone_id = $1",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,28 @@
             "name": "fallback_updated_at"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "fallback_attempt",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "fallback_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_attempt_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -117,8 +139,10 @@
       true,
       true,
       true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "0d8d70dbc538f778c361122cb5cb61ba61840f9c615f37533bbe00800fd473e1"
+  "hash": "085d82ac2c5de03739952a7c64a40b997bfe5d22cdaec6c818febf3d3bd14b75"
 }

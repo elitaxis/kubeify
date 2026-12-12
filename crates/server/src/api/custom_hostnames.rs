@@ -571,11 +571,18 @@ async fn settings_view(
     })
 }
 
-/// Runs the setup check, bounded (the background job finishes a slow one).
+/// Runs the setup check, bounded (the background job finishes a slow one),
+/// under the Cloudflare writers' fence (Sol r4 H10: it may set the zone's
+/// fallback origin).
 async fn check_setup_bounded(state: &AppState, s: &Settings) {
-    match tokio::time::timeout(SETUP_CHECK_BUDGET, saas::check_setup(state, s)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
+    match tokio::time::timeout(
+        SETUP_CHECK_BUDGET,
+        saas::fenced(state, saas::check_setup(state, s)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(_))) => {}
+        Ok(Ok(Err(e)) | Err(e)) => {
             tracing::warn!(resource = %s.resource_id, error = %e, "customer domains setup check failed")
         }
         Err(_) => {
@@ -1089,13 +1096,18 @@ pub async fn create(
         ),
     )
     .await?;
-    let outcome = tokio::time::timeout(saas::OP_BUDGET, saas::register(&state, &s, &row, token))
-        .await
-        .unwrap_or_else(|_| {
-            Err(RegisterError::Cf(CfError::Network(
-                "Cloudflare did not answer in time".into(),
-            )))
-        });
+    // Under the Cloudflare writers' fence (Sol r4 H10).
+    let outcome = tokio::time::timeout(
+        saas::OP_BUDGET,
+        saas::fenced(&state, saas::register(&state, &s, &row, token)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Ok(Err(RegisterError::Cf(CfError::Network(
+            "Cloudflare did not answer in time".into(),
+        ))))
+    })
+    .unwrap_or_else(|e| Err(RegisterError::Core(e)));
     let created = match outcome {
         Ok(Registered::Created(h)) => {
             db::release(&state.pool, row.id, token).await?;
@@ -1232,11 +1244,17 @@ pub async fn check(
     let (h, r) = load_hostname(&state, &caller, id, true).await?;
     if h.state != "deleting" {
         db::poll_now(&state.pool, h.id).await?;
-        match tokio::time::timeout(SETUP_CHECK_BUDGET, saas::poll_one(&state, h.id)).await {
-            Ok(Ok(true)) => {}
+        // Under the Cloudflare writers' fence (Sol r4 H10).
+        match tokio::time::timeout(
+            SETUP_CHECK_BUDGET,
+            saas::fenced(&state, saas::poll_one(&state, h.id)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(true))) => {}
             // Slow, or another operation holds it: the sync job goes on.
-            Ok(Ok(false)) | Err(_) => saas::wake(),
-            Ok(Err(e)) => return Err(e.into()),
+            Ok(Ok(Ok(false))) | Err(_) => saas::wake(),
+            Ok(Ok(Err(e)) | Err(e)) => return Err(e.into()),
         }
     }
     let h = db::get(&state.pool, id)
@@ -1325,13 +1343,13 @@ pub async fn resolve_conflict(
                 )
                 .into());
             };
-            let adopted =
-                saas::adopt_conflict(&state, &s, &h, cf_id)
-                    .await
-                    .map_err(|e| match e {
-                        RegisterError::Cf(cf) => cf_error(cf),
-                        RegisterError::Core(c) => c.into(),
-                    })?;
+            // Under the Cloudflare writers' fence (Sol r4 H10).
+            let adopted = saas::fenced(&state, saas::adopt_conflict(&state, &s, &h, cf_id))
+                .await?
+                .map_err(|e| match e {
+                    RegisterError::Cf(cf) => cf_error(cf),
+                    RegisterError::Core(c) => c.into(),
+                })?;
             let m = Mutation::begin(&state.pool, &caller).await?;
             m.commit(
                 AuditEntry::new("custom_hostname.adopt", audit_target(&h, &r))

@@ -1380,7 +1380,8 @@ pub async fn reset_ownership(
     sqlx::query!(
         r#"UPDATE cloudflare_saas_zones
            SET fallback_set = FALSE, fallback_record_id = NULL, fallback_created_at = NULL,
-               fallback_updated_at = NULL, updated_at = now()"#
+               fallback_updated_at = NULL, fallback_attempt = NULL, fallback_attempt_at = NULL,
+               updated_at = now()"#
     )
     .execute(&mut *conn)
     .await?;

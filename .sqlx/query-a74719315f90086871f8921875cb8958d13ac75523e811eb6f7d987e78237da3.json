@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT z.zone_id, z.zone_name, z.connection_id, c.org_id AS \"org_id: OrgId\",\n                  z.fallback_origin, z.fallback_set,\n                  (SELECT s.origin_hostname FROM customer_domain_settings s\n                   WHERE s.zone_id = z.zone_id\n                   ORDER BY s.created_at, s.resource_id LIMIT 1) AS \"origin_hostname?\"\n           FROM cloudflare_saas_zones z\n           JOIN cloudflare_connections c ON c.id = z.connection_id\n           ORDER BY z.zone_id",
+  "query": "SELECT z.zone_id, z.zone_name, z.connection_id, c.org_id AS \"org_id: OrgId\",\n                  z.fallback_origin, z.fallback_set, z.fallback_attempt,\n                  (SELECT s.origin_hostname FROM customer_domain_settings s\n                   WHERE s.zone_id = z.zone_id\n                   ORDER BY s.created_at, s.resource_id LIMIT 1) AS \"origin_hostname?\"\n           FROM cloudflare_saas_zones z\n           JOIN cloudflare_connections c ON c.id = z.connection_id\n           ORDER BY z.zone_id",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "fallback_attempt",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "origin_hostname?",
         "type_info": "Text",
         "origin": "Expression"
@@ -86,8 +97,9 @@
       true,
       true,
       false,
+      true,
       null
     ]
   },
-  "hash": "47d62d22ef111ae0f99c2be974ace0da8492378697571ac23741a21041f43869"
+  "hash": "a74719315f90086871f8921875cb8958d13ac75523e811eb6f7d987e78237da3"
 }

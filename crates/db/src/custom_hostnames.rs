@@ -336,6 +336,12 @@ pub struct SaasZone {
     pub fallback_created_at: Option<OffsetDateTime>,
     /// Its `updated_at` then.
     pub fallback_updated_at: Option<OffsetDateTime>,
+    /// The fallback origin Kubeify is setting (the record name), stored
+    /// before its `PUT` and cleared once the outcome is known (Sol r4: a
+    /// lost answer may hide a setting that took effect). Not ownership.
+    pub fallback_attempt: Option<String>,
+    /// When that attempt started.
+    pub fallback_attempt_at: Option<OffsetDateTime>,
 }
 
 impl SaasZone {
@@ -352,6 +358,8 @@ impl SaasZone {
             fallback_status: None,
             fallback_created_at: None,
             fallback_updated_at: None,
+            fallback_attempt: None,
+            fallback_attempt_at: None,
         }
     }
 }
@@ -364,7 +372,8 @@ pub async fn get_zone<'e>(
     Ok(sqlx::query_as!(
         SaasZone,
         r#"SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,
-                  fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at
+                  fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at,
+                  fallback_attempt, fallback_attempt_at
            FROM cloudflare_saas_zones WHERE zone_id = $1"#,
         zone_id,
     )
@@ -715,15 +724,18 @@ pub async fn upsert_zone<'e>(exec: impl PgExecutor<'e>, z: &SaasZone) -> Result<
     sqlx::query!(
         r#"INSERT INTO cloudflare_saas_zones
                (zone_id, connection_id, zone_name, fallback_origin, fallback_set,
-                fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                fallback_record_id, fallback_status, fallback_created_at, fallback_updated_at,
+                fallback_attempt, fallback_attempt_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (zone_id) DO UPDATE SET
                connection_id = EXCLUDED.connection_id, zone_name = EXCLUDED.zone_name,
                fallback_origin = EXCLUDED.fallback_origin, fallback_set = EXCLUDED.fallback_set,
                fallback_record_id = EXCLUDED.fallback_record_id,
                fallback_status = EXCLUDED.fallback_status,
                fallback_created_at = EXCLUDED.fallback_created_at,
-               fallback_updated_at = EXCLUDED.fallback_updated_at, updated_at = now()"#,
+               fallback_updated_at = EXCLUDED.fallback_updated_at,
+               fallback_attempt = EXCLUDED.fallback_attempt,
+               fallback_attempt_at = EXCLUDED.fallback_attempt_at, updated_at = now()"#,
         z.zone_id,
         z.connection_id,
         z.zone_name,
@@ -733,6 +745,8 @@ pub async fn upsert_zone<'e>(exec: impl PgExecutor<'e>, z: &SaasZone) -> Result<
         z.fallback_status,
         z.fallback_created_at,
         z.fallback_updated_at,
+        z.fallback_attempt,
+        z.fallback_attempt_at,
     )
     .execute(exec)
     .await?;
@@ -768,6 +782,8 @@ pub struct FallbackZone {
     pub fallback_origin: Option<String>,
     /// Kubeify set it.
     pub fallback_set: bool,
+    /// A fallback origin Kubeify set out to set, outcome not known yet.
+    pub fallback_attempt: Option<String>,
     /// The first origin domain of a resource using the zone.
     pub origin_hostname: Option<String>,
 }
@@ -777,7 +793,7 @@ pub async fn fallback_zones<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Fallbac
     Ok(sqlx::query_as!(
         FallbackZone,
         r#"SELECT z.zone_id, z.zone_name, z.connection_id, c.org_id AS "org_id: OrgId",
-                  z.fallback_origin, z.fallback_set,
+                  z.fallback_origin, z.fallback_set, z.fallback_attempt,
                   (SELECT s.origin_hostname FROM customer_domain_settings s
                    WHERE s.zone_id = z.zone_id
                    ORDER BY s.created_at, s.resource_id LIMIT 1) AS "origin_hostname?"

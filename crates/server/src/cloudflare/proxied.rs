@@ -248,8 +248,11 @@ impl Proxied {
         match (z.hosts.get(&host).map(String::as_str), own) {
             // Someone else's association (Sol H4): Cloudflare presents its
             // certificate for the name, which the edges cannot know; they
-            // require none (the name shows a trust conflict).
-            (Some(super::aop::FOREIGN), _) => Vec::new(),
+            // require none (the name shows a trust conflict). Likewise when
+            // Kubeify cannot read the association at all (Sol r4 H4: unknown
+            // never breaks a live site; the name shows "origin pull
+            // unverified").
+            (Some(super::aop::FOREIGN | super::aop::UNVERIFIED), _) => Vec::new(),
             (Some("active"), Some(own)) if !customers => vec![own],
             (Some("active" | "initializing" | "pending_deployment"), Some(own)) if z.global_on => {
                 vec![own, AopCa::Shared]
@@ -536,6 +539,16 @@ mod tests {
         assert_eq!(p.aop_kind("a.example.com", false), "none");
         assert!(p.trust_conflict("a.example.com"));
         assert!(!p.trust_conflict("b.example.com"));
+        // Sol r4 H4: an association Kubeify cannot read (no SSL and
+        // Certificates permission at all) is unknown: none is required
+        // either, though global AOP is on.
+        let p = Proxied::from_rows(&rows).with_zones(&[zone(
+            "on",
+            None,
+            json!({"a.example.com": {"cert": "", "status": "unverified"}}),
+        )]);
+        assert!(p.client_auth_cas("a.example.com", false).is_empty());
+        assert_eq!(p.aop_kind("a.example.com", false), "none");
         // Global AOP off: only an active association is required.
         let p = Proxied::from_rows(&rows).with_zones(&[zone("off", Some("CA"), hosts)]);
         assert_eq!(p.client_auth_cas("a.example.com", false), [own]);

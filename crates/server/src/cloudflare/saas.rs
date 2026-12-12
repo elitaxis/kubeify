@@ -134,7 +134,9 @@ pub struct SetupProblem {
     /// `saas_not_enabled`, `token_permission`, `origin_record_missing`,
     /// `origin_not_proxied`, `origin_pending` (Kubeify is turning the
     /// managed origin record's proxy on), `fallback_origin`,
-    /// `fallback_pending`,
+    /// `fallback_pending`, `fallback_unconfirmed`, `fallback_record_missing`
+    /// (the fallback origin names Kubeify's record, which is gone, and the
+    /// connection may not create it again),
     /// `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,
     /// `tls_unverified` (no HTTPS request through Cloudflare reached the
     /// app yet, or some customer domains are not verified), `ssl_full_rule`
@@ -583,6 +585,20 @@ async fn ensure_fallback(
     };
     let problem = if let Some(f) = current {
         let origin = f.origin.clone().unwrap_or_default();
+        // An attempt whose answer was lost (Sol r4): resolved by what
+        // Cloudflare has now. Its own setting (the attempted record, set
+        // since the attempt began) is Kubeify's; the same name without
+        // that proof is kept for review; anything else was not Kubeify's.
+        if zone.fallback_attempt.is_some() {
+            if attempt_identity(&zone, &f) == Identity::Same {
+                zone.fallback_set = true;
+                zone.fallback_origin.clone_from(&f.origin);
+                zone.fallback_created_at = parse_time(f.created_at.as_deref());
+                zone.fallback_updated_at = parse_time(f.updated_at.as_deref());
+            }
+            zone.fallback_attempt = None;
+            zone.fallback_attempt_at = None;
+        }
         // Kubeify's only while it still has the identity Kubeify recorded
         // from Cloudflare's answer (Sol H5): another origin, or another
         // creation time, means someone else set it since.
@@ -593,7 +609,28 @@ async fn ensure_fallback(
         }
         zone.fallback_origin = Some(origin.clone());
         zone.fallback_status.clone_from(&f.status);
+        // Sol r4 H6: the setting names Kubeify's record, which is gone, and
+        // the connection may not create it again.
+        let record_missing = origin == name
+            && record.as_ref().is_some_and(|n| {
+                n.state == "blocked" && n.records.as_array().is_none_or(Vec::is_empty)
+            });
         match f.status.as_deref() {
+            _ if record_missing => Some(
+                SetupProblem::new(
+                    "fallback_record_missing",
+                    true,
+                    format!(
+                        "{}'s fallback origin is Kubeify's record {name}, which no longer exists in Cloudflare, and Kubeify may not create it again through this connection: {}. Customer domains of this zone cannot reach the app until it exists: create a proxied record {name} (or set another fallback origin under SSL/TLS → Custom Hostnames), or switch customer domains on again with an eligible connection.",
+                        s.zone_name,
+                        record
+                            .as_ref()
+                            .and_then(|n| n.detail.clone())
+                            .unwrap_or_else(|| "see the connection problem".into())
+                    ),
+                )
+                .url(dns_page.to_owned()),
+            ),
             Some(other)
                 if other != "active" && (!f.errors.is_empty() || other.contains("fail")) =>
             {
@@ -627,13 +664,16 @@ async fn ensure_fallback(
         }
     } else {
         // None at Cloudflare: the reconciler wants Kubeify's record while
-        // this row says the zone has no fallback origin.
+        // this row says the zone has no fallback origin (an attempt whose
+        // answer was lost did not take effect, or was undone).
         zone.fallback_origin = None;
         zone.fallback_set = false;
         zone.fallback_record_id = None;
         zone.fallback_status = None;
         zone.fallback_created_at = None;
         zone.fallback_updated_at = None;
+        zone.fallback_attempt = None;
+        zone.fallback_attempt_at = None;
         match record {
             // Only over Kubeify's own record, proxied in an active zone:
             // authority before policy (review round 2, decision A; a
@@ -675,10 +715,17 @@ async fn ensure_fallback(
                         )));
                     }
                 }
-                // Kubeify's only once Cloudflare answered (Sol H5): a lost
-                // answer leaves it unconfirmed (kept, shown for review).
+                // Kubeify's only once Cloudflare answered (Sol H5). The
+                // attempt is stored first, apart from ownership (Sol r4): a
+                // lost answer leaves it unresolved, so the zone row and the
+                // record stay until a read of Cloudflare's setting decides.
+                zone.fallback_attempt = Some(name.clone());
+                zone.fallback_attempt_at = Some(OffsetDateTime::now_utc());
+                db::upsert_zone(&state.pool, &zone).await?;
                 match client.set_fallback_origin(&s.zone_id, &name).await {
                     Ok(f) => {
+                        zone.fallback_attempt = None;
+                        zone.fallback_attempt_at = None;
                         zone.fallback_set = true;
                         zone.fallback_origin = Some(f.origin.clone().unwrap_or_else(|| name.clone()));
                         zone.fallback_status.clone_from(&f.status);
@@ -695,14 +742,23 @@ async fn ensure_fallback(
                             )
                         })
                     }
-                    Err(e) => Some(SetupProblem::new(
-                        "fallback_origin",
-                        !transient(&e),
-                        format!(
-                            "cannot set {name} as {}'s fallback origin: {e}",
-                            s.zone_name
-                        ),
-                    )),
+                    Err(e) => {
+                        // Refused: nothing was set. Otherwise (no answer, a
+                        // failure, an unreadable answer) it may have taken
+                        // effect: the attempt stays until a read decides.
+                        if !(transient(&e) || matches!(e, CfError::Decode(_))) {
+                            zone.fallback_attempt = None;
+                            zone.fallback_attempt_at = None;
+                        }
+                        Some(SetupProblem::new(
+                            "fallback_origin",
+                            !transient(&e),
+                            format!(
+                                "cannot set {name} as {}'s fallback origin: {e}",
+                                s.zone_name
+                            ),
+                        ))
+                    }
                 }
             }
             Some(n) if n.state == "conflict" => Some(
@@ -782,6 +838,33 @@ pub fn fallback_identity(zone: &SaasZone, f: &FallbackOrigin) -> Identity {
     ) {
         (Some(a), Some(b)) if micros(a) == micros(b) => Identity::Same,
         (Some(_), Some(_)) => Identity::Other,
+        _ => Identity::Unknown,
+    }
+}
+
+/// How far Cloudflare's clock may be behind Kubeify's when telling whether
+/// a fallback origin was set after an attempt began.
+const ATTEMPT_SKEW: time::Duration = time::Duration::minutes(5);
+
+/// Whether the fallback origin Cloudflare has now is the one an unresolved
+/// attempt set (Sol r4: its answer was lost): the attempted record, set
+/// (created or updated) no earlier than the attempt began. The same record
+/// without timestamps is `Unknown` (kept for review); another origin, or
+/// one set before the attempt, is not the attempt's.
+#[must_use]
+pub fn attempt_identity(zone: &SaasZone, f: &FallbackOrigin) -> Identity {
+    let (Some(attempt), Some(at)) = (&zone.fallback_attempt, zone.fallback_attempt_at) else {
+        return Identity::Other;
+    };
+    if f.origin.as_deref() != Some(attempt.as_str()) {
+        return Identity::Other;
+    }
+    let set = parse_time(f.updated_at.as_deref())
+        .into_iter()
+        .chain(parse_time(f.created_at.as_deref()))
+        .max();
+    match set {
+        Some(t) if t >= at - ATTEMPT_SKEW => Identity::Same,
         _ => Identity::Unknown,
     }
 }
@@ -2735,6 +2818,26 @@ async fn pass_fenced(state: &AppState) -> Result<(), CoreError> {
     cleanup_zones(state).await
 }
 
+/// Runs an API request's work with Cloudflare for customer domains (the
+/// setup check, a create, "Check now", adopting a conflict) under the
+/// Cloudflare writers' fence, like the background passes (Sol r4 H10): an
+/// ownership reset waits for it, and it never starts while one runs, so it
+/// never reads the old marker or IDs and writes after the reset. Dropped
+/// before the end (a request's time budget), the fence ends with it.
+///
+/// # Errors
+///
+/// Database errors taking the fence.
+pub async fn fenced<T>(
+    state: &AppState,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, CoreError> {
+    let fence = kubeify_db::cloudflare_dns::WriterFence::acquire(&state.pool).await?;
+    let r = work.await;
+    fence.release().await;
+    Ok(r)
+}
+
 /// A fallback origin kept for review is read again this often.
 const REVIEW_RECHECK: Duration = Duration::from_secs(3600);
 
@@ -2768,13 +2871,17 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
         };
         let name = fallback_name(&marker, &z.zone_name);
         let review = !z.fallback_set && z.fallback_origin.as_deref() == Some(name.as_str());
-        if !z.fallback_set && !review {
+        // An attempt whose answer was lost (Sol r4): the setting may be in
+        // place; Cloudflare's current one is read before anything goes.
+        let attempt = z.fallback_attempt.is_some();
+        if !z.fallback_set && !review && !attempt {
             // Never Kubeify's setting: only the row (and the record) go.
             db::delete_zone(&state.pool, &zone_id).await?;
             super::dns::changed(state);
             continue;
         }
         if review
+            && !attempt
             && review_checked()
                 .lock()
                 .map(|m| {
@@ -2809,7 +2916,10 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
             }
         };
         match current {
-            Some(f) if z.fallback_set && fallback_identity(&z, &f) == Identity::Same => {
+            Some(f)
+                if (z.fallback_set && fallback_identity(&z, &f) == Identity::Same)
+                    || (attempt && attempt_identity(&z, &f) == Identity::Same) =>
+            {
                 if let Err(e) = client.delete_fallback_origin(&zone_id).await {
                     tracing::warn!(zone = %z.zone_name, error = %e, "cannot remove the fallback origin Kubeify set");
                     continue;
@@ -2818,9 +2928,12 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
             Some(f) if f.origin.as_deref() == Some(name.as_str()) => {
                 // Kubeify's record, but not provably the setting Kubeify
                 // made: kept for review, never removed by itself.
-                if z.fallback_set {
+                if z.fallback_set || attempt {
                     let mut kept = z.clone();
                     kept.fallback_set = false;
+                    kept.fallback_origin = Some(name.clone());
+                    kept.fallback_attempt = None;
+                    kept.fallback_attempt_at = None;
                     db::upsert_zone(&state.pool, &kept).await?;
                     tracing::warn!(zone = %z.zone_name, "the fallback origin names Kubeify's record but Kubeify cannot confirm it set it; left at Cloudflare for review");
                 }

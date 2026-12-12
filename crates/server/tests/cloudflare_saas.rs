@@ -2890,13 +2890,17 @@ async fn round3_fallback_origin_identity() {
             .unwrap();
     assert_eq!((rows, set), (1, false), "kept for review, not Kubeify's");
 
-    // A PUT whose answer is lost (it took effect): not recorded as
-    // Kubeify's; the setup says so; never removed by Kubeify.
+    // A PUT whose answer is lost (it took effect), and Cloudflare's setting
+    // carries no timestamps: not recorded as Kubeify's (nothing proves the
+    // setting is the attempt's, review round 4); the setup says so; never
+    // removed by Kubeify. (With timestamps, see
+    // `round4_a_lost_fallback_answer_survives_switching_off`.)
     {
         let mut i = fx.m.inner.lock().unwrap();
         i.fallback.remove(&fx.zone);
         i.fallback_created.remove(&fx.zone);
         i.lose_fallback_answers = 20;
+        i.fallback_without_times = true;
     }
     let body = json!({"connection_id": fx.conn_id, "origin_hostname": "shop.example.com"});
     expect(&fx.api.put(&fx.settings(), body).await, 200);
@@ -3175,5 +3179,275 @@ async fn round3_a_competing_create_is_never_adopted() {
     );
     assert_eq!(fx.rows("store.uma.net").await, 0);
     assert_eq!(fx.at_cf("store.uma.net").len(), 1);
+    fx.s.shutdown().await;
+}
+
+// ======================================================= review round 4
+
+fn fallback_at_cf(fx: &Fixture) -> Option<String> {
+    fx.m.inner.lock().unwrap().fallback.get(&fx.zone).cloned()
+}
+
+async fn dns_pass(s: &kubeify_server::RunningServer) {
+    kubeify_server::cloudflare::dns::pass(s.state())
+        .await
+        .unwrap();
+}
+
+/// Review round 4 (Sol, new High; decision 4): the fallback origin `PUT`
+/// takes effect but its answer is lost, and customer domains are switched
+/// off before anything else reads the setting. The attempt was stored
+/// before the `PUT`, so cleanup reads Cloudflare first: while that read
+/// fails, the zone row and the fallback record stay (the setting points at
+/// the record); once it works, the setting is recognised as the attempt's
+/// own (the attempted record, set after the attempt began) and removed,
+/// then the row and the record go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_a_lost_fallback_answer_survives_switching_off() {
+    let fx = fixture(&[("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0")]).await;
+    let ours = saas::fallback_name(&fx.marker, "example.com");
+    dns_pass(&fx.s).await;
+    assert_eq!(fx.m.records_named(&ours).len(), 1, "the fallback record");
+    fx.m.inner.lock().unwrap().lose_fallback_answers = 1;
+    expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    assert_eq!(
+        fallback_at_cf(&fx).as_deref(),
+        Some(ours.as_str()),
+        "it took effect"
+    );
+    let (set, attempt): (bool, Option<String>) =
+        sqlx::query_as("SELECT fallback_set, fallback_attempt FROM cloudflare_saas_zones")
+            .fetch_one(&fx.db.pool)
+            .await
+            .unwrap();
+    assert!(!set, "not Kubeify's without an answer");
+    assert_eq!(
+        attempt.as_deref(),
+        Some(ours.as_str()),
+        "the attempt is kept"
+    );
+
+    // Switched off before any other read, while Cloudflare cannot be read.
+    fx.m.inner.lock().unwrap().fail_fallback_reads = true;
+    expect(&fx.api.delete(&fx.settings(), None).await, 204);
+    pass(&fx.s).await;
+    dns_pass(&fx.s).await;
+    pass(&fx.s).await;
+    dns_pass(&fx.s).await;
+    assert_eq!(
+        count(&fx.db, "SELECT count(*) FROM cloudflare_saas_zones").await,
+        1,
+        "the zone row stays while the attempt is unresolved"
+    );
+    assert_eq!(fx.m.records_named(&ours).len(), 1, "the record stays");
+    assert_eq!(fallback_at_cf(&fx).as_deref(), Some(ours.as_str()));
+
+    // Readable again: the attempt's own setting goes, then the row and the
+    // record.
+    fx.m.inner.lock().unwrap().fail_fallback_reads = false;
+    pass(&fx.s).await;
+    dns_pass(&fx.s).await;
+    assert!(fallback_at_cf(&fx).is_none(), "Kubeify's setting removed");
+    assert_eq!(
+        count(&fx.db, "SELECT count(*) FROM cloudflare_saas_zones").await,
+        0
+    );
+    assert!(fx.m.records_named(&ours).is_empty(), "its record removed");
+    fx.s.shutdown().await;
+}
+
+/// Review round 4, Sol H6: the fallback record is kept while the fallback
+/// origin Kubeify set names it, but once the instance connection is no
+/// longer eligible (a second organization), a record deleted at Cloudflare
+/// is not created again through it; the setup shows a blocking problem.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_an_ineligible_connection_never_recreates_the_fallback_record() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("example.com", "acc1", true);
+    m.token("inst", None, &[(&zone, &ALL_PERMS)]);
+    let shop = m.add_record(&zone, "A", "shop.example.com", "192.0.2.10");
+    m.edit_record(&shop, |r| r["proxied"] = json!(true));
+    let base = m.serve().await;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _held = common::hold_role(&db, saas::ROLE).await;
+    let _held_dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let probe = probe_url(&base);
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_CUSTOM_HOSTNAMES_PROBE_URL", &probe),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let conn = expect(
+        &api.post(
+            "/api/v1/instance/cloudflare-connections",
+            json!({"api_token": "inst", "manage_dns": false}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let node = add_server(&db, "node-1").await;
+    let res = app(&api, &org, "shop", node).await;
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{res}/domains"),
+            json!({"hostname": "shop.example.com"}),
+        )
+        .await,
+        201,
+    );
+    // Switched on by a maintainer (not an instance admin's delegation):
+    // eligible only under the single-org rule.
+    let maint = common::user(&db, "maint@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": maint.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
+    let api = api.with_user_id(&maint.id.to_string());
+    let settings = format!("/api/v1/resources/{res}/custom-hostnames/settings");
+    expect(
+        &api.put(
+            &settings,
+            json!({"connection_id": conn, "origin_hostname": "shop.example.com"}),
+        )
+        .await,
+        200,
+    );
+    let admin = Api::new(&s, Some(&owner));
+    let marker = kubeify_db::cloudflare_dns::instance_marker(&s.state().pool)
+        .await
+        .unwrap();
+    let ours = saas::fallback_name(&marker, "example.com");
+    kubeify_server::cloudflare::dns::pass(s.state())
+        .await
+        .unwrap();
+    expect(
+        &api.post(&format!("{settings}/check"), json!({})).await,
+        200,
+    );
+    assert_eq!(
+        m.inner
+            .lock()
+            .unwrap()
+            .fallback
+            .get(&zone)
+            .map(String::as_str),
+        Some(ours.as_str()),
+        "set while eligible"
+    );
+    let records = m.records_named(&ours);
+    assert_eq!(records.len(), 1);
+
+    // A second organization appears; then someone deletes the record.
+    expect(
+        &admin.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let id = records[0]["id"].as_str().unwrap().to_owned();
+    m.inner.lock().unwrap().records.remove(&id);
+    for _ in 0..3 {
+        sqlx::query("UPDATE cloudflare_dns_names SET synced_at = now() - interval '2 hours'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        kubeify_server::cloudflare::dns::pass(s.state())
+            .await
+            .unwrap();
+    }
+    assert!(
+        m.records_named(&ours).is_empty(),
+        "not created again through the ineligible instance connection"
+    );
+    let (state, kept): (String, i64) = sqlx::query_as(
+        "SELECT state, (SELECT count(*) FROM cloudflare_saas_zones) FROM cloudflare_dns_names WHERE hostname = $1",
+    )
+    .bind(&ours)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "blocked");
+    assert_eq!(kept, 1, "the setup row stays");
+    let v = expect(
+        &api.post(&format!("{settings}/check"), json!({})).await,
+        200,
+    );
+    let problems = v["problems"].as_array().unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p["kind"] == "fallback_record_missing" && p["blocking"] == true),
+        "{v}"
+    );
+    assert!(
+        kinds(&v["problems"]).contains(&"connection_not_eligible".to_owned()),
+        "{v}"
+    );
+    s.shutdown().await;
+}
+
+/// Review round 4, Sol H10: the API's setup check ("Check now") sets the
+/// fallback origin like the background pass, so it takes the same fence.
+/// While an ownership reset is in progress it waits (nothing is sent to
+/// Cloudflare), and afterwards it works under the new marker: nothing is
+/// set under the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_the_api_setup_check_is_fenced_against_a_reset() {
+    let fx = fixture(&[]).await;
+    let old = saas::fallback_name(&fx.marker, "example.com");
+    dns_pass(&fx.s).await;
+    assert_eq!(fx.m.records_named(&old).len(), 1, "ready to be set");
+    assert!(fallback_at_cf(&fx).is_none());
+
+    let mut tx = fx.db.pool.begin().await.unwrap();
+    let reset = kubeify_db::cloudflare_dns::reset_ownership(&mut tx)
+        .await
+        .unwrap();
+    assert!(reset.is_some());
+    let before = fx.m.calls().len();
+    let api = fx.api.clone();
+    let url = format!("{}/check", fx.settings());
+    let check = tokio::spawn(async move { api.post(&url, json!({})).await });
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!check.is_finished(), "the check waits for the reset");
+    let during: Vec<String> = fx.m.calls()[before..].to_vec();
+    assert!(
+        !during
+            .iter()
+            .any(|c| c.contains("custom_hostnames") || c.contains("/zones/")),
+        "nothing sent to Cloudflare during the reset: {during:?}"
+    );
+    tx.commit().await.unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), check)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.0.as_u16(), 200, "{}", r.1);
+    let new = kubeify_db::cloudflare_dns::instance_marker(&fx.s.state().pool)
+        .await
+        .unwrap();
+    assert_ne!(new, fx.marker);
+    assert_ne!(
+        fallback_at_cf(&fx).as_deref(),
+        Some(old.as_str()),
+        "nothing set under the old marker"
+    );
     fx.s.shutdown().await;
 }

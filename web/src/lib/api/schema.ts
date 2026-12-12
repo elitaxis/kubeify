@@ -8777,9 +8777,11 @@ export interface components {
             name: string;
             /**
              * @description Cloudflare is paused for the zone (it serves the records DNS only,
-             *     whatever their proxy status: Sol H2).
+             *     whatever their proxy status: Sol H2). None: not known (an entry
+             *     stored before Kubeify read the flag): the entry's status then is no
+             *     evidence the zone proxies anything (Sol r4 H2).
              */
-            paused?: boolean;
+            paused?: boolean | null;
             /** @description Plan name. */
             plan?: string;
             /** @description `active`, `pending`, ... */
@@ -17977,7 +17979,9 @@ export interface components {
              * @description `saas_not_enabled`, `token_permission`, `origin_record_missing`,
              *     `origin_not_proxied`, `origin_pending` (Kubeify is turning the
              *     managed origin record's proxy on), `fallback_origin`,
-             *     `fallback_pending`,
+             *     `fallback_pending`, `fallback_unconfirmed`, `fallback_record_missing`
+             *     (the fallback origin names Kubeify's record, which is gone, and the
+             *     connection may not create it again),
              *     `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,
              *     `tls_unverified` (no HTTPS request through Cloudflare reached the
              *     app yet, or some customer domains are not verified), `ssl_full_rule`

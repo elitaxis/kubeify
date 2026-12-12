@@ -35,6 +35,9 @@ pub enum Perm {
     ZoneSettings,
     /// Zone → Config Rules → Read (no edit).
     ConfigRulesRead,
+    /// Zone → SSL and Certificates → Read (no edit): reads per-hostname
+    /// origin-pull associations.
+    SslRead,
 }
 
 /// Every zone permission.
@@ -104,6 +107,12 @@ pub struct Inner {
     pub fallback_created: BTreeMap<String, String>,
     /// The next fallback origin `PUT`s take effect but answer 500.
     pub lose_fallback_answers: u32,
+    /// Fallback origin reads (`GET`) fail (503).
+    pub fail_fallback_reads: bool,
+    /// Fallback origin answers carry no timestamps.
+    pub fallback_without_times: bool,
+    /// Zone reads (`GET /zones/{id}`) fail (503).
+    pub fail_zone_reads: bool,
     /// DNS record IDs whose `PUT` is refused (400).
     pub refuse_record_updates: BTreeSet<String>,
     /// Record listings under a name (`name.endswith`) fail (400).
@@ -773,6 +782,9 @@ async fn dispatch(
                 .map(|z| z.name.clone())
                 .unwrap_or_default();
             match (method.as_str(), rest) {
+                ("GET", []) if i.fail_zone_reads => {
+                    err(StatusCode::SERVICE_UNAVAILABLE, 0, "zone read failed")
+                }
                 ("GET", []) => {
                     let (status, paused) = i
                         .zones
@@ -1039,7 +1051,14 @@ async fn dispatch(
                     ok(json!({"id": s, "value": v, "editable": true}))
                 }
                 // ---- per-hostname authenticated origin pulls
-                (_, ["origin_tls_client_auth", ..]) if !can(&zone, Perm::Ssl) => denied(),
+                ("GET", ["origin_tls_client_auth", ..])
+                    if !can(&zone, Perm::Ssl) && !can(&zone, Perm::SslRead) =>
+                {
+                    denied()
+                }
+                (m, ["origin_tls_client_auth", ..]) if m != "GET" && !can(&zone, Perm::Ssl) => {
+                    denied()
+                }
                 ("POST", ["origin_tls_client_auth", "hostnames", "certificates"]) => {
                     if i.aop_refused {
                         return err(
@@ -1122,10 +1141,20 @@ async fn dispatch(
                     1401,
                     "This zone is not entitled to use custom hostnames (Cloudflare for SaaS is not enabled)",
                 ),
+                ("GET", ["custom_hostnames", "fallback_origin"]) if i.fail_fallback_reads => err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    0,
+                    "fallback origin read failed",
+                ),
                 ("GET", ["custom_hostnames", "fallback_origin"]) => match i.fallback.get(&zone) {
-                    Some(o) => ok(json!({"origin": o, "status": "active", "errors": [],
-                                         "created_at": i.fallback_created.get(&zone),
-                                         "updated_at": i.fallback_created.get(&zone)})),
+                    Some(o) => {
+                        let t = i
+                            .fallback_created
+                            .get(&zone)
+                            .filter(|_| !i.fallback_without_times);
+                        ok(json!({"origin": o, "status": "active", "errors": [],
+                                  "created_at": t, "updated_at": t}))
+                    }
                     None => err(StatusCode::NOT_FOUND, 1551, "No fallback origin"),
                 },
                 ("PUT", ["custom_hostnames", "fallback_origin"]) => {
@@ -1143,10 +1172,13 @@ async fn dispatch(
                         i.lose_fallback_answers -= 1;
                         return err(StatusCode::INTERNAL_SERVER_ERROR, 0, "internal error");
                     }
+                    let t = i
+                        .fallback_created
+                        .get(&zone)
+                        .filter(|_| !i.fallback_without_times);
                     ok(
                         json!({"origin": o, "status": "pending_deployment", "errors": [],
-                              "created_at": i.fallback_created.get(&zone),
-                              "updated_at": i.fallback_created.get(&zone)}),
+                              "created_at": t, "updated_at": t}),
                     )
                 }
                 ("DELETE", ["custom_hostnames", "fallback_origin"]) => {

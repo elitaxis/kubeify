@@ -182,7 +182,36 @@ pub fn foreign_hosts(zs: &ZoneState) -> BTreeMap<String, Option<String>> {
 /// shows a trust conflict until the association is removed or taken over.
 pub const FOREIGN: &str = "foreign";
 /// Cloudflare refused to associate the host name (for that name only).
+/// Not coverage (Sol r4 H3): retried only with authority confirmed in the
+/// same pass (`Sync::retry`).
 pub const REFUSED: &str = "refused";
+/// Kubeify cannot read the host name's association (the token has no SSL
+/// and Certificates permission, not even Read; Sol r4 H4): whether someone
+/// else's certificate is associated is unknown, so the edges require no
+/// client certificate for the name (a live site is never broken on missing
+/// information), and it shows "origin pull unverified".
+pub const UNVERIFIED: &str = "unverified";
+
+/// Host names whose association Kubeify cannot read ([`UNVERIFIED`]).
+#[must_use]
+pub fn unverified_hosts(zs: &ZoneState) -> BTreeSet<String> {
+    host_entries(zs)
+        .into_iter()
+        .filter(|(_, e)| e.status == UNVERIFIED)
+        .map(|(h, _)| h)
+        .collect()
+}
+
+/// Host names with no association of Kubeify's that Kubeify would write
+/// one for only on fresh authority: refused or unverified ones (Sol r4 H3).
+#[must_use]
+pub fn retry_hosts(zs: &ZoneState) -> BTreeSet<String> {
+    host_entries(zs)
+        .into_iter()
+        .filter(|(_, e)| e.status == REFUSED || e.status == UNVERIFIED)
+        .map(|(h, _)| h)
+        .collect()
+}
 
 fn host_entries(zs: &ZoneState) -> BTreeMap<String, HostEntry> {
     zs.aop_hosts
@@ -266,6 +295,10 @@ pub struct Sync<'a> {
     /// (host → the foreign certificate ID shown; Sol H4). Any other
     /// foreign association is left alone.
     pub take_over: &'a BTreeMap<String, String>,
+    /// Refused or unverified host names whose records a listing of this
+    /// pass confirmed as Kubeify's (Sol r4 H3): only these are associated
+    /// again (refused ones on drift); the others stay as they are.
+    pub retry: &'a BTreeSet<String>,
 }
 
 /// What [`sync`] did.
@@ -325,18 +358,40 @@ where
             take_over_done: Vec::new(),
         };
     }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     if !want.is_empty() && !plan::may(s.zone, Capability::SslCertificates) {
+        // No Edit: nothing is written, but every wanted name's association
+        // is still read (Read is enough, Sol r4 H4), so someone else's is
+        // seen (the edges then require no client certificate for it).
+        read_only(s, &want, &certs, &mut states, now).await;
         zs.aop_mode = "shared".into();
-        zs.aop_detail = Some(format!(
-            "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used (any Cloudflare customer can present it)",
-            s.zone.name
-        ));
+        let unverified: Vec<&String> = states
+            .iter()
+            .filter(|(_, e)| e.status == UNVERIFIED)
+            .map(|(h, _)| h)
+            .collect();
+        zs.aop_detail = Some(if unverified.is_empty() {
+            format!(
+                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used (any Cloudflare customer can present it)",
+                s.zone.name
+            )
+        } else {
+            format!(
+                "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used. Origin pull unverified for {}: the token cannot read their per-hostname origin-pull associations (give it Zone → SSL and Certificates → Read or Edit), so the servers require no client certificate for them",
+                s.zone.name,
+                unverified
+                    .iter()
+                    .map(|h| h.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        store_hosts(zs, &states);
         return Outcome {
             changed: before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone()),
             take_over_done: Vec::new(),
         };
     }
-    let now = OffsetDateTime::now_utc().unix_timestamp();
     let mut take_over_done: Vec<String> = Vec::new();
     let result: Result<(), CfError> = async {
         // 1. Certificates uploaded without an answer: found by their PEM,
@@ -361,7 +416,8 @@ where
         let blocked = |h: &str, states: &BTreeMap<String, HostEntry>| {
             states.get(h).is_some_and(|e| {
                 (e.status == FOREIGN && !s.take_over.contains_key(h))
-                    || (e.status == REFUSED && !s.drift)
+                    || (e.status == REFUSED && !(s.drift && s.retry.contains(h)))
+                    || (e.status == UNVERIFIED && !s.retry.contains(h))
             })
         };
         for c in &mut certs {
@@ -513,7 +569,8 @@ where
             .iter()
             .filter(|(h, e)| {
                 !todo.iter().any(|(t, _)| t == *h)
-                    && (s.drift || (e.status != "active" && e.status != FOREIGN && e.status != REFUSED))
+                    && (s.drift
+                        || !matches!(e.status.as_str(), "active" | FOREIGN | REFUSED | UNVERIFIED))
             })
             .map(|(h, e)| (e.checked, h.clone()))
             .collect();
@@ -527,8 +584,18 @@ where
                     let remote = a.cert_id.clone().filter(|c| !c.is_empty());
                     let next = if e.cert.is_empty() {
                         // Someone else's (or refused): free again → placed
-                        // next time; still someone else's → stays so.
+                        // next time (through fresh authority); still
+                        // someone else's → stays so. One unverified until
+                        // now that turns out someone else's is `foreign`.
                         match remote {
+                            Some(c) if !ours.contains(&c) && e.status == UNVERIFIED => {
+                                Some(HostEntry {
+                                    cert: String::new(),
+                                    status: FOREIGN.into(),
+                                    checked: now,
+                                    foreign: Some(c),
+                                })
+                            }
                             Some(c) if !ours.contains(&c) => Some(HostEntry {
                                 checked: now,
                                 foreign: (e.status == FOREIGN).then_some(c),
@@ -623,7 +690,7 @@ where
             .into();
             let odd: Vec<&String> = states
                 .iter()
-                .filter(|(_, e)| e.status == FOREIGN || e.status == REFUSED)
+                .filter(|(_, e)| matches!(e.status.as_str(), FOREIGN | REFUSED | UNVERIFIED))
                 .map(|(h, _)| h)
                 .collect();
             zs.aop_detail = if odd.is_empty() {
@@ -660,6 +727,82 @@ where
     Outcome {
         changed: before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone()),
         take_over_done,
+    }
+}
+
+/// Reads the wanted names' associations without the permission to change
+/// them (Sol r4 H4): someone else's becomes [`FOREIGN`], Kubeify's own stays
+/// as it is, none is forgotten (Cloudflare's shared certificate applies),
+/// and one Kubeify cannot read is [`UNVERIFIED`] (on a refusal, or a failed
+/// first read). Names no longer wanted keep Kubeify's own entries (they
+/// cannot be removed without Edit) and lose the rest.
+async fn read_only(
+    s: &Sync<'_>,
+    want: &BTreeSet<String>,
+    certs: &[CertEntry],
+    states: &mut BTreeMap<String, HostEntry>,
+    now: i64,
+) {
+    let ours: BTreeSet<String> = certs.iter().filter_map(|c| c.id.clone()).collect();
+    states.retain(|h, e| want.contains(h) || !e.cert.is_empty());
+    let mut reads: Vec<(i64, String)> = want
+        .iter()
+        .filter(|h| {
+            states.get(*h).is_none_or(|e| {
+                s.drift || !matches!(e.status.as_str(), "active" | FOREIGN | UNVERIFIED)
+            })
+        })
+        .map(|h| (states.get(h).map_or(0, |e| e.checked), h.clone()))
+        .collect();
+    reads.sort();
+    for (_, h) in reads.into_iter().take(MAX_STATUS_READS) {
+        match s.client.hostname_client_auth(&s.zone.id, &h).await {
+            Ok(a) => match a.cert_id.filter(|c| !c.is_empty()) {
+                Some(c) if !ours.contains(&c) => {
+                    states.insert(
+                        h.clone(),
+                        HostEntry {
+                            cert: String::new(),
+                            status: FOREIGN.into(),
+                            checked: now,
+                            foreign: Some(c),
+                        },
+                    );
+                }
+                Some(c) => {
+                    states.insert(
+                        h.clone(),
+                        HostEntry {
+                            cert: c,
+                            status: a.status.unwrap_or_else(|| "pending_deployment".into()),
+                            checked: now,
+                            foreign: None,
+                        },
+                    );
+                }
+                None => {
+                    states.remove(&h);
+                }
+            },
+            Err(CfError::NotFound(_)) => {
+                states.remove(&h);
+            }
+            Err(e) => {
+                let refused = matches!(e, CfError::Forbidden(_) | CfError::Auth(_));
+                tracing::debug!(zone = %s.zone.name, hostname = %h, error = %e, "cannot read a host name's origin-pull association");
+                if refused || !states.contains_key(&h) {
+                    states.insert(
+                        h.clone(),
+                        HostEntry {
+                            cert: String::new(),
+                            status: UNVERIFIED.into(),
+                            checked: now,
+                            foreign: None,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
