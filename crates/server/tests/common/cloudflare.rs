@@ -1291,8 +1291,10 @@ async fn dispatch(
         // ---- Origin CA
         ("GET", ["certificates"]) => {
             let zone = q.get("zone_id").cloned().unwrap_or_default();
+            // Like Cloudflare (live test 2026-12-12): a token without SSL
+            // and Certificates gets an empty list, not a refusal.
             if !can(&zone, Perm::Ssl) {
-                return denied();
+                return page(Vec::new(), &q);
             }
             let zone_name = i
                 .zones
@@ -1316,6 +1318,16 @@ async fn dispatch(
             page(items, &q)
         }
         ("POST", ["certificates"]) => {
+            // Like Cloudflare (live test 2026-12-12): the CSR is checked
+            // before the permission, so an invalid one says nothing about
+            // the token.
+            if !body["csr"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("BEGIN CERTIFICATE REQUEST")
+            {
+                return err(StatusCode::BAD_REQUEST, 1007, "CSR parsed as empty");
+            }
             let names: Vec<String> = body["hostnames"]
                 .as_array()
                 .map(|a| {

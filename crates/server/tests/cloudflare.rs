@@ -428,6 +428,10 @@ async fn connecting_tokens() {
             "{cap}: {acme}"
         );
     }
+    // A DNS-only token: SSL and Certificates is denied although Cloudflare
+    // (and the mock) checks an Origin CA request's CSR before the
+    // permission (live test 2026-12-12: the invalid-CSR probe alone said
+    // "granted").
     let legacy = zones.iter().find(|z| z["name"] == "legacy.test").unwrap();
     assert_eq!(legacy["capabilities"]["dns_records"]["grant"], "granted");
     assert_eq!(

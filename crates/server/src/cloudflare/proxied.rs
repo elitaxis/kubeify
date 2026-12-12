@@ -40,6 +40,9 @@ pub struct Entry {
     /// Kubeify's last look at Cloudflare found nothing at the name it does
     /// not own (so "not published" is an observation, not a guess).
     pub authority: bool,
+    /// The records at the name Kubeify did not create, when it has none
+    /// of its own there (`A 192.0.2.80`, `CNAME example.ghost.io`).
+    pub foreign: Vec<(String, String)>,
 }
 
 /// One connection's Authenticated Origin Pulls in a zone.
@@ -70,6 +73,8 @@ pub struct Proxied {
     aop: BTreeMap<(String, Uuid), ZoneAop>,
     /// Evidence for names Kubeify does not manage (proxied or not).
     evidence: BTreeMap<String, bool>,
+    /// What those names resolved to (fresh observations only).
+    resolved: BTreeMap<String, Vec<String>>,
     /// Zones (with their connection) read recently as active and not
     /// paused (Sol H2): only there do proxied records protect a name.
     zones_active: std::collections::BTreeSet<(String, Uuid)>,
@@ -95,12 +100,30 @@ impl Proxied {
                             connection_id: r.connection_id,
                             published: r.records.as_array().is_some_and(|a| !a.is_empty()),
                             authority: r.authority,
+                            foreign: if r.records.as_array().is_some_and(|a| !a.is_empty()) {
+                                Vec::new()
+                            } else {
+                                r.conflicts
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|c| {
+                                                Some((
+                                                    c["type"].as_str()?.to_owned(),
+                                                    c["content"].as_str()?.to_owned(),
+                                                ))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            },
                         },
                     )
                 })
                 .collect(),
             aop: BTreeMap::new(),
             evidence: BTreeMap::new(),
+            resolved: BTreeMap::new(),
             zones_active: std::collections::BTreeSet::new(),
         }
     }
@@ -152,6 +175,51 @@ impl Proxied {
             .map(|(h, p, at)| (h, p && at >= oldest))
             .collect();
         self
+    }
+
+    /// With what names Kubeify does not manage resolved to (`(host,
+    /// addresses, observed at)`; stale observations count for nothing).
+    #[must_use]
+    pub fn with_resolved(
+        mut self,
+        r: impl IntoIterator<Item = (String, Vec<String>, time::OffsetDateTime)>,
+    ) -> Self {
+        let oldest = time::OffsetDateTime::now_utc() - super::evidence::EVIDENCE_MAX_AGE;
+        self.resolved = r
+            .into_iter()
+            .filter(|(_, a, at)| *at >= oldest && !a.is_empty())
+            .map(|(h, a, _)| (h, a))
+            .collect();
+        self
+    }
+
+    /// What `host`'s DNS shows when Kubeify knows it does not point at this
+    /// server (`here`: its addresses): records Kubeify did not create
+    /// (none of its own there), or what an unmanaged name resolved to.
+    /// Empty: it shows this server's address, or nothing is known (screen
+    /// tour 2026-12-12: such names were said to show this server's
+    /// address).
+    #[must_use]
+    pub fn dns_elsewhere(&self, host: &str, here: &[String]) -> Vec<String> {
+        let shown: Vec<(String, String)> = match self.entry(host) {
+            Some(e) => e.foreign.clone(),
+            None => self
+                .resolved
+                .get(&host.trim_end_matches('.').to_ascii_lowercase())
+                .map(|a| {
+                    a.iter()
+                        .map(|ip| {
+                            let t = if ip.contains(':') { "AAAA" } else { "A" };
+                            (t.to_owned(), ip.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        if shown.is_empty() || shown.iter().any(|(_, c)| here.contains(c)) {
+            return Vec::new();
+        }
+        shown.into_iter().map(|(t, c)| format!("{t} {c}")).collect()
     }
 
     /// Reads the managed names.
@@ -210,13 +278,19 @@ impl Proxied {
     pub async fn load_all(conn: &mut sqlx::PgConnection) -> Result<Self, DbError> {
         let names = db::list_names(&mut *conn).await?;
         let zones = db::list_zone_states(&mut *conn).await?;
-        let evidence = db::list_evidence(&mut *conn)
-            .await?
-            .into_iter()
-            .map(|e| (e.hostname, e.proxied, e.checked_at));
+        let evidence = db::list_evidence(&mut *conn).await?;
+        let resolved: Vec<(String, Vec<String>, time::OffsetDateTime)> = evidence
+            .iter()
+            .map(|e| (e.hostname.clone(), e.resolved.clone(), e.checked_at))
+            .collect();
         Ok(Self::from_rows(&names)
             .with_zones(&zones)
-            .with_evidence(evidence))
+            .with_evidence(
+                evidence
+                    .into_iter()
+                    .map(|e| (e.hostname, e.proxied, e.checked_at)),
+            )
+            .with_resolved(resolved))
     }
 
     /// The CAs the edges must trust for `host`'s client certificate (empty:
@@ -262,6 +336,58 @@ impl Proxied {
             _ if z.global_on => vec![AopCa::Shared],
             _ => Vec::new(),
         }
+    }
+
+    /// The zones where a live proxied name relies on Cloudflare's shared
+    /// origin-pull certificate: its servers would accept it with global
+    /// Authenticated Origin Pulls on (its own per-hostname association is
+    /// not active yet, or it carries customer domains, `origins`). Only
+    /// there does Kubeify turn `tls_client_auth` on (live test 2026-12-12:
+    /// it was turned on for a name that stayed blocked and unpublished). A
+    /// live wildcard whose names have no association read yet counts too.
+    #[must_use]
+    pub fn zones_relying_on_shared(
+        rows: &[DnsName],
+        zones: &[ZoneState],
+        origins: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let forced: Vec<ZoneState> = zones
+            .iter()
+            .cloned()
+            .map(|mut z| {
+                z.aop = "on".into();
+                z
+            })
+            .collect();
+        let p = Self::from_rows(rows).with_zones(&forced);
+        let relies = |h: &str| {
+            p.client_auth_cas(h, origins.contains(h))
+                .contains(&AopCa::Shared)
+        };
+        let mut out = std::collections::BTreeSet::new();
+        for r in rows {
+            if !(r.proxied && r.proxied_live)
+                || r.kind == "fallback"
+                || matches!(r.state.as_str(), "conflict" | "released")
+            {
+                continue;
+            }
+            let hit = if r.hostname.starts_with("*.") {
+                let known: Vec<String> = zones
+                    .iter()
+                    .filter(|z| z.zone_id == r.zone_id && z.connection_id == r.connection_id)
+                    .flat_map(|z| super::aop::host_states(z).into_keys())
+                    .filter(|h| covers(&r.hostname, h))
+                    .collect();
+                known.is_empty() || known.iter().any(|h| relies(h))
+            } else {
+                relies(&r.hostname)
+            };
+            if hit {
+                out.insert(r.zone_id.clone());
+            }
+        }
+        out
     }
 
     /// Whether `host` has someone else's per-hostname origin-pull
@@ -393,6 +519,46 @@ mod tests {
     use serde_json::json;
     use time::OffsetDateTime;
     use uuid::Uuid;
+
+    /// Screen tour (2026-12-12): records that point elsewhere were said to
+    /// show this server's address in the exposure list.
+    #[test]
+    fn dns_elsewhere_lists_what_points_elsewhere() {
+        let mut conflict = row("foreign.example.com", false, true);
+        conflict.state = "conflict".into();
+        conflict.records = json!([]);
+        conflict.conflicts = json!([
+            {"id": "a", "type": "A", "content": "192.0.2.80", "proxied": false},
+            {"id": "b", "type": "CNAME", "content": "acme.ghost.io", "proxied": false},
+        ]);
+        let mut mine = row("mine.example.com", false, false);
+        mine.records =
+            json!([{"id": "m", "type": "A", "content": "203.0.113.10", "proxied": false}]);
+        let p = Proxied::from_rows(&[conflict, mine]).with_resolved([
+            (
+                "unmanaged.other.org".to_owned(),
+                vec!["198.51.100.7".to_owned()],
+                OffsetDateTime::now_utc(),
+            ),
+            (
+                "here.other.org".to_owned(),
+                vec!["203.0.113.10".to_owned()],
+                OffsetDateTime::now_utc(),
+            ),
+        ]);
+        let here = vec!["203.0.113.10".to_owned()];
+        assert_eq!(
+            p.dns_elsewhere("foreign.example.com", &here),
+            ["A 192.0.2.80", "CNAME acme.ghost.io"]
+        );
+        assert!(p.dns_elsewhere("mine.example.com", &here).is_empty());
+        assert_eq!(
+            p.dns_elsewhere("unmanaged.other.org", &here),
+            ["A 198.51.100.7"]
+        );
+        assert!(p.dns_elsewhere("here.other.org", &here).is_empty());
+        assert!(p.dns_elsewhere("unknown.other.org", &here).is_empty());
+    }
 
     fn row(host: &str, live: bool, wanted: bool) -> DnsName {
         DnsName {

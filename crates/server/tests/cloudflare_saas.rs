@@ -1215,9 +1215,21 @@ async fn cleanup_records_outlive_connection_and_org_deletion_attempts() {
             .await,
         201,
     );
+    // While a resource uses it: refused, naming the resource (screen tour
+    // 2026-12-12: a bare count with a "Conflict:" prefix).
+    let del = format!("/api/v1/cloudflare-connections/{}", fx.conn_id);
+    let r = fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await;
+    expect(&r, 409);
+    assert_eq!(r.1["reason"], "customer_domains_in_use", "{}", r.1);
+    assert_eq!(r.1["resources"][0]["id"], fx.res.as_str(), "{}", r.1);
+    let name = r.1["resources"][0]["name"].as_str().unwrap().to_owned();
+    let detail = r.1["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&name) && detail.starts_with("Customer domains use this connection"),
+        "{detail}"
+    );
     // Switched off: removal is queued; the connection stays until it ran.
     expect(&fx.api.delete(&fx.settings(), None).await, 204);
-    let del = format!("/api/v1/cloudflare-connections/{}", fx.conn_id);
     let r = fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await;
     assert!(
         expect(&r, 409).to_string().contains("being removed"),
@@ -2399,7 +2411,15 @@ async fn stuck_cleanup_can_be_left_explicitly() {
         "{}",
         r.1
     );
-    assert!(r.1.to_string().contains("leave_at_cloudflare"), "{}", r.1);
+    // Human text: no "Conflict:" prefix, no API flag (screen tour
+    // 2026-12-12); the flag stays in the API docs and the structured list.
+    let detail = r.1["detail"].as_str().unwrap();
+    assert!(
+        !detail.contains("leave_at_cloudflare") && !detail.to_lowercase().starts_with("conflict"),
+        "{detail}"
+    );
+    assert!(detail.contains("delete anyway"), "{detail}");
+    assert!(r.1["left_at_cloudflare"].is_object(), "{}", r.1);
     // One list of everything (both sides), which are stuck and why.
     let h = &r.1["left_at_cloudflare"]["custom_hostnames"][0];
     assert_eq!(h["hostname"], "store.tara.net", "{}", r.1);
@@ -2537,7 +2557,15 @@ async fn stuck_cleanup_can_be_left_explicitly() {
     expect(&r, 409);
     assert!(r.1.to_string().contains("shop.uma.net"), "{}", r.1);
     assert_eq!(r.1["reason"], "cloudflare_cleanup_stuck", "{}", r.1);
-    assert!(r.1.to_string().contains("leave_at_cloudflare"), "{}", r.1);
+    // Human text: no "Conflict:" prefix, no API flag (screen tour
+    // 2026-12-12); the flag stays in the API docs and the structured list.
+    let detail = r.1["detail"].as_str().unwrap();
+    assert!(
+        !detail.contains("leave_at_cloudflare") && !detail.to_lowercase().starts_with("conflict"),
+        "{detail}"
+    );
+    assert!(detail.contains("delete anyway"), "{detail}");
+    assert!(r.1["left_at_cloudflare"].is_object(), "{}", r.1);
     expect(
         &fx.api
             .delete(
@@ -3560,6 +3588,20 @@ async fn round5_an_operator_recreated_fallback_is_never_removed() {
     );
     let reviews = fallback_reviews(&fx).await;
     assert_eq!(reviews.len(), 1, "{reviews:?}");
+    // Screens 02/04/05 (2026-12-12): the kept record is no error — it said
+    // "no public address of a server is known" for a CNAME.
+    let row = kubeify_db::cloudflare_dns::get_name(&fx.db.pool, &ours)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "ok", "{:?}", row.detail);
+    assert!(
+        row.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("fallback origin")),
+        "{:?}",
+        row.detail
+    );
 
     // A stale choice (another origin shown) is refused.
     let r = fx

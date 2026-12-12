@@ -21530,7 +21530,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Customer domains use it, or Kubeify still keeps objects at Cloudflare through it, all listed in the detail and in `left_at_cloudflare`: custom hostnames still being removed (`reason: customer_domains_remain`; never left), stuck custom hostnames among them (`reason: customer_domains_stuck`), or DNS records, SSL rules, certificates, a zone's customer domains setup or SSL Full rules (`reason: cloudflare_objects`); for the last two `leave_at_cloudflare` disconnects anyway. */
+            /** @description Customer domains use it (`reason: customer_domains_in_use`, the resources named in the detail and listed in `resources` as `{id, name}`), or Kubeify still keeps objects at Cloudflare through it, all listed in the detail and in `left_at_cloudflare`: custom hostnames still being removed (`reason: customer_domains_remain`; never left), stuck custom hostnames among them (`reason: customer_domains_stuck`), or DNS records, SSL rules, certificates, a zone's customer domains setup or SSL Full rules (`reason: cloudflare_objects`); for the last two `leave_at_cloudflare` disconnects anyway. */
             409: {
                 headers: {
                     [name: string]: unknown;

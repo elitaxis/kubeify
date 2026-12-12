@@ -279,6 +279,11 @@ pub struct ServedName {
     pub proxied: bool,
     /// An sslip.io-style name (it contains the server's address).
     pub sslip: bool,
+    /// What its DNS shows when Kubeify knows it does not point at this
+    /// server (records Kubeify did not create, or what an unmanaged name
+    /// resolves to: `A 192.0.2.80`, `CNAME example.ghost.io`). Empty: the
+    /// name's DNS shows this server's address, or nothing is known.
+    pub elsewhere: Vec<String>,
 }
 
 /// "Is this name proxied" for a name whose record Kubeify does not manage
@@ -413,6 +418,18 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
                 format!(
                     "{} is an sslip.io-style name: it contains this server's address and Cloudflare cannot proxy it",
                     n.hostname
+                ),
+            ));
+        } else if !n.proxied && !n.elsewhere.is_empty() {
+            // Screen tour 2026-12-12: records that point elsewhere were
+            // said to show this server's address.
+            exposures.push(OriginFinding::new(
+                "unproxied_name",
+                &n.hostname,
+                format!(
+                    "{} is not proxied by Cloudflare. Its DNS points elsewhere ({}), not at this server, but this server still answers the name directly, so its web ports stay open to everyone",
+                    n.hostname,
+                    n.elsewhere.join(", ")
                 ),
             ));
         } else if !n.proxied {
@@ -606,6 +623,7 @@ mod tests {
             hostname: h.into(),
             proxied,
             sslip: false,
+            elsewhere: Vec::new(),
         }
     }
 
@@ -641,12 +659,30 @@ mod tests {
         assert_eq!(kinds(&p.blockers), ["unproxied_name"]);
         assert_eq!(kinds(&p.exposures), ["unproxied_name", "web_ports_open"]);
         assert_eq!(p.exposures[0].subject, "grey.example.com");
+        assert!(
+            p.exposures[0]
+                .message
+                .contains("shows this server's address")
+        );
+        // Records that point elsewhere (screen tour 2026-12-12): never
+        // said to show this server's address.
+        let mut i = inputs();
+        i.names.push(ServedName {
+            elsewhere: vec!["A 192.0.2.80".into(), "CNAME acme.ghost.io".into()],
+            ..name("foreign.example.com", false)
+        });
+        let p = plan(&i);
+        assert!(!p.firewall_only);
+        let m = &p.exposures[0].message;
+        assert!(!m.contains("shows this server's address"), "{m}");
+        assert!(m.contains("A 192.0.2.80, CNAME acme.ghost.io"), "{m}");
         // sslip.io-style names can never be proxied.
         let mut i = inputs();
         i.names.push(ServedName {
             hostname: "web.203-0-113-7.sslip.io".into(),
             proxied: false,
             sslip: true,
+            elsewhere: Vec::new(),
         });
         let p = plan(&i);
         assert!(!p.firewall_only);

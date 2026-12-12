@@ -114,6 +114,7 @@ pub fn served_names(
     spec: &ServerRouting,
     settings: &db::RoutingSettings,
     proxied: &Proxied,
+    here: &[String],
 ) -> Vec<ServedName> {
     let mut names: BTreeSet<String> = spec
         .routes
@@ -149,12 +150,14 @@ pub fn served_names(
         .map(|h| ServedName {
             proxied: name_proxied(settings, proxied, &h),
             sslip: sslip_name(settings, &h),
+            elsewhere: proxied.dns_elsewhere(&h, here),
             hostname: h,
         })
         .chain(customers.into_iter().map(|h| ServedName {
             hostname: h,
             proxied: true,
             sslip: false,
+            elsewhere: Vec::new(),
         }))
         .collect()
 }
@@ -230,11 +233,20 @@ pub async fn server_origin(
             .map(|r| !r.front_door),
     });
     let proxied = Proxied::load_all(&mut *conn).await?;
+    // This server's addresses (what its DNS would show).
+    let mut here: Vec<String> = crate::routing::public_address(state, srv.id)
+        .await
+        .map(|a| a.to_string())
+        .into_iter()
+        .collect();
+    if let Some(r) = row.as_ref().and_then(|r| r.public_address.clone()) {
+        here.push(r);
+    }
     let inputs = OriginInputs {
         mode,
         behind_cloudflare: behind_cloudflare(settings, &proxied),
         ranges_ok,
-        names: served_names(spec, settings, &proxied),
+        names: served_names(spec, settings, &proxied, &here),
         raw_ports,
         database_domains,
         control_plane,
@@ -510,7 +522,7 @@ mod tests {
             ("*.apps.example.com".to_owned(), true, now),
             ("web.203-0-113-7.sslip.io".to_owned(), true, now),
         ]);
-        let names = served_names(&spec, &settings(true), &evidence);
+        let names = served_names(&spec, &settings(true), &evidence, &[]);
         let hosts: Vec<&str> = names.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(
             hosts,
@@ -524,7 +536,7 @@ mod tests {
         assert!(names[0].proxied && !names[0].sslip);
         assert!(!names[3].proxied && names[3].sslip);
         assert!(
-            served_names(&spec, &settings(false), &Proxied::default())
+            served_names(&spec, &settings(false), &Proxied::default(), &[])
                 .iter()
                 .all(|n| !n.proxied)
         );

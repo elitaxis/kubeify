@@ -528,7 +528,7 @@ pub async fn delete_org(
     // are the only record of what to remove: wait until the reconcilers
     // (woken now) removed them.
     let left = crate::api::cloudflare::Leftovers::of_org(m.conn(), org.id).await?;
-    let marker = if left.is_empty() {
+    let marker = if !left.worth_listing() {
         String::new()
     } else {
         kubeify_db::cloudflare_dns::instance_marker(&mut *m.conn()).await?
@@ -567,7 +567,7 @@ pub async fn delete_org(
         AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
     )
     .diff::<_, ()>(Some(&before), None);
-    if !left.is_empty() {
+    if left.worth_listing() {
         entry = entry.metadata(serde_json::json!({ "left_at_cloudflare": left.audit(&marker) }));
     }
     entries.push(entry);

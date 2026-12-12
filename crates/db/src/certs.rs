@@ -651,9 +651,28 @@ pub async fn store_material(
 pub async fn use_dns_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
     Ok(sqlx::query!(
         r#"UPDATE certificates SET challenge = 'dns-01', next_attempt_at = NULL,
-                  updated_at = now()
+                  last_error = NULL, last_error_at = NULL, updated_at = now()
            WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'http-01'
              AND chain_pem IS NULL AND issue_state <> 'issuing'"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Switches an automatic ACME order without material from DNS-01 back to
+/// HTTP-01 (its names are published DNS only again), retried at once with
+/// the old challenge's error cleared. False when the row no longer
+/// qualifies.
+pub async fn use_http_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'http-01', next_attempt_at = NULL,
+                  last_error = NULL, last_error_at = NULL, updated_at = now()
+           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'dns-01'
+             AND chain_pem IS NULL AND issue_state <> 'issuing'
+             AND NOT EXISTS (SELECT 1 FROM unnest(domains) d WHERE d LIKE '*.%')"#,
         id
     )
     .execute(exec)

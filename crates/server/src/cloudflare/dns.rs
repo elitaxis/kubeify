@@ -1005,6 +1005,18 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
     //    Origin Pulls, then the names, each through its own connection
     //    (Sol #1: one owner's token never writes another owner's names).
     let view = CertView::load(state).await?;
+    // Zones where global Authenticated Origin Pulls is needed: a live
+    // proxied name there relies on Cloudflare's shared certificate (live
+    // test 2026-12-12: never for blocked or unpublished names).
+    let origins: BTreeSet<String> = kubeify_db::custom_hostnames::origin_hostnames(&state.pool)
+        .await?
+        .into_iter()
+        .collect();
+    let shared_needed = {
+        let rows: Vec<DnsName> = existing.values().cloned().collect();
+        let zones: Vec<ZoneState> = states.values().cloned().collect();
+        super::proxied::Proxied::zones_relying_on_shared(&rows, &zones, &origins)
+    };
     let mut done: BTreeSet<(String, Uuid)> = BTreeSet::new();
     for ((zone_id, conn_id), group) in &groups {
         let Some(c) = (match conns.iter().find(|c| c.id == *conn_id) {
@@ -1387,14 +1399,16 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
             zs.aop_ca.clone(),
             zs.aop_hosts.clone(),
         );
-        // Global AOP is turned on once Kubeify proxies (or will proxy) a
-        // name with authority there: read again as soon as there is one.
+        // Global AOP is turned on once a live proxied name relies on
+        // Cloudflare's shared certificate there: read again as soon as
+        // there is one.
+        let needs_shared = shared_needed.contains(zone_id);
         let aop_due = zs.aop == "unknown"
             || (zs.aop == "off"
-                && policy_items > 0
+                && needs_shared
                 && state.config.cloudflare.authenticated_origin_pulls);
         if refresh || aop_due {
-            zone_settings(state, &client, &zone, policy_items > 0, &mut zs).await;
+            zone_settings(state, &client, &c, &zone, needs_shared, &mut zs).await;
         }
         let prefix = plan::ssl_rule_prefix(&marker, c.id);
         let want_rules: Vec<Rule> = plan::ssl_rules(&prefix, &rule_hosts_wanted);
@@ -1696,6 +1710,11 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
             db::put_zone_state(&state.pool, &z).await?;
         }
     }
+    // 5. Zone settings Kubeify turned on that no name needs any more
+    //    (judged on this pass's outcome) go back to what they were.
+    if restore_zone_settings(state, &origins).await? {
+        out.proxy_changed = true;
+    }
     if out.proxy_changed {
         crate::routing::kick_all(state);
     }
@@ -1883,6 +1902,119 @@ fn rule_hosts(zs: &ZoneState) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// The zone setting for global Authenticated Origin Pulls.
+const TLS_CLIENT_AUTH: &str = "tls_client_auth";
+
+/// Turns global Authenticated Origin Pulls back to its value before, in
+/// every zone where Kubeify turned it on and no live proxied name relies
+/// on Cloudflare's shared certificate any more (audited). A setting
+/// someone else changed since is forgotten, never changed; without a
+/// working connection it stays (listed among what the connection leaves at
+/// Cloudflare). Returns whether a setting was turned off (the edges'
+/// client certificate requirements follow).
+async fn restore_zone_settings(
+    state: &AppState,
+    origins: &BTreeSet<String>,
+) -> Result<bool, CoreError> {
+    let set = db::settings_set(&state.pool).await?;
+    if set.is_empty() {
+        return Ok(false);
+    }
+    let rows = db::list_names(&state.pool).await?;
+    let zones = db::list_zone_states(&state.pool).await?;
+    let needed = super::proxied::Proxied::zones_relying_on_shared(&rows, &zones, origins);
+    let mut changed = false;
+    for z in set.iter().filter(|z| z.setting == TLS_CLIENT_AUTH) {
+        if needed.contains(&z.zone_id) && state.config.cloudflare.authenticated_origin_pulls {
+            continue;
+        }
+        let Some(c) = healthy(state, z.connection_id).await? else {
+            continue;
+        };
+        let Some(zone) = parse_zones(&c.zones)
+            .into_iter()
+            .find(|e| e.id == z.zone_id)
+        else {
+            continue;
+        };
+        let Ok(client) = client_for(state, &c).await else {
+            continue;
+        };
+        let now = match client.zone_setting(&z.zone_id, TLS_CLIENT_AUTH).await {
+            Ok(s) => s.value,
+            Err(e) => {
+                tracing::debug!(zone = %z.zone_name, error = %e, "cannot read tls_client_auth");
+                continue;
+            }
+        };
+        if now != json!("on") {
+            // Turned off by someone else meanwhile: not Kubeify's any more.
+            db::forget_setting_set(&state.pool, &z.zone_id, TLS_CLIENT_AUTH).await?;
+            continue;
+        }
+        let back = if z.previous.is_string() && z.previous != json!("on") {
+            z.previous.clone()
+        } else {
+            json!("off")
+        };
+        match client
+            .set_zone_setting(&z.zone_id, TLS_CLIENT_AUTH, &back)
+            .await
+        {
+            Ok(s) if s.value == back => {
+                db::forget_setting_set(&state.pool, &z.zone_id, TLS_CLIENT_AUTH).await?;
+                db::set_zone_aop_off(&state.pool, &z.zone_id).await?;
+                tracing::info!(zone = %z.zone_name, "turned Authenticated Origin Pulls back off");
+                audit_zone_setting(state, &c, &zone, &now, &s.value,
+                    "no proxied name relies on Cloudflare's shared origin-pull certificate any more").await;
+                changed = true;
+            }
+            Ok(s) => {
+                tracing::warn!(zone = %z.zone_name, value = %s.value, "Cloudflare kept tls_client_auth on");
+            }
+            Err(e) => {
+                tracing::warn!(zone = %z.zone_name, error = %e, "cannot turn tls_client_auth back off");
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Audits a zone-wide setting Kubeify changed (system).
+async fn audit_zone_setting(
+    state: &AppState,
+    c: &Connection,
+    zone: &ZoneEntry,
+    from: &Value,
+    to: &Value,
+    why: &str,
+) {
+    let target = match c.org_id {
+        Some(o) => AuditTarget::org(o, "cloudflare_zone", &zone.id, zone.name.clone()),
+        None => AuditTarget::instance("cloudflare_zone", Some(zone.id.clone()), zone.name.clone()),
+    };
+    let r: Result<(), kubeify_db::DbError> = async {
+        let mut conn = state.pool.acquire().await?;
+        record_system(
+            &mut conn,
+            AuditEntry::new("cloudflare.zone_setting.update", target).metadata(json!({
+                "connection_id": c.id,
+                "zone_id": zone.id,
+                "zone_name": zone.name,
+                "setting": TLS_CLIENT_AUTH,
+                "from": from,
+                "to": to,
+                "reason": why,
+            })),
+        )
+        .await
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "cannot audit a zone setting change");
+    }
+}
+
 fn rules_differ(zs: &ZoneState, want: &[Rule]) -> bool {
     let have: BTreeSet<String> = zs
         .rules
@@ -1898,15 +2030,19 @@ fn rules_differ(zs: &ZoneState, want: &[Rule]) -> bool {
 }
 
 /// Reads the zone's SSL mode and turns global Authenticated Origin Pulls
-/// on when Kubeify proxies names there (never off: it is harmless to
-/// origins that do not ask for a client certificate; it is the fallback
-/// while Kubeify's own certificate deploys or cannot be used). Notes the
-/// time of a successful read (Sol #10).
+/// on when a live proxied name relies on Cloudflare's shared certificate
+/// there (`needs_shared`: the fallback while Kubeify's own certificate
+/// deploys or cannot be used, and for names carrying customer domains).
+/// Turning it on is recorded (with the value before) and audited; it is
+/// turned back off by [`restore_zone_settings`] once no name needs it, and
+/// only when Kubeify turned it on. Notes the time of a successful read
+/// (Sol #10).
 async fn zone_settings(
     state: &AppState,
     client: &Client,
+    c: &Connection,
     zone: &ZoneEntry,
-    proxied_names: bool,
+    needs_shared: bool,
     zs: &mut ZoneState,
 ) {
     if !plan::may(zone, Capability::ZoneSettings) {
@@ -1934,31 +2070,56 @@ async fn zone_settings(
         Ok(s) if s.value == json!("on") => {
             zs.aop = "on".into();
         }
-        Ok(_) if !proxied_names => {
+        Ok(_) if !needs_shared => {
             zs.aop = "off".into();
         }
-        Ok(_) => match client
-            .set_zone_setting(&zone.id, "tls_client_auth", &json!("on"))
-            .await
-        {
-            Ok(s) if s.value == json!("on") => {
-                zs.aop = "on".into();
-                tracing::info!(zone = %zone.name, "turned on Authenticated Origin Pulls");
+        Ok(before) => {
+            // Remembered before the write: an answer lost on the way back
+            // must not make the setting look like the owner's.
+            let set = db::ZoneSettingSet {
+                zone_id: zone.id.clone(),
+                setting: TLS_CLIENT_AUTH.into(),
+                connection_id: c.id,
+                zone_name: zone.name.clone(),
+                previous: before.value.clone(),
+            };
+            if let Err(e) = db::record_setting_set(&state.pool, &set).await {
+                tracing::warn!(zone = %zone.name, error = %e, "cannot record a zone setting change");
+                return;
             }
-            Ok(s) => {
-                zs.aop = "error".into();
-                zs.aop_detail = Some(format!("Cloudflare kept tls_client_auth at {}", s.value));
-            }
-            Err(e) => {
-                zs.aop = if matches!(e, CfError::Forbidden(_) | CfError::Auth(_)) {
-                    "denied"
-                } else {
-                    "error"
+            match client
+                .set_zone_setting(&zone.id, TLS_CLIENT_AUTH, &json!("on"))
+                .await
+            {
+                Ok(s) if s.value == json!("on") => {
+                    zs.aop = "on".into();
+                    tracing::info!(zone = %zone.name, "turned on Authenticated Origin Pulls");
+                    audit_zone_setting(
+                        state,
+                        c,
+                        zone,
+                        &before.value,
+                        &s.value,
+                        "a proxied name relies on Cloudflare's shared origin-pull certificate",
+                    )
+                    .await;
                 }
-                .into();
-                zs.aop_detail = Some(e.to_string());
+                Ok(s) => {
+                    zs.aop = "error".into();
+                    zs.aop_detail = Some(format!("Cloudflare kept tls_client_auth at {}", s.value));
+                    let _ = db::forget_setting_set(&state.pool, &zone.id, TLS_CLIENT_AUTH).await;
+                }
+                Err(e) => {
+                    let definite = matches!(e, CfError::Forbidden(_) | CfError::Auth(_));
+                    zs.aop = if definite { "denied" } else { "error" }.into();
+                    zs.aop_detail = Some(e.to_string());
+                    if definite {
+                        let _ =
+                            db::forget_setting_set(&state.pool, &zone.id, TLS_CLIENT_AUTH).await;
+                    }
+                }
             }
-        },
+        }
         Err(e) => {
             // Unknown: the edges stop requiring Cloudflare's shared
             // certificate rather than refusing every visitor.
@@ -2663,6 +2824,34 @@ async fn sync_name(
     }
     let live = orange && ctx.zone_live;
     let desired = plan::records(want, proxied, others);
+    // A fallback origin record kept while the zone's fallback origin names
+    // it (kept for the owner's review, no app uses customer domains in the
+    // zone any more): nothing to point it at, nothing to fix — it stays as
+    // it is until the review (screens 02/04/05: it said "no public address
+    // of a server is known" for a CNAME).
+    if desired.is_empty()
+        && want.kind == NameKind::Fallback
+        && want.target.cname.is_none()
+        && want.target.addresses.is_empty()
+    {
+        let changed = db::record_sync(
+            &state.pool,
+            host,
+            &Synced {
+                state: "ok",
+                detail: Some("kept as it is: the zone's fallback origin still names this record, and no app uses customer domains in the zone any more (review the fallback origin on the Cloudflare page)"),
+                records: &plan::stored(&sorted.ours),
+                proxied_live: orange && ctx.zone_live,
+                conflicts: &json!([]),
+                consume_take_over: true,
+                keep_proxied: keep,
+                authority: Some(true),
+                adopted_grey,
+            },
+        )
+        .await?;
+        return Ok(changed);
+    }
     if desired.is_empty() {
         // Never remove the last record because no address is known now.
         let changed = db::record_sync(

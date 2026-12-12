@@ -314,13 +314,33 @@ pub fn edit_verdict(r: &Result<Value, CfError>) -> (Grant, Option<String>) {
     }
 }
 
+/// Verdict of a confirming write: `Some(Denied)` when Cloudflare refused
+/// it for the token's permissions; `None` (the edit probe decides) for
+/// anything else — accepted, refused for its content, or refused because
+/// the feature is not available on the zone.
+#[must_use]
+pub fn confirm_verdict(r: &Result<Value, CfError>) -> Option<Grant> {
+    match r {
+        Err(e) if unavailable(e) => None,
+        Err(e) if access_refused(e) => Some(Grant::Denied),
+        _ => None,
+    }
+}
+
 /// A GET: path and query.
 type Read = (Method, String, Vec<(&'static str, String)>);
+
+/// A write: method, path, body.
+type Write = (Method, String, Value);
 
 /// A probe's requests.
 struct Probe {
     read: Option<Read>,
-    edit: (Method, String, Value),
+    /// A zone-level write checked by Cloudflare's gateway before its body:
+    /// a permission refusal there denies the capability; any other answer
+    /// says nothing (the `edit` probe decides).
+    confirm: Option<Write>,
+    edit: Write,
 }
 
 fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
@@ -329,6 +349,7 @@ fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
     match cap {
         Capability::DnsRecords => Probe {
             read: None,
+            confirm: None,
             // "content" is not an IPv4 address: never accepted.
             edit: (
                 Method::POST,
@@ -339,7 +360,29 @@ fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
             ),
         },
         Capability::SslCertificates => Probe {
-            read: None,
+            // Cloudflare checks an Origin CA request's CSR before the
+            // token's permission (live test 2026-12-12: `1007 CSR parsed
+            // as empty` without SSL and Certificates), and its Origin CA
+            // list answers such a token with an empty list. A zone-level
+            // SSL and Certificates read does tell: refused (10000) without
+            // the permission (verified on a real zone; Cloudflare's docs
+            // list SSL and Certificates Read or Write for it).
+            read: Some((
+                Method::GET,
+                format!("zones/{id}/origin_tls_client_auth/hostnames/certificates"),
+                Vec::new(),
+            )),
+            // Read is not Edit: a zone-level SSL and Certificates write
+            // (an upload that is not a certificate, never accepted) is
+            // refused by the gateway without Edit, like the read without
+            // any access. Cloudflare may also refuse it because the zone
+            // has no per-hostname origin pulls: that says nothing here.
+            confirm: Some((
+                Method::POST,
+                format!("zones/{id}/origin_tls_client_auth/hostnames/certificates"),
+                json!({"certificate": "kubeify-permission-check",
+                       "private_key": "kubeify-permission-check"}),
+            )),
             // Not a CSR: never accepted.
             edit: (
                 Method::POST,
@@ -350,6 +393,7 @@ fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
         },
         Capability::ConfigRules => Probe {
             read: None,
+            confirm: None,
             // An unbalanced expression: never accepted, so no ruleset is
             // created (and an existing entry point is never replaced).
             edit: (
@@ -365,6 +409,7 @@ fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
         },
         Capability::ZoneSettings => Probe {
             read: None,
+            confirm: None,
             // Not `on`/`off`: never accepted.
             edit: (
                 Method::PATCH,
@@ -378,6 +423,7 @@ fn probes(cap: Capability, z: &ZoneEntry) -> Probe {
                 format!("zones/{id}/custom_hostnames"),
                 vec![("per_page", "5".into())],
             )),
+            confirm: None,
             // An empty host name: never accepted.
             edit: (
                 Method::POST,
@@ -429,6 +475,23 @@ pub async fn probe(client: &Client, cap: Capability, z: &ZoneEntry) -> Capabilit
             grant,
             detail: Some(detail),
         };
+    }
+    if let Some((m, path, body)) = p.confirm {
+        let r = client.raw(m, &path, &[], Some(&body)).await;
+        if let Ok(created) = &r
+            && let Some(cid) = created["id"].as_str()
+        {
+            // Never accepted; removed should it ever be.
+            let _ = client
+                .raw(Method::DELETE, &format!("{path}/{cid}"), &[], None)
+                .await;
+        }
+        if let Some(grant) = confirm_verdict(&r) {
+            return CapabilityResult {
+                grant,
+                detail: r.err().map(|e| e.to_string()),
+            };
+        }
     }
     let (m, path, body) = p.edit;
     let r = client.raw(m, &path, &[], Some(&body)).await;
@@ -583,6 +646,44 @@ mod tests {
             code,
             message: msg.into(),
         }])
+    }
+
+    /// Live test (2026-12-12): Cloudflare checks an Origin CA CSR before
+    /// the permission, so the invalid-CSR probe said "granted" without SSL
+    /// and Certificates. The zone-level write confirms: a permission
+    /// refusal denies; an entitlement refusal or a content error says
+    /// nothing (the other probes decide).
+    #[test]
+    fn confirming_write_verdicts() {
+        assert_eq!(
+            confirm_verdict(&Err(CfError::Forbidden(errs(
+                10000,
+                "Authentication error"
+            )))),
+            Some(Grant::Denied)
+        );
+        assert_eq!(
+            confirm_verdict(&Err(CfError::Forbidden(errs(
+                9109,
+                "Unauthorized to access requested resource"
+            )))),
+            Some(Grant::Denied)
+        );
+        assert_eq!(
+            confirm_verdict(&Err(CfError::Forbidden(errs(
+                1414,
+                "not entitled to per-hostname authenticated origin pulls"
+            )))),
+            None
+        );
+        assert_eq!(
+            confirm_verdict(&Err(CfError::Invalid {
+                status: 400,
+                errors: errs(1406, "invalid certificate or key"),
+            })),
+            None
+        );
+        assert_eq!(confirm_verdict(&Ok(json!({}))), None);
     }
 
     #[test]

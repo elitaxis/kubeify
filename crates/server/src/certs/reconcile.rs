@@ -302,6 +302,26 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             };
             *c = updated;
         }
+        // And back (live test 2026-12-12): an order moved to DNS-01 while
+        // its name was unpublished goes back to HTTP-01 once every name is
+        // published DNS only (DNS-01 was only ever the way around the
+        // missing record), with the old challenge's error cleared.
+        if needed
+            && c.auto
+            && c.chain_pem.is_none()
+            && c.challenge.as_deref() == Some("dns-01")
+            && c.issue_state != "issuing"
+            && c.domains.iter().all(|h| {
+                !h.starts_with("*.")
+                    && !proxied.unpublished(h)
+                    && proxied.entry(h).is_some_and(|e| e.published && !e.wanted)
+            })
+            && db::use_http_challenge(&state.pool, c.id).await?
+            && let Some(updated) = db::get_certificate(&state.pool, c.id).await?
+        {
+            tracing::info!(certificate = %c.id, "its names are published again: back to HTTP-01");
+            *c = updated;
+        }
         let due_retry = c.next_attempt_at.is_none_or(|t| t <= now);
         let stale = c.issue_state == "issuing"
             && c.issue_started_at

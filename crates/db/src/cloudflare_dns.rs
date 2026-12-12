@@ -876,6 +876,9 @@ pub struct ConnectionObjects {
     pub zones: Vec<String>,
     /// Origin CA certificates issued through it (their names).
     pub certificates: Vec<String>,
+    /// Zone-wide settings Kubeify turned on through it
+    /// (`tls_client_auth in <zone>`).
+    pub zone_settings: Vec<String>,
     /// The same with Cloudflare's IDs, for the audit entry of leaving them
     /// there: `dns_records` (`hostname`, `zone_id`, `record_ids`),
     /// `zones` (`zone_id`, `zone_name`, `rule_ids`,
@@ -888,13 +891,17 @@ impl ConnectionObjects {
     /// Nothing left at Cloudflare that Kubeify still manages.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.zones.is_empty() && self.certificates.is_empty()
+        self.names.is_empty()
+            && self.zones.is_empty()
+            && self.certificates.is_empty()
+            && self.zone_settings.is_empty()
     }
 
     fn build(
         names: Vec<(String, String, String, Value)>,
         zones: Vec<(String, String, Value, Value)>,
         certificates: Vec<(String, Option<String>)>,
+        settings: Vec<ZoneSettingSet>,
     ) -> Self {
         fn ids(v: &Value) -> Vec<Value> {
             v.as_array()
@@ -934,14 +941,103 @@ impl ConnectionObjects {
                 serde_json::json!({"name": name, "cloudflare_id": id})
             })
             .collect();
+        let settings: Vec<Value> = settings
+            .into_iter()
+            .map(|z| {
+                out.zone_settings
+                    .push(format!("{} in {}", z.setting, z.zone_name));
+                serde_json::json!({
+                    "zone_id": z.zone_id, "zone_name": z.zone_name,
+                    "setting": z.setting, "value_before": z.previous,
+                })
+            })
+            .collect();
         out.ids = serde_json::json!({
             "dns_records": records,
             "released_names": out.released,
             "zones": zones,
             "origin_ca_certificates": certs,
+            "zone_settings": settings,
         });
         out
     }
+}
+
+// ------------------------------------------------- zone settings changed
+
+/// A zone-wide setting Kubeify changed at Cloudflare (it restores
+/// `previous` when no name needs it any more).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneSettingSet {
+    /// Zone ID.
+    pub zone_id: String,
+    /// Setting (`tls_client_auth`).
+    pub setting: String,
+    /// The connection it was changed through.
+    pub connection_id: Uuid,
+    /// Zone name.
+    pub zone_name: String,
+    /// The value before.
+    pub previous: Value,
+}
+
+/// Records that Kubeify is about to change (or changed) `setting` in a
+/// zone; the first record is kept (its `previous` is the owner's value).
+pub async fn record_setting_set<'e>(
+    e: impl PgExecutor<'e>,
+    z: &ZoneSettingSet,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO cloudflare_zone_settings_set (zone_id, setting, connection_id, zone_name, previous)
+           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (zone_id, setting) DO NOTHING"#,
+        z.zone_id,
+        z.setting,
+        z.connection_id,
+        z.zone_name,
+        z.previous,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Every zone-wide setting Kubeify changed.
+pub async fn settings_set<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ZoneSettingSet>, DbError> {
+    Ok(sqlx::query_as!(
+        ZoneSettingSet,
+        r#"SELECT zone_id, setting, connection_id, zone_name, previous
+           FROM cloudflare_zone_settings_set ORDER BY zone_name, setting"#
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Forgets a changed setting (restored, or found changed by someone else).
+pub async fn forget_setting_set<'e>(
+    e: impl PgExecutor<'e>,
+    zone_id: &str,
+    setting: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM cloudflare_zone_settings_set WHERE zone_id = $1 AND setting = $2",
+        zone_id,
+        setting
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Marks global Authenticated Origin Pulls off in every stored state of a
+/// zone (after Kubeify turned it off there).
+pub async fn set_zone_aop_off<'e>(e: impl PgExecutor<'e>, zone_id: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE cloudflare_zone_state SET aop = 'off', aop_detail = NULL WHERE zone_id = $1 AND aop = 'on'",
+        zone_id
+    )
+    .execute(e)
+    .await?;
+    Ok(())
 }
 
 /// [`ConnectionObjects`] of a connection.
@@ -974,6 +1070,14 @@ pub async fn connection_objects(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let settings = sqlx::query_as!(
+        ZoneSettingSet,
+        r#"SELECT zone_id, setting, connection_id, zone_name, previous
+           FROM cloudflare_zone_settings_set WHERE connection_id = $1 ORDER BY zone_name, setting"#,
+        connection
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(ConnectionObjects::build(
         names
             .into_iter()
@@ -987,6 +1091,7 @@ pub async fn connection_objects(
             .into_iter()
             .map(|c| (c.name, c.cloudflare_cert_id))
             .collect(),
+        settings,
     ))
 }
 
@@ -1009,28 +1114,6 @@ pub async fn move_fallback_names(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-/// Whether Kubeify still has objects at Cloudflare for an org's names
-/// (managed names, the org's connections' rules or Origin CA certificates).
-pub async fn org_has_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM cloudflare_dns_names
-                          WHERE org_id = $1 AND state <> 'released'
-                            AND jsonb_array_length(records) > 0)
-               OR EXISTS (SELECT 1 FROM cloudflare_zone_state z
-                          JOIN cloudflare_connections c ON c.id = z.connection_id
-                          WHERE c.org_id = $1
-                            AND (jsonb_array_length(z.rules) > 0
-                                 OR jsonb_array_length(z.aop_certs) > 0))
-               OR EXISTS (SELECT 1 FROM certificates
-                          WHERE org_id = $1 AND source = 'origin_ca'
-                            AND cloudflare_cert_id IS NOT NULL)
-               OR EXISTS (SELECT 1 FROM cloudflare_origin_revocations WHERE org_id = $1) AS "any!""#,
-        org as OrgId
-    )
-    .fetch_one(&mut *conn)
-    .await?)
 }
 
 // ------------------------------------------------------------- wildcards
@@ -1136,6 +1219,16 @@ pub async fn org_objects(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let settings = sqlx::query_as!(
+        ZoneSettingSet,
+        r#"SELECT s.zone_id, s.setting, s.connection_id, s.zone_name, s.previous
+           FROM cloudflare_zone_settings_set s
+           JOIN cloudflare_connections c ON c.id = s.connection_id
+           WHERE c.org_id = $1 ORDER BY s.zone_name, s.setting"#,
+        org as OrgId
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(ConnectionObjects::build(
         names
             .into_iter()
@@ -1149,6 +1242,7 @@ pub async fn org_objects(
             .into_iter()
             .map(|c| (c.name, c.cloudflare_cert_id))
             .collect(),
+        settings,
     ))
 }
 
@@ -1171,6 +1265,13 @@ pub async fn forget_org_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Re
     sqlx::query!(
         r#"UPDATE certificates SET cloudflare_cert_id = NULL
            WHERE org_id = $1 AND source = 'origin_ca'"#,
+        org as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"DELETE FROM cloudflare_zone_settings_set s USING cloudflare_connections c
+           WHERE c.id = s.connection_id AND c.org_id = $1"#,
         org as OrgId
     )
     .execute(&mut *conn)

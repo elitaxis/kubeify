@@ -222,7 +222,9 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
             .contains("\"app.kbtest.net\"")
     );
     assert!(rules.iter().any(|x| x["ref"] == "owner_rule"), "{rules:?}");
-    assert_eq!(m.setting(&zone, "tls_client_auth"), json!("on"));
+    // Zone-wide AOP only once a live name relies on Cloudflare's shared
+    // certificate (live test 2026-12-12): not for a name not published.
+    assert_eq!(m.setting(&zone, "tls_client_auth"), json!("off"));
     assert_eq!(
         m.setting(&zone, "ssl"),
         json!("off"),
@@ -399,7 +401,10 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
         .await,
         200,
     );
+    // Rewritten once the name can go proxied (never the server's address
+    // DNS only while it waits, live test 2026-12-12).
     let taken = wait_for("the take-over", || async {
+        deliver(&db).await;
         m.records_named("taken.kbtest.net")
             .into_iter()
             .find(|r| r["content"] == "203.0.113.10")
@@ -1136,7 +1141,10 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
         .collect();
     assert_eq!(left, ["other.kbtest.net"]);
     for (host, id) in [("bulk1.kbtest.net", &b1), ("bulk2.kbtest.net", &b2)] {
+        // Rewritten once the name can go proxied (a taken-over record is
+        // never given the server's address DNS only, live test 2026-12-12).
         wait_for("the bulk take-over", || async {
+            deliver(&db).await;
             let r = m.records_named(host);
             (r.len() == 1 && r[0]["id"] == id.as_str() && r[0]["content"] == "203.0.113.10")
                 .then_some(())
@@ -1201,10 +1209,8 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
         (first_mine > last_other).then_some(())
     })
     .await;
-    wait_for("AOP turned on again", || async {
-        (m.setting(&zone, "tls_client_auth") == json!("on")).then_some(())
-    })
-    .await;
+    // Switched off by someone else: Kubeify turns it on again only while
+    // a live name relies on Cloudflare's shared certificate.
     let after: Option<time::OffsetDateTime> =
         sqlx::query_scalar("SELECT refreshed_at FROM cloudflare_zone_state")
             .fetch_one(&db.pool)
@@ -4048,4 +4054,280 @@ async fn taken_over_grey_record_is_not_rewritten_with_the_origin_while_held() {
     assert_eq!(recs[0]["id"], foreign.as_str());
     assert_eq!(recs[0]["content"], "203.0.113.10");
     fx.s.shutdown().await;
+}
+
+async fn zone_setting_audits(db: &TestDatabase, to: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'cloudflare.zone_setting.update'
+           AND metadata->>'setting' = 'tls_client_auth' AND metadata->>'to' = $1",
+    )
+    .bind(to)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn settings_set_rows(db: &TestDatabase) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM cloudflare_zone_settings_set")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// Live test (2026-12-12): zone-wide `tls_client_auth` was turned on
+/// (unaudited) for a name that stayed blocked and unpublished, and stayed
+/// on after the last name went. Now it is turned on only while a live
+/// proxied name relies on Cloudflare's shared certificate (here: its own
+/// association is refused), audited and recorded; it is listed among what
+/// the connection leaves at Cloudflare; once no name needs it Kubeify turns
+/// it back off (audited). A setting the owner turned on is never turned
+/// off.
+#[tokio::test]
+async fn zone_tls_client_auth_only_while_needed_and_only_kubeifys_turned_off() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[(
+            &zone,
+            &[Perm::ZoneRead, Perm::Dns, Perm::Ssl, Perm::ZoneSettings],
+        )],
+    );
+    m.refuse_aop_host("app.kbtest.net");
+    m.refuse_aop_host("two.kbtest.net");
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, "app.kbtest.net").await;
+
+    // Blocked (no Configuration Rules) and unpublished: nothing changes.
+    wait_for("the name blocked", || async {
+        deliver(&fx.db).await;
+        fx.drift_pass().await;
+        let n = name_state(&fx.api, &did, "app.kbtest.net").await?;
+        (n["state"] == "blocked").then_some(())
+    })
+    .await;
+    fx.drift_pass().await;
+    assert_eq!(fx.m.setting(&fx.zone, "tls_client_auth"), json!("off"));
+    assert_eq!(settings_set_rows(&fx.db).await, 0);
+    assert_eq!(zone_setting_audits(&fx.db, "on").await, 0);
+
+    // Published proxied, its own association refused: the shared
+    // certificate is its fallback, so Kubeify turns the setting on.
+    let zone = fx.zone.clone();
+    fx.m.edit_token("tok", |t| {
+        t.perms.get_mut(&zone).unwrap().insert(Perm::ConfigRules);
+    });
+    fx.recheck().await;
+    fx.live("app.kbtest.net").await;
+    wait_for("tls_client_auth on", || async {
+        fx.drift_pass().await;
+        (fx.m.setting(&fx.zone, "tls_client_auth") == json!("on")).then_some(())
+    })
+    .await;
+    assert_eq!(settings_set_rows(&fx.db).await, 1);
+    assert_eq!(zone_setting_audits(&fx.db, "on").await, 1);
+
+    // Listed among what the connection leaves at Cloudflare.
+    let c = expect(
+        &fx.api
+            .get(&format!("/api/v1/cloudflare-connections/{}", fx.conn))
+            .await,
+        200,
+    );
+    let r = fx
+        .api
+        .delete(
+            &format!("/api/v1/cloudflare-connections/{}", fx.conn),
+            Some(json!({"confirm": c["name"]})),
+        )
+        .await;
+    assert_eq!(r.0.as_u16(), 409, "{}", r.1);
+    assert_eq!(
+        r.1["left_at_cloudflare"]["zone_settings"][0]["setting"], "tls_client_auth",
+        "{}",
+        r.1
+    );
+    assert!(
+        r.1["detail"]
+            .as_str()
+            .unwrap()
+            .contains("tls_client_auth in kbtest.net"),
+        "{}",
+        r.1
+    );
+
+    // The last name goes: Kubeify turns it back off (audited).
+    expect(
+        &fx.api.delete(&format!("/api/v1/domains/{did}"), None).await,
+        204,
+    );
+    wait_for("tls_client_auth back off", || async {
+        deliver(&fx.db).await;
+        fx.drift_pass().await;
+        (fx.m.setting(&fx.zone, "tls_client_auth") == json!("off")).then_some(())
+    })
+    .await;
+    assert_eq!(settings_set_rows(&fx.db).await, 0);
+    assert_eq!(zone_setting_audits(&fx.db, "off").await, 1);
+
+    // The owner's own setting: never turned off.
+    fx.m.set_setting(&fx.zone, "tls_client_auth", json!("on"));
+    let d2 = add_domain(&fx.api, &fx.res, "two.kbtest.net").await;
+    fx.live("two.kbtest.net").await;
+    fx.drift_pass().await;
+    assert_eq!(settings_set_rows(&fx.db).await, 0, "not Kubeify's");
+    expect(
+        &fx.api.delete(&format!("/api/v1/domains/{d2}"), None).await,
+        204,
+    );
+    wait_for("the name gone", || async {
+        deliver(&fx.db).await;
+        fx.drift_pass().await;
+        fx.m.records_named("two.kbtest.net")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    fx.drift_pass().await;
+    fx.drift_pass().await;
+    assert_eq!(fx.m.setting(&fx.zone, "tls_client_auth"), json!("on"));
+    assert_eq!(zone_setting_audits(&fx.db, "off").await, 1);
+    fx.s.shutdown().await;
+}
+
+/// Live test (2026-12-12): an order moved to DNS-01 while its name was
+/// unpublished kept DNS-01 after the name was published DNS only, and its
+/// `last_error` kept the old challenge's message. It goes back to HTTP-01
+/// with the error cleared.
+#[tokio::test]
+async fn published_dns_only_name_replans_back_to_http() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[(&zone, &[Perm::ZoneRead, Perm::Dns, Perm::ConfigRules])],
+    );
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    let row = || async {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT challenge, last_error FROM certificates WHERE auto AND name = $1 AND source = 'acme'",
+        )
+        .bind(HANDOFF_HOST)
+        .fetch_optional(&fx.db.pool)
+        .await
+        .unwrap()
+    };
+    wait_for("automatic order", row).await;
+    dns_pass(&fx.s).await;
+    kubeify_server::certs::reconcile::pass(fx.s.state())
+        .await
+        .unwrap();
+    assert_eq!(row().await.unwrap().0, "dns-01");
+    // The DNS-01 attempt failed meanwhile.
+    fx.sql(
+        "UPDATE certificates SET last_error = 'the TXT record did not appear', last_error_at = now(),
+             next_attempt_at = now() + interval '1 hour' WHERE auto AND source = 'acme'",
+    )
+    .await;
+    // The owner turns the proxy off: the name is published DNS only.
+    expect(
+        &fx.api
+            .put(
+                &format!("/api/v1/domains/{did}"),
+                json!({"hostname": HANDOFF_HOST, "cloudflare_proxy": "off"}),
+            )
+            .await,
+        200,
+    );
+    wait_for("published DNS only", || async {
+        deliver(&fx.db).await;
+        dns_pass(&fx.s).await;
+        fx.m.records_named(HANDOFF_HOST)
+            .first()
+            .filter(|r| r["proxied"] == false)
+            .map(|_| ())
+    })
+    .await;
+    let r = wait_for("back to HTTP-01", || async {
+        kubeify_server::certs::reconcile::pass(fx.s.state())
+            .await
+            .unwrap();
+        row().await.filter(|r| r.0 == "http-01")
+    })
+    .await;
+    // Cleared (a new HTTP-01 attempt may have failed since: not the old
+    // challenge's message).
+    assert_ne!(
+        r.1.as_deref(),
+        Some("the TXT record did not appear"),
+        "the old challenge's error is cleared"
+    );
+    fx.s.shutdown().await;
+}
+
+/// Screen tour (2026-12-12): deleting an organization whose connection had
+/// DNS management turned off answered 204 and its proxied, Kubeify-marked
+/// record stayed at Cloudflare without being listed anywhere. Like a
+/// connection's deletion, released names are listed in what stays (the
+/// audit entry's `left_at_cloudflare.released_names`); they are the
+/// owner's records now, never a reason to refuse.
+#[tokio::test]
+async fn org_deletion_lists_released_names() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _org) = common::first_owner(&db).await;
+    let _dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let s = common::start(&db, &[]).await;
+    let api = Api::new(&s, Some(&owner));
+    let b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let bid = b["id"].as_str().unwrap().to_owned();
+    let slug = b["slug"].as_str().unwrap().to_owned();
+    let conn = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cloudflare_connections (id, org_id, name, token, manage_dns)
+         VALUES ($1, $2::uuid, 'b', '\\x00', FALSE)",
+    )
+    .bind(conn)
+    .bind(&bid)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cloudflare_dns_names (hostname, kind, org_id, connection_id, zone_id, zone_name,
+                                           proxied, state, records, proxied_live)
+         VALUES ('kept.kbtest.net', 'domain', $1::uuid, $2, 'z', 'kbtest.net', TRUE, 'released',
+                 '[{\"id\": \"r9\", \"type\": \"A\", \"content\": \"203.0.113.10\", \"proxied\": true}]', TRUE)",
+    )
+    .bind(&bid)
+    .bind(conn)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    expect(
+        &api.delete(
+            &format!("/api/v1/orgs/{bid}"),
+            Some(json!({"confirm": slug})),
+        )
+        .await,
+        204,
+    );
+    let audit: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'org.delete' ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit["left_at_cloudflare"]["released_names"],
+        json!(["kept.kbtest.net"]),
+        "{audit}"
+    );
+    s.shutdown().await;
 }

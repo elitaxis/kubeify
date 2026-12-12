@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET challenge = 'http-01', next_attempt_at = NULL,\n                  last_error = NULL, last_error_at = NULL, updated_at = now()\n           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'dns-01'\n             AND chain_pem IS NULL AND issue_state <> 'issuing'\n             AND NOT EXISTS (SELECT 1 FROM unnest(domains) d WHERE d LIKE '*.%')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc440e77cdf817ec911b5fb5d2ba973dd279bdac07b73db5e4597baab4957b12"
+}

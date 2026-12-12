@@ -266,17 +266,27 @@ pub async fn settings_of_deleted_resources<'e>(
     .await?)
 }
 
-/// How many resources use a connection for customer domains.
-pub async fn settings_using_connection<'e>(
+/// The resources (`(id, "project / resource")`) that use a connection for
+/// customer domains, deleted ones included (their setting goes with their
+/// purge).
+pub async fn resources_using_connection<'e>(
     exec: impl PgExecutor<'e>,
     connection: Uuid,
-) -> Result<i64, DbError> {
-    Ok(sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM customer_domain_settings WHERE connection_id = $1"#,
+) -> Result<Vec<(Uuid, String)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT s.resource_id, p.name AS project, r.name AS resource
+           FROM customer_domain_settings s
+           JOIN resources r ON r.id = s.resource_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE s.connection_id = $1
+           ORDER BY p.name, r.name"#,
         connection,
     )
-    .fetch_one(exec)
-    .await?)
+    .fetch_all(exec)
+    .await?
+    .into_iter()
+    .map(|r| (r.resource_id, format!("{} / {}", r.project, r.resource)))
+    .collect())
 }
 
 /// How many resources use a zone, other than `except`.
