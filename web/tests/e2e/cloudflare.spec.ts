@@ -245,3 +245,12 @@ for (const viewport of [
     }
   })
 }
+
+test("taking over records confirms the request while DNS checks are pending", async ({ page }) => {
+  await sampleCloudflare(page, [])
+  await page.route("**/api/v1/instance/cloudflare/dns/take-over", (route) => route.fulfill({ json: {} }))
+  await page.goto("/settings/instance/cloudflare")
+  await settledPage(page)
+  await page.getByRole("button", { name: "Take over records" }).click()
+  await expect(page.getByText("Check the DNS status for progress or missing permissions.").first()).toBeVisible()
+})

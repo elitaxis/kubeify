@@ -331,7 +331,7 @@ function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connec
     try {
       await api.patch(connectionPath(connection.id), { manage_dns: true })
       await invalidate(connectionsPath(scope))
-      notify.success("Kubeify manages DNS records now", { description: `Records in ${connection.name}’s zones are created within a minute.` })
+      notify.success("Kubeify manages DNS records now", { description: "Check the DNS status for progress or missing permissions." })
     } catch (caught) {
       notify.error("Couldn’t turn it on", { description: errorMessage(caught) })
     } finally {

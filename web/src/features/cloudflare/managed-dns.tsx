@@ -77,7 +77,7 @@ export function TakeOverButton({ name, onDone }: { name: CloudflareDnsName; onDo
           // server refuses (409) and the list is shown again.
           const ids = name.conflicts.map((r) => r.id).filter((id): id is string => Boolean(id))
           await api.post(path, { hostname: name.hostname, record_ids: ids })
-          notify.success(`Kubeify manages ${name.hostname} now`, { description: "Its records point at Kubeify within seconds." })
+          notify.success(`Takeover requested for ${name.hostname}`, { description: "Check the DNS status for progress or missing permissions." })
           await onDone?.()
         } catch (caught) {
           notify.error("Couldn’t take the records over", { description: errorMessage(caught) })
@@ -340,7 +340,7 @@ function ZonesTable({ zones }: { zones: readonly CloudflareZoneState[] }) {
 }
 
 function Names({ names, onChanged }: { names: readonly CloudflareDnsName[]; onChanged: () => Promise<void> }) {
-  if (names.length === 0) return <p className={styles.note}>No names yet. Domains in a connected zone get their record within seconds of being added.</p>
+  if (names.length === 0) return <p className={styles.note}>No names yet. Add a domain in a connected zone to see its DNS status here.</p>
   return (
     <DataTable<CloudflareDnsName>
       label="Names Kubeify manages at Cloudflare"
@@ -437,7 +437,7 @@ function BulkTakeOver({ names, onDone }: { names: readonly CloudflareDnsName[]; 
                     zone: first.zone,
                     names: group.map((n) => ({ hostname: n.hostname, record_ids: n.conflicts.map((r) => r.id).filter(Boolean) })),
                   })
-                  notify.success(`Kubeify manages ${group.length} more names`, { description: "Their records point at Kubeify within seconds." })
+                  notify.success(`Takeover requested for ${group.length} names`, { description: "Check the DNS status for progress or missing permissions." })
                   await onDone()
                 }}
               >
