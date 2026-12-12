@@ -121,6 +121,8 @@ pub struct Inner {
     pub slow_record_writes: (u32, std::time::Duration),
     /// DNS record IDs whose `PUT` is refused (400).
     pub refuse_record_updates: BTreeSet<String>,
+    /// Record IDs whose deletion fails.
+    pub refuse_record_deletes: BTreeSet<String>,
     /// Record listings under a name (`name.endswith`) fail (400).
     pub fail_endswith: bool,
     /// Host names someone else creates (with exactly the settings of the
@@ -917,6 +919,9 @@ async fn dispatch(
                     }
                     None => err(StatusCode::NOT_FOUND, 81044, "Record does not exist."),
                 },
+                ("DELETE", ["dns_records", id]) if i.refuse_record_deletes.contains(*id) => {
+                    denied()
+                }
                 ("DELETE", ["dns_records", id]) => match i.records.remove(*id) {
                     Some(_) => ok(json!({"id": id})),
                     None => err(StatusCode::NOT_FOUND, 81044, "Record does not exist."),

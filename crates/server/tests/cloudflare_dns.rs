@@ -4596,3 +4596,60 @@ async fn takeover_uses_dns_challenge_while_the_old_origin_still_serves_http() {
     assert_eq!(challenge, "dns-01");
     fx.s.shutdown().await;
 }
+
+#[tokio::test]
+async fn partial_dns_removal_audits_only_completed_deletes() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    fx.live(HANDOFF_HOST).await;
+    let first = fx.m.records_named(HANDOFF_HOST)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = "zz-second";
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        let mut extra = i.records[&first].clone();
+        extra["id"] = json!(second);
+        extra["content"] = json!("203.0.113.11");
+        i.records.insert(second.into(), extra);
+        i.refuse_record_deletes.insert(second.into());
+    }
+    fx.sql("UPDATE cloudflare_dns_names SET records = records || '[{\"id\":\"zz-second\",\"type\":\"A\",\"content\":\"203.0.113.11\",\"proxied\":true}]'::jsonb").await;
+    expect(
+        &fx.api.delete(&format!("/api/v1/domains/{did}"), None).await,
+        204,
+    );
+    dns_pass(&fx.s).await;
+    assert_eq!(fx.m.records_named(HANDOFF_HOST).len(), 1);
+    let removed = audits(&fx.db, "cloudflare.dns.remove").await;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["records"][0]["id"], first);
+    assert_eq!(removed[0]["records"].as_array().unwrap().len(), 1);
+    assert_eq!(removed[0]["zone_id"], fx.zone);
+    assert_eq!(removed[0]["connection_id"], fx.conn);
+    fx.m.inner.lock().unwrap().refuse_record_deletes.clear();
+    dns_pass(&fx.s).await;
+    assert!(fx.m.records_named(HANDOFF_HOST).is_empty());
+    let mut ids = audits(&fx.db, "cloudflare.dns.remove")
+        .await
+        .into_iter()
+        .flat_map(|a| a["records"].as_array().unwrap().clone())
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, [first.clone(), second.to_owned()]);
+    assert!(
+        audits(&fx.db, "cloudflare.dns.sync")
+            .await
+            .iter()
+            .any(|a| a["zone_id"] == fx.zone
+                && a["connection_id"] == fx.conn
+                && a["changes"][0]["id"] == first)
+    );
+    fx.s.shutdown().await;
+}

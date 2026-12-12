@@ -2907,7 +2907,7 @@ async fn sync_name(
         // Proxied records pointing elsewhere (taken over): left exactly as
         // they are until the cutover is ready.
         if orange {
-            audit_changes(state, want, &[], &sorted).await;
+            audit_changes(state, row, &[], &sorted).await;
             let changed = db::record_sync(
                 &state.pool,
                 host,
@@ -2936,7 +2936,7 @@ async fn sync_name(
         // is written; the records stay exactly as they are (they become
         // Kubeify's, so the proxied rewrite happens once the name can go
         // proxied).
-        audit_changes(state, want, &[], &sorted).await;
+        audit_changes(state, row, &[], &sorted).await;
         let changed = db::record_sync(
             &state.pool,
             host,
@@ -3048,7 +3048,7 @@ async fn sync_name(
         // A slow response can spend the remaining window between
         // two changes to the same name. Save exactly what succeeded.
         if protected_write && !zone_active_now(ctx) {
-            audit_changes(state, want, &applied, &sorted).await;
+            audit_changes(state, row, &applied, &sorted).await;
             let known = ctx
                 .zone_state
                 .zone_status
@@ -3094,12 +3094,12 @@ async fn sync_name(
                 .await
                 .map(|rec| {
                     ours.retain(|o| o.id != *id);
-                    applied.push(json!({"op": "update", "type": rec.record_type, "content": rec.content, "proxied": rec.proxied}));
+                    applied.push(json!({"op": "update", "id": rec.id, "type": rec.record_type, "content": rec.content, "proxied": rec.proxied}));
                     ours.push(rec);
                 }),
-            Change::Delete { id } => client.delete_dns_record(&ctx.zone.id, id).await.map(|()| {
-                if let Some(o) = ours.iter().find(|o| o.id == *id) {
-                    applied.push(json!({"op": "delete", "type": o.record_type, "content": o.content}));
+            Change::Delete { id } => client.remove_dns_record(&ctx.zone.id, id).await.map(|deleted| {
+                if deleted && let Some(o) = ours.iter().find(|o| o.id == *id) {
+                    applied.push(json!({"op": "delete", "id": id, "type": o.record_type, "content": o.content}));
                 }
                 ours.retain(|o| o.id != *id);
             }),
@@ -3107,12 +3107,12 @@ async fn sync_name(
                 .create_dns_record(&ctx.zone.id, record)
                 .await
                 .map(|rec| {
-                    applied.push(json!({"op": "create", "type": rec.record_type, "content": rec.content, "proxied": rec.proxied}));
+                    applied.push(json!({"op": "create", "id": rec.id, "type": rec.record_type, "content": rec.content, "proxied": rec.proxied}));
                     ours.push(rec);
                 }),
         };
         if let Err(e) = r {
-            audit_changes(state, want, &applied, &sorted).await;
+            audit_changes(state, row, &applied, &sorted).await;
             let changed = db::record_sync(
                 &state.pool,
                 host,
@@ -3132,7 +3132,7 @@ async fn sync_name(
             return Ok(changed);
         }
     }
-    audit_changes(state, want, &applied, &sorted).await;
+    audit_changes(state, row, &applied, &sorted).await;
     let live_now = plan::effectively_proxied(&ours) && ctx.zone_live;
     let (st, detail) = match waiting {
         Some(w) => (if blocked { "blocked" } else { "waiting" }, Some(w)),
@@ -3217,7 +3217,7 @@ fn audit_target(org: Option<OrgId>, host: &str) -> AuditTarget {
 
 /// Audits record changes Kubeify made at Cloudflare, and records it
 /// adopted or took over (system).
-async fn audit_changes(state: &AppState, want: &Want, applied: &[Value], found: &plan::Found) {
+async fn audit_changes(state: &AppState, row: &DnsName, applied: &[Value], found: &plan::Found) {
     if applied.is_empty() && found.acquired.is_empty() {
         return;
     }
@@ -3226,27 +3226,22 @@ async fn audit_changes(state: &AppState, want: &Want, applied: &[Value], found: 
         .iter()
         .map(|r| json!({"id": r.id, "type": r.record_type, "content": r.content, "proxied": r.proxied}))
         .collect();
-    let r: Result<(), kubeify_db::DbError> = async {
-        let mut conn = state.pool.acquire().await?;
-        record_system(
-            &mut conn,
-            AuditEntry::new(
-                "cloudflare.dns.sync",
-                audit_target(want.org_id, &want.hostname),
-            )
-            .metadata(json!({
-                "kind": want.kind.as_str(),
-                "changes": applied,
-                "adopted": if found.adopted { acquired.clone() } else { Vec::new() },
-                "taken_over": if found.adopted { Vec::new() } else { acquired },
-            })),
+    super::audit::write(
+        state,
+        AuditEntry::new(
+            "cloudflare.dns.sync",
+            audit_target(row.org_id, &row.hostname),
         )
-        .await
-    }
+        .metadata(json!({
+            "kind": row.kind,
+            "connection_id": row.connection_id,
+            "zone_id": row.zone_id,
+            "changes": applied,
+            "adopted": if found.adopted { acquired.clone() } else { Vec::new() },
+            "taken_over": if found.adopted { Vec::new() } else { acquired },
+        })),
+    )
     .await;
-    if let Err(e) = r {
-        tracing::warn!(error = %e, "cannot audit a managed DNS change");
-    }
 }
 
 /// Deletes the records Kubeify owns for a name it no longer wants.
@@ -3259,23 +3254,19 @@ async fn remove_records(state: &AppState, c: &Connection, row: &DnsName) -> Resu
         .await
         .map_err(|e| CfError::Network(e.to_string()))?;
     for id in &ids {
-        client.delete_dns_record(&row.zone_id, id).await?;
-    }
-    let r: Result<(), kubeify_db::DbError> = async {
-        let mut conn = state.pool.acquire().await?;
-        record_system(
-            &mut conn,
-            AuditEntry::new(
-                "cloudflare.dns.remove",
-                audit_target(row.org_id, &row.hostname),
-            )
-            .metadata(json!({"kind": row.kind, "records": row.records})),
-        )
-        .await
-    }
-    .await;
-    if let Err(e) = r {
-        tracing::warn!(error = %e, "cannot audit a managed DNS removal");
+        if client.remove_dns_record(&row.zone_id, id).await? {
+            // A later record can fail. Keep a trace of each completed
+            // write before attempting the next one.
+            let record = row
+                .records
+                .as_array()
+                .and_then(|records| records.iter().find(|r| r["id"] == *id));
+            super::audit::write(
+                state,
+                AuditEntry::new("cloudflare.dns.remove", audit_target(row.org_id, &row.hostname))
+                    .metadata(json!({"kind": row.kind, "connection_id": c.id, "zone_id": row.zone_id, "records": [record]})),
+            ).await;
+        }
     }
     Ok(())
 }

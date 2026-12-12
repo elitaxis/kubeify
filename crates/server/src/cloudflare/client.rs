@@ -634,6 +634,15 @@ impl Client {
 
     /// Deletes a DNS record (gone already counts as done).
     pub async fn delete_dns_record(&self, zone_id: &str, record_id: &str) -> Result<(), CfError> {
+        self.remove_dns_record(zone_id, record_id).await.map(|_| ())
+    }
+
+    /// Returns true only for a deletion, so retries do not audit a 404.
+    pub(super) async fn remove_dns_record(
+        &self,
+        zone_id: &str,
+        record_id: &str,
+    ) -> Result<bool, CfError> {
         match self
             .delete(&format!(
                 "zones/{}/dns_records/{}",
@@ -642,8 +651,8 @@ impl Client {
             ))
             .await
         {
-            Err(CfError::NotFound(_)) => Ok(()),
-            r => r,
+            Err(CfError::NotFound(_)) => Ok(false),
+            r => r.map(|()| true),
         }
     }
 
