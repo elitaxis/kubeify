@@ -8,6 +8,7 @@ import { DetailList } from "@/components/ui/detail-list"
 import { FormField, Segmented, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
@@ -142,7 +143,7 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
           ]}
         />
       </FormField>
-      <Status
+      <WrappingStatus
         tone={o.cloudflare_only_active ? (o.in_sync ? "success" : "progress") : "idle"}
         label={o.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 are open to everyone"}
         detail={o.cloudflare_only_active ? (o.in_sync ? undefined : "Applying.") : o.blockers[0]?.message}

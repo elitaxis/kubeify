@@ -895,3 +895,53 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+/* The Domains table's certificate state at its full width (the DNS column next to it wraps instead). */
+.certCell {
+  display: inline-block;
+  width: max-content;
+}
+
+/* Under a domain's name on phones only, where the Certificate and DNS columns are dropped. */
+.narrowStates {
+  display: none;
+}
+
+@media (max-width: 56.25rem) {
+  .narrowStates {
+    display: grid;
+    gap: var(--space-1);
+    margin-top: var(--space-1);
+  }
+}
+
+/* A record to hand a customer (customer domains' instructions): its purpose, then a labelled name and value. */
+.customerRecord {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.customerRecordTitle {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.customerRecordFields {
+  display: grid;
+  grid-template-columns: 4rem minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  margin: 0;
+}
+
+.customerRecordFields dt {
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+}
+
+.customerRecordFields dd {
+  min-width: 0;
+  margin: 0;
+}

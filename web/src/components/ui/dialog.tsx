@@ -147,6 +147,8 @@ export interface DestructiveConfirmProps {
   resourceName: string
   resourceKind: string
   actionLabel: string
+  // Defaults to "<actionLabel> <resourceName>?"; for an action whose label doesn't read as a question with the name.
+  title?: ReactNode
   consequences: readonly string[]
   // Defaults to "Type the <kind> name to confirm"; for an ID or other value that isn't a name.
   confirmLabel?: string
@@ -168,6 +170,7 @@ export function DestructiveConfirm({
   resourceName,
   resourceKind,
   actionLabel,
+  title,
   consequences,
   confirmLabel,
   onConfirm,
@@ -210,7 +213,11 @@ export function DestructiveConfirm({
       <AlertDialogContent className={styles.content} data-layer="">
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>
-            {actionLabel} <span translate="no">{resourceName}</span>?
+            {title ?? (
+              <>
+                {actionLabel} <span translate="no">{resourceName}</span>?
+              </>
+            )}
           </AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>
         </div>

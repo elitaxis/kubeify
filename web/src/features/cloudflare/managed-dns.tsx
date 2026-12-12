@@ -12,13 +12,15 @@ import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { Status, type Tone } from "@/components/ui/status"
+import type { Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi } from "@/lib/data"
 import styles from "./cloudflare.module.css"
+import { sentenceStart } from "./text"
+import { StatusWithReason, WrappingStatus } from "./wrapping-status"
 import {
   NAME_KIND_LABEL,
   ORIGIN_PULL_LABEL,
@@ -34,15 +36,28 @@ import {
   type ProxyChoice,
 } from "./types"
 
-export function ManagedNameStatus({ name }: { name: CloudflareDnsName }) {
+// A managed name's state, with why in full under it (`brief`: the state alone, for a phone's narrow column).
+export function ManagedNameStatus({ name, brief = false }: { name: CloudflareDnsName; brief?: boolean }) {
   const { tone, label } = managedNameLabel(name)
-  const detail = [name.detail, name.warning].filter(Boolean).join(" ")
-  return <Status tone={name.warning && tone === "success" ? "warning" : tone} label={label} detail={detail || undefined} />
+  const reason = [name.detail, name.warning].filter(Boolean).map(sentenceStart).join(" ")
+  return <StatusWithReason tone={name.warning && tone === "success" ? "warning" : tone} label={label} reason={brief ? undefined : reason || undefined} />
 }
 
 // Records at the name: "A 203.0.113.10 (proxied)".
 export function recordsText(records: CloudflareDnsName["records"]): string {
   return records.map((r) => `${r.type} ${r.content}${r.proxied ? " (proxied)" : ""}`).join(", ")
+}
+
+// One record per line in a table cell: an address or a target is never broken in the middle.
+function RecordLines({ records }: { records: CloudflareDnsName["records"] }) {
+  if (records.length === 0) return <span>—</span>
+  return (
+    <span className={`mono ${styles.records}`}>
+      {records.map((r, i) => (
+        <span key={r.id ?? `${r.type}-${r.content}-${i}`}>{recordsText([r])}</span>
+      ))}
+    </span>
+  )
 }
 
 // Takes over the records at a name that Kubeify didn't create (audited): through the domain for an org's name, the
@@ -297,7 +312,7 @@ function ZonesTable({ zones }: { zones: readonly CloudflareZoneState[] }) {
           key: "rules",
           header: "SSL Full (strict) per name",
           cell: (z) => (
-            <Status
+            <WrappingStatus
               tone={zoneTone(z.ssl_rules)}
               label={`${RULES_LABEL[z.ssl_rules] ?? z.ssl_rules}${z.ssl_rule_hosts.length ? ` · ${z.ssl_rule_hosts.length} ${z.ssl_rule_hosts.length === 1 ? "name" : "names"}` : ""}`}
               detail={z.ssl_rules_detail ?? undefined}
@@ -310,9 +325,9 @@ function ZonesTable({ zones }: { zones: readonly CloudflareZoneState[] }) {
           hideOnNarrow: true,
           cell: (z) =>
             z.origin_pull_certificate === "own" ? (
-              <Status tone="success" label={ORIGIN_PULL_LABEL.own} detail={z.authenticated_origin_pulls_detail ?? undefined} />
+              <WrappingStatus tone="success" label={ORIGIN_PULL_LABEL.own} detail={z.authenticated_origin_pulls_detail ?? undefined} />
             ) : (
-              <Status
+              <WrappingStatus
                 tone={z.origin_pull_certificate === "shared" ? "warning" : zoneTone(z.authenticated_origin_pulls)}
                 label={z.origin_pull_certificate === "shared" ? ORIGIN_PULL_LABEL.shared : (AOP_LABEL[z.authenticated_origin_pulls] ?? z.authenticated_origin_pulls)}
                 detail={z.authenticated_origin_pulls_detail ?? undefined}
@@ -334,7 +349,7 @@ function Names({ names, onChanged }: { names: readonly CloudflareDnsName[]; onCh
       columns={[
         { key: "name", header: "Name", cell: (n) => <StackedCell primary={<span className="mono">{n.hostname}</span>} secondary={NAME_KIND_LABEL[n.kind] ?? n.kind} /> },
         { key: "state", header: "State", cell: (n) => <ManagedNameStatus name={n} /> },
-        { key: "records", header: "Records", hideOnNarrow: true, muted: true, cell: (n) => <span className="mono">{recordsText(n.conflicts.length ? n.conflicts : n.records) || "—"}</span> },
+        { key: "records", header: "Records", hideOnNarrow: true, muted: true, cell: (n) => <RecordLines records={n.conflicts.length ? n.conflicts : n.records} /> },
         {
           key: "action",
           header: "",

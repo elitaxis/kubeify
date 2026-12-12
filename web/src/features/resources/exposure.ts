@@ -87,3 +87,25 @@ export function servicesPhrase(services: readonly string[]): string | null {
   const names = services.length === 1 ? services[0] : `${services.slice(0, -1).join(", ")} and ${services[services.length - 1]}`
   return `the ${names} service${services.length === 1 ? "" : "s"}`
 }
+
+// Whether visitors reach this app at the name: a name whose zone a Cloudflare connection manages answers here once
+// Kubeify's record is published, never while records Kubeify didn't create hold it. Other names are taken as set up.
+export function answersHere(domain: Pick<Domain, "hostname" | "cloudflare">): boolean {
+  const managed = (domain.cloudflare ?? []).find((n) => n.hostname === domain.hostname)
+  if (!managed) return true
+  if (managed.state === "conflict") return false
+  return managed.records.length > 0 || managed.proxied_live
+}
+
+// The address the header shows: the server's choice, unless the domain list says it doesn't answer here (a name in
+// conflict at Cloudflare, or not published yet); then the first name that does (own names first). `answers` is false
+// when none does, and the name is shown as text, not as a link.
+export function shownDomain(resolved: ExposedDomain, list: Pick<DomainList, "domains"> | undefined): { domain: ExposedDomain; answers: boolean } {
+  const all = list?.domains
+  const chosen = all?.find((d) => d.id === resolved.id)
+  if (!all || !chosen || answersHere(chosen)) return { domain: resolved, answers: true }
+  const live = all.filter((d) => !isWildcard(d) && answersHere(d))
+  const next = live.find((d) => d.kind === "custom") ?? live[0]
+  if (!next) return { domain: resolved, answers: false }
+  return { domain: { id: next.id, hostname: next.hostname, path_prefix: next.path_prefix, kind: next.kind, url: next.url }, answers: true }
+}

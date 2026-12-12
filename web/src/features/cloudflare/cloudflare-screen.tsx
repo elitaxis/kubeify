@@ -27,6 +27,7 @@ import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./cloudflare.module.css"
+import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "./leave-confirm"
 import { ManagedDns } from "./managed-dns"
 import {
   CAPABILITIES,
@@ -191,7 +192,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
               <TextInput mono value={account} onValueChange={(value: string) => setAccount(value)} spellCheck={false} />
             </FormField>
           ) : (
-            <button type="button" className="link" onClick={() => setShowAccount(true)}>
+            <button type="button" className={`link ${styles.linkButton}`} onClick={() => setShowAccount(true)}>
               Account-owned token? Add its account ID
             </button>
           )}
@@ -382,11 +383,10 @@ function OrgNamesNotices({ scope, notices }: { scope: CloudflareScope; notices: 
 
 function ConnectionView({ scope, connection, canManage }: { scope: CloudflareScope; connection: CloudflareConnection; canManage: boolean }) {
   const [checking, setChecking] = useState(false)
-  const [dialog, setDialog] = useState<"token" | "rename" | "delete" | "leave" | null>(null)
-  // What Kubeify still keeps at Cloudflare through the connection (a refused disconnect).
-  // What disconnecting anyway leaves at Cloudflare (one list, both sides), and whether billed customer domains whose
-  // removal can no longer succeed are among it.
-  const [leftBehind, setLeftBehind] = useState<{ message: string; billed: boolean } | null>(null)
+  const [dialog, setDialog] = useState<"token" | "rename" | "delete" | null>(null)
+  // What Kubeify still keeps at Cloudflare through the connection (a refused disconnect): disconnecting anyway leaves
+  // it there. Its own state, not `dialog`: the first dialog closes (and resets `dialog`) after its action returns.
+  const [leftBehind, setLeftBehind] = useState<LeftBehind | null>(null)
   const c = connection
   const check = async () => {
     setChecking(true)
@@ -498,8 +498,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
               // zone gone) among them or not: only the owner's explicit choice leaves them. Customer domains still being
               // removed (`customer_domains_remain`) are never left: that error is shown as is.
               if (!isReason(caught, "cloudflare_objects", "customer_domains_stuck")) throw caught
-              setLeftBehind({ message: errorMessage(caught), billed: isReason(caught, "customer_domains_stuck") })
-              setDialog("leave")
+              setLeftBehind(leftBehindFrom(caught, "customer_domains_stuck"))
               return
             }
             await invalidate(connectionsPath(scope))
@@ -507,26 +506,23 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
           }}
         />
       ) : null}
-      {dialog === "leave" ? (
-        <DestructiveConfirm
-          trigger={false}
-          open
-          onOpenChange={(open) => !open && setDialog(null)}
+      {leftBehind ? (
+        <LeaveAtCloudflareConfirm
+          left={leftBehind}
+          title={
+            <>
+              Disconnect <span translate="no">{c.name}</span> anyway?
+            </>
+          }
+          description="Kubeify still keeps these at Cloudflare through this connection. Without its token nothing can clean them up later:"
           resourceName={c.name}
           resourceKind="Cloudflare connection"
           actionLabel="Disconnect anyway"
-          description="Kubeify still keeps things at Cloudflare through this connection. Without its token nothing can clean them up later:"
-          consequences={[
-            leftBehind?.message ?? "Kubeify’s DNS records, SSL rules or certificates stay at Cloudflare.",
-            "They stay there as they are (listed with their Cloudflare IDs in the audit log); remove them in Cloudflare’s dashboard when you no longer need them.",
-            ...(leftBehind?.billed
-              ? ["Customer domains left there keep being billed by Cloudflare and keep sending their visitors to your servers until removed."]
-              : []),
-          ]}
+          onClose={() => setLeftBehind(null)}
           onConfirm={async () => {
             await api.delete(connectionPath(c.id), { confirm: c.name, leave_at_cloudflare: true })
             await invalidate(connectionsPath(scope))
-            setDialog(null)
+            setLeftBehind(null)
           }}
         />
       ) : null}

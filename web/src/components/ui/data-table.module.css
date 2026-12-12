@@ -2,7 +2,10 @@
   min-width: 0;
 }
 
+/* The containing block of everything positioned inside (like the visually hidden "Actions" header): otherwise those
+   escape the sideways scroll and widen the page when the table is wider than its frame. */
 .wrap {
+  position: relative;
   overflow-x: auto;
 }
 

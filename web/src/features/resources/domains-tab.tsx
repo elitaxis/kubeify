@@ -25,7 +25,9 @@ import {
   recordsText,
   unapprovedOverlap,
 } from "@/features/cloudflare/managed-dns"
+import { dnsAdvice, zoneOf } from "@/features/cloudflare/text"
 import { PROXY_OPTIONS, type ProxyChoice } from "@/features/cloudflare/types"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
@@ -101,7 +103,21 @@ function domainErrors(caught: unknown): Record<string, string> {
 }
 
 function DnsResult({ check }: { check: DnsCheck }) {
-  return <Status tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} detail={check.message} />
+  return <WrappingStatus tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} detail={check.message} />
+}
+
+function NarrowCert({ status }: { status: HostCertStatus | undefined }) {
+  return status ? <CertStatusView status={status} compact /> : null
+}
+
+// A row's DNS state: the managed record at Cloudflare (n78, no lookup needed), else a lookup's answer. `brief`: the
+// state alone, for the line under the name on a phone.
+function DnsState({ domain, check, brief = false }: { domain: Domain; check: DnsCheck | "checking" | undefined; brief?: boolean }) {
+  const managed = domain.cloudflare.find((n) => n.hostname === domain.hostname)
+  if (managed) return <ManagedNameStatus name={managed} brief={brief} />
+  if (check === "checking") return <Status tone="progress" label="Checking…" live />
+  if (check) return brief ? <WrappingStatus tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} /> : <DnsResult check={check} />
+  return null
 }
 
 export function DomainsTab() {
@@ -165,7 +181,16 @@ function DomainsPanel() {
               </a>
             )
           }
-          secondary={row.kind === "custom" ? summary(row) : `${row.kind === "preview" ? "Preview name" : "Generated name"} · ${summary(row)}`}
+          secondary={
+            <>
+              {row.kind === "custom" ? summary(row) : `${row.kind === "preview" ? "Preview name" : "Generated name"} · ${summary(row)}`}
+              {/* Phones drop the Certificate and DNS columns: their states move under the name. */}
+              <span className={styles.narrowStates}>
+                <NarrowCert status={certFor(row.hostname)} />
+                <DnsState domain={row} check={dns[row.id]} brief />
+              </span>
+            </>
+          }
         />
       ),
     },
@@ -182,7 +207,14 @@ function DomainsPanel() {
       hideOnNarrow: true,
       cell: (row) => {
         const status = certFor(row.hostname)
-        return status ? <CertStatusView status={status} compact /> : <span className={styles.muted}>{certs.error ? "Unavailable" : "—"}</span>
+        // Never shortened to "Issuin…": the column is as wide as its state.
+        return status ? (
+          <span className={styles.certCell}>
+            <CertStatusView status={status} compact />
+          </span>
+        ) : (
+          <span className={styles.muted}>{certs.error ? "Unavailable" : "—"}</span>
+        )
       },
     },
     {
@@ -190,12 +222,8 @@ function DomainsPanel() {
       header: "DNS",
       hideOnNarrow: true,
       cell: (row) => {
-        // A record Kubeify manages at Cloudflare (n78): its state, no lookup needed.
-        const managed = row.cloudflare.find((n) => n.hostname === row.hostname)
-        if (managed) return <ManagedNameStatus name={managed} />
-        const state = dns[row.id]
-        if (state === "checking") return <Status tone="progress" label="Checking…" live />
-        if (state) return <DnsResult check={state} />
+        const state = <DnsState domain={row} check={dns[row.id]} />
+        if (row.cloudflare.some((n) => n.hostname === row.hostname) || dns[row.id]) return state
         return (
           <Button variant="ghost" size="sm" onClick={() => void checkDns(row)}>
             Check
@@ -283,6 +311,7 @@ function DomainsPanel() {
           compose={list.data?.compose ?? false}
           ingress={list.data?.ingress_hostname ?? null}
           anyServer={list.data?.route_from_any_server ?? false}
+          managedZones={[...new Set((list.data?.domains ?? []).flatMap((d) => d.cloudflare.map((n) => n.zone)))]}
           onClose={() => setEditing(null)}
           onSaved={refresh}
         />
@@ -511,6 +540,7 @@ function DomainDialog({
   compose,
   ingress,
   anyServer,
+  managedZones,
   onClose,
   onSaved,
 }: {
@@ -519,6 +549,8 @@ function DomainDialog({
   compose: boolean
   ingress: string | null
   anyServer: boolean
+  // Zones a Cloudflare connection keeps this org's records in (from the names it manages already).
+  managedZones: readonly string[]
   onClose: () => void
   onSaved: () => Promise<void>
 }) {
@@ -570,7 +602,7 @@ function DomainDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={domain ? `Edit ${domain.hostname}` : "Add domain"}
-      description={dnsInstruction(ingress, anyServer)}
+      description={dnsAdvice(domain?.cloudflare[0]?.zone ?? zoneOf(host, managedZones), dnsInstruction(ingress, anyServer))}
       submitLabel={domain ? "Save domain" : "Add domain"}
       submitDisabled={!host || port === null}
       onSubmit={async () => {

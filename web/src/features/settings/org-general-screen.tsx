@@ -17,6 +17,7 @@ import { invalidate } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
+import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "@/features/cloudflare/leave-confirm"
 import { SettingsBody } from "./settings-body"
 
 export function OrgGeneralScreen() {
@@ -37,7 +38,7 @@ function OrgSettings({ org }: { org: Org }) {
   const [errors, setErrors] = useState<Record<string, string>>({})
   // What Kubeify still keeps at Cloudflare for the org (one list: DNS records, rules, certificates, customer domains
   // whose removal can no longer succeed): deleting anyway leaves it there. `billed`: stuck customer domains among it.
-  const [leftBehind, setLeftBehind] = useState<{ message: string; billed: boolean } | null>(null)
+  const [leftBehind, setLeftBehind] = useState<LeftBehind | null>(null)
   const deleted = async () => {
     notify.success(`Deleted ${org.name}`)
     await invalidate("/orgs")
@@ -107,28 +108,25 @@ function OrgSettings({ org }: { org: Org }) {
                       } catch (caught) {
                         // Customer domains still being removed (`customer_domains_remain`) are never left: shown as is.
                         if (!isReason(caught, "cloudflare_cleanup", "cloudflare_cleanup_stuck")) throw caught
-                        setLeftBehind({ message: errorMessage(caught), billed: isReason(caught, "cloudflare_cleanup_stuck") })
+                        setLeftBehind(leftBehindFrom(caught, "cloudflare_cleanup_stuck"))
                         return
                       }
                       await deleted()
                     }}
                   />
                   {leftBehind ? (
-                    <DestructiveConfirm
-                      trigger={false}
-                      open
-                      onOpenChange={(open) => !open && setLeftBehind(null)}
+                    <LeaveAtCloudflareConfirm
+                      left={leftBehind}
+                      title={
+                        <>
+                          Delete <span translate="no">{org.name}</span> anyway?
+                        </>
+                      }
+                      description="Kubeify still keeps these at Cloudflare for this organization. Its connections and their tokens go with it, so nothing can clean them up later:"
                       resourceName={org.slug}
                       resourceKind="organization"
                       actionLabel="Delete anyway"
-                      description="Kubeify still keeps things at Cloudflare for this organization. Its connections and their tokens go with it, so nothing can clean them up later:"
-                      consequences={[
-                        leftBehind.message,
-                        "They stay there as they are (listed with their Cloudflare IDs in the audit log); remove them in Cloudflare’s dashboard when you no longer need them.",
-                        ...(leftBehind.billed
-                          ? ["Customer domains left there keep being billed by Cloudflare and keep sending their visitors to your servers until removed."]
-                          : []),
-                      ]}
+                      onClose={() => setLeftBehind(null)}
                       onConfirm={async () => {
                         await api.delete(`/orgs/${org.id}`, { confirm: org.slug, leave_at_cloudflare: true })
                         setLeftBehind(null)
