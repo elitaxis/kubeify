@@ -910,6 +910,12 @@ pub const KEYS: &[Key] = &[
         "How often the clusters leader checks every cluster (API reachability, version, nodes, permissions).",
     ),
     key(
+        "clusters.reconcile_interval",
+        Kind::Duration,
+        "60s",
+        "How often the `k8s` leader re-applies every resource deployed in a cluster (drift correction, pruning, status) and each cluster's edge objects (HTTP-01 route, routed TLS names, instance certificates), and removes purged objects.",
+    ),
+    key(
         "clusters.registry_credential_rotation",
         Kind::Duration,
         "720h",
@@ -1823,6 +1829,8 @@ pub struct ClustersConfig {
     pub traefik_image: String,
     /// Health check period.
     pub health_interval: Duration,
+    /// Period of the `k8s` leader's reconcile pass.
+    pub reconcile_interval: Duration,
     /// Node registry credential rotation period.
     pub registry_credential_rotation: Duration,
     /// HTTP-01 upstream override for clusters' Traefik (`ip:port`; tests).
@@ -2376,6 +2384,14 @@ fn build_clusters(r: &mut Reader<'_>) -> ClustersConfig {
             "clusters.health_interval",
             Duration::from_secs(30),
             Duration::from_millis(200),
+        ),
+        // At least a few seconds: a pass registers a cluster's names for
+        // HTTP-01 only once the route existed for a whole interval, so
+        // Traefik has loaded it before the CA calls.
+        reconcile_interval: r.duration(
+            "clusters.reconcile_interval",
+            crate::k8s::reconcile::INTERVAL,
+            Duration::from_secs(5),
         ),
         registry_credential_rotation: r.duration(
             "clusters.registry_credential_rotation",
