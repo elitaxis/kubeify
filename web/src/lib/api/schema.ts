@@ -691,6 +691,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/fallback-origin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolves a fallback origin kept for review (Sol r5): Kubeify cannot tell
+         *     whether it made the setting, so it never removes it by itself. "This is
+         *     ours — remove it" removes it at Cloudflare and then Kubeify's record;
+         *     "Not ours — forget it" leaves the setting and the record at Cloudflare
+         *     and forgets both. The connection's managers; audited.
+         */
+        post: operations["resolveCloudflareFallbackReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict": {
         parameters: {
             query?: never;
@@ -8581,6 +8604,45 @@ export interface components {
             type: string;
         };
         /**
+         * @description A customer domains fallback origin kept for review (Sol r5): no
+         *     resource uses the zone any more, and the setting names Kubeify's
+         *     record, but Kubeify never got Cloudflare's answer proving it made the
+         *     setting (someone may have set the same one since). Kubeify never
+         *     removes it by itself: the connection's managers say "This is ours —
+         *     remove it" or "Not ours — forget it".
+         */
+        CloudflareFallbackReview: {
+            /**
+             * Format: uuid
+             * @description Connection that set up the zone.
+             */
+            connection_id: string;
+            /**
+             * @description The fallback origin (Kubeify's record name): send it back with the
+             *     choice.
+             */
+            fallback_origin: string;
+            /** @description Zone ID. */
+            zone_id: string;
+            /** @description Zone name. */
+            zone_name: string;
+        };
+        /** @description The owner's choice for a fallback origin kept for review. */
+        CloudflareFallbackReviewChoice: {
+            /**
+             * @description `ours`: Kubeify made this setting; it is removed at Cloudflare (while
+             *     it still names the record shown), then Kubeify removes its record.
+             *     `not_ours`: someone else's; Kubeify forgets the setting and its
+             *     record, both stay at Cloudflare.
+             */
+            decision: string;
+            /**
+             * @description The `fallback_origin` shown: the choice applies only while it is
+             *     unchanged (else `409`).
+             */
+            fallback_origin: string;
+        };
+        /**
          * @description A probe's verdict.
          * @enum {string}
          */
@@ -8778,8 +8840,9 @@ export interface components {
             /**
              * @description Cloudflare is paused for the zone (it serves the records DNS only,
              *     whatever their proxy status: Sol H2). None: not known (an entry
-             *     stored before Kubeify read the flag): the entry's status then is no
-             *     evidence the zone proxies anything (Sol r4 H2).
+             *     stored before Kubeify read the flag, or an answer without it): the
+             *     entry's status then is no evidence the zone proxies anything (Sol r4
+             *     H2, r5).
              */
             paused?: boolean | null;
             /** @description Plan name. */
@@ -12933,6 +12996,8 @@ export interface components {
         InstanceCloudflareDns: {
             /** @description The generated names' wildcard (`*.base`) proxy. */
             base: components["schemas"]["CloudflareProxyChoice"];
+            /** @description Fallback origins of the instance connections kept for review. */
+            fallback_reviews: components["schemas"]["CloudflareFallbackReview"][];
             /**
              * @description The ingress host name's proxy (`auto`: DNS only, names outside
              *     Cloudflare may point at it).
@@ -14829,6 +14894,8 @@ export interface components {
         };
         /** @description Managed records of an organization's names. */
         OrgCloudflareDns: {
+            /** @description Fallback origins of the organization's connections kept for review. */
+            fallback_reviews: components["schemas"]["CloudflareFallbackReview"][];
             /** @description The organization's managed names. */
             names: components["schemas"]["CloudflareDnsName"][];
             /** @description The organization's connections' zones Kubeify works in. */
@@ -19586,6 +19653,8 @@ export type SchemaCloudflareConnectionList = components['schemas']['CloudflareCo
 export type SchemaCloudflareConnectionView = components['schemas']['CloudflareConnectionView'];
 export type SchemaCloudflareDnsName = components['schemas']['CloudflareDnsName'];
 export type SchemaCloudflareDnsRecord = components['schemas']['CloudflareDnsRecord'];
+export type SchemaCloudflareFallbackReview = components['schemas']['CloudflareFallbackReview'];
+export type SchemaCloudflareFallbackReviewChoice = components['schemas']['CloudflareFallbackReviewChoice'];
 export type SchemaCloudflareGrant = components['schemas']['CloudflareGrant'];
 export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges'];
 export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
@@ -21662,6 +21731,60 @@ export interface operations {
             };
             /** @description A listed name is not in conflict any more, or its records changed. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resolveCloudflareFallbackReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection ID */
+                id: string;
+                /** @description Cloudflare zone ID */
+                zone_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudflareFallbackReviewChoice"];
+            };
+        };
+        responses: {
+            /** @description Resolved. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such connection (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not kept for review (any more), the fallback origin changed since it was shown, Cloudflare refused or cannot be read (`ours`), or a Cloudflare pass is running (`reason: operation_running`, `not_ours`; try again). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid decision. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

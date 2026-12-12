@@ -26,6 +26,7 @@ import {
   managedDnsPath,
   managedNameLabel,
   type CloudflareDnsName,
+  type CloudflareFallbackReview,
   type CloudflareScope,
   type CloudflareZoneState,
   type InstanceCloudflareDns,
@@ -193,6 +194,59 @@ function ZoneStrictButton({ zone, onDone }: { zone: CloudflareZoneState; onDone:
         await onDone()
       }}
     />
+  )
+}
+
+// A customer domains fallback origin Kubeify can't prove it set (its answer was lost; someone may have set the same one since):
+// never removed by Kubeify on its own, so the owner says whose it is.
+function FallbackReviews({ reviews, onDone }: { reviews: readonly CloudflareFallbackReview[]; onDone: () => Promise<void> }) {
+  const [open, setOpen] = useState<string | null>(null)
+  if (reviews.length === 0) return null
+  return (
+    <>
+      {reviews.map((r) => {
+        const key = `${r.connection_id}-${r.zone_id}`
+        const decide = async (decision: "ours" | "not_ours") => {
+          await api.post(`/cloudflare-connections/${r.connection_id}/zones/${r.zone_id}/fallback-origin`, { decision, fallback_origin: r.fallback_origin })
+          notify.success(decision === "ours" ? `Fallback origin of ${r.zone_name} removed` : `Kubeify forgot the fallback origin of ${r.zone_name}`)
+          await onDone()
+        }
+        return (
+          <Notice key={key} tone="warning" title={`Fallback origin of ${r.zone_name} needs your review`}>
+            <p>
+              No app uses customer domains in {r.zone_name} any more, but its fallback origin still names Kubeify’s record{" "}
+              <span className="mono">{r.fallback_origin}</span>. Kubeify can’t tell whether it set this itself (Cloudflare’s answer was lost) or someone set the same
+              one since, so it leaves the setting and the record in place until you decide.
+            </p>
+            <div className={styles.actions}>
+              <Button size="sm" variant="secondary" onClick={() => setOpen(`${key}-ours`)}>
+                This is ours – remove it…
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => setOpen(`${key}-not`)}>
+                Not ours – forget it…
+              </Button>
+            </div>
+            <ConfirmDialog
+              open={open === `${key}-ours`}
+              onOpenChange={(next) => !next && setOpen(null)}
+              tone="danger"
+              title={`Remove the fallback origin of ${r.zone_name}?`}
+              description={`Kubeify removes the fallback origin at Cloudflare (only while it still names ${r.fallback_origin}), then its DNS record. Customer domains anyone else serves through this zone’s fallback origin stop working.`}
+              confirmLabel="Remove it"
+              onConfirm={() => decide("ours")}
+            />
+            <ConfirmDialog
+              open={open === `${key}-not`}
+              onOpenChange={(next) => !next && setOpen(null)}
+              title={`Forget the fallback origin of ${r.zone_name}?`}
+              description={`The fallback origin and the record ${r.fallback_origin} stay at Cloudflare as they are; Kubeify stops tracking them. Remove them in Cloudflare yourself when nothing needs them.`}
+              confirmLabel="Forget it"
+              onConfirm={() => decide("not_ours")}
+            />
+          </Notice>
+        )
+      })}
+    </>
   )
 }
 
@@ -423,6 +477,7 @@ export function ManagedDns({ scope }: { scope: CloudflareScope }) {
           <BulkTakeOver names={data.data.names} onDone={reload} />
           <Names names={data.data.names} onChanged={reload} />
           <Zones zones={data.data.zones} onChanged={reload} />
+          <FallbackReviews reviews={data.data.fallback_reviews} onDone={reload} />
         </div>
       )}
     </Section>

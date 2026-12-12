@@ -37,6 +37,7 @@ export type CloudflareZoneState = Schemas["CloudflareZoneState"]
 export type ProxyChoice = Schemas["CloudflareProxyChoice"]
 export type InstanceCloudflareDns = Schemas["InstanceCloudflareDns"]
 export type OrgCloudflareDns = Schemas["OrgCloudflareDns"]
+export type CloudflareFallbackReview = Schemas["CloudflareFallbackReview"]
 
 export function managedDnsPath(scope: CloudflareScope): string {
   return scope.kind === "org" ? `/orgs/${scope.orgId}/cloudflare/dns` : "/instance/cloudflare/dns"
