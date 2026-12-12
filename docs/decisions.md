@@ -3310,16 +3310,41 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     that Traefik runs; a change must be seen twice), recreates the edge and
     sends the new status unsolicited (`edge_status` frame); the server
     records it for the applied revision (`front_door`, `published`) and
-    re-syncs the server, so the origin plan sees who owns 443; the join and bootstrap ports stay
-    public and are listed as revealing the host. Kubernetes nodes are never
+    re-syncs the server, so the origin plan sees who owns 443. Such a
+    status can be lost (live test 2026-12-12, second run: the installer
+    restarts the control plane, the watch queues the status, then the
+    installer restarts the agent and the queue goes with it; the new agent
+    saw nothing to change and the server kept `front_door: true`): the
+    agent keeps the last status its edge reached (`edge-status.pb` in the
+    edge directory, written by every routing command and every front-door
+    move) and sends it again after every `Welcome`; the server re-syncs
+    only when it changes what it recorded. The join and bootstrap ports
+    stay public and are listed as revealing the host. Kubernetes nodes are never
     restricted (their cluster's ingress owns 80/443), and Kubernetes
     environments' ingress does not trust Cloudflare's headers yet:
     allowlists there see Cloudflare's addresses (documented limit).
+  - **The installer's `--host`** (the public base URL's host, e.g.
+    `vps3.spwnd.dev`; live test 2026-12-12, second run: `auto` never turned
+    on for a control plane). The edges keep its SNI for the installer's
+    Traefik (`keep_sni`, passed through like the panel domain), but it
+    counts as a served name only when visitors reach it on 80/443: when the
+    public base URL itself is on 443 (or 80). By default it is
+    `https://host:8443`, the bootstrap dashboard, and the join endpoint
+    uses it; on 443 the installer's Traefik answers it with nothing but
+    GitHub webhook deliveries, which go to the public base URL with its
+    port. So it does not keep `auto` off (on any server: other servers'
+    edges pass it through too), and the exposure report lists it
+    (`installer_host`) while it is not proxied: its DNS shows the
+    control plane's address; set a panel domain in a zone a connection
+    holds (Kubeify creates it proxied) and close the bootstrap port.
+    Served on 443 it counts like any name, and the report says to proxy it
+    or use a panel domain.
   - **Exposure report.** `GET /servers/{id}/origin` and
     `GET /instance/origin` list what reveals an address: names Cloudflare
     does not proxy, sslip.io-style names, ports published straight through
-    the edge, public databases' domains, the join endpoint, 80/443 still
-    open to everyone (and why), an unmanaged host firewall; for the
+    the edge, public databases' domains, the join endpoint, the installer's
+    `--host` (above), 80/443 still open to everyone (and why), an unmanaged
+    host firewall; for the
     instance: panel domain or ingress host name not proxied, sslip.io-style
     names on.
   - **Cloudflare's ranges** are the control plane's daily `/ips` fetch
@@ -3825,10 +3850,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `position: {after: ""}` makes it last); the origin-pull CA's download
     URL; Origin CA request types and validities ([n76](#n76)). The [hostname certificate API](https://developers.cloudflare.com/api/resources/origin_tls_client_auth/subresources/hostname_certificates/)
     confirms both list and delete paths. *Not verifiable
-    without an account*: that Cloudflare sends SNI matching the proxied
-    name to the origin (documented for Full (strict)), and the 81053
-    answer to a CNAME next to other records (the mock follows the
-    documented behaviour).
+    without an account* at the time: that Cloudflare sends SNI matching
+    the proxied name to the origin (documented for Full (strict); confirmed
+    live, below), and the 81053 answer to a CNAME next to other records
+    (the mock follows the documented behaviour).
   - *Live test fixes (2026-12-12, vps3 against a real zone).* A name meant
     to be proxied that must wait (`waiting`/`blocked`) never gets a
     server's address written into a DNS-only record: records already there
@@ -3862,6 +3887,58 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     gateway refuses that write for a Read-only token before reading its
     body (it does so for every zone-level SSL read without the
     permission).
+  - *Second live test (2026-12-12, vps3, a real Free zone, a token with
+    every permission).* **Confirmed live:** with Full (strict) Cloudflare
+    connects with SNI equal to the proxied name, so the edge's per-host
+    certificate and TLS options apply; Kubeify's own per-hostname
+    origin-pull certificate (its own CA, a leaf it signs) is accepted and
+    is the only CA needed (zone `tls_client_auth` was never turned on for
+    a published name); a rule moved last (`PATCH {position: {after:
+    ""}}`) stays last and decides the mode; a configuration rule affects
+    only the host names in its expression (other sites of the zone kept
+    their mode, including another rule's `ssl: full`); Let's Encrypt
+    HTTP-01 works through Cloudflare's proxy for a name whose proxy is
+    being turned off; Cloudflare appends the visitor to `X-Forwarded-For`
+    and sets `CF-Connecting-IP` as documented, and the edge reads the
+    visitor from them; from creating a domain to `200` through Cloudflare
+    took about 67 s on the happy path (Origin CA issued and delivered,
+    rule written and read back, association active, record created
+    proxied). **Removing an association** (`enabled: null`) does not
+    delete the host name's entry at Cloudflare: it stays, `enabled: null`,
+    `cert_status: deleted`, and there is no delete call for it; such
+    entries are inert (no certificate is presented for the name) and are
+    left behind as harmless residue by name removal, disconnect and
+    uninstall. **Fixed:** (1) *Taking over proxied records* skipped the
+    ordering: a foreign proxied `A 192.0.2.10` was repointed at the server
+    in the take-over pass, before the name's Origin CA certificate existed
+    and before Kubeify's strict rule covered it (`200` over plain HTTP
+    under the zone's Flexible mode; `526` under strict), and the zone's
+    `tls_client_auth` went on meanwhile. Repointing records that are
+    proxied but do not point at Kubeify's servers yet (just taken over or
+    adopted, or kept while waiting) is now the cutover, with the same
+    readiness as publishing a new name; until then they stay exactly as
+    they are (orange, pointing elsewhere: nothing of Kubeify's exposed;
+    `proxied_live` stays false, so nothing relies on the shared
+    certificate). (2) That readiness now includes *the name's own
+    origin-pull association decided*: active, or not coming (someone
+    else's, refused, unreadable, AOP off, no SSL and Certificates Edit, or
+    the zone's certificate cannot be written), or written more than 10
+    minutes ago (`aop::DEPLOY_WAIT`; then the shared certificate is the
+    fallback, as before). Before, a name could be published while its
+    association was still deploying, which turned `tls_client_auth` on for
+    a moment. Wildcards are not waited for (their names are not associated
+    one by one). (3) *Every Cloudflare write is audited* (system):
+    `cloudflare.origin_ca.issue` / `.revoke` (with the reason;
+    revocation is irreversible), `cloudflare.ssl_rules.sync` (each rule
+    created, changed, moved or deleted, with ruleset and rule IDs; strict
+    rules and customer domains' `ssl: full` rules),
+    `cloudflare.origin_pull.sync` (client certificates uploaded and
+    deleted, associations made, re-enabled and removed),
+    `cloudflare.fallback_origin.set` / `.delete`,
+    `cloudflare.custom_hostname.create` / `.delete` (with Cloudflare's
+    ID), next to the existing `cloudflare.dns.*` and
+    `cloudflare.zone_setting.update`. Not audited: the permission probes'
+    deliberately invalid writes and DNS-01 TXT records.
 - <a id="n79"></a>**2026-12-11, spec §6 (routing, certificates): customer
   domains through Cloudflare for SaaS** (Cloudflare integration, phase D;
   builds on [n76](#n76), [n77](#n77) and [n60](#n60); built in parallel
@@ -3881,7 +3958,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     *Enabling* is a dashboard step (SSL/TLS → Custom Hostnames → Enable;
     non-Enterprise accounts must add a payment method) — no API, so
     Kubeify only detects it (a read of `/zones/{id}/custom_hostnames`
-    refused as not entitled) and links the page. *Fallback origin*: a
+    refused as not entitled) and links the page. *How Cloudflare refuses
+    it* (second live test, 2026-12-12, a Free zone without SaaS): not a
+    plan or entitlement error and not a permission error, but `403` code
+    `1404` "No quota has been allocated for this zone or for this account…"
+    (with a sales link) for custom hostnames, and `401` code `1456`
+    "Access to configure this resource has not been granted for this zone.
+    This feature is available with SSL for SaaS." for the fallback origin.
+    Cloudflare's custom hostname status codes also list `1413` (no custom
+    metadata access) and `1414` (no custom origin server access) as `403`
+    entitlements; `1405` is "quota exceeded" (a limit). Kubeify classifies
+    those codes (`1404`/`1413`/`1414` with `403`, `1456` with any status) as
+    *not available on this zone* — never as a missing permission or a
+    refused token (before, the 401 would have read as a refused token and
+    the 403 as "the API token lacks the permission", and the capability was
+    only `unavailable` because "plan" appears in the sales URL) — and the
+    connection's custom hostnames capability says "Cloudflare for SaaS
+    isn't enabled on this zone" with the getting-started link. *Fallback origin*: a
     proxied A/AAAA/CNAME record in the zone, set with `PUT
     /zones/{id}/custom_hostnames/fallback_origin` `{origin}`; status goes
     to `active` once deployed (changing it is non-disruptive). *Create*:

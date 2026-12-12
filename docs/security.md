@@ -2483,7 +2483,18 @@ What changes in exposure:
   proxies the name), a DNS-only one stays DNS only until the owner
   switches it.
   Every record change, adoption and take-over is audited
-  (`cloudflare.dns.sync`, `.remove`, `.take_over_zone`). An org's names are
+  (`cloudflare.dns.sync`, `.remove`, `.take_over_zone`), and so is every
+  other write Kubeify makes at Cloudflare on its own (system actor, with
+  the connection, zone, Cloudflare's IDs and the reason; second live test
+  2026-12-12): Origin CA issuance and revocation (irreversible)
+  (`cloudflare.origin_ca.issue` / `.revoke`), SSL rule creation, changes,
+  moves and deletion (`cloudflare.ssl_rules.sync`), origin-pull client
+  certificates and associations (`cloudflare.origin_pull.sync`), the
+  fallback origin (`cloudflare.fallback_origin.set` / `.delete`), customer
+  domains at Cloudflare (`cloudflare.custom_hostname.create` / `.delete`)
+  and zone settings (`cloudflare.zone_setting.update`). Only the
+  permission probes' deliberately invalid writes (refused by Cloudflare)
+  and DNS-01 challenge TXT records are not. An org's names are
   managed only with that org's connections (the instance's only under the
   instance's wildcard base, or while the instance has a single org — then
   the instance and that org are the same team, as in n63), and each name
@@ -2539,7 +2550,13 @@ What changes in exposure:
   meant to be proxied is never published DNS only: its record is created
   proxied (and an orange name's records are rewritten or added to only,
   review round 4) in a zone freshly read as active and not paused, once a
-  recently verified Full (strict) and its certificate are in place (the
+  recently verified Full (strict), its certificate and its own
+  origin-pull association (active, or decided not to come) are in place —
+  the same for proxied records taken over or adopted that do not point at
+  Kubeify's servers yet: they stay exactly as they are until then (second
+  live test 2026-12-12: such a record was repointed before the rule and
+  certificate existed, and was served over plain HTTP under the zone's
+  Flexible mode) (the
   zone's own mode counts only with a fresh read of the rules that could
   override it; Config Rules Read suffices for that, Sol H8); without a
   way to Full (strict) it stays unpublished (`blocked`, the owner is

@@ -1134,7 +1134,13 @@ in its DNS column.
   organization is deleted only after Kubeify removed its records, rules,
   certificates and customer domains at Cloudflare (a minute after its
   projects); otherwise the same list and *Delete anyway*
-  (`leave_at_cloudflare`) apply.
+  (`leave_at_cloudflare`) apply. *Harmless residue*: removing an
+  origin-pull association (`enabled: null`, the only way Cloudflare's API
+  offers) leaves the host name's entry under *SSL/TLS → Origin Server →
+  Authenticated Origin Pulls* with no certificate (`enabled: null`,
+  certificate `deleted`); Cloudflare has no call to delete it, and it
+  presents nothing. Such entries stay after a name is removed, after a
+  disconnect and after uninstalling; they are not listed as left behind.
 - **Cloning a database** (a staging copy of production): the copy would
   believe production's records, rules and certificates are its own. Run
   `kubeify-server admin reset-cloudflare-ownership --yes` (or `POST
@@ -1221,7 +1227,8 @@ Cloudflare's addresses, not your servers'. Two things make that hold
 lists what still reveals an address: names Cloudflare does not proxy
 (sslip.io-style names never are), ports published directly, public
 databases' domains (database connections never go through Cloudflare), the
-join endpoint of control-plane hosts, 80/443 still open (and why).
+join endpoint of control-plane hosts, the installer's `--host` name (below),
+80/443 still open (and why).
 
 **What your apps receive behind Cloudflare.** `X-Forwarded-For` ends with
 the visitor and then Cloudflare's address (the visitor is the right-most
@@ -1239,6 +1246,15 @@ to everyone and *On* is refused. To restrict it too, re-run the installer
 with `--join-port 0` (servers then join through the dashboard port) or
 another join port; the edge then owns 443. The join and dashboard ports
 still reveal the host, so put apps that must stay hidden on other servers.
+The name you gave the installer with `--host` (e.g. `cp.example.com`, the
+dashboard at `https://cp.example.com:8443`) only serves the dashboard port
+and the join endpoint, not visitors on 80/443, so it does not keep *Auto*
+off; while Cloudflare does not proxy it, the exposure list names it (its
+DNS shows the host's address). To reach the panel through Cloudflare, set
+a panel domain in a zone a Cloudflare connection holds (Kubeify creates it
+proxied) and close the dashboard port. If you installed with the dashboard
+on 443 itself, the name is served on 443 and counts like any other: proxy
+it, or use a panel domain.
 
 **Limits.** Anyone can send requests from Cloudflare's network (Cloudflare
 Workers) with headers of their choice; authenticated origin pulls (above)
@@ -1921,9 +1937,12 @@ deleted only after their own confirmation, which `--yes` never gives — or
 with `--delete-workload-volumes`. Kubeify's own cache volume (the
 vulnerability scanner's database, `kubeify-vulndb`) holds no application
 data and goes with the containers; the images Kubeify's own containers ran
-(the edge router's Traefik, the probe, scanner, BuildKit, registry and
-file helpers) are removed after the stack (one still used by another
-container is kept); application images are not touched. Containers,
+and Kubeify's pinned system images (the edge router's Traefik, the probe
+and file helpers' busybox, the Trivy scanner, BuildKit, the registry —
+removed by their pinned references even when their containers are gone
+already, as scans and idle BuildKit daemons are) are removed after the
+stack (one still used by any container, yours included, is kept);
+application images are not touched. Containers,
 networks and volumes without the label (yours) are never touched. On a server that only joined,
 `kubeify uninstall --purge` removes its workloads the same way.
 

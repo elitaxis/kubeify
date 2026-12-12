@@ -1524,7 +1524,11 @@ runs, a change seen twice) recreates the edge with the edge settings of
 the last routing command (`edge-settings.pb`) and reports the new status
 unsolicited (`edge_status`, envelope tag 43); the server records
 `front_door`/`published` for the applied revision and re-syncs the
-server.
+server. The agent also keeps the last status its edge reached
+(`edge-status.pb`, written by routing commands and front-door moves) and
+sends it after every `Welcome`, so a status lost with a stream or an
+agent restart (the installer restarts both) is sent again; the server
+re-syncs only when it changes what was recorded.
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
 host routes it on 443 (`/api` → `kubeify-server`, the rest → the dashboard, which the server serves too,
