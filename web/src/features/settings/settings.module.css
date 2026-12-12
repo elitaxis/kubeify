@@ -27,7 +27,7 @@
 .row {
   position: relative;
   display: grid;
-  grid-template-columns: 12.5rem minmax(0, 1fr) auto;
+  grid-template-columns: min(35%, 12.5rem) minmax(0, 1fr) auto;
   align-items: center;
   column-gap: var(--space-4);
   min-height: 3rem;
@@ -58,6 +58,7 @@
   flex-wrap: wrap;
   align-items: center;
   min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--color-text-2);
 }
 

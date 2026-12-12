@@ -3,6 +3,7 @@
 }
 
 .wrap {
+  position: relative;
   overflow-x: auto;
 }
 
@@ -31,7 +32,7 @@
 }
 
 .th {
-  padding: var(--space-1) var(--space-4) var(--space-2) 0;
+  padding: var(--space-2) var(--space-4) var(--space-2) 0;
   border-bottom: 1px solid var(--color-border);
   color: var(--color-text-3);
   font-size: var(--text-xs);
@@ -45,8 +46,7 @@
   position: sticky;
   top: 0;
   z-index: 2;
-  padding-top: var(--space-1);
-  background: var(--color-bg);
+  background: var(--table-bg, var(--color-bg));
 }
 
 .th[data-align="end"],
@@ -87,6 +87,7 @@
   opacity: 0;
 }
 
+.sort:focus-visible svg,
 .sort:hover svg {
   opacity: 0.5;
 }
@@ -133,31 +134,12 @@
   background: var(--color-fill-hover);
 }
 
-/* The open row: the fill reaches past the shared left edge, its quieter line and its chevron turn full
-   strength, so it reads as the open one (and not just the hovered one) without a mark or color. */
-.row[data-selected] > :first-child {
-  box-shadow: calc(var(--space-3) * -1) 0 0 var(--color-fill-hover);
-}
-
 .row[data-selected] .secondary {
   color: var(--color-text-2);
 }
 
 .row[data-selected] .chevron {
   color: var(--color-text);
-}
-
-.row[data-selected] > :last-child {
-  box-shadow: var(--space-3) 0 0 var(--color-fill-hover);
-}
-
-/* Extend the hover fill past the shared left edge without moving any text. */
-.row[data-linked]:hover > :first-child {
-  box-shadow: calc(var(--space-3) * -1) 0 0 var(--color-fill-hover);
-}
-
-.row[data-linked]:hover > :last-child {
-  box-shadow: var(--space-3) 0 0 var(--color-fill-hover);
 }
 
 .rowLink {
@@ -265,7 +247,7 @@
 }
 
 .secondary {
-  margin-top: 2px;
+  margin-top: var(--space-1);
   color: var(--color-text-3);
   font-size: var(--text-xs);
   font-weight: var(--weight-regular);
@@ -308,7 +290,7 @@
 
   /* Plain headers beside 44 px sort buttons center on the same line as them. */
   .table:has(.sort) .th {
-    padding-bottom: 0;
+    padding-block: 0;
   }
 
   .table[data-dense] .td {

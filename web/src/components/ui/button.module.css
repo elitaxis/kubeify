@@ -4,16 +4,17 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: var(--space-2);
   height: var(--control-height);
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
   color: var(--color-text);
-  font: inherit;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  line-height: 1;
+  line-height: var(--leading-sm);
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
@@ -31,7 +32,7 @@
 }
 
 .button:active:not(:disabled, [aria-disabled="true"], [data-disabled]) {
-  translate: 0 0.5px;
+  translate: 0 1px;
 }
 
 .button:focus-visible {
@@ -56,6 +57,7 @@
   color: var(--color-text-2);
 }
 
+.ghost[aria-expanded="true"],
 .ghost:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
   border-color: transparent;
   background: var(--color-fill-hover);
@@ -84,6 +86,7 @@
 
 .sm {
   height: 1.75rem;
+  gap: var(--space-1);
   padding: 0 0.625rem;
 }
 
@@ -114,7 +117,7 @@
   border-color: color-mix(in srgb, currentColor 25%, transparent);
   background: transparent;
   color: inherit;
-  opacity: 0.7;
+  opacity: 0.85;
 }
 
 .button:is(:disabled, [aria-disabled="true"], [data-disabled]) {

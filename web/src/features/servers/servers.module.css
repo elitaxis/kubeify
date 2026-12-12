@@ -30,10 +30,6 @@
   gap: var(--space-1);
 }
 
-.tags > * {
-  margin-left: 0;
-}
-
 .countdown {
   color: var(--color-text-2);
   font-family: var(--font-mono);

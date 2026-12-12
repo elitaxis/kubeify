@@ -70,7 +70,7 @@
 
 .head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--space-4);
   margin-top: var(--space-6);
   margin-bottom: var(--space-5);
@@ -95,6 +95,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  row-gap: var(--space-1);
   margin-top: var(--space-1);
   margin-left: calc(-1 * var(--separator));
   clip-path: inset(-0.5rem -0.5rem -0.5rem calc(var(--separator) - 3px));
@@ -103,6 +104,9 @@
 
 .meta > * {
   position: relative;
+  min-width: 0;
+  max-width: calc(100% - var(--separator));
+  overflow-wrap: anywhere;
   margin-left: var(--separator);
 }
 
@@ -112,7 +116,7 @@
   position: absolute;
   left: calc(-1 * var(--separator));
   width: var(--separator);
-  color: var(--color-border-strong);
+  color: var(--color-text-3);
   text-align: center;
 }
 
@@ -130,7 +134,10 @@
 
 .actions {
   display: flex;
-  flex: none;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: 100%;
   gap: var(--space-2);
   margin-left: auto;
 }
@@ -155,7 +162,12 @@
   /* Two classes, so this beats the button's own `flex: none`. An icon-only button (More actions, named by its
      aria-label since it has no text) keeps its size. */
   .head .actions > * {
-    flex: 1 1 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: auto;
+    min-height: var(--control-height);
+    white-space: normal;
+    line-height: var(--leading-sm);
   }
 
   .head .actions > [aria-label] {

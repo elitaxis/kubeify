@@ -4,9 +4,9 @@
   align-items: center;
   gap: var(--space-2);
   width: 15.5rem;
-  height: 1.75rem;
+  height: var(--control-height);
   margin: 0;
-  padding: 0 var(--space-1) 0 var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-3);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
@@ -108,8 +108,8 @@
   position: fixed;
   inset: 14dvh auto auto 50%;
   z-index: 50;
-  width: min(40rem, calc(100vw - 2rem));
-  max-height: min(28rem, 76dvh);
+  width: min(36rem, calc(100vw - 2rem));
+  max-height: min(32rem, 76dvh);
   margin: 0;
   padding: 0;
   overflow: hidden;
@@ -147,7 +147,8 @@
 .searchRow {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
+  color: var(--color-text-2);
   padding: 0 var(--space-4);
   border-bottom: 1px solid var(--color-border);
 }
@@ -166,7 +167,8 @@
 .input {
   flex: 1;
   min-width: 0;
-  height: 3rem;
+  height: 3.25rem;
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--color-text);
@@ -202,7 +204,8 @@
 }
 
 .groupLabel {
-  padding: var(--space-1) var(--space-2);
+  padding: var(--space-2);
+  font-weight: var(--weight-medium);
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
@@ -211,8 +214,8 @@
 .item {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  height: 2.25rem;
+  gap: var(--space-3);
+  min-height: max(2.25rem, var(--control-height));
   padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
   color: var(--color-text);
@@ -222,7 +225,16 @@
 }
 
 .item[data-highlighted] {
-  background: var(--color-fill-hover);
+  background: var(--color-fill-current);
+}
+
+/* Align labels with the search text, including commands without an icon. */
+.itemText:first-child {
+  margin-inline-start: calc(1rem + var(--space-3));
+}
+
+.item[data-highlighted] :is(.itemHint, .chevron, kbd) {
+  color: var(--color-text-2);
 }
 
 .item[data-disabled] {
@@ -260,6 +272,7 @@
   flex: none;
   max-width: 45%;
   overflow: hidden;
+  font-size: var(--text-xs);
   color: var(--color-text-3);
   font-weight: var(--weight-regular);
   text-overflow: ellipsis;
@@ -294,6 +307,7 @@
   gap: var(--space-1) var(--space-4);
   margin-top: var(--space-2);
   padding: var(--space-2) var(--space-4);
+  background: var(--color-bg-sunken);
   border-top: 1px solid var(--color-border);
   color: var(--color-text-3);
   font-size: var(--text-xs);
@@ -312,8 +326,28 @@
 
 /* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
 @media (max-width: 56.25rem), (pointer: coarse) {
-  .iconTrigger {
-    width: var(--control-height);
-    height: var(--control-height);
+  .item {
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding-block: var(--space-1);
+  }
+
+  .itemHint {
+    order: 1;
+    width: 100%;
+    max-width: none;
+    padding-inline-start: calc(1rem + var(--space-3));
+    line-height: var(--leading-xs);
+  }
+}
+
+@media (max-width: 47.99rem) {
+  .content {
+    top: max(var(--space-3), env(safe-area-inset-top));
+    max-height: calc(100dvh - var(--space-6) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+
+  .input {
+    font-size: 1rem;
   }
 }

@@ -11,6 +11,13 @@ test("the gallery says its data is sample data", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "Design kit" })).toBeVisible()
 })
 
+test("the gallery keeps the example project trail out of the app header", async ({ page }) => {
+  const header = page.getByRole("banner")
+  await expect(header.getByText("Design kit", { exact: true })).toBeVisible()
+  await expect(header).not.toContainText("larchwood")
+  await expect(page.getByRole("main").getByRole("navigation", { name: "Breadcrumb" })).toContainText("larchwood")
+})
+
 test("every screen mock is linked and renders its heading", async ({ page }) => {
   for (const mock of galleryPages.slice(1)) {
     await page.goto(mock.path)
@@ -27,6 +34,28 @@ test("tables sort from their headers", async ({ page }) => {
   await table.getByRole("button", { name: /Name/ }).click()
   await expect(table.getByRole("columnheader", { name: /Name/ })).toHaveAttribute("aria-sort", "descending")
   await expect(firstCell).toHaveText(/^worker/)
+})
+
+test("narrow tables keep identifiers intact while the other columns scroll", async ({ page }) => {
+  const table = page.getByRole("table", { name: "Resources, narrow" })
+  await table.scrollIntoViewIfNeeded()
+  for (const value of ["postgres", "ghcr.io/larchwood/api:4.12.1"]) {
+    const cell = table.getByText(value, { exact: true })
+    expect(await cell.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return range.getClientRects().length
+    })).toBe(1)
+  }
+  const column = table.getByRole("columnheader").first()
+  const left = await column.evaluate((element) => element.getBoundingClientRect().left)
+  const scroll = await table.evaluate((element) => {
+    const frame = element.parentElement!
+    frame.scrollLeft = 80
+    return frame.scrollLeft
+  })
+  expect(scroll).toBeGreaterThan(0)
+  expect(await column.evaluate((element) => element.getBoundingClientRect().left)).toBeCloseTo(left)
 })
 
 test("long tables render only the rows in view", async ({ page }) => {
@@ -48,6 +77,16 @@ test("the log viewer finds lines and stops following while you read", async ({ p
   await expect(follow).not.toBeChecked()
   await follow.click()
   await expect(follow).toBeChecked()
+})
+
+test("a short task dialog fits its form and centers vertically", async ({ page }) => {
+  await page.locator('[aria-labelledby="overlays-title"]').getByRole("button", { name: "Add domain" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add a domain" })
+  await expect(dialog).toBeVisible()
+  await expect.poll(() => dialog.evaluate((element) => {
+    const { top, bottom, height } = element.getBoundingClientRect()
+    return height < innerHeight / 2 && Math.abs(top - (innerHeight - bottom)) < 2
+  })).toBe(true)
 })
 
 test("destructive confirm stays disarmed until the name is typed", async ({ page }) => {

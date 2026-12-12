@@ -1,5 +1,6 @@
 .notice {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: var(--space-3);
   min-width: 0;
@@ -17,7 +18,8 @@
 
 /* The dot hangs in the margin so wrapped lines align with the first word. */
 .text {
-  flex: 1;
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
   min-width: 0;
   padding-left: calc(6px + var(--space-3));
   text-indent: calc((6px + var(--space-3)) * -1);
@@ -36,7 +38,7 @@
 /* The detail starts its own line under the title, aligned with it past the hanging dot. */
 .body {
   display: block;
-  margin-top: 2px;
+  margin-top: var(--space-1);
   color: var(--color-text-2);
   text-indent: 0;
 }
@@ -52,15 +54,16 @@ form > .notice + .notice {
 
 .action {
   display: flex;
-  flex: none;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-self: center;
   align-items: center;
   gap: var(--space-2);
 }
 
 @media (max-width: 56.25rem) {
-  .notice {
-    flex-wrap: wrap;
+  .text {
+    flex-basis: 100%;
   }
 
   .action {

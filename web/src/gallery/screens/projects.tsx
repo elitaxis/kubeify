@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Status } from "@/components/ui/status"
 import { mockRoutes, projects, type SampleProject } from "../fixtures"
 import { SampleTag } from "../sample-tag"
-import styles from "./screens.module.css"
+import styles from "@/features/shared/screens.module.css"
 
 const columns: Column<SampleProject>[] = [
   { key: "name", header: "Name", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.repo} />, sortValue: (row) => row.name },
