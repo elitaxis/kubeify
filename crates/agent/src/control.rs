@@ -511,6 +511,7 @@ async fn session(
     status.set(State::Connected, endpoint, &welcome.instance_id, None);
     crate::selfupdate::confirm(paths);
     executor.attach(tx.clone());
+    executor.report_current_edge();
 
     let started = Instant::now();
     let mut last_heard = Instant::now();

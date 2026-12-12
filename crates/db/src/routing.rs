@@ -972,10 +972,12 @@ pub async fn record_applied<'e>(
     Ok(())
 }
 
-/// Records an edge status the agent reached between routing commands (the
-/// installer's Traefik took or released the HTTPS port): only while
-/// `revision` is still the applied one (a newer push records its own).
-/// Returns whether it was recorded.
+/// Records an edge status the agent reports between routing commands (the
+/// installer's Traefik took or released the HTTPS port, or the agent
+/// (re)connected): only while `revision` is still the applied one (a newer
+/// push records its own). Returns None when it was not recorded (an older
+/// revision), else whether the front door, warnings or published ports
+/// changed.
 pub async fn record_edge_report<'e>(
     e: impl PgExecutor<'e>,
     server: ServerId,
@@ -983,20 +985,29 @@ pub async fn record_edge_report<'e>(
     front_door: bool,
     warnings: &[String],
     published: &[String],
-) -> Result<bool, DbError> {
-    let r = sqlx::query!(
-        r#"UPDATE server_routing SET front_door = $3, warnings = $4, published = $5,
-               applied_at = now(), updated_at = now()
-           WHERE server_id = $1 AND applied_revision = $2"#,
+) -> Result<Option<bool>, DbError> {
+    let r = sqlx::query_scalar!(
+        r#"WITH prev AS (
+               SELECT server_id, front_door, warnings, published FROM server_routing
+                WHERE server_id = $1 AND applied_revision = $2
+                  FOR UPDATE
+           )
+           UPDATE server_routing r SET front_door = $3, warnings = $4, published = $5,
+                  applied_at = now(), updated_at = now()
+             FROM prev
+            WHERE r.server_id = prev.server_id
+        RETURNING (prev.front_door IS DISTINCT FROM $3
+                   OR prev.warnings IS DISTINCT FROM $4
+                   OR prev.published IS DISTINCT FROM $5) AS "changed!""#,
         server as ServerId,
         revision,
         front_door,
         warnings,
         published,
     )
-    .execute(e)
+    .fetch_optional(e)
     .await?;
-    Ok(r.rows_affected() > 0)
+    Ok(r)
 }
 
 /// Records a failed push.

@@ -371,6 +371,19 @@ impl Executor {
         self.emit(envelope("", Payload::EdgeStatus(status)));
     }
 
+    /// Reports the last status the edge reached on a new stream (after
+    /// `Welcome`), so the control plane's view of the front door never
+    /// stays on a status lost with an earlier stream or agent process (the
+    /// server re-syncs only when it changed).
+    pub fn report_current_edge(&self) {
+        let Some(rt) = &self.docker else {
+            return;
+        };
+        if let Some(s) = crate::docker::edge::stored_status(&rt.edge_dir()) {
+            self.report_edge_status(s);
+        }
+    }
+
     fn emit(&self, env: pb::Envelope) {
         self.outbox.send(env);
     }

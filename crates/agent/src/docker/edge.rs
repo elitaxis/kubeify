@@ -2119,7 +2119,9 @@ pub async fn apply_routing(
     // new routing; the server retries the whole (idempotent) command.
     apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
     save_settings(edge_dir, &settings);
-    Ok(routing_status(&d, &spec, warnings))
+    let status = routing_status(&d, &spec, warnings);
+    save_status(edge_dir, &status);
+    Ok(status)
 }
 
 /// What the edge reports for the routing `spec` it serves as `d`.
@@ -2226,10 +2228,37 @@ pub async fn front_door_check(
     let result = async {
         let d = converge(docker, edge_dir, &settings, &Change::Routing, report).await?;
         apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
-        Ok(routing_status(&d, &spec, Vec::new()))
+        let status = routing_status(&d, &spec, Vec::new());
+        save_status(edge_dir, &status);
+        Ok(status)
     }
     .await;
     Some(result)
+}
+
+/// The last status the edge reached (a routing command or the front-door
+/// watch), sent to the control plane again on every (re)connect (live test
+/// 2026-12-12, second run: the status the watch reported while the control
+/// plane restarted was lost when the installer then restarted the agent,
+/// and the new agent saw nothing to report — the server kept
+/// `front_door: true` and `published: 80/tcp`).
+const STATUS_FILE: &str = "edge-status.pb";
+
+fn save_status(edge_dir: &Path, status: &pb::EdgeRoutingStatus) {
+    use prost::Message as _;
+    if let Err(e) = write_atomic(&edge_dir.join(STATUS_FILE), &status.encode_to_vec(), 0o600) {
+        tracing::warn!(error = %e.message, "cannot remember the edge status");
+    }
+}
+
+/// The last status the edge reached (None: no routing applied yet).
+#[must_use]
+pub fn stored_status(edge_dir: &Path) -> Option<pb::EdgeRoutingStatus> {
+    use prost::Message as _;
+    let bytes = std::fs::read(edge_dir.join(STATUS_FILE)).ok()?;
+    pb::EdgeRoutingStatus::decode(bytes.as_slice())
+        .ok()
+        .filter(|s| s.applied_revision > 0)
 }
 
 /// Watches the installer Traefik's HTTPS port on a control-plane host and

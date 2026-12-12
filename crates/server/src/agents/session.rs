@@ -834,11 +834,10 @@ async fn superseded_event(
     }
 }
 
-/// The agent says it stored the certificate with SHA-256 `fp` (after a
-/// renewal on this stream).
-/// The agent moved its edge's HTTPS port on its own (the installer's
-/// Traefik took or released it): record the front door it reported, then
-/// re-sync the server (its origin plan depends on who holds 443).
+/// The agent reports its edge's status on its own: it moved the HTTPS port
+/// (the installer's Traefik took or released it), or it (re)connected.
+/// Record the front door it reported; when it changed, re-sync the server
+/// (its origin plan depends on who holds 443).
 async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingStatus) {
     let Ok(revision) = i64::try_from(s.applied_revision) else {
         return;
@@ -853,17 +852,21 @@ async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingSta
     )
     .await
     {
-        Ok(true) => {
-            tracing::info!(server = %server, front_door = s.front_door, "the agent moved the edge's HTTPS port");
+        Ok(Some(true)) => {
+            tracing::info!(server = %server, front_door = s.front_door, "the edge's front door changed");
             hub.routing_changed(super::RoutingEvent::Connected(server));
         }
-        Ok(false) => {
+        // The status every (re)connect sends: nothing new.
+        Ok(Some(false)) => {}
+        Ok(None) => {
             tracing::debug!(server = %server, "ignoring an edge status of an older revision")
         }
         Err(e) => tracing::warn!(server = %server, error = %e, "cannot record the edge status"),
     }
 }
 
+/// The agent says it stored the certificate with SHA-256 `fp` (after a
+/// renewal on this stream).
 async fn on_certificate_ack(hub: &AgentHub, server: ServerId, fp: &[u8]) {
     let r = async {
         let Some(c) = db::certificate_by_fingerprint(hub.pool(), server, fp).await? else {
