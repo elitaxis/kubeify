@@ -3954,3 +3954,98 @@ async fn origin_retirement_tracks_skipped_revisions_per_target_and_resets_pendin
     );
     assert!(serving_origin_ids(&mut *tx).await.unwrap().is_empty());
 }
+
+/// Live test (2026-12-12): a foreign DNS-only `A 192.0.2.10` on a name
+/// meant to be proxied, taken over while the name cannot go proxied yet
+/// (the token cannot write Configuration Rules and the zone is Flexible),
+/// was rewritten to the server's address, still DNS only — publishing the
+/// origin. The taken-over record now stays exactly as it was (and becomes
+/// Kubeify's); once the name can go proxied it is rewritten proxied.
+#[tokio::test]
+async fn taken_over_grey_record_is_not_rewritten_with_the_origin_while_held() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[(
+            &zone,
+            &[Perm::ZoneRead, Perm::Dns, Perm::Ssl, Perm::ZoneSettings],
+        )],
+    );
+    let foreign = m.add_record(&zone, "A", "foreign.kbtest.net", "192.0.2.10");
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, "foreign.kbtest.net").await;
+    wait_for("the conflict", || async {
+        deliver(&fx.db).await;
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, "foreign.kbtest.net").await?;
+        (n["state"] == "conflict").then_some(())
+    })
+    .await;
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/domains/{did}/cloudflare/take-over"),
+                json!({"hostname": "foreign.kbtest.net", "record_ids": [foreign.as_str()]}),
+            )
+            .await,
+        200,
+    );
+    let n = wait_for("the take-over to be consumed", || async {
+        fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+            .await;
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, "foreign.kbtest.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    for _ in 0..3 {
+        fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+            .await;
+        dns_pass(&fx.s).await;
+    }
+    let recs = fx.m.records_named("foreign.kbtest.net");
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["id"], foreign.as_str());
+    assert_eq!(
+        recs[0]["content"], "192.0.2.10",
+        "the origin's address is never written DNS only: {n}"
+    );
+    assert_eq!(recs[0]["proxied"], false);
+    assert!(
+        n["detail"].as_str().unwrap().contains("stay as they are"),
+        "{n}"
+    );
+    let ids: Value = sqlx::query_scalar(
+        "SELECT take_over_ids FROM cloudflare_dns_names WHERE hostname = 'foreign.kbtest.net'",
+    )
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(ids, json!([]), "the approval is consumed");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'cloudflare.dns.sync'
+           AND metadata->'taken_over' @> $1::jsonb",
+    )
+    .bind(json!([{"id": foreign}]))
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1, "the take-over is audited");
+
+    // The token can write Configuration Rules now: the record is
+    // rewritten proxied (the same record).
+    let zone = fx.zone.clone();
+    fx.m.edit_token("tok", |t| {
+        t.perms.get_mut(&zone).unwrap().insert(Perm::ConfigRules);
+    });
+    fx.recheck().await;
+    fx.live("foreign.kbtest.net").await;
+    let recs = fx.m.records_named("foreign.kbtest.net");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["id"], foreign.as_str());
+    assert_eq!(recs[0]["content"], "203.0.113.10");
+    fx.s.shutdown().await;
+}

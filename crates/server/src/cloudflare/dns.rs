@@ -2624,9 +2624,34 @@ async fn sync_name(
             .await?;
             return Ok(changed);
         }
-        proxied = false;
-        blocked = is_blocked;
-        waiting = Some(format!("stays DNS only for now: {why}"));
+        // Already published DNS only (Kubeify's own grey records, or
+        // records just taken over or adopted): a name meant to be proxied
+        // never gets a server's address written into a DNS-only record
+        // (live test: a taken-over `A 192.0.2.10` was rewritten to the
+        // server's address, grey, while the name stayed blocked). Nothing
+        // is written; the records stay exactly as they are (they become
+        // Kubeify's, so the proxied rewrite happens once the name can go
+        // proxied).
+        audit_changes(state, want, &[], &sorted).await;
+        let changed = db::record_sync(
+            &state.pool,
+            host,
+            &Synced {
+                state: if is_blocked { "blocked" } else { "waiting" },
+                detail: Some(&format!(
+                    "its current DNS-only records stay as they are until it can be proxied (Kubeify never writes a server's address into a DNS-only record of a name meant to be proxied): {why}"
+                )),
+                records: &plan::stored(&sorted.ours),
+                proxied_live: false,
+                conflicts: &json!([]),
+                consume_take_over: true,
+                keep_proxied: keep,
+                authority: Some(true),
+                adopted_grey,
+            },
+        )
+        .await?;
+        return Ok(changed);
     } else if ordered && !proxied && orange {
         let trusted = view
             .delivered(state, want, |c| c.source != select::ORIGIN_CA)
