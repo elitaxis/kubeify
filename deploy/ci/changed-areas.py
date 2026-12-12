@@ -32,6 +32,7 @@ ALL_PATHS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo/*",
+    "deploy/ci/changed-areas.py",
 )
 
 # (pattern, areas); every matching rule applies. In fnmatch, `*` also
@@ -52,7 +53,8 @@ RULES = (
     # Embedded by the CLI (include_str!) or read by xtask.
     ("deploy/agent/*", {"rust"}),
     ("deploy/release/*", {"rust"}),
-    # Runs after the Rust tests (and the core-flows suite, which runs on rust).
+    # Drives Rust test sharding and post-test leak checks.
+    ("deploy/ci/test-shards.py", {"rust"}),
     ("deploy/test/docker-leaks.sh", {"rust"}),
     ("docs/*", {"docs"}),
     ("*.md", {"docs"}),
