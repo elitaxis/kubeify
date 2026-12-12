@@ -481,15 +481,21 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   included: D4). Instance admins list every org with `GET /instance/orgs`
   (metadata only) and choose the default org (where group mappings apply)
   with `PUT /instance/default-org {org_id}`.
-- `DELETE /orgs/{id} {confirm, new_default_org_id?}`: the default org is
+- `DELETE /orgs/{id} {confirm, new_default_org_id?, leave_at_cloudflare?}`: the default org is
   refused with `409 reason: default_org` unless `new_default_org_id` names
   its successor (instance admins).
   While Kubeify still keeps objects at Cloudflare for the org (DNS
   records, SSL rules, client or Origin CA certificates for its names; the
   customer domains of its deleted projects and their zones' setup; removed
   within a minute of its projects) it is `409 reason: cloudflare_cleanup`,
-  the detail naming which: the org's connections and their tokens go with
-  it ([n78](decisions.md#n78), [n79](decisions.md#n79)).
+  the detail naming which (the DNS records, zones and certificates by
+  name): the org's connections and their tokens go with it
+  ([n78](decisions.md#n78), [n79](decisions.md#n79)). When that cleanup
+  cannot finish (token revoked, zone deleted), `leave_at_cloudflare: true`
+  deletes the org anyway and leaves the DNS records, SSL rules and
+  certificates at Cloudflare as they are (forgotten; the `org.delete`
+  audit entry lists them under `left_at_cloudflare`); customer domains are
+  never covered by it.
 - Custom roles: `PUT /roles/{id}` never changes the key (omit it or repeat
   it; a different one is `422 key_immutable`).
 - `GET /orgs/{id}/attention` lists what needs a look in the org and, for
@@ -1247,19 +1253,29 @@ through the DNS provider API until turned on); `last_check_at`,
 |---|---|
 | `GET /orgs/{org}/cloudflare/dns` | `provider:manage`: `{names: [CloudflareDnsName], zones: [CloudflareZoneState]}` of the org's names and connections. |
 | `GET`/`PUT /instance/cloudflare/dns` | Instance admins: `{panel, ingress, base, names, zones}`; `panel`, `ingress`, `base` are `auto` / `on` / `off` (the proxy of the panel domain, the ingress host name and the generated names' wildcard record; `ingress` under `auto` is DNS only). PUT changes the given ones (audited `instance.cloudflare_dns.update`). |
-| `POST /instance/cloudflare/dns/take-over` | Instance admins, `{hostname, record_ids?}`: lets Kubeify rewrite the records it did not create at an instance name in `conflict` — exactly `record_ids` (the `conflicts[].id` shown; default: those listed now), once: records found at the name later are a conflict again (audited `instance.cloudflare_dns.take_over`); `404` for an unknown name, `409` when it is not in conflict or a listed record is no longer there. Returns the instance view. |
-| `POST /domains/{id}/cloudflare/take-over` | `domain:manage`, `{hostname, record_ids?}` (the domain's name or its www alias): the same for a domain's name (audited `domain.cloudflare.take_over`). Returns the domain. |
-| `GET /cloudflare-connections/{id}/conflicts` | The connection's managers: `{names: [CloudflareDnsName]}` in `conflict` through it (what a bulk take-over would take). |
-| `POST /cloudflare-connections/{id}/take-over` | The connection's managers, `{zone, hostnames}`: takes over the records listed for each of those names (as for one name), all or nothing (`409` when one is no longer in conflict); audited `cloudflare.dns.take_over_zone` with the names and records. Returns the names still in conflict. |
+| `POST /instance/cloudflare/dns/take-over` | Instance admins, `{hostname, record_ids}`: lets Kubeify rewrite the records it did not create at an instance name in `conflict` — exactly `record_ids` (required: the `conflicts[].id` shown), once: records found at the name later are a conflict again (audited `instance.cloudflare_dns.take_over`); `404` for an unknown name, `409` when it is not in conflict, or `409 reason: records_changed` when `record_ids` are not exactly the records the conflict lists now (checked in the same statement that approves them; review them again). Returns the instance view. |
+| `POST /domains/{id}/cloudflare/take-over` | `domain:manage`, `{hostname, record_ids}` (the domain's name or its www alias): the same for a domain's name (audited `domain.cloudflare.take_over`). Returns the domain. |
+| `GET /cloudflare-connections/{id}/conflicts` | The connection's managers: `{names, adopted}` — the `CloudflareDnsName`s in `conflict` through it (what a bulk take-over would take), and the names whose DNS-only records Kubeify adopted and keeps DNS only (`adopted_dns_only`). |
+| `POST /cloudflare-connections/{id}/take-over` | The connection's managers, `{zone, names: [{hostname, record_ids}]}`: takes over exactly the records shown for each of those names (as for one name), all or nothing (`409` when one is no longer in conflict or its records changed: nothing is approved); audited `cloudflare.dns.take_over_zone` with the names and records. Returns `{names, adopted}` as above. |
+| `POST /cloudflare-connections/{id}/proxy-adopted` | The connection's managers, `{hostnames}`: names whose DNS-only records Kubeify adopted follow the automatic proxy from now on (they turn proxied once ready; audited `cloudflare.dns.proxy_adopted`). Returns `{names, adopted}`. |
+| `POST /cloudflare-connections/{id}/zones/{zone_id}/ssl-strict` | The connection's managers, `{confirm: "<zone name>"}`: sets the zone's own SSL mode to Full (strict) — the fix for names `blocked` because the token cannot write Configuration Rules; it applies to every site in the zone. Needs the token's Zone Settings Edit (`409` otherwise, or when Cloudflare refuses); `422` when the confirmation does not match. Audited `cloudflare.zone.ssl_strict` (before and after). Returns `{zone, ssl_mode}`. |
+| `POST /domains/{id}/cloudflare/wildcard-rule` | `domain:manage`, `{hostname, names}`: an explicit wildcard route's SSL Full (strict) rule (Cloudflare's wildcard operator matches every depth) is applied although `names` — exactly the `wildcard_overlap` shown — live under its base without being Kubeify's (`409 reason: records_changed` otherwise); names found there later need approval again. Audited `domain.cloudflare.wildcard_rule`. Returns the domain. |
+| `POST /instance/cloudflare/reset-ownership` | Instance admins, `{confirm: "reset cloudflare ownership"}`: for a database **cloned** from another installation — a new installation marker, and every stored Cloudflare ID forgotten (managed names, zones' rules and origin-pull certificates, Origin CA IDs, custom hostnames, fallback origins), so nothing the original created is changed or deleted from here. Not for a restore of the same installation. Audited `instance.cloudflare.reset_ownership`; returns the counts `{names, zones, certificates, custom_hostnames}`. Also `kubeify-server admin reset-cloudflare-ownership --yes`. |
 
 `CloudflareDnsName`: `{hostname, kind, domain_id, zone, connection_id,
 state, detail, proxied, proxied_live, certificate, ssl_strict_rule,
 authenticated_origin_pulls, origin_pull_certificate, warning, records,
-conflicts, synced_at}`. `kind`: `domain`, `alias`, `database`, `base`,
+conflicts, synced_at, adopted_dns_only, wildcard_overlap,
+wildcard_approved}`. `kind`: `domain`, `alias`, `database`, `base`,
 `ingress`, `panel`, `panel_pending`, `fallback`. `state`: `pending`, `ok`,
 `waiting` (an ordering step first — Kubeify's SSL rule, a certificate on
 the servers, or the edges dropping the client-certificate check; `detail`
 says which; a name meant to be proxied has no record at all until then),
+`blocked` (meant to be proxied and only the owner can unblock it: the
+zone is not active at Cloudflare yet, Cloudflare cannot be made to check
+the origin's certificate — no Config Rules permission and a zone not in
+Full (strict) — or an explicit wildcard's rule waits for *Apply anyway*;
+`detail` names the fix; nothing is published DNS only instead),
 `conflict` (A/AAAA/CNAME records Kubeify did not create: `conflicts`;
 `proxied_live` is what Cloudflare does with the name anyway),
 `missing_permission` (`detail` names the token permission), `error`,
@@ -1270,13 +1286,25 @@ certificate in use). `proxied` is what Kubeify wants, `proxied_live` what
 Cloudflare does now. `certificate`: `origin_ca` or `acme`.
 `origin_pull_certificate`: `own` (the servers accept only Kubeify's own
 client certificate for the name), `shared` (Cloudflare's shared one is
-accepted; `warning` says what that means for IP allowlists and rate
-limits), `none`. Records are `[{id, type, content, proxied}]`.
+accepted — Kubeify's own is not possible there, someone else's
+association is on the name, or the name carries customer domains;
+`warning` says what that means for IP allowlists and rate limits),
+`none`. `proxied_live` follows Cloudflare's semantics: one proxied record
+proxies the name, and only in an active zone. `adopted_dns_only`:
+Kubeify adopted DNS-only records there and keeps them so under `auto`.
+`wildcard_overlap` / `wildcard_approved`: for an explicit wildcard route,
+the names under its base Kubeify does not manage, and the ones accepted.
+Records are `[{id, type, content, proxied}]`.
 `CloudflareZoneState` (per zone and connection): `{zone, connection_id,
 authenticated_origin_pulls (global AOP: on, off, denied, error, unknown),
 origin_pull_certificate (own, shared, none),
 authenticated_origin_pulls_detail, ssl_mode, ssl_rules (none, ok,
-missing_permission, error), ssl_rules_detail, ssl_rule_hosts}`.
+missing_permission, error), ssl_rules_detail, ssl_rule_hosts,
+ssl_rules_verified_at (Kubeify's rules last read back in place and last
+among the rules setting the SSL mode), ssl_overrides (other rules set the
+SSL mode: some, none, unknown), zone_status (as last read: active,
+pending, paused, …), strict_blocked (names wait for a way to Full
+(strict)), zone_id}`.
 
 A domain (`DomainView`) carries `cloudflare_proxy` (`auto` / `on` /
 `off`; settable on create and update, omitted keeps it, `on` refused for
@@ -1291,7 +1319,12 @@ Cloudflare).
 Notifications (group `cloudflare`): `cloudflare.connection_failing` once
 when a check finds the token refused (again only after it worked in
 between), `cloudflare.token_expiring` once per expiry date when the token
-expires within 14 days.
+expires within 14 days, `cloudflare.ssl_strict_blocked` once per zone
+when names meant to be proxied wait because the token cannot write
+Configuration Rules and the zone is not Full (strict) (the detail gives
+both fixes; again only after it was resolved in between),
+`cloudflare.zone_not_active` once per zone when names meant to be proxied
+wait for the zone to become active at Cloudflare.
 
 ### Cloudflare screens (n76)
 

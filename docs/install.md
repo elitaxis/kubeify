@@ -1014,7 +1014,27 @@ in its DNS column.
   says "Not published yet" and why); then Kubeify creates it already
   proxied, so your servers' addresses never appear in DNS (DNS history
   services keep what they once saw). A name that is already DNS only stays
-  so until it can turn orange.
+  so until it can turn orange. Kubeify turns a name orange only on a
+  Full (strict) it checked at Cloudflare within the last 15 minutes (its
+  rule in place and last, or the zone's own mode), and only in an
+  **active** zone: a zone still pending (its nameservers not yet at
+  Cloudflare) publishes nothing proxied, and its names say so.
+- **When Kubeify cannot set Full (strict).** If the token lacks *Config
+  Rules Edit* and the zone's SSL mode is not Full (strict), names meant to
+  be proxied are **blocked** (never published DNS only instead): each says
+  so, *Settings → Cloudflare* shows the zone with the two fixes, and you
+  get one notification. Either add *Zone → Config Rules → Edit* to the
+  token (Kubeify then sets Full (strict) for its own names only), or use
+  *Set zone SSL to Full (strict)…* (type the zone's name): it changes the
+  zone's own mode, so every site in the zone — also ones Kubeify doesn't
+  run — must then present a certificate Cloudflare trusts.
+- **Explicit wildcard domains** (`*.shop.example.com`): Cloudflare's
+  wildcard rule also matches deeper names (`api.team.shop.example.com`).
+  Kubeify looks for records under the wildcard's base it doesn't manage
+  and, if there are any, waits with the list (*Apply anyway…* on the
+  domain applies Full (strict) to them too; names that appear later need
+  approval again). The generated names' wildcard always lists its names
+  exactly.
 - **Authenticated origin pulls.** For proxied names Kubeify uploads a
   client certificate of its own per zone (a CA it generates; the private
   keys are not kept) and has Cloudflare present it for exactly those names
@@ -1028,6 +1048,15 @@ in its DNS column.
   pulls, `origin-pull.cloudflare.net`, built in until November 2029,
   `cloudflare.origin_pull_ca_file` replaces it) and the name warns that IP
   allowlists and per-visitor rate limits are then only as strong as that.
+  Kubeify reads a name's association before writing it: a name already
+  associated with someone else's client certificate is left alone (it
+  keeps the shared certificate, with the warning), and a name Cloudflare
+  refuses falls back alone, not the whole zone. Not covered (known
+  limitation): the panel domain (served by the installer's Traefik) and
+  wildcard domains — their allowlists and rate limits are only as strong
+  as the shared certificate. A domain whose app carries customer domains
+  also accepts the shared certificate (which one Cloudflare presents for a
+  customer domain is not documented) and says so on the domain.
   Turn it all off with `cloudflare.authenticated_origin_pulls = false`.
   Kubeify re-reads the zone every 30 minutes while it proxies names there
   (a setting switched off at Cloudflare is turned on again, and the
@@ -1035,16 +1064,22 @@ in its DNS column.
 - **Turning the proxy off** for a name (*DNS only* in its dialog) first gets
   it a Let's Encrypt certificate and stops requiring Cloudflare's client
   certificate, then turns the cloud grey; the name says "Turning the proxy
-  off" meanwhile.
+  off" meanwhile. Its SSL rule and origin-pull association stay until
+  Cloudflare stopped proxying it, plus 10 minutes for resolvers that still
+  hold Cloudflare's addresses.
 - **Records already there.** When you connect Cloudflare to an existing
   installation, records you made that already point where Kubeify would
   point the name (same type and content: your servers' addresses, or a
   CNAME to the ingress host name) are adopted without asking and keep their
-  proxy (an orange record never turns grey; only *DNS only* on the domain
-  does that). Any other A, AAAA or CNAME record is left alone and the
-  domain shows "Records Kubeify didn't create" with *Take over records*:
-  exactly the records shown are rewritten, once — a record added at the
-  name later is a conflict again. *Take over all in <zone>* (Settings →
+  proxy: an orange record never turns grey (only *DNS only* on the domain
+  does that), and a DNS-only one stays DNS only — *Settings → Cloudflare*
+  lists those as "DNS only – adopted" with *Switch to proxied*. One proxied
+  record proxies a name at Cloudflare, and Kubeify counts it so. Any other
+  A, AAAA or CNAME record is left alone and the domain shows "Records
+  Kubeify didn't create" with *Take over records*: exactly the records
+  shown are rewritten, once — if they changed while you looked, nothing is
+  taken over and the list is shown again; a record added at the name later
+  is a conflict again. *Take over all in <zone>* (Settings →
   Cloudflare) does that for every listed conflict of a zone (audited). A
   record another Kubeify installation manages (its comment names that
   installation) is never Kubeify's: two installations can share a zone.
@@ -1056,9 +1091,20 @@ in its DNS column.
   SSL rule and HTTPS keeps working. Disconnecting a connection through which
   Kubeify still keeps records, SSL rules or certificates at Cloudflare is
   refused with a list of them; *Disconnect anyway* leaves them there (listed
-  in the audit log). An organization is deleted only after Kubeify removed
-  its records, rules and certificates at Cloudflare (a minute after its
-  projects).
+  in the audit log). A connection that fails its check for a while is not
+  a reason to forget anything: Kubeify keeps what it owns and finishes
+  removals once the token works again (or you disconnect it). An
+  organization is deleted only after Kubeify removed its records, rules
+  and certificates at Cloudflare (a minute after its projects); if that
+  cannot finish (token revoked, zone gone), deleting with
+  `leave_at_cloudflare` leaves them there, listed in the audit log.
+- **Cloning a database** (a staging copy of production): the copy would
+  believe production's records, rules and certificates are its own. Run
+  `kubeify-server admin reset-cloudflare-ownership --yes` (or `POST
+  /api/v1/instance/cloudflare/reset-ownership`) on the copy before it
+  connects to Cloudflare: it gets its own marker and forgets every stored
+  Cloudflare ID, so it never changes or deletes production's objects. A
+  restore of the same installation does not need it.
 - **Each name through its owner's token.** Records are written only with
   the connection that holds the name for its owner; a zone shared by two
   organizations' connections gets each one's SSL rules separately.
@@ -1066,8 +1112,8 @@ in its DNS column.
   nothing is created; without *SSL and Certificates Edit* names get Let's
   Encrypt certificates (through DNS-01 while not published yet) and the
   shared origin-pull certificate; without *Config Rules Edit* a name meant
-  to be proxied is not published (unless the zone's own SSL mode is already
-  Full (strict)); without *Zone Settings Edit* there is no global
+  to be proxied is blocked (unless the zone's own SSL mode is already
+  Full (strict); see above); without *Zone Settings Edit* there is no global
   authenticated origin pull fallback.
 - **Upgrading from a Cloudflare DNS provider**: the migrated connection does
   not manage records until you turn on *Manage DNS records* on it, so the

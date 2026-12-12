@@ -2105,15 +2105,24 @@ refresh.
    ▼                                                     plan::records (CNAME to a proxied ingress name, or A/AAAA)
  leader `cloudflare_dns` pass (cloudflare.dns_interval, on wake), then evidence::refresh
    upsert cloudflare_dns_names (wanted: proxied, records, cert_mode)
-   names gone ─▶ delete Kubeify's records (zone still listed) / forget
-   names still routed but not writable ─▶ released (observed: records or lookup)
-   per (zone, connection): settings (tls_client_auth on; refreshed_at) ─▶ SSL rules
-             (own refs, kept last) ─▶ aop::sync (own client certificates, associations)
+   names gone ─▶ delete Kubeify's records (zone still listed) / forget (handed off)
+                 / keep (connection failing: unknown, retried)
+   names still routed but not writable ─▶ released (observed: records or lookup;
+                 failed observation = unknown, kept) / untouched (connection failing)
+   per (zone, connection): zone status (re-read while names wait) ─▶ explicit wildcards'
+             overlap (name.endswith) ─▶ settings (tls_client_auth on; refreshed_at)
+             ─▶ SSL rules for names with authority (plan::has_policy; own refs, kept
+             last; rules_verified_at, ssl_overrides) ─▶ aop::sync (read before write,
+             per host; foreign/refused) ─▶ strict_blocked (notify once)
              ─▶ per name, through its connection: GET dns_records?name.exact
                 ─▶ plan::classify (ours / adopted / approved take-over IDs / conflicts)
-                ─▶ ordering gates (rule or strict zone, certificate delivered: else
-                   not published; leaving: trusted certificate delivered, client_auth dropped)
-                ─▶ plan::changes ─▶ record_sync (records, proxied_live) ─▶ audit
+                ─▶ ordering gates (active zone; fresh verified Full (strict) and
+                   certificate delivered: else blocked / waiting, not published;
+                   leaving: trusted certificate delivered, client_auth dropped;
+                   one orange record = proxied, never turned grey otherwise)
+                ─▶ plan::changes (in place, never without a record)
+                ─▶ record_sync (records, proxied_live, authority, adopted_grey,
+                   proxied_off_at) ─▶ audit
    proxied_live or AOP changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
  certs leader: Proxied::origin_target ─▶ origin_ca certificate rows ─▶ cert.issue
    (cloudflare::origin_ca::issue: local key, CSR → POST /certificates) ─▶ selection
@@ -2134,11 +2143,17 @@ installation's marker), `cloudflare_name_evidence` (lookups of names
 Kubeify does not manage), `certificates.cloudflare_cert_id` and the source
 `origin_ca` (widened `NOT VALID`, validated by `…120001`). Review fixes:
 `20280220120000` (with the previous release's provider mirror trigger,
-dropped by the contract `…120001`).
+dropped by the contract `…120001`); round 2 `20280228120000`
+(`cloudflare_dns_names.authority`, `adopted_grey`, `proxied_off_at`,
+`wildcard_overlap`, `wildcard_approved`, state `blocked`;
+`cloudflare_zone_state.rules_verified_at`, `ssl_overrides`,
+`zone_status`, `zone_status_at`, `strict_blocked`;
+`cloudflare_name_evidence.failed_at`; `manage_dns` default off).
 
 **Readers.** `cloudflare::proxied::Proxied` (names, zones' AOP and the
 evidence) answers "managed?", "proxied now?" (`counts_proxied`: live, or
-meant to be and unpublished, or evidence), "which client-certificate CAs?"
+meant to be and seen unpublished with authority, or fresh evidence),
+"which client-certificate CAs?"
 (`client_auth_cas`) and "which Origin CA certificate?" for
 `routing::origin` (n77's hooks `behind_cloudflare`, `name_proxied`,
 `client_auth_names`), `certs::reconcile` and `certs::status`.
@@ -2155,8 +2170,9 @@ under the instance's wildcard base or while the instance has a single org
 domains use, managing DNS or not). Names no longer wanted lose their
 records only when their connection still manages DNS and lists the zone.
 Names still routed whose connection may no longer write them (stopped
-managing, failing, a second org) are released while Cloudflare proxies
-them, forgotten otherwise. Each name is synced with the client of its own
+managing, disconnected, a second org) are released while Cloudflare
+proxies them, forgotten otherwise; a connection that fails its check or
+does not list the zone right now leaves its rows untouched (unknown). Each name is synced with the client of its own
 connection; zone state, rules and origin-pull certificates are per
 connection.
 `dns::org_names_notices` lists the org names in that position for the
