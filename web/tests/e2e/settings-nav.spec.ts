@@ -9,7 +9,7 @@ test("the overview lists the organization's pages with what's in them; each row 
   await page.goto("/settings")
   await settledPage(page)
   const rows = page.getByRole("list", { name: "Organization settings" }).getByRole("link")
-  await expect(rows).toHaveText([/^Organization/, /^Members\s*\d+ (person|people)/, /^GitHub/, /^Notifications/, /^Security\s*Runtime policy/, /^Domains and certificates/, /^Registry and Git/, /^Instance\s*Kubeify/])
+  await expect(rows).toHaveText([/^Organization/, /^Members\s*\d+ (person|people)/, /^GitHub/, /^Notifications/, /^Security\s*Runtime policy/, /^Domains and certificates/, /^Cloudflare/, /^Registry and Git/, /^Instance\s*Kubeify/])
   // The top bar names the org only: the page title is right below.
   await expect(page.getByRole("banner").getByText("Settings", { exact: true })).toBeHidden()
   await rows.filter({ hasText: /^Security/ }).click()
