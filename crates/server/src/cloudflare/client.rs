@@ -554,6 +554,9 @@ impl Client {
         if let Some(c) = &filter.comment_startswith {
             q.push(("comment.startswith", c.clone()));
         }
+        if let Some(n) = &filter.name_endswith {
+            q.push(("name.endswith", n.clone()));
+        }
         self.list(&format!("zones/{}/dns_records", seg(zone_id)), &q, 500)
             .await
     }
@@ -1166,6 +1169,8 @@ pub struct DnsRecordFilter {
     pub record_type: Option<String>,
     /// Comment prefix.
     pub comment_startswith: Option<String>,
+    /// Name suffix (`name.endswith`: records under a name).
+    pub name_endswith: Option<String>,
 }
 
 /// A DNS record.

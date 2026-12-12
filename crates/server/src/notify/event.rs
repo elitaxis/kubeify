@@ -240,6 +240,22 @@ pub const CATALOGUE: &[KindInfo] = &[
         Audience::Org,
     ),
     kind(
+        "cloudflare.zone_not_active",
+        "cloudflare",
+        "Cloudflare zone not active",
+        "Names meant to be proxied wait in a Cloudflare zone that is not active yet (its nameservers do not point at Cloudflare): nothing is published there until it is.",
+        Severity::Warning,
+        Audience::Org,
+    ),
+    kind(
+        "cloudflare.ssl_strict_blocked",
+        "cloudflare",
+        "Cloudflare names not published",
+        "Kubeify cannot make Cloudflare check the origin's certificate for names meant to be proxied (the token lacks Config Rules Edit and the zone is not Full (strict)): they are not published until that is fixed.",
+        Severity::Warning,
+        Audience::Org,
+    ),
+    kind(
         "cloudflare.custom_hostname_failed",
         "cloudflare",
         "Customer domain not validated",

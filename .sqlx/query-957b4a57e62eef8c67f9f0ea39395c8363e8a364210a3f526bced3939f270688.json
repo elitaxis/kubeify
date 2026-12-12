@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_zone_state z USING cloudflare_connections c\n           WHERE c.id = z.connection_id AND c.org_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "957b4a57e62eef8c67f9f0ea39395c8363e8a364210a3f526bced3939f270688"
+}

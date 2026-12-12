@@ -505,9 +505,10 @@ mod tests {
         };
         // Names Kubeify does not manage count as proxied on evidence only
         // (Sol #13), never because of the setting.
+        let now = time::OffsetDateTime::now_utc();
         let evidence = Proxied::default().with_evidence([
-            ("*.apps.example.com".to_owned(), true),
-            ("web.203-0-113-7.sslip.io".to_owned(), true),
+            ("*.apps.example.com".to_owned(), true, now),
+            ("web.203-0-113-7.sslip.io".to_owned(), true, now),
         ]);
         let names = served_names(&spec, &settings(true), &evidence);
         let hosts: Vec<&str> = names.iter().map(|n| n.hostname.as_str()).collect();

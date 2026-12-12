@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH prev AS (SELECT proxied_live FROM cloudflare_dns_names WHERE hostname = $1)\n           UPDATE cloudflare_dns_names\n           SET state = $2, detail = $3, records = $4, proxied_live = $5, conflicts = $6,\n               take_over_ids = CASE WHEN $7 THEN '[]'::jsonb ELSE take_over_ids END,\n               keep_proxied = keep_proxied OR $8,\n               adopted_grey = adopted_grey OR $10,\n               -- An adopted or taken-over proxied record is meant to stay\n               -- proxied from now on (the next pass wants it so too); an\n               -- adopted DNS-only one stays DNS only under `auto`.\n               proxied = CASE WHEN $10 THEN FALSE ELSE proxied OR $8 END,\n               authority = COALESCE($9, authority),\n               proxied_off_at = CASE\n                   WHEN $5 THEN NULL\n                   WHEN proxied_live THEN now()\n                   ELSE proxied_off_at END,\n               synced_at = now()\n           WHERE hostname = $1\n           RETURNING (SELECT proxied_live FROM prev) IS DISTINCT FROM $5 AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bool",
+        "Jsonb",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b743ee27a571189b6c7e9355f9b64bef03bdd8035690bdaa98a91e5a67890f8f"
+}

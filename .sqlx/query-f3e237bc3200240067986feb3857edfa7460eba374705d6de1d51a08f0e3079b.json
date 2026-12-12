@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,\n                  rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca,\n                  aop_certs, aop_hosts\n           FROM cloudflare_zone_state ORDER BY zone_name, connection_id",
+  "query": "SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,\n                  rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca,\n                  aop_certs, aop_hosts, rules_verified_at, ssl_overrides, zone_status,\n                  zone_status_at, strict_blocked, inactive_blocked\n           FROM cloudflare_zone_state ORDER BY zone_name, connection_id",
   "describe": {
     "columns": [
       {
@@ -178,6 +178,72 @@
             "name": "aop_hosts"
           }
         }
+      },
+      {
+        "ordinal": 16,
+        "name": "rules_verified_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "rules_verified_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "ssl_overrides",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "ssl_overrides"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "zone_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "zone_status"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "zone_status_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "zone_status_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "strict_blocked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "strict_blocked"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "inactive_blocked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "inactive_blocked"
+          }
+        }
       }
     ],
     "parameters": {
@@ -199,8 +265,14 @@
       false,
       true,
       false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
       false
     ]
   },
-  "hash": "fbbfae3183697b4aeaaf38f30589761a574d9aef290122947484ef650070a41d"
+  "hash": "f3e237bc3200240067986feb3857edfa7460eba374705d6de1d51a08f0e3079b"
 }

@@ -203,7 +203,7 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
         .unwrap();
     let rule_ref = format!(
         "kubeify_ssl_{marker}_{}_0",
-        &c["id"].as_str().unwrap().replace('-', "")[..8]
+        &c["id"].as_str().unwrap().replace('-', "")[24..]
     );
     let rules = wait_for("the SSL rule", || async {
         let r = m.phase_rules(&zone, PHASE);
@@ -368,10 +368,19 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
     expect(
         &api.post(
             &format!("/api/v1/domains/{did}/cloudflare/take-over"),
-            json!({"hostname": "taken.kbtest.net"}),
+            json!({"hostname": "taken.kbtest.net", "record_ids": [foreign.as_str()]}),
         )
         .await,
         404,
+    );
+    // The records shown must be given (Sol R2-9).
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{d2id}/cloudflare/take-over"),
+            json!({"hostname": "taken.kbtest.net"}),
+        )
+        .await,
+        422,
     );
     // Records other than the ones shown: refused.
     expect(
@@ -444,15 +453,17 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
     expect(
         &api.post(
             &format!("/api/v1/domains/{did}/cloudflare/take-over"),
-            json!({"hostname": "app.kbtest.net"}),
+            json!({"hostname": "app.kbtest.net", "record_ids": ["x"]}),
         )
         .await,
         409,
     );
 
     // A zone whose token may only edit DNS: nothing is published (its
-    // proxy cannot be made safe: no SSL rule), the name says which
-    // permission is missing; Let's Encrypt there.
+    // proxy cannot be made safe: no SSL rule, and the zone's mode is not
+    // known to be Full (strict)), the name is blocked and says how to fix
+    // it (Sol R2-8, Opus M-b: never published DNS only instead); Let's
+    // Encrypt there.
     let d3 = expect(
         &api.post(
             &format!("/api/v1/resources/{res}/domains"),
@@ -464,7 +475,7 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
     let d3id = d3["id"].as_str().unwrap().to_owned();
     let v = wait_for("the limited zone", || async {
         let v = domain_view(&api, &d3id).await;
-        (cf_name(&v, "shop.dnsonly.net")?["state"] == "waiting").then_some(v)
+        (cf_name(&v, "shop.dnsonly.net")?["state"] == "blocked").then_some(v)
     })
     .await;
     let n = cf_name(&v, "shop.dnsonly.net").unwrap();
@@ -486,7 +497,18 @@ async fn proxied_records_ssl_rules_origin_certificates_and_take_over() {
         .find(|z| z["zone"] == "dnsonly.net")
         .unwrap();
     assert_eq!(lz["authenticated_origin_pulls"], "denied");
-    assert_eq!(lz["ssl_rules"], "missing_permission");
+    wait_for("the zone's missing permission", || async {
+        let v = expect(
+            &api.get(&format!("/api/v1/orgs/{org}/cloudflare/dns")).await,
+            200,
+        );
+        v["zones"]
+            .as_array()?
+            .iter()
+            .any(|z| z["zone"] == "dnsonly.net" && z["ssl_rules"] == "missing_permission")
+            .then_some(())
+    })
+    .await;
 
     // Turning the proxy off: Kubeify waits for a publicly trusted
     // certificate first (one is ordered) and keeps the record proxied.
@@ -668,8 +690,9 @@ async fn management_switch_deep_names_and_instance_names() {
     assert_eq!(o["behind_cloudflare"], false);
 
     // A connection that briefly lists no zones (a listing problem) never
-    // deletes records: Kubeify releases the name (observed only) and
-    // manages its own record again (no duplicate) once the zone is back.
+    // deletes records, nor forgets or releases them (Sol R2-11: unknown is
+    // not gone): the name stays as it was and is managed again (no
+    // duplicate) once the zone is back.
     let before = m.records_named("a.deep.kbtest.net");
     assert_eq!(before.len(), 1);
     let zones: Value =
@@ -683,17 +706,11 @@ async fn management_switch_deep_names_and_instance_names() {
         .execute(&db.pool)
         .await
         .unwrap();
-    // A DNS-only name is only forgotten (nothing to keep in use for it).
-    wait_for("the name to be let go", || async {
-        let v = domain_view(&api, &did).await;
-        v["cloudflare"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|n| n["state"] == "released")
-            .then_some(())
-    })
-    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let v = domain_view(&api, &did).await;
+    let n = cf_name(&v, "a.deep.kbtest.net").expect("still tracked");
+    assert_eq!(n["state"], "ok", "{n}");
+    assert_eq!(n["records"][0]["id"], before[0]["id"]);
     assert_eq!(m.records_named("a.deep.kbtest.net"), before);
     sqlx::query("UPDATE cloudflare_connections SET zones = $2 WHERE id = $1::uuid")
         .bind(&cid)
@@ -1085,10 +1102,28 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
         (l["names"].as_array().unwrap().len() == 3).then_some(())
     })
     .await;
+    // Sol R2-9: the records shown are part of the request; one name whose
+    // records are not the ones listed refuses everything.
+    expect(
+        &api.post(
+            &format!("/api/v1/cloudflare-connections/{cid}/take-over"),
+            json!({"zone": "kbtest.net", "names": [
+                {"hostname": "bulk1.kbtest.net", "record_ids": [b1.as_str()]},
+                {"hostname": "bulk2.kbtest.net", "record_ids": ["ext-gone"]},
+            ]}),
+        )
+        .await,
+        409,
+    );
+    let n = name_state(&api, &d1, "bulk1.kbtest.net").await.unwrap();
+    assert_eq!(n["state"], "conflict", "nothing taken over: {n}");
     let left = expect(
         &api.post(
             &format!("/api/v1/cloudflare-connections/{cid}/take-over"),
-            json!({"zone": "kbtest.net", "hostnames": ["bulk1.kbtest.net", "bulk2.kbtest.net"]}),
+            json!({"zone": "kbtest.net", "names": [
+                {"hostname": "bulk1.kbtest.net", "record_ids": [b1.as_str()]},
+                {"hostname": "bulk2.kbtest.net", "record_ids": [b2.as_str()]},
+            ]}),
         )
         .await,
         200,
@@ -1118,7 +1153,9 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
     expect(
         &api.post(
             &format!("/api/v1/cloudflare-connections/{cid}/take-over"),
-            json!({"zone": "kbtest.net", "hostnames": ["bulk1.kbtest.net"]}),
+            json!({"zone": "kbtest.net", "names": [
+                {"hostname": "bulk1.kbtest.net", "record_ids": [b1.as_str()]},
+            ]}),
         )
         .await,
         409,
@@ -1128,7 +1165,7 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
 
     // Kubeify's SSL rule: this installation's ref; the other one's rule is
     // never touched.
-    let prefix = format!("kubeify_ssl_{mark}_{}_", &cid.replace('-', "")[..8]);
+    let prefix = format!("kubeify_ssl_{mark}_{}_", &cid.replace('-', "")[24..]);
     wait_for("the SSL rule", || async {
         m.phase_rules(&zone, PHASE)
             .iter()
@@ -1477,17 +1514,631 @@ async fn org_deletion_waits_for_cloudflare_cleanup() {
         .await;
     assert_eq!(r.0.as_u16(), 409, "{}", r.1);
     assert_eq!(r.1["reason"], "cloudflare_cleanup");
-    sqlx::query("DELETE FROM cloudflare_dns_names")
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    // Opus M-c: the refusal lists exactly what would stay at Cloudflare.
+    assert!(
+        r.1["detail"].as_str().unwrap().contains("x.kbtest.net"),
+        "{}",
+        r.1
+    );
+    // When the cleanup cannot finish (the token was revoked, the zone is
+    // gone), the owner may leave them there: forgotten, audited.
     expect(
         &api.delete(
             &format!("/api/v1/orgs/{bid}"),
-            Some(json!({"confirm": slug})),
+            Some(json!({"confirm": slug, "leave_at_cloudflare": true})),
         )
         .await,
         204,
     );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM cloudflare_dns_names WHERE hostname = 'x.kbtest.net'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let audit: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'org.delete' ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit["left_at_cloudflare"]["dns_records"],
+        json!(["x.kbtest.net"]),
+        "{audit}"
+    );
+    s.shutdown().await;
+}
+
+async fn count(db: &TestDatabase, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&db.pool).await.unwrap()
+}
+
+/// Review round 2: Cloudflare's mixed-set proxy semantics (Sol R2-1),
+/// adopted DNS-only records stay so (Opus L-a), pending zones publish
+/// nothing (Sol R2-2), policy only with authority (Sol R2-3) and never
+/// over someone else's origin-pull association (Opus L-b), blocked names
+/// without a way to Full (strict) and the one-click fix (Sol R2-8, Opus
+/// M-b), a disabled association enabled again (Sol S10), a failing
+/// connection never forgets what it owns (Sol R2-11), and resetting the
+/// installation's ownership (Opus L-e).
+#[tokio::test]
+async fn round2_proxy_semantics_authority_and_strict() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    let pend = m.zone("pend.net", "acc1", false);
+    m.set_zone_status(&pend, "pending");
+    let norules = m.zone("norules.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[
+            (&zone, &ALL_PERMS),
+            (&pend, &ALL_PERMS),
+            (
+                &norules,
+                &[Perm::ZoneRead, Perm::Dns, Perm::Ssl, Perm::ZoneSettings],
+            ),
+        ],
+    );
+    // Mixed set pointing elsewhere: one orange, one grey (Cloudflare
+    // proxies the whole name).
+    let mixed_o = m.add_record(&zone, "A", "mixed.kbtest.net", "192.0.2.7");
+    m.edit_record(&mixed_o, |r| r["proxied"] = json!(true));
+    let mixed_g = m.add_record(&zone, "A", "mixed.kbtest.net", "192.0.2.8");
+    // A DNS-only record already pointing at the server.
+    let grey = m.add_record(&zone, "A", "greyadopt.kbtest.net", "203.0.113.10");
+    // Someone else's live, proxied site.
+    let live = m.add_record(&zone, "A", "live.kbtest.net", "198.51.100.5");
+    m.edit_record(&live, |r| r["proxied"] = json!(true));
+    // Someone else's origin-pull association on a name Kubeify will serve.
+    let their_cert = m.add_foreign_aop(&zone, "aop.kbtest.net");
+    // A name Cloudflare refuses to associate: that name only falls back.
+    m.refuse_aop_host("mixed.kbtest.net");
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_DNS_INTERVAL", "1s"),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    let c = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "tok"}),
+        )
+        .await,
+        201,
+    );
+    let cid = c["id"].as_str().unwrap().to_owned();
+    let res = app(&api, &org, "web", node).await;
+    let d_mixed = add_domain(&api, &res, "mixed.kbtest.net").await;
+    let d_grey = add_domain(&api, &res, "greyadopt.kbtest.net").await;
+    let d_live = add_domain(&api, &res, "live.kbtest.net").await;
+    let d_aop = add_domain(&api, &res, "aop.kbtest.net").await;
+    let d_app = add_domain(&api, &res, "app.kbtest.net").await;
+    let d_pend = add_domain(&api, &res, "app.pend.net").await;
+    let d_norules = add_domain(&api, &res, "app.norules.net").await;
+
+    // Sol R2-1: the mixed set counts as proxied (Cloudflare's semantics).
+    let n = wait_for("the mixed conflict", || async {
+        let n = name_state(&api, &d_mixed, "mixed.kbtest.net").await?;
+        (n["state"] == "conflict").then_some(n)
+    })
+    .await;
+    assert_eq!(
+        n["proxied_live"], true,
+        "one orange record proxies the name: {n}"
+    );
+    // Taken over before any certificate reached the servers: the orange
+    // record never turns grey (the servers' addresses never published).
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{d_mixed}/cloudflare/take-over"),
+            json!({"hostname": "mixed.kbtest.net", "record_ids": [mixed_o.as_str(), mixed_g.as_str()]}),
+        )
+        .await,
+        200,
+    );
+    wait_for("the mixed take-over", || async {
+        let r = m.records_named("mixed.kbtest.net");
+        assert!(
+            r.iter().any(|x| x["proxied"] == true),
+            "a proxied record stays proxied throughout: {r:?}"
+        );
+        (r.len() == 1 && r[0]["content"] == "203.0.113.10").then_some(())
+    })
+    .await;
+    assert_eq!(m.records_named("mixed.kbtest.net")[0]["proxied"], true);
+
+    // Opus L-a: adopted DNS-only stays DNS only, listed for the owner.
+    let n = wait_for("the grey adoption", || async {
+        let n = name_state(&api, &d_grey, "greyadopt.kbtest.net").await?;
+        (n["adopted_dns_only"] == true && n["state"] == "ok").then_some(n)
+    })
+    .await;
+    assert_eq!(n["proxied"], false, "{n}");
+    let l = expect(
+        &api.get(&format!("/api/v1/cloudflare-connections/{cid}/conflicts"))
+            .await,
+        200,
+    );
+    assert!(
+        l["adopted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["hostname"] == "greyadopt.kbtest.net"),
+        "{l}"
+    );
+
+    // Sol R2-2: a pending zone publishes nothing and says why.
+    let n = wait_for("the pending zone", || async {
+        let n = name_state(&api, &d_pend, "app.pend.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(n["detail"].as_str().unwrap().contains("not active"), "{n}");
+    wait_for("the zone's notification", || async {
+        (count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.zone_not_active'",
+        )
+        .await
+            == 1)
+            .then_some(())
+    })
+    .await;
+    // Sol R2-8, Opus M-b: no Config Rules permission and the zone on
+    // Full: blocked (never published DNS only), the owner notified once.
+    m.set_setting(&norules, "ssl", json!("full"));
+    let n = wait_for("the blocked name", || async {
+        let n = name_state(&api, &d_norules, "app.norules.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(
+        n["detail"].as_str().unwrap().contains("Config Rules"),
+        "{n}"
+    );
+    wait_for("the notification", || async {
+        (count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.ssl_strict_blocked'",
+        )
+        .await
+            == 1)
+            .then_some(())
+    })
+    .await;
+
+    // Everything else delivered: the names Kubeify may proxy go live.
+    for host in ["app.kbtest.net", "aop.kbtest.net"] {
+        wait_for("the proxy", || async {
+            deliver(&db).await;
+            m.records_named(host)
+                .first()
+                .filter(|r| r["proxied"] == true)
+                .map(|_| ())
+        })
+        .await;
+    }
+    for _ in 0..5 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(m.records_named("app.pend.net").is_empty());
+    assert!(m.records_named("app.norules.net").is_empty());
+    let g = m.records_named("greyadopt.kbtest.net");
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0]["id"], grey.as_str());
+    assert_eq!(g[0]["proxied"], false, "adopting never turns it orange");
+
+    // Opus L-b: someone else's association is left alone (the name falls
+    // back to the shared certificate); the zone's other names keep
+    // Kubeify's own.
+    let n = wait_for("the shared fallback", || async {
+        let n = name_state(&api, &d_aop, "aop.kbtest.net").await?;
+        (n["origin_pull_certificate"] == "shared").then_some(n)
+    })
+    .await;
+    assert!(n["warning"].as_str().is_some(), "{n}");
+    let a = m
+        .aop_hosts()
+        .into_iter()
+        .find(|a| a["hostname"] == "aop.kbtest.net")
+        .unwrap();
+    assert_eq!(a["cert_id"], their_cert.as_str(), "never overwritten");
+    wait_for("Kubeify's own for the other name", || async {
+        let n = name_state(&api, &d_app, "app.kbtest.net").await?;
+        (n["origin_pull_certificate"] == "own").then_some(())
+    })
+    .await;
+    let n = wait_for("the refused name's fallback", || async {
+        let n = name_state(&api, &d_mixed, "mixed.kbtest.net").await?;
+        (n["origin_pull_certificate"] == "shared").then_some(n)
+    })
+    .await;
+    assert_eq!(n["state"], "ok", "{n}");
+
+    // Sol S10: Kubeify's own association disabled at Cloudflare is
+    // enabled again on the next drift read.
+    {
+        let mut i = m.inner.lock().unwrap();
+        for ((_, h), a) in &mut i.aop_hosts {
+            if h == "app.kbtest.net" {
+                a["enabled"] = json!(false);
+            }
+        }
+    }
+    wait_for("the association enabled again", || async {
+        // (Again each time: a pass in flight writes its own read time.)
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '2 hours'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        m.aop_hosts()
+            .iter()
+            .any(|a| a["hostname"] == "app.kbtest.net" && a["enabled"] == true)
+            .then_some(())
+    })
+    .await;
+
+    // Sol R2-3: the live site at a name in conflict never got Kubeify's
+    // SSL rule or an origin-pull association.
+    let n = name_state(&api, &d_live, "live.kbtest.net").await.unwrap();
+    assert_eq!(n["state"], "conflict");
+    for r in m.phase_rules(&zone, PHASE) {
+        assert!(
+            !r["expression"]
+                .as_str()
+                .unwrap()
+                .contains("live.kbtest.net"),
+            "{r}"
+        );
+    }
+    assert!(
+        m.aop_hosts()
+            .iter()
+            .all(|a| a["hostname"] != "live.kbtest.net")
+    );
+    assert_eq!(m.records_named("live.kbtest.net")[0]["proxied"], true);
+
+    // The adopted name switched to proxied by the owner.
+    expect(
+        &api.post(
+            &format!("/api/v1/cloudflare-connections/{cid}/proxy-adopted"),
+            json!({"hostnames": ["greyadopt.kbtest.net"]}),
+        )
+        .await,
+        200,
+    );
+    wait_for("the adopted name proxied", || async {
+        deliver(&db).await;
+        m.records_named("greyadopt.kbtest.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+
+    // The zone becomes active: its name is published, proxied.
+    m.set_zone_status(&pend, "active");
+    wait_for("the activated zone's record", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET zone_status_at = now() - interval '1 hour'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        deliver(&db).await;
+        m.records_named("app.pend.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+
+    // The one-click fix: the zone's own mode to Full (strict), confirmed
+    // by its name, audited.
+    let zones = expect(
+        &api.get(&format!("/api/v1/orgs/{org}/cloudflare/dns")).await,
+        200,
+    );
+    let nz = zones["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|z| z["zone"] == "norules.net")
+        .unwrap()
+        .clone();
+    assert_eq!(nz["strict_blocked"], true, "{nz}");
+    let zid = nz["zone_id"].as_str().unwrap();
+    expect(
+        &api.post(
+            &format!("/api/v1/cloudflare-connections/{cid}/zones/{zid}/ssl-strict"),
+            json!({"confirm": "nope"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(m.setting(&norules, "ssl"), json!("full"));
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/cloudflare-connections/{cid}/zones/{zid}/ssl-strict"),
+            json!({"confirm": "norules.net"}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(r["ssl_mode"], "strict");
+    assert_eq!(m.setting(&norules, "ssl"), json!("strict"));
+    wait_for("the unblocked name", || async {
+        deliver(&db).await;
+        m.records_named("app.norules.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE action = 'cloudflare.zone.ssl_strict'"
+        )
+        .await,
+        1
+    );
+
+    // Sol R2-11: while the connection fails its check, a removed domain's
+    // records and row stay (unknown, not gone); once it works again they
+    // are removed.
+    let origin_cert: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM certificates WHERE source = 'origin_ca' AND 'app.kbtest.net' = ANY(domains)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    m.fail_revocations(true);
+    sqlx::query("UPDATE cloudflare_connections SET status = 'failed' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    expect(
+        &api.delete(&format!("/api/v1/domains/{d_app}"), None).await,
+        204,
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(m.records_named("app.kbtest.net").len(), 1, "still there");
+    let st: String = sqlx::query_scalar(
+        "SELECT state FROM cloudflare_dns_names WHERE hostname = 'app.kbtest.net'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_ne!(st, "released", "a failing check is not a loss of authority");
+    sqlx::query("UPDATE cloudflare_connections SET status = 'ok' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    wait_for("the removal", || async {
+        m.records_named("app.kbtest.net").is_empty().then_some(())
+    })
+    .await;
+    // Sol R2-11: an Origin CA certificate whose revocation fails keeps its
+    // row (tried again); revoked, it goes.
+    for _ in 0..10 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM certificates WHERE id = $1")
+        .bind(origin_cert)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "a failed revocation keeps the certificate's row");
+    assert!(
+        m.calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE /certificates/")),
+        "the revocation was tried"
+    );
+    m.fail_revocations(false);
+    wait_for("the revocation", || async {
+        deliver(&db).await;
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM certificates WHERE id = $1")
+            .bind(origin_cert)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        (n == 0).then_some(())
+    })
+    .await;
+
+    // Opus L-e: a cloned database resets its ownership: a new marker,
+    // nothing remembered; the records stay at Cloudflare.
+    let before = marker(&db).await;
+    expect(
+        &api.post(
+            "/api/v1/instance/cloudflare/reset-ownership",
+            json!({"confirm": "nope"}),
+        )
+        .await,
+        422,
+    );
+    let r = expect(
+        &api.post(
+            "/api/v1/instance/cloudflare/reset-ownership",
+            json!({"confirm": "reset cloudflare ownership"}),
+        )
+        .await,
+        200,
+    );
+    assert!(r["names"].as_u64().unwrap() > 0, "{r}");
+    assert_ne!(marker(&db).await, before);
+    assert!(!m.records_named("mixed.kbtest.net").is_empty());
+    s.shutdown().await;
+}
+
+/// Sol R2-7: an explicit wildcard route's SSL rule (Cloudflare's wildcard
+/// operator matches every depth: `*.kbtest.net` also matches
+/// `api.team.apps.kbtest.net`) waits while names Kubeify does not manage
+/// live under its base, until an admin accepts exactly those; the
+/// route is published only after that and its certificate. Sol L5: the
+/// instance's panel domain and generated names' base never take a
+/// customer domain's name.
+#[tokio::test]
+async fn round2_wildcard_routes_and_customer_names() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    m.add_record(&zone, "A", "api.team.apps.kbtest.net", "192.0.2.44");
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_DNS_INTERVAL", "1s"),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    let c = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "tok"}),
+        )
+        .await,
+        201,
+    );
+    let res = app(&api, &org, "web", node).await;
+    let did = add_domain(&api, &res, "*.kbtest.net").await;
+    let n = wait_for("the overlap", || async {
+        let n = name_state(&api, &did, "*.kbtest.net").await?;
+        (n["state"] == "blocked" && !n["wildcard_overlap"].as_array()?.is_empty()).then_some(n)
+    })
+    .await;
+    assert_eq!(
+        n["wildcard_overlap"],
+        json!(["api.team.apps.kbtest.net"]),
+        "{n}"
+    );
+    for _ in 0..5 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(m.records_named("*.kbtest.net").is_empty(), "not published");
+    assert!(
+        m.phase_rules(&zone, PHASE)
+            .iter()
+            .all(|r| !r["expression"].as_str().unwrap().contains("*.kbtest.net")),
+        "no wildcard rule over someone else's names"
+    );
+    // Accepting other names than the ones shown: refused.
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{did}/cloudflare/wildcard-rule"),
+            json!({"hostname": "*.kbtest.net", "names": ["x.apps.kbtest.net"]}),
+        )
+        .await,
+        409,
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{did}/cloudflare/wildcard-rule"),
+            json!({"hostname": "*.kbtest.net", "names": ["api.team.apps.kbtest.net"]}),
+        )
+        .await,
+        200,
+    );
+    wait_for("the wildcard rule", || async {
+        m.phase_rules(&zone, PHASE)
+            .iter()
+            .any(|r| {
+                r["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains("wildcard \"*.kbtest.net\"")
+            })
+            .then_some(())
+    })
+    .await;
+    wait_for("the wildcard record", || async {
+        deliver(&db).await;
+        m.records_named("*.kbtest.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE action = 'domain.cloudflare.wildcard_rule'"
+        )
+        .await,
+        1
+    );
+
+    // Sol L5: a customer domain's name is not the panel domain's, nor the
+    // generated names' base.
+    sqlx::query(
+        "INSERT INTO custom_hostnames (id, org_id, resource_id, connection_id, zone_id, hostname, state)
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4, 'store.customer-shop.com', 'active')",
+    )
+    .bind(&org)
+    .bind(&res)
+    .bind(c["id"].as_str().unwrap())
+    .bind(&zone)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for body in [
+        json!({"panel_domain": "store.customer-shop.com"}),
+        json!({"preview_base_domain": "store.customer-shop.com"}),
+    ] {
+        let r = api.put("/api/v1/instance/routing", body.clone()).await;
+        assert_eq!(r.0.as_u16(), 409, "{body}: {}", r.1);
+        assert!(
+            r.1["detail"].as_str().unwrap().contains("customer domain"),
+            "{}",
+            r.1
+        );
+    }
     s.shutdown().await;
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_saas_zones SET fallback_set = FALSE, ssl_full_rule = FALSE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "232b663810e91447624ff120c0e6d0d779c1dae45b44213812de512aa0bd7520"
+}

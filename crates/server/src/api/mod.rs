@@ -805,6 +805,10 @@ fn certs_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(cloudflare_dns::take_over_domain))
         .routes(routes!(cloudflare_dns::list_conflicts))
         .routes(routes!(cloudflare_dns::take_over_zone))
+        .routes(routes!(cloudflare_dns::proxy_adopted))
+        .routes(routes!(cloudflare_dns::approve_wildcard_rule))
+        .routes(routes!(cloudflare_dns::set_zone_strict))
+        .routes(routes!(cloudflare_dns::reset_ownership))
 }
 
 /// The public GitHub webhook receiver (signature-authenticated).

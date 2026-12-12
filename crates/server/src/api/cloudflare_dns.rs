@@ -28,11 +28,22 @@ use kubeify_core::authz::{InstancePermission, Permission};
 pub struct TakeOverRequest {
     /// The managed name in conflict (a domain's name or its www alias).
     pub hostname: String,
-    /// The IDs of the records shown (`conflicts[].id`). Exactly these are
-    /// taken over, once; records found later at the name are a conflict
-    /// again. Omitted: the records listed now.
-    #[serde(default)]
-    pub record_ids: Option<Vec<String>>,
+    /// The IDs of the records shown (`conflicts[].id`): exactly the
+    /// records listed now, or `409` ("look again"; Sol R2-9). Exactly
+    /// these are taken over, once; records found later at the name are a
+    /// conflict again.
+    pub record_ids: Vec<String>,
+}
+
+/// One name of a zone take-over, with the records shown for it.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareTakeOverName)]
+pub struct TakeOverName {
+    /// The name in conflict.
+    pub hostname: String,
+    /// The IDs of the records shown for it (`conflicts[].id`).
+    pub record_ids: Vec<String>,
 }
 
 /// Take over every conflict in one zone of a connection.
@@ -42,9 +53,10 @@ pub struct TakeOverRequest {
 pub struct ZoneTakeOverRequest {
     /// The zone's name.
     pub zone: String,
-    /// The names shown (`hostname` of each conflict listed by `GET`): only
-    /// those are taken over, with the records listed for them then.
-    pub hostnames: Vec<String>,
+    /// The names shown, each with the IDs of the records shown for it:
+    /// only those are taken over, and only while each name's conflict
+    /// still lists exactly those records (else `409`, nothing taken over).
+    pub names: Vec<TakeOverName>,
 }
 
 /// The conflicts in a connection's zones.
@@ -53,13 +65,16 @@ pub struct ZoneTakeOverRequest {
 pub struct ZoneConflicts {
     /// Names in conflict (with the records Kubeify did not create).
     pub names: Vec<NameView>,
+    /// Names whose DNS-only records Kubeify adopted and keeps DNS only
+    /// ("DNS only – adopted, switch to proxied?").
+    pub adopted: Vec<NameView>,
 }
 
-/// The record IDs to take over: those `ids` the row lists as conflicts
-/// (all of them when `ids` is None). A record not listed any more means
-/// the dashboard showed something else: refused.
-fn approved_ids(n: &db::DnsName, ids: Option<&[String]>) -> Result<serde_json::Value, ApiError> {
-    let listed: Vec<String> = n
+/// The record IDs to take over: `ids` must be exactly the records the
+/// row lists as conflicts now (the database checks it again in the same
+/// statement that approves them).
+fn approved_ids(n: &db::DnsName, ids: &[String]) -> Result<Vec<String>, ApiError> {
+    let listed: std::collections::BTreeSet<String> = n
         .conflicts
         .as_array()
         .map(|a| {
@@ -68,18 +83,28 @@ fn approved_ids(n: &db::DnsName, ids: Option<&[String]>) -> Result<serde_json::V
                 .collect()
         })
         .unwrap_or_default();
-    let ids: Vec<String> = match ids {
-        None => listed.clone(),
-        Some(ids) => ids.to_vec(),
-    };
-    if ids.is_empty() || ids.iter().any(|i| !listed.contains(i)) {
-        return Err(CoreError::Conflict(format!(
-            "the records at {} changed since they were listed; look at them again",
-            n.hostname
-        ))
-        .into());
+    let shown: std::collections::BTreeSet<String> = ids.iter().cloned().collect();
+    if shown.is_empty() || shown != listed {
+        return Err(changed_since(&n.hostname));
     }
-    Ok(json!(ids))
+    Ok(shown.into_iter().collect())
+}
+
+fn changed_since(host: &str) -> ApiError {
+    crate::auth::with_reason(
+        CoreError::Conflict(format!(
+            "the records at {host} changed since they were listed; review them again"
+        )),
+        "records_changed",
+    )
+}
+
+/// The origin domains customer domains use (their trust label, Sol R2-13).
+async fn origins(state: &AppState) -> Result<std::collections::BTreeSet<String>, ApiError> {
+    Ok(kubeify_db::custom_hostnames::origin_hostnames(&state.pool)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// Managed records of the instance's own names.
@@ -138,11 +163,12 @@ async fn instance_view(state: &AppState) -> Result<InstanceCloudflareDns, ApiErr
         .into_iter()
         .map(|c| c.id)
         .collect();
+    let origins = origins(state).await?;
     let names = db::list_names(&state.pool)
         .await?
         .iter()
         .filter(|n| n.org_id.is_none())
-        .map(|n| name_view(n, &zones))
+        .map(|n| name_view(n, &zones, origins.contains(&n.hostname)))
         .collect();
     Ok(InstanceCloudflareDns {
         panel: ProxyChoice::from_pref(prefs.panel),
@@ -225,7 +251,7 @@ pub async fn put_instance(
         (status = 200, description = "Taken over; records follow within seconds.", body = InstanceCloudflareDns),
         (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such managed instance name.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The name is not in conflict.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn take_over_instance(
@@ -249,10 +275,10 @@ pub async fn take_over_instance(
     if n.state != "conflict" {
         return Err(not_in_conflict(&host));
     }
-    let ids = approved_ids(&n, req.record_ids.as_deref())?;
+    let ids = approved_ids(&n, &req.record_ids)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !db::set_take_over(&mut *m.conn(), &host, &ids).await? {
-        return Err(not_in_conflict(&host));
+        return Err(changed_since(&host));
     }
     m.commit(
         AuditEntry::new(
@@ -288,11 +314,12 @@ pub async fn get_org(
         .into_iter()
         .map(|c| c.id)
         .collect();
+    let origins = origins(&state).await?;
     let names = db::list_names(&state.pool)
         .await?
         .iter()
         .filter(|n| n.org_id == Some(org.id))
-        .map(|n| name_view(n, &zones))
+        .map(|n| name_view(n, &zones, origins.contains(&n.hostname)))
         .collect();
     Ok(Json(OrgCloudflareDns {
         names,
@@ -314,7 +341,7 @@ pub async fn get_org(
         (status = 200, description = "Taken over; records follow within seconds.", body = crate::routing::domains::DomainView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such domain or managed name.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The name is not in conflict.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn take_over_domain(
@@ -340,10 +367,10 @@ pub async fn take_over_domain(
     if n.state != "conflict" {
         return Err(not_in_conflict(&host));
     }
-    let ids = approved_ids(&n, req.record_ids.as_deref())?;
+    let ids = approved_ids(&n, &req.record_ids)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !db::set_take_over(&mut *m.conn(), &host, &ids).await? {
-        return Err(not_in_conflict(&host));
+        return Err(changed_since(&host));
     }
     m.commit(
         AuditEntry::new(
@@ -386,14 +413,30 @@ pub async fn list_conflicts(
             kind: "cloudflare_connection",
             id: id.to_string(),
         })?;
+    Ok(Json(conflicts_of(&state, c.id).await?))
+}
+
+async fn conflicts_of(state: &AppState, connection: Uuid) -> Result<ZoneConflicts, ApiError> {
     let zones = db::list_zone_states(&state.pool).await?;
-    let names = db::list_names(&state.pool)
+    let origins = origins(state).await?;
+    let rows: Vec<db::DnsName> = db::list_names(&state.pool)
         .await?
-        .iter()
-        .filter(|n| n.connection_id == c.id && n.state == "conflict")
-        .map(|n| name_view(n, &zones))
+        .into_iter()
+        .filter(|n| n.connection_id == connection)
         .collect();
-    Ok(Json(ZoneConflicts { names }))
+    let view = |n: &db::DnsName| name_view(n, &zones, origins.contains(&n.hostname));
+    Ok(ZoneConflicts {
+        names: rows
+            .iter()
+            .filter(|n| n.state == "conflict")
+            .map(view)
+            .collect(),
+        adopted: rows
+            .iter()
+            .filter(|n| n.adopted_grey && n.state != "released")
+            .map(view)
+            .collect(),
+    })
 }
 
 /// Takes over the records Kubeify did not create at the listed names of
@@ -423,14 +466,9 @@ pub async fn take_over_zone(
             id: id.to_string(),
         })?;
     let zone = req.zone.trim().trim_end_matches('.').to_ascii_lowercase();
-    let wanted: Vec<String> = req
-        .hostnames
-        .iter()
-        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-        .collect();
-    if wanted.is_empty() {
+    if req.names.is_empty() {
         return Err(ApiError::invalid_field(
-            "hostnames",
+            "names",
             "empty",
             "list the names to take over",
         ));
@@ -442,8 +480,13 @@ pub async fn take_over_zone(
         .collect();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let mut taken = Vec::new();
-    for h in &wanted {
-        let Some(n) = rows.iter().find(|n| &n.hostname == h) else {
+    for want in &req.names {
+        let h = want
+            .hostname
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let Some(n) = rows.iter().find(|n| n.hostname == h) else {
             return Err(CoreError::NotFound {
                 kind: "cloudflare_dns_name",
                 id: h.clone(),
@@ -451,34 +494,332 @@ pub async fn take_over_zone(
             .into());
         };
         if n.state != "conflict" {
-            return Err(not_in_conflict(h));
+            return Err(not_in_conflict(&h));
         }
-        let ids = approved_ids(n, None)?;
-        if !db::set_take_over(&mut *m.conn(), h, &ids).await? {
-            return Err(not_in_conflict(h));
+        let ids = approved_ids(n, &want.record_ids)?;
+        // Checked again by the same statement that approves them: one name
+        // whose records changed refuses the whole take-over (nothing is
+        // committed).
+        if !db::set_take_over(&mut *m.conn(), &h, &ids).await? {
+            return Err(changed_since(&h));
         }
         taken.push(json!({"hostname": h, "records": n.conflicts, "record_ids": ids}));
     }
-    let target = match c.org_id {
+    m.commit(
+        AuditEntry::new("cloudflare.dns.take_over_zone", connection_target(&c))
+            .metadata(json!({"zone": zone, "names": taken})),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    Ok(Json(conflicts_of(&state, c.id).await?))
+}
+
+fn connection_target(c: &kubeify_db::cloudflare::Connection) -> AuditTarget {
+    match c.org_id {
         Some(o) => AuditTarget::org(o, "cloudflare_connection", c.id, c.name.clone()),
         None => AuditTarget::instance(
             "cloudflare_connection",
             Some(c.id.to_string()),
             c.name.clone(),
         ),
-    };
+    }
+}
+
+/// Switch adopted DNS-only names to the automatic proxy.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareProxyAdopted)]
+pub struct ProxyAdoptedRequest {
+    /// The names shown (`adopted[].hostname`).
+    pub hostnames: Vec<String>,
+}
+
+/// Lets the automatic proxy setting apply to names whose DNS-only records
+/// Kubeify adopted (they stay DNS only until switched; audited). The
+/// connection's managers.
+#[utoipa::path(
+    post, path = "/api/v1/cloudflare-connections/{id}/proxy-adopted", tag = "cloudflare", operation_id = "proxyAdoptedCloudflareNames",
+    params(("id" = Uuid, Path, description = "Connection ID")),
+    request_body = ProxyAdoptedRequest,
+    responses(
+        (status = 200, description = "Switched; records follow within seconds (each name is proxied once Cloudflare checks its origin strictly and its certificate is in place).", body = ZoneConflicts),
+        (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn proxy_adopted(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ProxyAdoptedRequest>,
+) -> Result<Json<ZoneConflicts>, ApiError> {
+    let c = super::cloudflare::load(&state, &caller, id)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_connection",
+            id: id.to_string(),
+        })?;
+    let hosts: Vec<String> = req
+        .hostnames
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let switched = db::proxy_adopted(&mut *m.conn(), c.id, &hosts).await?;
     m.commit(
-        AuditEntry::new("cloudflare.dns.take_over_zone", target)
-            .metadata(json!({"zone": zone, "names": taken})),
+        AuditEntry::new("cloudflare.dns.proxy_adopted", connection_target(&c))
+            .metadata(json!({"hostnames": switched})),
     )
     .await?;
     crate::cloudflare::dns::changed(&state);
-    let zones = db::list_zone_states(&state.pool).await?;
-    let names = db::list_names(&state.pool)
+    Ok(Json(conflicts_of(&state, c.id).await?))
+}
+
+/// Accept an explicit wildcard route's SSL rule over names Kubeify does
+/// not manage.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareWildcardRule)]
+pub struct WildcardRuleRequest {
+    /// The wildcard (`*.x.example.com`).
+    pub hostname: String,
+    /// The names shown (`wildcard_overlap`): exactly those listed now, or
+    /// `409` (look again).
+    pub names: Vec<String>,
+}
+
+/// Applies an explicit wildcard route's SSL Full (strict) rule although
+/// names under its base that Kubeify does not manage would get it too
+/// (Cloudflare's wildcard operator matches every depth; audited, listing
+/// them). Names found there later need approval again.
+#[utoipa::path(
+    post, path = "/api/v1/domains/{domain_id}/cloudflare/wildcard-rule", tag = "routing", operation_id = "approveDomainCloudflareWildcardRule",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    request_body = WildcardRuleRequest,
+    responses(
+        (status = 200, description = "Accepted; the rule follows within seconds.", body = crate::routing::domains::DomainView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such domain or managed wildcard.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The names under the base changed since they were listed (`reason: records_changed`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn approve_wildcard_rule(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<WildcardRuleRequest>,
+) -> Result<Json<crate::routing::domains::DomainView>, ApiError> {
+    let (d, _) =
+        super::routing::load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
+    let host = req
+        .hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let n = db::get_name(&state.pool, &host)
         .await?
+        .filter(|n| n.domain_id == Some(d.id) && host.starts_with("*."))
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_dns_name",
+            id: host.clone(),
+        })?;
+    let names: Vec<String> = req
+        .names
         .iter()
-        .filter(|n| n.connection_id == c.id && n.state == "conflict")
-        .map(|n| name_view(n, &zones))
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
         .collect();
-    Ok(Json(ZoneConflicts { names }))
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::approve_wildcard(&mut *m.conn(), &host, &names).await? {
+        return Err(changed_since(&host));
+    }
+    m.commit(
+        AuditEntry::new(
+            "domain.cloudflare.wildcard_rule",
+            super::routing::domain_audit(&d),
+        )
+        .metadata(json!({"hostname": host, "zone": n.zone_name, "also_covers": names})),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    let mut view = crate::routing::domains::DomainView::from(&d);
+    crate::routing::domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
+    Ok(Json(view))
+}
+
+/// Set a zone's own SSL mode to Full (strict).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareZoneStrict)]
+pub struct ZoneStrictRequest {
+    /// The zone's name, typed to confirm (it changes the SSL mode of every
+    /// site in the zone).
+    pub confirm: String,
+}
+
+/// The zone's SSL mode after the change.
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = CloudflareZoneStrictResult)]
+pub struct ZoneStrictResult {
+    /// Zone.
+    pub zone: String,
+    /// Its SSL mode now, as Cloudflare answered.
+    pub ssl_mode: String,
+}
+
+/// Sets a zone's own SSL mode to Full (strict): the fix for names that
+/// wait because the token cannot write Configuration Rules (Sol R2-8). It
+/// affects every site in the zone, so the zone's name must be typed;
+/// audited. Needs the token's Zone Settings permission. The connection's
+/// managers.
+#[utoipa::path(
+    post, path = "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict", tag = "cloudflare", operation_id = "setCloudflareZoneStrict",
+    params(("id" = Uuid, Path, description = "Connection ID"), ("zone_id" = String, Path, description = "Cloudflare zone ID")),
+    request_body = ZoneStrictRequest,
+    responses(
+        (status = 200, description = "Set; waiting names follow within seconds.", body = ZoneStrictResult),
+        (status = 404, description = "No such connection or zone (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The token lacks Zone Settings Edit on the zone, or Cloudflare refused the change.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_zone_strict(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath((id, zone_id)): ApiPath<(Uuid, String)>,
+    ApiJson(req): ApiJson<ZoneStrictRequest>,
+) -> Result<Json<ZoneStrictResult>, ApiError> {
+    use crate::cloudflare::check::{Capability, parse_zones};
+    let c = super::cloudflare::load(&state, &caller, id)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_connection",
+            id: id.to_string(),
+        })?;
+    let zone = parse_zones(&c.zones)
+        .into_iter()
+        .find(|z| z.id == zone_id)
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_zone",
+            id: zone_id.clone(),
+        })?;
+    super::common::check_confirm(&req.confirm, &zone.name)?;
+    if !crate::cloudflare::plan::may(&zone, Capability::ZoneSettings) {
+        return Err(CoreError::Conflict(crate::cloudflare::plan::missing(
+            &zone,
+            Capability::ZoneSettings,
+        ))
+        .into());
+    }
+    let client = crate::cloudflare::connections::client_for(&state, &c)
+        .await
+        .map_err(CoreError::from)?;
+    let before = client
+        .zone_setting(&zone.id, "ssl")
+        .await
+        .ok()
+        .and_then(|s| s.value.as_str().map(str::to_owned));
+    let after = client
+        .set_zone_setting(&zone.id, "ssl", &json!("strict"))
+        .await
+        .map_err(|e| CoreError::Conflict(format!("Cloudflare refused the change: {e}")))?;
+    let mode = after.value.as_str().unwrap_or_default().to_owned();
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if let Some(mut zs) = db::list_zone_states(&mut *m.conn())
+        .await?
+        .into_iter()
+        .find(|z| z.zone_id == zone.id && z.connection_id == c.id)
+    {
+        zs.ssl_mode = Some(mode.clone());
+        zs.refreshed_at = Some(time::OffsetDateTime::now_utc());
+        db::put_zone_state(&mut *m.conn(), &zs).await?;
+    }
+    m.commit(
+        AuditEntry::new("cloudflare.zone.ssl_strict", connection_target(&c)).diff(
+            Some(&json!({"zone": zone.name, "ssl": before})),
+            Some(&json!({"zone": zone.name, "ssl": mode})),
+        ),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    Ok(Json(ZoneStrictResult {
+        zone: zone.name,
+        ssl_mode: mode,
+    }))
+}
+
+/// Reset this installation's Cloudflare ownership.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareOwnershipResetRequest)]
+pub struct OwnershipResetRequest {
+    /// `reset cloudflare ownership`, typed to confirm.
+    pub confirm: String,
+}
+
+/// What a reset forgot.
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = CloudflareOwnershipReset)]
+pub struct OwnershipResetView {
+    /// Managed names forgotten (their records stay at Cloudflare).
+    pub names: u64,
+    /// Zones whose rules and client certificates were forgotten.
+    pub zones: u64,
+    /// Origin CA certificates Kubeify no longer revokes.
+    pub certificates: u64,
+    /// Customer domains whose Cloudflare objects were forgotten (now
+    /// conflicts).
+    pub custom_hostnames: u64,
+}
+
+/// What must be typed to reset the installation's Cloudflare ownership.
+pub const RESET_CONFIRM: &str = "reset cloudflare ownership";
+
+/// Gives this installation a new marker and forgets every Cloudflare
+/// object ID it stored (Opus L-e): for a database cloned from another
+/// installation (a staging copy of production), so it never changes or
+/// deletes the original's records, rules, certificates or custom
+/// hostnames. A restore of the same installation does not need it.
+/// Instance admins; audited.
+#[utoipa::path(
+    post, path = "/api/v1/instance/cloudflare/reset-ownership", tag = "cloudflare", operation_id = "resetCloudflareOwnership",
+    request_body = OwnershipResetRequest,
+    responses(
+        (status = 200, description = "Reset; Kubeify starts over and treats what it finds at Cloudflare as someone else's.", body = OwnershipResetView),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn reset_ownership(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<OwnershipResetRequest>,
+) -> Result<Json<OwnershipResetView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Settings)?;
+    super::common::check_confirm(&req.confirm, RESET_CONFIRM)?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let r = db::reset_ownership(m.conn()).await?;
+    m.commit(
+        AuditEntry::new(
+            "instance.cloudflare.reset_ownership",
+            AuditTarget::instance("cloudflare_dns", None, "Cloudflare ownership"),
+        )
+        .metadata(
+            json!({"names": r.names, "zones": r.zones, "certificates": r.certificates,
+                         "custom_hostnames": r.custom_hostnames}),
+        ),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    crate::cloudflare::saas::wake();
+    Ok(Json(OwnershipResetView {
+        names: r.names,
+        zones: r.zones,
+        certificates: r.certificates,
+        custom_hostnames: r.custom_hostnames,
+    }))
 }

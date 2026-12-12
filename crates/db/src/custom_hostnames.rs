@@ -998,6 +998,24 @@ pub async fn left_for_org<'e>(
     Ok((r.hostnames, r.zones))
 }
 
+/// A customer domain of any organization one label under `base` (what the
+/// instance's generated names' wildcard `*.base` would cover), if any.
+pub async fn any_org_under<'e>(
+    exec: impl PgExecutor<'e>,
+    base: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT hostname FROM custom_hostnames
+           WHERE length(hostname) > length($1) + 1
+             AND right(hostname, length($1) + 1) = '.' || $1
+             AND strpos(left(hostname, length(hostname) - length($1) - 1), '.') = 0
+           ORDER BY hostname LIMIT 1"#,
+        base,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
 /// A customer domain of another organization one label under `base` (what
 /// a wildcard `*.base` would cover), if any.
 pub async fn other_org_under<'e>(

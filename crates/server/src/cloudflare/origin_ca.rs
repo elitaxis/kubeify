@@ -160,9 +160,11 @@ async fn instance_may_issue(
 ///
 /// # Errors
 ///
-/// Cloudflare's refusal (the caller logs it; the certificate expires on
-/// its own).
+/// Cloudflare's refusal or no answer (the caller keeps the certificate's
+/// row and tries again).
 pub async fn revoke(state: &AppState, cert: &Certificate) -> Result<(), String> {
+    // No connection any more: it was disconnected leaving its objects at
+    // Cloudflare (listed and audited then), so there is nothing to do.
     let (Some(id), Some(conn_id)) = (cert.cloudflare_cert_id.as_deref(), cert.dns_provider_id)
     else {
         return Ok(());
@@ -174,10 +176,11 @@ pub async fn revoke(state: &AppState, cert: &Certificate) -> Result<(), String> 
         return Ok(());
     };
     let client = client_for(state, &conn).await.map_err(|e| e.to_string())?;
-    client
-        .revoke_origin_certificate(id)
-        .await
-        .map_err(|e| e.to_string())
+    match client.revoke_origin_certificate(id).await {
+        // Gone at Cloudflare already: nothing left to revoke.
+        Ok(()) | Err(super::client::CfError::NotFound(_)) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT hostname, proxied, resolved, checked_at FROM cloudflare_name_evidence ORDER BY hostname",
+  "query": "SELECT hostname, proxied, resolved, checked_at, failed_at FROM cloudflare_name_evidence ORDER BY hostname",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "checked_at"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "failed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_evidence",
+            "name": "failed_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "d930e1d3343a3156dad26c2cb3e726dc659cf5e734f78d6696ec3d11aa1202b0"
+  "hash": "d6524eefc384d81039189e780b25c66e8499966e58582f2a6b320a74e979eb93"
 }

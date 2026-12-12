@@ -446,7 +446,7 @@ pub(crate) async fn update(
         None => c.name.clone(),
     };
     let account = clean_account(account_id)?;
-    let (sealed, out) = match api_token {
+    let (sealed, out, legacy) = match api_token {
         Some(t) => {
             let token = clean_token(t)?;
             let out = verify(state, &token, account.as_deref()).await?;
@@ -454,11 +454,35 @@ pub(crate) async fn update(
             let sealed = connections::seal(state, c.org_id, c.id, &token)
                 .await
                 .map_err(CoreError::from)?;
-            (Some(sealed), Some(out))
+            // The previous release's provider row with this ID (while both
+            // releases run) takes the new token too, in its own format
+            // (Sol R2-12): neither an old process nor the contract
+            // migration's copy keeps the old token.
+            let legacy = if db::has_legacy_provider(&state.pool, c.id).await? {
+                let plain = zeroize::Zeroizing::new(json!({"api_token": token}).to_string());
+                Some(
+                    state
+                        .keyring
+                        .encrypt(
+                            &crate::certs::acme::provider_context(c.org_id, c.id),
+                            plain.as_bytes(),
+                        )
+                        .await
+                        .map_err(CoreError::from)?,
+                )
+            } else {
+                None
+            };
+            (Some(sealed), Some(out), legacy)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let mut m = Mutation::begin(&state.pool, caller).await?;
+    if let Some(l) = &legacy {
+        // Before the connection's own update: the mirror trigger copies
+        // it onto the connection, which the update then replaces.
+        db::set_legacy_provider_credentials(m.conn(), c.id, l).await?;
+    }
     let mut updated = db::update_connection(m.conn(), c.id, &name, sealed.as_deref())
         .await
         .map_err(|e| super::common::conflict_on_unique(e, KIND, "name"))?
@@ -627,6 +651,9 @@ pub(crate) async fn delete(
         kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), zone).await?;
     }
     db::delete_connection(m.conn(), c.id).await?;
+    // The previous release's provider row with this ID goes too (Sol
+    // R2-12): the contract migration would copy it back.
+    db::delete_legacy_provider(m.conn(), c.id).await?;
     m.commit(
         AuditEntry::new(
             "cloudflare_connection.delete",

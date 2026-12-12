@@ -467,10 +467,16 @@ pub async fn with_cloudflare(
     let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
     let prefs = cf::domains_proxied(&mut *conn, &ids).await?;
     let names = cf::names_for_domains(&mut *conn, &ids).await?;
-    let zones = if names.is_empty() {
-        Vec::new()
+    let (zones, origins) = if names.is_empty() {
+        (Vec::new(), std::collections::BTreeSet::new())
     } else {
-        cf::list_zone_states(&mut *conn).await?
+        (
+            cf::list_zone_states(&mut *conn).await?,
+            kubeify_db::custom_hostnames::origin_hostnames(&mut *conn)
+                .await?
+                .into_iter()
+                .collect(),
+        )
     };
     for v in views.iter_mut() {
         v.cloudflare_proxy = crate::cloudflare::dns::ProxyChoice::from_pref(
@@ -482,7 +488,7 @@ pub async fn with_cloudflare(
         v.cloudflare = names
             .iter()
             .filter(|n| n.domain_id == Some(v.id))
-            .map(|n| crate::cloudflare::dns::name_view(n, &zones))
+            .map(|n| crate::cloudflare::dns::name_view(n, &zones, origins.contains(&n.hostname)))
             .collect();
     }
     Ok(())
@@ -960,6 +966,16 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
             "'{name}' is already routed to an app; remove that domain first"
         ));
     }
+    // A customer domain (n79) of an org's app has that exact name (Sol
+    // L5): it would keep being routed to the app.
+    if kubeify_db::custom_hostnames::by_hostname(&mut *conn, name)
+        .await?
+        .is_some()
+    {
+        return conflict(format!(
+            "'{name}' is a customer domain of an organization's app; remove it there first"
+        ));
+    }
     if let Some(w) = &wildcard {
         if !db::by_hostname(&mut *conn, w).await?.is_empty() {
             return conflict(format!(
@@ -1016,7 +1032,20 @@ pub async fn check_instance_base(
     if db::any_org_with_base(&mut *conn, base).await? {
         return conflict(format!("'{base}' is an organization's wildcard base"));
     }
-    let taken = db::names_under(&mut *conn, base, 21).await?;
+    if kubeify_db::custom_hostnames::by_hostname(&mut *conn, base)
+        .await?
+        .is_some()
+    {
+        return conflict(format!(
+            "'{base}' is a customer domain of an organization's app; pick a base no organization uses"
+        ));
+    }
+    let mut taken = db::names_under(&mut *conn, base, 21).await?;
+    // Customer domains (n79) one label under the base are exact names too
+    // (Sol L5): they keep working; generated names avoid them.
+    if let Some(c) = kubeify_db::custom_hostnames::any_org_under(&mut *conn, base).await? {
+        taken.push(c);
+    }
     if taken.is_empty() {
         return Ok(Vec::new());
     }

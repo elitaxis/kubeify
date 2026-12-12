@@ -37,6 +37,9 @@ pub struct Entry {
     /// Records exist at Cloudflare (a name meant to be proxied is not
     /// published until its origin is ready, decision n78).
     pub published: bool,
+    /// Kubeify's last look at Cloudflare found nothing at the name it does
+    /// not own (so "not published" is an observation, not a guess).
+    pub authority: bool,
 }
 
 /// One connection's Authenticated Origin Pulls in a zone.
@@ -88,6 +91,7 @@ impl Proxied {
                             org_id: r.org_id,
                             connection_id: r.connection_id,
                             published: r.records.as_array().is_some_and(|a| !a.is_empty()),
+                            authority: r.authority,
                         },
                     )
                 })
@@ -119,10 +123,19 @@ impl Proxied {
         self
     }
 
-    /// With the evidence for names Kubeify does not manage.
+    /// With the evidence for names Kubeify does not manage (`(host,
+    /// proxied, observed at)`): an observation older than
+    /// [`super::evidence::EVIDENCE_MAX_AGE`] counts for nothing (Sol S13).
     #[must_use]
-    pub fn with_evidence(mut self, e: impl IntoIterator<Item = (String, bool)>) -> Self {
-        self.evidence = e.into_iter().collect();
+    pub fn with_evidence(
+        mut self,
+        e: impl IntoIterator<Item = (String, bool, time::OffsetDateTime)>,
+    ) -> Self {
+        let oldest = time::OffsetDateTime::now_utc() - super::evidence::EVIDENCE_MAX_AGE;
+        self.evidence = e
+            .into_iter()
+            .map(|(h, p, at)| (h, p && at >= oldest))
+            .collect();
         self
     }
 
@@ -137,8 +150,10 @@ impl Proxied {
 
     /// Whether `host` counts as proxied for origin protection (the
     /// firewall's `auto`, the exposure report): a managed name whose record
-    /// is proxied now, or that is meant to be and not published yet (no
-    /// record reveals an address); any other name on evidence.
+    /// is proxied now (in an active zone), or that is meant to be and that
+    /// Kubeify saw unpublished at Cloudflare (no record reveals an
+    /// address; a name not looked at yet is unknown, Sol S13); any other
+    /// name on fresh evidence.
     #[must_use]
     pub fn counts_proxied(&self, host: &str) -> bool {
         match self.entry(host) {
@@ -146,7 +161,8 @@ impl Proxied {
                 e.live
                     || (e.wanted
                         && !e.published
-                        && matches!(e.state.as_str(), "pending" | "waiting"))
+                        && e.authority
+                        && matches!(e.state.as_str(), "waiting" | "blocked"))
             }
             None => self
                 .evidence
@@ -177,7 +193,7 @@ impl Proxied {
         let evidence = db::list_evidence(&mut *conn)
             .await?
             .into_iter()
-            .map(|e| (e.hostname, e.proxied));
+            .map(|e| (e.hostname, e.proxied, e.checked_at));
         Ok(Self::from_rows(&names)
             .with_zones(&zones)
             .with_evidence(evidence))
@@ -227,10 +243,11 @@ impl Proxied {
 
     /// Which client certificate the edges check for `host`: `own`
     /// (Kubeify's only), `shared` (Cloudflare's shared one accepted), or
-    /// `none`.
+    /// `none`. `customers`: the name carries customer domains (its edges
+    /// also accept the shared one, Sol R2-13).
     #[must_use]
-    pub fn aop_kind(&self, host: &str) -> &'static str {
-        let cas = self.client_auth_cas(host, false);
+    pub fn aop_kind(&self, host: &str, customers: bool) -> &'static str {
+        let cas = self.client_auth_cas(host, customers);
         if cas.is_empty() {
             "none"
         } else if cas.contains(&AopCa::Shared) {
@@ -355,6 +372,11 @@ mod tests {
             synced_at: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            authority: true,
+            adopted_grey: false,
+            proxied_off_at: None,
+            wildcard_overlap: json!([]),
+            wildcard_approved: json!([]),
         }
     }
 
@@ -376,6 +398,12 @@ mod tests {
             aop_ca: ca.map(str::to_owned),
             aop_certs: json!([]),
             aop_hosts: hosts,
+            rules_verified_at: None,
+            ssl_overrides: "unknown".into(),
+            zone_status: None,
+            zone_status_at: None,
+            strict_blocked: false,
+            inactive_blocked: false,
         }
     }
 
@@ -429,7 +457,10 @@ mod tests {
             p.client_auth_cas("a.example.com", false),
             std::slice::from_ref(&own)
         );
-        assert_eq!(p.aop_kind("a.example.com"), "own");
+        assert_eq!(p.aop_kind("a.example.com", false), "own");
+        // Sol R2-13: a name carrying customer domains shows what its
+        // edges accept (the shared certificate too).
+        assert_eq!(p.aop_kind("a.example.com", true), "shared");
         assert_eq!(
             p.client_auth_cas("a.example.com", true),
             [own.clone(), AopCa::Shared]
@@ -439,7 +470,15 @@ mod tests {
             [own.clone(), AopCa::Shared]
         );
         assert_eq!(p.client_auth_cas("c.example.com", false), [AopCa::Shared]);
-        assert_eq!(p.aop_kind("c.example.com"), "shared");
+        assert_eq!(p.aop_kind("c.example.com", false), "shared");
+        // Someone else's association (or a refused one): the shared
+        // certificate, like a name without Kubeify's.
+        let p = Proxied::from_rows(&rows).with_zones(&[zone(
+            "on",
+            Some("CA"),
+            json!({"a.example.com": {"cert": "", "status": "foreign"}}),
+        )]);
+        assert_eq!(p.client_auth_cas("a.example.com", false), [AopCa::Shared]);
         // Global AOP off: only an active association is required.
         let p = Proxied::from_rows(&rows).with_zones(&[zone("off", Some("CA"), hosts)]);
         assert_eq!(p.client_auth_cas("a.example.com", false), [own]);
@@ -464,14 +503,31 @@ mod tests {
         grey.state = "waiting".into();
         grey.records =
             json!([{"id": "1", "type": "A", "content": "203.0.113.7", "proxied": false}]);
-        let p = Proxied::from_rows(&[waiting, grey]).with_evidence([
-            ("hand.example.org".to_owned(), true),
-            ("direct.example.org".to_owned(), false),
+        let mut fresh = row("fresh.example.com", false, true);
+        fresh.state = "pending".into();
+        fresh.authority = false;
+        let mut seen_conflict = row("other.example.com", false, true);
+        seen_conflict.state = "waiting".into();
+        seen_conflict.authority = false;
+        let now = OffsetDateTime::now_utc();
+        let p = Proxied::from_rows(&[waiting, grey, fresh, seen_conflict]).with_evidence([
+            ("hand.example.org".to_owned(), true, now),
+            ("direct.example.org".to_owned(), false, now),
+            (
+                "old.example.org".to_owned(),
+                true,
+                now - super::super::evidence::EVIDENCE_MAX_AGE - time::Duration::minutes(1),
+            ),
         ]);
         assert!(p.counts_proxied("new.example.com") && p.unpublished("new.example.com"));
         assert!(!p.counts_proxied("grey.example.com") && !p.unpublished("grey.example.com"));
+        // Sol S13: not looked at yet (or not Kubeify's to publish): unknown,
+        // never protected.
+        assert!(!p.counts_proxied("fresh.example.com"));
+        assert!(!p.counts_proxied("other.example.com"));
         assert!(p.counts_proxied("hand.example.org"));
         assert!(!p.counts_proxied("direct.example.org"));
         assert!(!p.counts_proxied("unknown.example.org"));
+        assert!(!p.counts_proxied("old.example.org"), "stale evidence");
     }
 }

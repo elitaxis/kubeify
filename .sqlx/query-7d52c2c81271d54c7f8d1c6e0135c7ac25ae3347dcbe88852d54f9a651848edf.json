@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_zone_state",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "7d52c2c81271d54c7f8d1c6e0135c7ac25ae3347dcbe88852d54f9a651848edf"
+}

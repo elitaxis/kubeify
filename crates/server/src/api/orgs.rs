@@ -368,6 +368,14 @@ pub struct DeleteOrgRequest {
     /// (needs `instance:orgs`). Refused (`422`) for any other org.
     #[serde(default)]
     pub new_default_org_id: Option<Uuid>,
+    /// Delete although Kubeify still keeps DNS records, SSL rules,
+    /// origin-pull or Origin CA certificates at Cloudflare for the org
+    /// (when their cleanup cannot finish: the token was revoked, the zone
+    /// is gone): they stay at Cloudflare as they are, listed in the `409`
+    /// before and in the audit entry, and Kubeify forgets them. Never
+    /// covers customer domains.
+    #[serde(default)]
+    pub leave_at_cloudflare: bool,
 }
 
 /// Deletes an organization and everything in it (`org:delete`, owners
@@ -381,7 +389,9 @@ pub struct DeleteOrgRequest {
 /// while Kubeify is still removing its objects at Cloudflare — DNS
 /// records, SSL rules and certificates for its names, customer domains of
 /// its deleted projects and their zones' setup (`reason:
-/// cloudflare_cleanup`, the detail lists which).
+/// cloudflare_cleanup`, the detail lists which; `leave_at_cloudflare`
+/// leaves the DNS records, rules and certificates there when their removal
+/// cannot finish, never customer domains).
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -513,12 +523,41 @@ pub async fn delete_org(
     let dns_objects = kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await?;
     let (hostnames, zones) =
         kubeify_db::custom_hostnames::left_for_org(&mut *m.conn(), org.id).await?;
-    if dns_objects || hostnames > 0 || zones > 0 {
+    // What would stay at Cloudflare, exactly (Opus M-c: the escape hatch
+    // says what it leaves).
+    let left = if dns_objects {
+        kubeify_db::cloudflare_dns::org_objects(m.conn(), org.id).await?
+    } else {
+        kubeify_db::cloudflare_dns::ConnectionObjects::default()
+    };
+    if (dns_objects && !req.leave_at_cloudflare) || hostnames > 0 || zones > 0 {
         crate::cloudflare::dns::changed(&state);
         crate::cloudflare::saas::wake();
         let mut parts = Vec::new();
         if dns_objects {
-            parts.push("DNS records, SSL rules and certificates".to_owned());
+            let mut what = Vec::new();
+            if !left.names.is_empty() {
+                what.push(format!("DNS records of {}", left.names.join(", ")));
+            }
+            if !left.zones.is_empty() {
+                what.push(format!(
+                    "SSL rules or origin-pull certificates in {}",
+                    left.zones.join(", ")
+                ));
+            }
+            if !left.certificates.is_empty() {
+                what.push(format!(
+                    "Origin CA certificates for {}",
+                    left.certificates.join(", ")
+                ));
+            }
+            if what.is_empty() {
+                what.push("DNS records, SSL rules and certificates".to_owned());
+            }
+            parts.push(format!(
+                "{} (if their removal cannot finish, delete with leave_at_cloudflare to leave them at Cloudflare as they are)",
+                what.join("; ")
+            ));
         }
         if hostnames > 0 {
             parts.push(format!("{hostnames} customer domain(s)"));
@@ -533,6 +572,10 @@ pub async fn delete_org(
             )),
             "cloudflare_cleanup",
         ));
+    }
+    // Left at Cloudflare (explicit): Kubeify forgets them.
+    if dns_objects {
+        kubeify_db::cloudflare_dns::forget_org_objects(m.conn(), org.id).await?;
     }
     // Its secrets leave the agent command queue with it: pending commands
     // are cancelled, running ones lose their payload and are asked to
@@ -551,7 +594,15 @@ pub async fn delete_org(
             "org.delete",
             AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
         )
-        .diff::<_, ()>(Some(&before), None),
+        .diff::<_, ()>(Some(&before), None)
+        .metadata(serde_json::json!({
+            "left_at_cloudflare": {
+                "dns_records": left.names,
+                "released_names": left.released,
+                "zones": left.zones,
+                "origin_ca_certificates": left.certificates,
+            }
+        })),
     );
     m.commit_many(entries).await?;
     for id in stopping {

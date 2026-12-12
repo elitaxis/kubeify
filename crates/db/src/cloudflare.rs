@@ -79,8 +79,8 @@ pub async fn insert_connection(
 ) -> Result<Connection, DbError> {
     Ok(sqlx::query_as!(
         Connection,
-        r#"INSERT INTO cloudflare_connections (id, org_id, name, token, created_by)
-           VALUES ($1, $2, $3, $4, $5)
+        r#"INSERT INTO cloudflare_connections (id, org_id, name, token, created_by, manage_dns)
+           VALUES ($1, $2, $3, $4, $5, TRUE)
            RETURNING id, org_id AS "org_id: OrgId", name, token, token_format, token_id,
                      token_kind, token_status, token_expires_at, accounts, zones, status,
                      last_check_at, last_check_error, last_ok_at, alerted, manage_dns,
@@ -437,6 +437,51 @@ pub async fn record_ip_ranges_failure<'e>(
         error
     )
     .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// A connection deleted through this release's API takes the previous
+/// release's Cloudflare DNS provider with the same ID with it (while both
+/// releases run, before the contract migration): the contract migration
+/// would otherwise copy it back (Sol R2-12). No-op once providers are gone.
+pub async fn delete_legacy_provider(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM dns_providers WHERE id = $1 AND kind = 'cloudflare'",
+        id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether the previous release's Cloudflare DNS provider with this ID
+/// still exists (before the contract migration).
+pub async fn has_legacy_provider<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM dns_providers WHERE id = $1 AND kind = 'cloudflare') AS "e!""#,
+        id
+    )
+    .fetch_one(exec)
+    .await?)
+}
+
+/// A token rotated through this release's API reaches the previous
+/// release's Cloudflare DNS provider with the same ID (`sealed`: in the
+/// provider's format), so a previous release still running and the
+/// contract migration's copy never keep the old token (Sol R2-12).
+pub async fn set_legacy_provider_credentials(
+    conn: &mut PgConnection,
+    id: Uuid,
+    sealed: &[u8],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE dns_providers SET credentials = $2, updated_at = now()
+           WHERE id = $1 AND kind = 'cloudflare'"#,
+        id,
+        sealed
+    )
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

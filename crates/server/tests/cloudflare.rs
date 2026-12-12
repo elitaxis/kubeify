@@ -113,6 +113,7 @@ async fn client_covers_the_api_surface() {
                 name: Some("app.example.com".into()),
                 record_type: Some("A".into()),
                 comment_startswith: Some("Managed by Kubeify".into()),
+                name_endswith: None,
             },
         )
         .await

@@ -425,8 +425,14 @@ async fn origin_step(
         });
     if !needed {
         if c.issue_state != "issuing" && !delivered.contains(&c.id) {
+            // Unknown is not gone (Sol R2-11): a failed revocation keeps the
+            // row (the only record of the certificate at Cloudflare) and is
+            // tried again on the next pass; only a revocation Cloudflare
+            // confirmed, or an explicit handoff (connection disconnected
+            // leaving it there), forgets it.
             if let Err(e) = crate::cloudflare::origin_ca::revoke(state, c).await {
-                tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; it is deleted anyway and expires on its own");
+                tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; trying again later");
+                return Ok(());
             }
             db::delete_certificate(&state.pool, c.id).await?;
             tracing::info!(certificate = %c.id, "removed an unused Origin CA certificate");

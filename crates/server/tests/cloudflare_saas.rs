@@ -1255,20 +1255,13 @@ async fn cleanup_records_outlive_connection_and_org_deletion_attempts() {
             .await,
         204,
     );
-    // And Acme's customer domains no longer hold its connection: what is
-    // left is n78's (the app's own domain keeps its SSL rule and
-    // origin-pull certificate), which "disconnect anyway" may leave.
-    let r = fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await;
-    expect(&r, 409);
-    assert_eq!(r.1["reason"], "cloudflare_objects", "{}", r.1);
-    assert!(!r.1.to_string().contains("customer domain"), "{}", r.1);
+    // And Acme's customer domains no longer hold its connection. Nothing of
+    // n78's holds it either: the app's own domain is in conflict
+    // (someone else's record at the name), so Kubeify never wrote its SSL
+    // rule or origin-pull association there (review round 2, Sol R2-3:
+    // authority before policy).
     expect(
-        &fx.api
-            .delete(
-                &del,
-                Some(json!({"confirm": "Acme", "leave_at_cloudflare": true})),
-            )
-            .await,
+        &fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await,
         204,
     );
     let _ = &fx.owner;

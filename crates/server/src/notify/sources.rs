@@ -414,6 +414,75 @@ fn cloudflare_link(c: &kubeify_db::cloudflare::Connection) -> String {
     }
 }
 
+/// `cloudflare.zone_not_active`: names of `zone` wait for the zone to
+/// become active at Cloudflare.
+#[must_use]
+pub fn cloudflare_zone_not_active(
+    c: &kubeify_db::cloudflare::Connection,
+    zone: &str,
+    status: Option<&str>,
+    names: &[String],
+) -> Event {
+    let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
+    let more = if names.len() > 10 {
+        format!(" and {} more", names.len() - 10)
+    } else {
+        String::new()
+    };
+    let mut e = Event::new(
+        "cloudflare.zone_not_active",
+        format!("{zone} is not active at Cloudflare yet"),
+    )
+    .severity(Severity::Warning)
+    .detail(format!(
+        "Kubeify publishes {}{more} proxied only once Cloudflare proxies the zone (status: {}). Point the domain's nameservers at the ones Cloudflare shows for {zone}; Kubeify continues on its own once the zone is active.",
+        shown.join(", "),
+        status.unwrap_or("not active")
+    ))
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.zone_not_active:{}:{zone}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "zone": zone, "hostnames": names}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.ssl_strict_blocked`: names of `zone` wait for Full
+/// (strict) that Kubeify cannot set up through `c`.
+#[must_use]
+pub fn cloudflare_strict_blocked(
+    c: &kubeify_db::cloudflare::Connection,
+    zone: &str,
+    mode: Option<&str>,
+    names: &[String],
+) -> Event {
+    let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
+    let more = if names.len() > 10 {
+        format!(" and {} more", names.len() - 10)
+    } else {
+        String::new()
+    };
+    let mut e = Event::new(
+        "cloudflare.ssl_strict_blocked",
+        format!("Names in {zone} are not published"),
+    )
+    .severity(Severity::Warning)
+    .detail(format!(
+        "Kubeify publishes {}{more} only once Cloudflare checks the origin's certificate (SSL Full (strict)). The token of the connection {} cannot write Configuration Rules and the zone's SSL mode is {}. Either add \"Zone → Config Rules → Edit\" to the token (Cloudflare dashboard → My Profile → API Tokens), or set the zone's SSL mode to Full (strict) from the connection's page (this changes it for every site in the zone).",
+        shown.join(", "),
+        c.name,
+        mode.unwrap_or("unknown")
+    ))
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.ssl_strict_blocked:{}:{zone}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "zone": zone, "hostnames": names}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
 /// `cloudflare.connection_failing`.
 #[must_use]
 pub fn cloudflare_connection_failing(c: &kubeify_db::cloudflare::Connection, why: &str) -> Event {

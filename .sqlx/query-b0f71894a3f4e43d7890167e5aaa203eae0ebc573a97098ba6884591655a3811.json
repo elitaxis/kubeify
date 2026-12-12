@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names\n           SET take_over_ids = to_jsonb($2::text[]), state = 'pending', updated_at = now()\n           WHERE hostname = $1 AND state = 'conflict'\n             AND COALESCE((SELECT array_agg(DISTINCT x ->> 'id' ORDER BY x ->> 'id')\n                           FROM jsonb_array_elements(conflicts) x), '{}') = $2::text[]",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0f71894a3f4e43d7890167e5aaa203eae0ebc573a97098ba6884591655a3811"
+}

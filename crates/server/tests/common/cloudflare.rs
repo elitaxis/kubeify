@@ -70,6 +70,8 @@ pub struct Zone {
     pub account: String,
     /// Cloudflare for SaaS enabled.
     pub saas: bool,
+    /// `active` (default), `pending`, ...
+    pub status: String,
 }
 
 /// Mutable state.
@@ -100,6 +102,11 @@ pub struct Inner {
     pub aop_hosts: BTreeMap<(String, String), Value>,
     /// Per-hostname origin-pull uploads are refused (no entitlement).
     pub aop_refused: bool,
+    /// Host names whose per-hostname origin-pull association Cloudflare
+    /// refuses (400).
+    pub aop_refused_hosts: BTreeSet<String>,
+    /// Origin CA revocations fail (500).
+    pub revoke_fails: bool,
     /// `/ips` answer (`None`: 500).
     pub ips: Option<Value>,
     /// Requests left to answer with 429.
@@ -186,8 +193,43 @@ impl MockCloudflare {
             name: name.into(),
             account: account.into(),
             saas,
+            status: "active".into(),
         });
         id
+    }
+
+    /// Sets a zone's status (`pending` until its nameservers point at
+    /// Cloudflare, `active`).
+    pub fn set_zone_status(&self, zone: &str, status: &str) {
+        for z in &mut self.inner.lock().unwrap().zones {
+            if z.id == zone {
+                z.status = status.into();
+            }
+        }
+    }
+
+    /// Adds an association of a host name with a client certificate
+    /// someone else uploaded (per-hostname origin pulls).
+    pub fn add_foreign_aop(&self, zone: &str, host: &str) -> String {
+        let mut i = self.inner.lock().unwrap();
+        i.next_id += 1;
+        let id = format!("ext-aopc{:04}", i.next_id);
+        i.aop_certs.insert(
+            id.clone(),
+            json!({"id": id, "zone_id": zone, "certificate": "FOREIGN", "status": "active"}),
+        );
+        i.aop_hosts.insert(
+            (zone.to_owned(), host.to_owned()),
+            json!({"hostname": host, "cert_id": id, "enabled": true, "status": "active", "zone_id": zone}),
+        );
+        id
+    }
+
+    /// Changes a DNS record in place.
+    pub fn edit_record(&self, id: &str, f: impl FnOnce(&mut Value)) {
+        if let Some(r) = self.inner.lock().unwrap().records.get_mut(id) {
+            f(r);
+        }
     }
 
     /// Adds a token with `perms` on each of `zones` (zone IDs).
@@ -409,6 +451,20 @@ impl MockCloudflare {
         self.inner.lock().unwrap().aop_refused = true;
     }
 
+    /// Refuses associating `host` with a per-hostname client certificate.
+    pub fn refuse_aop_host(&self, host: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .aop_refused_hosts
+            .insert(host.to_owned());
+    }
+
+    /// Makes Origin CA revocations fail (or work again).
+    pub fn fail_revocations(&self, on: bool) {
+        self.inner.lock().unwrap().revoke_fails = on;
+    }
+
     /// Origin CA certificates issued so far.
     #[must_use]
     pub fn origin_certs(&self) -> Vec<Value> {
@@ -597,7 +653,7 @@ async fn dispatch(
                 .filter(|z| q.get("name").is_none_or(|n| *n == z.name))
                 .map(|z| {
                     let acc = i.accounts.iter().find(|(id, _)| *id == z.account);
-                    json!({"id": z.id, "name": z.name, "status": "active", "paused": false,
+                    json!({"id": z.id, "name": z.name, "status": z.status, "paused": false,
                            "account": {"id": z.account, "name": acc.map(|a| a.1.clone()).unwrap_or_default()},
                            "plan": {"name": "Free Website"}})
                 })
@@ -617,7 +673,15 @@ async fn dispatch(
                 .map(|z| z.name.clone())
                 .unwrap_or_default();
             match (method.as_str(), rest) {
-                ("GET", []) => ok(json!({"id": zone, "name": zone_name, "status": "active"})),
+                ("GET", []) => {
+                    let status = i
+                        .zones
+                        .iter()
+                        .find(|z| z.id == zone)
+                        .map(|z| z.status.clone())
+                        .unwrap_or_default();
+                    ok(json!({"id": zone, "name": zone_name, "status": status}))
+                }
                 // ---- DNS records
                 (_, ["dns_records", ..]) if !can(&zone, Perm::Dns) => denied(),
                 ("GET", ["dns_records"]) => {
@@ -626,6 +690,11 @@ async fn dispatch(
                         .values()
                         .filter(|r| r["zone_id"] == zone.as_str())
                         .filter(|r| q.get("name.exact").is_none_or(|n| r["name"] == n.as_str()))
+                        .filter(|r| {
+                            q.get("name.endswith").is_none_or(|n| {
+                                r["name"].as_str().is_some_and(|x| x.ends_with(n.as_str()))
+                            })
+                        })
                         .filter(|r| q.get("type").is_none_or(|t| r["type"] == t.as_str()))
                         .filter(|r| {
                             q.get("comment.startswith").is_none_or(|c| {
@@ -743,7 +812,13 @@ async fn dispatch(
                     ok(rs)
                 }
                 ("POST", ["rulesets"]) => {
-                    let rules = body["rules"].as_array().cloned().unwrap_or_default();
+                    let mut rules = body["rules"].as_array().cloned().unwrap_or_default();
+                    // Cloudflare gives every rule an ID.
+                    for r in &mut rules {
+                        if r.get("id").is_none_or(Value::is_null) {
+                            r["id"] = json!(next_id(&mut i, "rule"));
+                        }
+                    }
                     if rules
                         .iter()
                         .any(|r| !balanced(r["expression"].as_str().unwrap_or_default()))
@@ -899,6 +974,13 @@ async fn dispatch(
                         if c["enabled"].is_null() {
                             i.aop_hosts.remove(&(zone.clone(), host));
                             continue;
+                        }
+                        if i.aop_refused_hosts.contains(&host) {
+                            return err(
+                                StatusCode::BAD_REQUEST,
+                                1407,
+                                "hostname cannot be associated",
+                            );
                         }
                         let h = json!({"hostname": host, "cert_id": cert, "enabled": c["enabled"],
                                        "status": "pending_deployment", "zone_id": zone});
@@ -1080,6 +1162,9 @@ async fn dispatch(
             Some(c) => ok(c.clone()),
             None => err(StatusCode::NOT_FOUND, 1001, "certificate not found"),
         },
+        ("DELETE", ["certificates", _]) if i.revoke_fails => {
+            err(StatusCode::INTERNAL_SERVER_ERROR, 0, "internal error")
+        }
         ("DELETE", ["certificates", id]) => match i.origin_certs.get_mut(*id) {
             Some(c) => {
                 c["revoked_at"] = json!("2026-12-11T00:00:00Z");

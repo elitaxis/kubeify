@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames\n           SET cf_id = NULL, state = 'conflict',\n               last_error = 'Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset); add it again if it is this installation''s'\n           WHERE cf_id IS NOT NULL OR create_requested_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "677e7d460210095de33d084f07773c692ed0423a6c814ae2dcfe58542a487542"
+}

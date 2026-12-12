@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_instance\n           SET marker = left(replace(gen_random_uuid()::text, '-', ''), 10)\n           WHERE singleton RETURNING marker",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "marker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_instance",
+            "name": "marker"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "80dbc6eb610edd781af263548e1213c6a74f0f0d183e057f0a0e410a22a1328e"
+}

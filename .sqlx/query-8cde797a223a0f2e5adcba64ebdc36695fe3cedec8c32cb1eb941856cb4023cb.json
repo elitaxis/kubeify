@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at\n           FROM cloudflare_dns_names WHERE hostname = $1",
+  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,\n                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved\n           FROM cloudflare_dns_names WHERE domain_id = ANY ($1) ORDER BY hostname",
   "describe": {
     "columns": [
       {
@@ -222,11 +222,66 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 20,
+        "name": "authority",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "authority"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "adopted_grey",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "adopted_grey"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "proxied_off_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "proxied_off_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "wildcard_overlap",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "wildcard_overlap"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "wildcard_approved",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "wildcard_approved"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "UuidArray"
       ]
     },
     "nullable": [
@@ -249,8 +304,13 @@
       false,
       true,
       false,
+      false,
+      false,
+      false,
+      true,
+      false,
       false
     ]
   },
-  "hash": "3065b9c9e476e825e257a7d7423f07b692e72ff1747531bd0c77e182eb96a447"
+  "hash": "8cde797a223a0f2e5adcba64ebdc36695fe3cedec8c32cb1eb941856cb4023cb"
 }

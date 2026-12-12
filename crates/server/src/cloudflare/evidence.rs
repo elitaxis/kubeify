@@ -27,6 +27,9 @@ use crate::state::AppState;
 
 /// A name's evidence is looked up again this often.
 pub const EVIDENCE_INTERVAL: time::Duration = time::Duration::minutes(10);
+/// Evidence older than this counts for nothing (lookups kept failing:
+/// unknown, Sol S13).
+pub const EVIDENCE_MAX_AGE: time::Duration = time::Duration::minutes(30);
 /// Most lookups per pass (the rest wait for the next one).
 const MAX_LOOKUPS: usize = 200;
 /// Lookups at once.
@@ -78,7 +81,12 @@ pub async fn refresh(state: &AppState) -> Result<bool, CoreError> {
     let known: BTreeMap<String, OffsetDateTime> = db::list_evidence(&mut *conn)
         .await?
         .into_iter()
-        .map(|e| (e.hostname, e.checked_at))
+        .map(|e| {
+            (
+                e.hostname,
+                e.failed_at.map_or(e.checked_at, |f| f.max(e.checked_at)),
+            )
+        })
         .collect();
     drop(conn);
     let now = OffsetDateTime::now_utc();
@@ -94,10 +102,16 @@ pub async fn refresh(state: &AppState) -> Result<bool, CoreError> {
     let mut changed = false;
     for chunk in due.chunks(PARALLEL) {
         let lookups = chunk.iter().map(|h| async move {
-            let resolved = crate::routing::dns::resolve(&crate::routing::dns::probe_name(h)).await;
+            let resolved =
+                crate::routing::dns::resolve_checked(&crate::routing::dns::probe_name(h)).await;
             (h.clone(), resolved)
         });
         for (host, resolved) in futures::future::join_all(lookups).await {
+            let Some(resolved) = resolved else {
+                // Unknown: the last observation stays (and ages out).
+                db::evidence_failed(&state.pool, &host).await?;
+                continue;
+            };
             let shown: Vec<String> = resolved.iter().map(ToString::to_string).collect();
             changed |=
                 db::put_evidence(&state.pool, &host, proxied_by(&cf, &resolved), &shown).await?;
@@ -121,5 +135,24 @@ mod tests {
         assert!(proxied_by(&cf, &[edge]));
         assert!(!proxied_by(&cf, &[edge, origin]), "one direct address");
         assert!(!proxied_by(&cf, &[]), "nothing resolved");
+    }
+
+    /// Sol R2-11: only the resolver's "no such name" is an answer; any
+    /// other failure is unknown.
+    #[test]
+    fn failed_lookups_are_unknown() {
+        use crate::routing::dns::lookup_says_no_name;
+        assert!(lookup_says_no_name(
+            "failed to lookup address information: Name or service not known"
+        ));
+        assert!(lookup_says_no_name(
+            "failed to lookup address information: No address associated with hostname"
+        ));
+        assert!(!lookup_says_no_name(
+            "failed to lookup address information: Temporary failure in name resolution"
+        ));
+        assert!(!lookup_says_no_name(
+            "failed to lookup address information: Name server failure"
+        ));
     }
 }

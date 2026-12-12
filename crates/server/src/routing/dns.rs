@@ -146,6 +146,38 @@ fn join(ips: &[IpAddr]) -> String {
         .join(", ")
 }
 
+/// Resolves `name` (5 s at most), sorted and deduplicated: `Some(list)`
+/// when the resolver answered (an empty list: the name has no address),
+/// `None` when the lookup failed or timed out (unknown, never "no
+/// address": Sol R2-11).
+pub async fn resolve_checked(name: &str) -> Option<Vec<IpAddr>> {
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((name.to_owned(), 443)),
+    )
+    .await;
+    let mut resolved: Vec<IpAddr> = match lookup {
+        Ok(Ok(addrs)) => addrs.map(|a| a.ip()).collect(),
+        Ok(Err(e)) if lookup_says_no_name(&e.to_string()) => Vec::new(),
+        _ => return None,
+    };
+    resolved.sort();
+    resolved.dedup();
+    Some(resolved)
+}
+
+/// Whether a failed lookup is the resolver's definitive answer that the
+/// name has no address (`getaddrinfo`'s `EAI_NONAME`/`EAI_NODATA`), not a
+/// failure to ask (`EAI_AGAIN`, `EAI_FAIL`, ...).
+#[must_use]
+pub fn lookup_says_no_name(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    (e.contains("not known")
+        || e.contains("no address associated")
+        || e.contains("nodename nor servname"))
+        && !e.contains("temporary")
+}
+
 /// Resolves `name` (5 s at most), sorted and deduplicated.
 pub async fn resolve(name: &str) -> Vec<IpAddr> {
     let lookup = tokio::time::timeout(

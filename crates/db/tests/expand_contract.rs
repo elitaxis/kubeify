@@ -229,6 +229,55 @@ async fn previous_release_cloudflare_providers_are_mirrored_until_contract() {
         .await
         .unwrap();
     assert!(conn(kept).await.is_some(), "a managing connection stays");
+    // Sol R2-12: a connection rotated and deleted through this release's
+    // API takes the previous release's provider row along, so the
+    // contract copy never brings it back (or a stale token).
+    let gone = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, credentials) VALUES ($1, 'cf-gone', 'cloudflare', '\\x06')",
+    )
+    .bind(gone)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    {
+        let mut c = db.pool.acquire().await.unwrap();
+        kubeify_db::cloudflare::set_legacy_provider_credentials(&mut c, gone, &[7])
+            .await
+            .unwrap();
+        let creds: Vec<u8> =
+            sqlx::query_scalar("SELECT credentials FROM dns_providers WHERE id = $1")
+                .bind(gone)
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        assert_eq!(creds, [7], "the rotated token reaches the old row");
+        kubeify_db::cloudflare::delete_connection(&mut c, gone)
+            .await
+            .unwrap();
+        kubeify_db::cloudflare::delete_legacy_provider(&mut c, gone)
+            .await
+            .unwrap();
+    }
+    // Opus L-f: a provider the mirror never saw (copied by the contract
+    // itself) never manages DNS either.
+    sqlx::query("ALTER TABLE dns_providers DISABLE TRIGGER kubeify_cloudflare_provider_mirror")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let unseen = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO dns_providers (id, name, kind, credentials) VALUES ($1, 'cf-unseen', 'cloudflare', '\\x08')",
+    )
+    .bind(unseen)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE dns_providers ENABLE TRIGGER kubeify_cloudflare_provider_mirror")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(conn(unseen).await.is_none());
     // One more provider left for the contract.
     let last = uuid::Uuid::now_v7();
     sqlx::query(
@@ -248,6 +297,13 @@ async fn previous_release_cloudflare_providers_are_mirrored_until_contract() {
     .unwrap();
     let (_, _, manage, _) = conn(last).await.expect("kept by the contract");
     assert!(!manage);
+    assert!(
+        conn(gone).await.is_none(),
+        "a deleted connection stays deleted"
+    );
+    let (token, _, manage, _) = conn(unseen).await.expect("copied by the contract");
+    assert_eq!(token, [8]);
+    assert!(!manage, "a copied provider never manages DNS");
     let mirror: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_trigger WHERE tgname = 'kubeify_cloudflare_provider_mirror'",
     )

@@ -1839,6 +1839,59 @@
         }
       }
     },
+    "/api/v1/cloudflare-connections/{id}/proxy-adopted": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Lets the automatic proxy setting apply to names whose DNS-only records\nKubeify adopted (they stay DNS only until switched; audited). The\nconnection's managers.",
+        "operationId": "proxyAdoptedCloudflareNames",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareProxyAdopted"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Switched; records follow within seconds (each name is proxied once Cloudflare checks its origin strictly and its certificate is in place).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cloudflare-connections/{id}/take-over": {
       "post": {
         "tags": [
@@ -1891,6 +1944,88 @@
           },
           "409": {
             "description": "A listed name is not in conflict any more, or its records changed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Sets a zone's own SSL mode to Full (strict): the fix for names that\nwait because the token cannot write Configuration Rules (Sol R2-8). It\naffects every site in the zone, so the zone's name must be typed;\naudited. Needs the token's Zone Settings permission. The connection's\nmanagers.",
+        "operationId": "setCloudflareZoneStrict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Cloudflare zone ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareZoneStrict"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Set; waiting names follow within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneStrictResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection or zone (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The token lacks Zone Settings Edit on the zone, or Cloudflare refused the change.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5127,7 +5262,80 @@
             }
           },
           "409": {
-            "description": "The name is not in conflict.",
+            "description": "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/cloudflare/wildcard-rule": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Applies an explicit wildcard route's SSL Full (strict) rule although\nnames under its base that Kubeify does not manage would get it too\n(Cloudflare's wildcard operator matches every depth; audited, listing\nthem). Names found there later need approval again.",
+        "operationId": "approveDomainCloudflareWildcardRule",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareWildcardRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted; the rule follows within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain or managed wildcard.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The names under the base changed since they were listed (`reason: records_changed`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9326,7 +9534,7 @@
             }
           },
           "409": {
-            "description": "The name is not in conflict.",
+            "description": "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9358,6 +9566,57 @@
           },
           "403": {
             "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/reset-ownership": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Gives this installation a new marker and forgets every Cloudflare\nobject ID it stored (Opus L-e): for a database cloned from another\ninstallation (a staging copy of production), so it never changes or\ndeletes the original's records, rules, certificates or custom\nhostnames. A restore of the same installation does not need it.\nInstance admins; audited.",
+        "operationId": "resetCloudflareOwnership",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareOwnershipResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reset; Kubeify starts over and treats what it finds at Cloudflare as someone else's.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareOwnershipReset"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -14025,7 +14284,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`), and\nwhile Kubeify is still removing its objects at Cloudflare — DNS\nrecords, SSL rules and certificates for its names, customer domains of\nits deleted projects and their zones' setup (`reason:\ncloudflare_cleanup`, the detail lists which).",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`), and\nwhile Kubeify is still removing its objects at Cloudflare — DNS\nrecords, SSL rules and certificates for its names, customer domains of\nits deleted projects and their zones' setup (`reason:\ncloudflare_cleanup`, the detail lists which; `leave_at_cloudflare`\nleaves the DNS records, rules and certificates there when their removal\ncannot finish, never customer domains).",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -28620,9 +28879,16 @@
           "authenticated_origin_pulls",
           "origin_pull_certificate",
           "records",
-          "conflicts"
+          "conflicts",
+          "adopted_dns_only",
+          "wildcard_overlap",
+          "wildcard_approved"
         ],
         "properties": {
+          "adopted_dns_only": {
+            "type": "boolean",
+            "description": "Kubeify adopted DNS-only records here and keeps them DNS only\nunder `auto` until the owner switches the proxy on (`POST\n…/cloudflare-connections/{id}/proxy-adopted`)."
+          },
           "authenticated_origin_pulls": {
             "type": "boolean",
             "description": "Cloudflare authenticates itself to the servers for it\n(Authenticated Origin Pulls on in the zone, name proxied)."
@@ -28691,7 +28957,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`pending`, `ok`, `waiting` (an ordering step: SSL rule or\ncertificate first; a name meant to be proxied is not published\nuntil then), `conflict` (records Kubeify did not create: take them\nover), `missing_permission` (the token lacks a permission, named in\n`detail`), `error`, `released` (Kubeify no longer manages the\nrecord: it stays at Cloudflare as it is; observed only)."
+            "description": "`pending`, `ok`, `waiting` (an ordering step: SSL rule or\ncertificate first; a name meant to be proxied is not published\nuntil then), `blocked` (meant to be proxied, and only the owner can\nunblock it: the zone is not active yet, Cloudflare cannot be made to\ncheck the origin's certificate, or a wildcard rule needs approval;\n`detail` names the fix), `conflict` (records Kubeify did not\ncreate: take them over), `missing_permission` (the token lacks a\npermission, named in `detail`), `error`, `released` (Kubeify no\nlonger manages the record: it stays at Cloudflare as it is;\nobserved only)."
           },
           "synced_at": {
             "type": [
@@ -28706,6 +28972,20 @@
               "null"
             ],
             "description": "A caveat worth showing next to the name (e.g. what the shared\norigin-pull certificate means for IP allowlists and rate limits)."
+          },
+          "wildcard_approved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The overlapping names an admin accepted."
+          },
+          "wildcard_overlap": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "An explicit wildcard route: names under its base Kubeify does not\nmanage, which its SSL rule would also cover (they wait for an admin\nto accept them, `POST /domains/{id}/cloudflare/wildcard-rule`)."
           },
           "zone": {
             "type": "string",
@@ -28875,6 +29155,56 @@
           }
         }
       },
+      "CloudflareOwnershipReset": {
+        "type": "object",
+        "description": "What a reset forgot.",
+        "required": [
+          "names",
+          "zones",
+          "certificates",
+          "custom_hostnames"
+        ],
+        "properties": {
+          "certificates": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Origin CA certificates Kubeify no longer revokes.",
+            "minimum": 0
+          },
+          "custom_hostnames": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains whose Cloudflare objects were forgotten (now\nconflicts).",
+            "minimum": 0
+          },
+          "names": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Managed names forgotten (their records stay at Cloudflare).",
+            "minimum": 0
+          },
+          "zones": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Zones whose rules and client certificates were forgotten.",
+            "minimum": 0
+          }
+        }
+      },
+      "CloudflareOwnershipResetRequest": {
+        "type": "object",
+        "description": "Reset this installation's Cloudflare ownership.",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "`reset cloudflare ownership`, typed to confirm."
+          }
+        },
+        "additionalProperties": false
+      },
       "CloudflarePermission": {
         "type": "object",
         "description": "A permission the token needs.",
@@ -28901,6 +29231,23 @@
           }
         }
       },
+      "CloudflareProxyAdopted": {
+        "type": "object",
+        "description": "Switch adopted DNS-only names to the automatic proxy.",
+        "required": [
+          "hostnames"
+        ],
+        "properties": {
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names shown (`adopted[].hostname`)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CloudflareProxyChoice": {
         "type": "string",
         "description": "Cloudflare's proxy for a name whose record Kubeify manages.",
@@ -28922,7 +29269,8 @@
         "type": "object",
         "description": "Take over the records at a name that Kubeify did not create.",
         "required": [
-          "hostname"
+          "hostname",
+          "record_ids"
         ],
         "properties": {
           "hostname": {
@@ -28930,14 +29278,33 @@
             "description": "The managed name in conflict (a domain's name or its www alias)."
           },
           "record_ids": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "The IDs of the records shown (`conflicts[].id`). Exactly these are\ntaken over, once; records found later at the name are a conflict\nagain. Omitted: the records listed now."
+            "description": "The IDs of the records shown (`conflicts[].id`): exactly the\nrecords listed now, or `409` (\"look again\"; Sol R2-9). Exactly\nthese are taken over, once; records found later at the name are a\nconflict again."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareTakeOverName": {
+        "type": "object",
+        "description": "One name of a zone take-over, with the records shown for it.",
+        "required": [
+          "hostname",
+          "record_ids"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "The name in conflict."
+          },
+          "record_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The IDs of the records shown for it (`conflicts[].id`)."
           }
         },
         "additionalProperties": false
@@ -28967,6 +29334,28 @@
             "description": "Opens the \"create user API token\" form, pre-filled (all zones of\nall accounts; narrow it there if you like)."
           }
         }
+      },
+      "CloudflareWildcardRule": {
+        "type": "object",
+        "description": "Accept an explicit wildcard route's SSL rule over names Kubeify does\nnot manage.",
+        "required": [
+          "hostname",
+          "names"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "The wildcard (`*.x.example.com`)."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names shown (`wildcard_overlap`): exactly those listed now, or\n`409` (look again)."
+          }
+        },
+        "additionalProperties": false
       },
       "CloudflareZone": {
         "type": "object",
@@ -29015,9 +29404,17 @@
         "type": "object",
         "description": "The conflicts in a connection's zones.",
         "required": [
-          "names"
+          "names",
+          "adopted"
         ],
         "properties": {
+          "adopted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "Names whose DNS-only records Kubeify adopted and keeps DNS only\n(\"DNS only – adopted, switch to proxied?\")."
+          },
           "names": {
             "type": "array",
             "items": {
@@ -29036,7 +29433,10 @@
           "authenticated_origin_pulls",
           "origin_pull_certificate",
           "ssl_rules",
-          "ssl_rule_hosts"
+          "ssl_rule_hosts",
+          "ssl_overrides",
+          "strict_blocked",
+          "zone_id"
         ],
         "properties": {
           "authenticated_origin_pulls": {
@@ -29066,6 +29466,10 @@
             ],
             "description": "The zone's own SSL mode, as last read."
           },
+          "ssl_overrides": {
+            "type": "string",
+            "description": "Other configuration rules set the SSL mode: `some`, `none`,\n`unknown` (they cannot be read without the Config Rules permission)."
+          },
           "ssl_rule_hosts": {
             "type": "array",
             "items": {
@@ -29084,6 +29488,60 @@
             ],
             "description": "Why."
           },
+          "ssl_rules_verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kubeify last confirmed its SSL rules at Cloudflare (read back,\nafter every other rule setting the SSL mode; RFC 3339)."
+          },
+          "strict_blocked": {
+            "type": "boolean",
+            "description": "Names meant to be proxied wait because the token cannot write\nConfiguration Rules and the zone is not Full (strict): add the\npermission, or set the zone's SSL mode (`POST\n…/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict`)."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone."
+          },
+          "zone_id": {
+            "type": "string",
+            "description": "Cloudflare's zone ID."
+          },
+          "zone_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The zone's status at Cloudflare when Kubeify last read it (`active`,\n`pending`, `paused`, ...); nothing meant to be proxied is published\nin a zone that is not active."
+          }
+        }
+      },
+      "CloudflareZoneStrict": {
+        "type": "object",
+        "description": "Set a zone's own SSL mode to Full (strict).",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The zone's name, typed to confirm (it changes the SSL mode of every\nsite in the zone)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareZoneStrictResult": {
+        "type": "object",
+        "description": "The zone's SSL mode after the change.",
+        "required": [
+          "zone",
+          "ssl_mode"
+        ],
+        "properties": {
+          "ssl_mode": {
+            "type": "string",
+            "description": "Its SSL mode now, as Cloudflare answered."
+          },
           "zone": {
             "type": "string",
             "description": "Zone."
@@ -29095,15 +29553,15 @@
         "description": "Take over every conflict in one zone of a connection.",
         "required": [
           "zone",
-          "hostnames"
+          "names"
         ],
         "properties": {
-          "hostnames": {
+          "names": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/CloudflareTakeOverName"
             },
-            "description": "The names shown (`hostname` of each conflict listed by `GET`): only\nthose are taken over, with the records listed for them then."
+            "description": "The names shown, each with the IDs of the records shown for it:\nonly those are taken over, and only while each name's conflict\nstill lists exactly those records (else `409`, nothing taken over)."
           },
           "zone": {
             "type": "string",
@@ -31954,6 +32412,10 @@
           "confirm": {
             "type": "string",
             "description": "Must equal the org's slug."
+          },
+          "leave_at_cloudflare": {
+            "type": "boolean",
+            "description": "Delete although Kubeify still keeps DNS records, SSL rules,\norigin-pull or Origin CA certificates at Cloudflare for the org\n(when their cleanup cannot finish: the token was revoked, the zone\nis gone): they stay at Cloudflare as they are, listed in the `409`\nbefore and in the audit entry, and Kubeify forgets them. Never\ncovers customer domains."
           },
           "new_default_org_id": {
             "type": [

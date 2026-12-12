@@ -59,6 +59,18 @@ pub struct DnsName {
     pub created_at: OffsetDateTime,
     /// Updated.
     pub updated_at: OffsetDateTime,
+    /// Kubeify's last look at the name's records found nothing it does
+    /// not own: its SSL rule and origin-pull association may be written.
+    pub authority: bool,
+    /// Kubeify adopted DNS-only records here: `auto` keeps them DNS only.
+    pub adopted_grey: bool,
+    /// When Cloudflare stopped proxying it.
+    pub proxied_off_at: Option<OffsetDateTime>,
+    /// Names under an explicit wildcard route's base Kubeify does not
+    /// manage (Cloudflare's wildcard operator would match them too).
+    pub wildcard_overlap: Value,
+    /// The overlapping names an admin accepted ("apply anyway").
+    pub wildcard_approved: Value,
 }
 
 /// What the reconciler wants for a name.
@@ -92,7 +104,8 @@ pub async fn list_names<'e>(e: impl PgExecutor<'e>) -> Result<Vec<DnsName>, DbEr
         DnsName,
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
-                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at
+                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
            FROM cloudflare_dns_names ORDER BY hostname"#
     )
     .fetch_all(e)
@@ -108,7 +121,8 @@ pub async fn get_name<'e>(
         DnsName,
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
-                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at
+                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
            FROM cloudflare_dns_names WHERE hostname = $1"#,
         hostname
     )
@@ -125,7 +139,8 @@ pub async fn names_for_domains<'e>(
         DnsName,
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
-                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at
+                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
            FROM cloudflare_dns_names WHERE domain_id = ANY ($1) ORDER BY hostname"#,
         domains
     )
@@ -153,6 +168,9 @@ pub async fn upsert_wanted<'e>(
                connection_id = EXCLUDED.connection_id, zone_id = EXCLUDED.zone_id,
                zone_name = EXCLUDED.zone_name, proxied = EXCLUDED.proxied,
                desired = EXCLUDED.desired, cert_mode = EXCLUDED.cert_mode,
+               authority = cloudflare_dns_names.authority
+                   AND cloudflare_dns_names.connection_id = EXCLUDED.connection_id
+                   AND cloudflare_dns_names.zone_id = EXCLUDED.zone_id,
                state = CASE
                    WHEN cloudflare_dns_names.state = 'released'
                      OR cloudflare_dns_names.proxied IS DISTINCT FROM EXCLUDED.proxied
@@ -210,6 +228,11 @@ pub async fn upsert_wanted<'e>(
             synced_at: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            authority: false,
+            adopted_grey: false,
+            proxied_off_at: None,
+            wildcard_overlap: Value::Null,
+            wildcard_approved: Value::Null,
         },
         r.changed,
     ))
@@ -232,6 +255,12 @@ pub struct Synced<'a> {
     pub consume_take_over: bool,
     /// Records adopted or taken over that were proxied: keep them so.
     pub keep_proxied: bool,
+    /// Whether Kubeify has authority over the name's records now (None:
+    /// unchanged, e.g. Cloudflare could not be read).
+    pub authority: Option<bool>,
+    /// DNS-only records were adopted under `auto`: they stay DNS only
+    /// until the owner switches the proxy on.
+    pub adopted_grey: bool,
 }
 
 /// Stores a sync's outcome. Returns whether `proxied_live` changed.
@@ -246,9 +275,16 @@ pub async fn record_sync<'e>(
            SET state = $2, detail = $3, records = $4, proxied_live = $5, conflicts = $6,
                take_over_ids = CASE WHEN $7 THEN '[]'::jsonb ELSE take_over_ids END,
                keep_proxied = keep_proxied OR $8,
+               adopted_grey = adopted_grey OR $10,
                -- An adopted or taken-over proxied record is meant to stay
-               -- proxied from now on (the next pass wants it so too).
-               proxied = proxied OR $8,
+               -- proxied from now on (the next pass wants it so too); an
+               -- adopted DNS-only one stays DNS only under `auto`.
+               proxied = CASE WHEN $10 THEN FALSE ELSE proxied OR $8 END,
+               authority = COALESCE($9, authority),
+               proxied_off_at = CASE
+                   WHEN $5 THEN NULL
+                   WHEN proxied_live THEN now()
+                   ELSE proxied_off_at END,
                synced_at = now()
            WHERE hostname = $1
            RETURNING (SELECT proxied_live FROM prev) IS DISTINCT FROM $5 AS "changed!""#,
@@ -260,6 +296,8 @@ pub async fn record_sync<'e>(
         s.conflicts,
         s.consume_take_over,
         s.keep_proxied,
+        s.authority,
+        s.adopted_grey,
     )
     .fetch_optional(e)
     .await?
@@ -287,17 +325,26 @@ pub async fn set_state<'e>(
 
 /// Approves taking over exactly the records `ids` at a name (one-shot:
 /// the next successful sync consumes it; records found later are a
-/// conflict again), and asks for a new sync.
+/// conflict again), and asks for a new sync. Only when `ids` are exactly
+/// the records the name's conflict lists now (the ones the admin was
+/// shown, Sol R2-9): checked in the same statement, so a conflict the
+/// reconciler refreshed meanwhile makes it return `false`.
 pub async fn set_take_over<'e>(
     e: impl PgExecutor<'e>,
     hostname: &str,
-    ids: &Value,
+    ids: &[String],
 ) -> Result<bool, DbError> {
+    let mut sorted = ids.to_vec();
+    sorted.sort();
+    sorted.dedup();
     Ok(sqlx::query!(
-        r#"UPDATE cloudflare_dns_names SET take_over_ids = $2, state = 'pending', updated_at = now()
-           WHERE hostname = $1 AND state = 'conflict'"#,
+        r#"UPDATE cloudflare_dns_names
+           SET take_over_ids = to_jsonb($2::text[]), state = 'pending', updated_at = now()
+           WHERE hostname = $1 AND state = 'conflict'
+             AND COALESCE((SELECT array_agg(DISTINCT x ->> 'id' ORDER BY x ->> 'id')
+                           FROM jsonb_array_elements(conflicts) x), '{}') = $2::text[]"#,
         hostname,
-        ids
+        &sorted
     )
     .execute(e)
     .await?
@@ -317,7 +364,7 @@ pub async fn release_name<'e>(
     sqlx::query!(
         r#"UPDATE cloudflare_dns_names
            SET state = 'released', detail = $2, proxied = proxied_live, take_over_ids = '[]',
-               updated_at = now()
+               authority = FALSE, updated_at = now()
            WHERE hostname = $1"#,
         hostname,
         detail
@@ -411,6 +458,20 @@ pub struct ZoneState {
     pub aop_certs: Value,
     /// Per-hostname association state (`{"host": "active" | ...}`).
     pub aop_hosts: Value,
+    /// Last time Kubeify read the zone's rules and found its SSL rules in
+    /// place, after every other rule setting the SSL mode.
+    pub rules_verified_at: Option<OffsetDateTime>,
+    /// Other rules set the SSL mode: `some`, `none`, `unknown`.
+    pub ssl_overrides: String,
+    /// The zone's status at Cloudflare as last read (`active`, `pending`, ...).
+    pub zone_status: Option<String>,
+    /// When it was read.
+    pub zone_status_at: Option<OffsetDateTime>,
+    /// Names wait because Kubeify cannot write SSL rules and the zone is
+    /// not Full (strict).
+    pub strict_blocked: bool,
+    /// Names wait because the zone is not active at Cloudflare yet.
+    pub inactive_blocked: bool,
 }
 
 /// Every zone's state.
@@ -419,7 +480,8 @@ pub async fn list_zone_states<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ZoneStat
         ZoneState,
         r#"SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,
                   rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca,
-                  aop_certs, aop_hosts
+                  aop_certs, aop_hosts, rules_verified_at, ssl_overrides, zone_status,
+                  zone_status_at, strict_blocked, inactive_blocked
            FROM cloudflare_zone_state ORDER BY zone_name, connection_id"#
     )
     .fetch_all(e)
@@ -432,13 +494,17 @@ pub async fn put_zone_state<'e>(e: impl PgExecutor<'e>, z: &ZoneState) -> Result
         r#"INSERT INTO cloudflare_zone_state
                (zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,
                 rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca, aop_certs,
-                aop_hosts)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13, $14, $15)
+                aop_hosts, rules_verified_at, ssl_overrides, zone_status, zone_status_at,
+                strict_blocked, inactive_blocked)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13, $14, $15, $16,
+                   $17, $18, $19, $20, $21)
            ON CONFLICT (zone_id, connection_id) DO UPDATE
            SET zone_name = $3, aop = $4, aop_detail = $5, ssl_mode = $6,
                ruleset_id = $7, rules = $8, rules_state = $9, rules_detail = $10,
                updated_at = now(), refreshed_at = $11, aop_mode = $12, aop_ca = $13,
-               aop_certs = $14, aop_hosts = $15"#,
+               aop_certs = $14, aop_hosts = $15, rules_verified_at = $16, ssl_overrides = $17,
+               zone_status = $18, zone_status_at = $19, strict_blocked = $20,
+               inactive_blocked = $21"#,
         z.zone_id,
         z.connection_id,
         z.zone_name,
@@ -454,6 +520,12 @@ pub async fn put_zone_state<'e>(e: impl PgExecutor<'e>, z: &ZoneState) -> Result
         z.aop_ca,
         z.aop_certs,
         z.aop_hosts,
+        z.rules_verified_at,
+        z.ssl_overrides,
+        z.zone_status,
+        z.zone_status_at,
+        z.strict_blocked,
+        z.inactive_blocked,
     )
     .execute(e)
     .await?;
@@ -681,13 +753,15 @@ pub struct Evidence {
     pub resolved: Vec<String>,
     /// When.
     pub checked_at: OffsetDateTime,
+    /// The last lookup failed then (the observation above is older).
+    pub failed_at: Option<OffsetDateTime>,
 }
 
 /// Every name's evidence.
 pub async fn list_evidence<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Evidence>, DbError> {
     Ok(sqlx::query_as!(
         Evidence,
-        "SELECT hostname, proxied, resolved, checked_at FROM cloudflare_name_evidence ORDER BY hostname"
+        "SELECT hostname, proxied, resolved, checked_at, failed_at FROM cloudflare_name_evidence ORDER BY hostname"
     )
     .fetch_all(e)
     .await?)
@@ -706,7 +780,7 @@ pub async fn put_evidence<'e>(
            INSERT INTO cloudflare_name_evidence (hostname, proxied, resolved, checked_at)
            VALUES ($1, $2, $3, now())
            ON CONFLICT (hostname) DO UPDATE
-           SET proxied = $2, resolved = $3, checked_at = now()
+           SET proxied = $2, resolved = $3, checked_at = now(), failed_at = NULL
            RETURNING (SELECT proxied FROM prev) IS DISTINCT FROM $2 AS "changed!""#,
         hostname,
         proxied,
@@ -714,6 +788,20 @@ pub async fn put_evidence<'e>(
     )
     .fetch_one(e)
     .await?)
+}
+
+/// Notes that a name's lookup failed (unknown: what was observed before
+/// stays, with its time, and ages out).
+pub async fn evidence_failed<'e>(e: impl PgExecutor<'e>, hostname: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO cloudflare_name_evidence (hostname, proxied, checked_at, failed_at)
+           VALUES ($1, FALSE, '-infinity', now())
+           ON CONFLICT (hostname) DO UPDATE SET failed_at = now()"#,
+        hostname
+    )
+    .execute(e)
+    .await?;
+    Ok(())
 }
 
 /// Forgets the evidence of names not in `keep`.
@@ -836,4 +924,212 @@ pub async fn org_has_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Resul
     )
     .fetch_one(&mut *conn)
     .await?)
+}
+
+// ------------------------------------------------------------- wildcards
+
+/// Stores what an explicit wildcard route's base holds that Kubeify does
+/// not manage (`[]`: nothing).
+pub async fn set_wildcard_overlap<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+    names: &Value,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE cloudflare_dns_names SET wildcard_overlap = $2 WHERE hostname = $1",
+        hostname,
+        names
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Accepts the wildcard SSL rule over the names shown (`names`, exactly
+/// the overlap stored now; else `false`: look again).
+pub async fn approve_wildcard<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+    names: &[String],
+) -> Result<bool, DbError> {
+    let mut sorted = names.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    Ok(sqlx::query!(
+        r#"UPDATE cloudflare_dns_names
+           SET wildcard_approved = to_jsonb($2::text[]), state = 'pending', updated_at = now()
+           WHERE hostname = $1
+             AND jsonb_typeof(wildcard_overlap) = 'array'
+             AND COALESCE((SELECT array_agg(DISTINCT x ORDER BY x)
+                           FROM jsonb_array_elements_text(
+                               CASE WHEN jsonb_typeof(wildcard_overlap) = 'array'
+                                    THEN wildcard_overlap ELSE '[]'::jsonb END) x),
+                          '{}') = $2::text[]
+             AND cardinality($2::text[]) > 0"#,
+        hostname,
+        &sorted
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Lets `auto` proxy names whose DNS-only records Kubeify adopted (the
+/// owner switched them). Returns the names changed.
+pub async fn proxy_adopted<'e>(
+    e: impl PgExecutor<'e>,
+    connection: Uuid,
+    hostnames: &[String],
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"UPDATE cloudflare_dns_names
+           SET adopted_grey = FALSE, state = 'pending', updated_at = now()
+           WHERE connection_id = $1 AND hostname = ANY ($2) AND adopted_grey
+             AND state <> 'released'
+           RETURNING hostname"#,
+        connection,
+        hostnames
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+// -------------------------------------------------- forgetting (escape hatch)
+
+/// What Kubeify keeps at Cloudflare for an org's names and through its
+/// connections (what deleting the org with `leave_at_cloudflare` leaves).
+pub async fn org_objects(
+    conn: &mut sqlx::PgConnection,
+    org: OrgId,
+) -> Result<ConnectionObjects, DbError> {
+    let names = sqlx::query!(
+        r#"SELECT hostname, state, records FROM cloudflare_dns_names
+           WHERE org_id = $1 ORDER BY hostname"#,
+        org as OrgId
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let zones = sqlx::query_scalar!(
+        r#"SELECT z.zone_name FROM cloudflare_zone_state z
+           JOIN cloudflare_connections c ON c.id = z.connection_id
+           WHERE c.org_id = $1
+             AND (jsonb_array_length(z.rules) > 0 OR jsonb_array_length(z.aop_certs) > 0)
+           ORDER BY z.zone_name"#,
+        org as OrgId
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let certificates = sqlx::query_scalar!(
+        r#"SELECT name FROM certificates
+           WHERE org_id = $1 AND source = 'origin_ca' AND cloudflare_cert_id IS NOT NULL
+           ORDER BY name"#,
+        org as OrgId
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = ConnectionObjects {
+        zones,
+        certificates,
+        ..ConnectionObjects::default()
+    };
+    for n in names {
+        if n.state == "released" {
+            out.released.push(n.hostname);
+        } else if n.records.as_array().is_some_and(|a| !a.is_empty()) {
+            out.names.push(n.hostname);
+        }
+    }
+    Ok(out)
+}
+
+/// Forgets what Kubeify keeps at Cloudflare for an org (the objects stay
+/// there as they are; an explicit, audited choice).
+pub async fn forget_org_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM cloudflare_dns_names WHERE org_id = $1",
+        org as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"DELETE FROM cloudflare_zone_state z USING cloudflare_connections c
+           WHERE c.id = z.connection_id AND c.org_id = $1"#,
+        org as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE certificates SET cloudflare_cert_id = NULL
+           WHERE org_id = $1 AND source = 'origin_ca'"#,
+        org as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// What resetting the installation's Cloudflare ownership forgot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnershipReset {
+    /// The new marker.
+    pub marker: String,
+    /// Managed names forgotten.
+    pub names: u64,
+    /// Zones whose rules and client certificates were forgotten.
+    pub zones: u64,
+    /// Origin CA certificates no longer revoked by Kubeify.
+    pub certificates: u64,
+    /// Customer domains whose Cloudflare IDs were forgotten (now conflicts).
+    pub custom_hostnames: u64,
+}
+
+/// Gives this installation a new marker and forgets every Cloudflare
+/// object ID it stored (a database cloned from another installation, Opus
+/// L-e): the copied installation's records, rules, client certificates,
+/// Origin CA certificates, custom hostnames and fallback origins are never
+/// changed or deleted from here; Kubeify starts over and treats what it
+/// finds as someone else's.
+pub async fn reset_ownership(conn: &mut sqlx::PgConnection) -> Result<OwnershipReset, DbError> {
+    let marker = sqlx::query_scalar!(
+        r#"UPDATE cloudflare_instance
+           SET marker = left(replace(gen_random_uuid()::text, '-', ''), 10)
+           WHERE singleton RETURNING marker"#
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let names = sqlx::query!("DELETE FROM cloudflare_dns_names")
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    let zones = sqlx::query!("DELETE FROM cloudflare_zone_state")
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    let certificates = sqlx::query!(
+        r#"UPDATE certificates SET cloudflare_cert_id = NULL
+           WHERE source = 'origin_ca' AND cloudflare_cert_id IS NOT NULL"#
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let custom_hostnames = sqlx::query!(
+        r#"UPDATE custom_hostnames
+           SET cf_id = NULL, state = 'conflict',
+               last_error = 'Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset); add it again if it is this installation''s'
+           WHERE cf_id IS NOT NULL OR create_requested_at IS NOT NULL"#
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    sqlx::query!("UPDATE cloudflare_saas_zones SET fallback_set = FALSE, ssl_full_rule = FALSE")
+        .execute(&mut *conn)
+        .await?;
+    Ok(OwnershipReset {
+        marker,
+        names,
+        zones,
+        certificates,
+        custom_hostnames,
+    })
 }
