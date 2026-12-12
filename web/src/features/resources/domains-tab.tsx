@@ -16,7 +16,15 @@ import { Status, type Tone } from "@/components/ui/status"
 import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
-import { ManagedNameStatus, ProxyAdoptedButton, TakeOverButton, WildcardRuleButton, recordsText } from "@/features/cloudflare/managed-dns"
+import {
+  ManagedNameStatus,
+  OriginPullTakeOverButton,
+  ProxyAdoptedButton,
+  TakeOverButton,
+  WildcardRuleButton,
+  recordsText,
+  unapprovedOverlap,
+} from "@/features/cloudflare/managed-dns"
 import { PROXY_OPTIONS, type ProxyChoice } from "@/features/cloudflare/types"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
@@ -669,13 +677,27 @@ function DomainDialog({
           <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
             <p>
               {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
+              {n.ssl_strict_rule && n.proxied_live ? " Kubeify keeps its SSL Full (strict) rule for this live name meanwhile." : ""}
             </p>
             <TakeOverButton name={n} onDone={onSaved} />
           </Notice>
-        ) : n.state === "blocked" && n.wildcard_overlap.length > 0 ? (
-          <Notice key={n.hostname} tone="warning" title={`${n.hostname}’s SSL rule would cover names Kubeify doesn’t manage`}>
-            <p>{n.detail}</p>
+        ) : unapprovedOverlap(n).length > 0 ? (
+          <Notice
+            key={n.hostname}
+            tone="warning"
+            title={n.ssl_strict_rule ? `${n.hostname}’s SSL rule also covers names Kubeify doesn’t manage` : `${n.hostname}’s SSL rule would cover names Kubeify doesn’t manage`}
+          >
+            <p>
+              {n.ssl_strict_rule
+                ? `Kubeify keeps the rule (the site is live): ${unapprovedOverlap(n).join(", ")} get SSL Full (strict) too. Accept them, or move them out from under ${n.hostname.slice(2)}.`
+                : n.detail}
+            </p>
             <WildcardRuleButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.trust_conflict ? (
+          <Notice key={n.hostname} tone="warning" title={`${n.hostname} uses another origin-pull certificate`}>
+            <p>{n.trust_conflict}</p>
+            <OriginPullTakeOverButton name={n} onDone={onSaved} />
           </Notice>
         ) : n.adopted_dns_only ? (
           <Notice key={n.hostname} tone="idle" title={`${n.hostname} stays DNS only (adopted)`}>

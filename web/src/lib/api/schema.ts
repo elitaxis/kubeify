@@ -1757,6 +1757,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domains/{domain_id}/cloudflare/origin-pull-take-over": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lets Kubeify take over a name's per-hostname origin-pull association
+         *     that uses someone else's client certificate (Sol H4): Kubeify then
+         *     associates its own, and its servers require it again. Whoever relied
+         *     on the other certificate for this name loses it there. Explicit and
+         *     audited; one-shot (an association changed since it was shown is left
+         *     alone and needs approval again).
+         */
+        post: operations["takeOverDomainCloudflareOriginPull"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/domains/{domain_id}/cloudflare/take-over": {
         parameters: {
             query?: never;
@@ -8482,6 +8506,8 @@ export interface components {
              * @description The domain it belongs to (domains, www aliases, database domains).
              */
             domain_id?: string | null;
+            /** @description That certificate's ID (send it to take the association over). */
+            foreign_origin_pull_certificate?: string | null;
             /** @description Host name (`*.base` for the generated names' wildcard). */
             hostname: string;
             /**
@@ -8519,6 +8545,14 @@ export interface components {
             state: string;
             /** @description Last sync with Cloudflare (RFC 3339). */
             synced_at?: string | null;
+            /**
+             * @description A trust conflict (Sol H4): the name has someone else's
+             *     per-hostname origin-pull certificate at Cloudflare, so its servers
+             *     require no client certificate for it. Remove that association in
+             *     Cloudflare, or let Kubeify take it over (`POST
+             *     /domains/{id}/cloudflare/origin-pull-take-over`).
+             */
+            trust_conflict?: string | null;
             /**
              * @description A caveat worth showing next to the name (e.g. what the shared
              *     origin-pull certificate means for IP allowlists and rate limits).
@@ -8598,6 +8632,19 @@ export interface components {
             org_id: string;
             /** @description Its name. */
             org_name: string;
+        };
+        /**
+         * @description Replace someone else's origin-pull association of a name with
+         *     Kubeify's.
+         */
+        CloudflareOriginPullTakeOver: {
+            /**
+             * @description The other certificate's ID shown (`foreign_origin_pull_certificate`):
+             *     exactly that association is replaced, or `409` (look again).
+             */
+            certificate_id: string;
+            /** @description The name (`hostname` of the domain's Cloudflare state). */
+            hostname: string;
         };
         /** @description What a reset forgot. */
         CloudflareOwnershipReset: {
@@ -8728,6 +8775,11 @@ export interface components {
             id?: string;
             /** @description Zone name. */
             name: string;
+            /**
+             * @description Cloudflare is paused for the zone (it serves the records DNS only,
+             *     whatever their proxy status: Sol H2).
+             */
+            paused?: boolean;
             /** @description Plan name. */
             plan?: string;
             /** @description `active`, `pending`, ... */
@@ -9867,6 +9919,23 @@ export interface components {
              */
             number: number;
         };
+        /** @description A custom hostname a conflict found, as Cloudflare reported it. */
+        CustomHostnameCandidate: {
+            /** @description Certificate validation (`http` or `txt`). */
+            certificate_validation?: string | null;
+            /** @description When Cloudflare created it. */
+            created_at?: string | null;
+            /** @description Its custom origin (this app's would be the origin domain). */
+            custom_origin_server?: string | null;
+            /** @description Its custom origin SNI (Kubeify never sets one). */
+            custom_origin_sni?: string | null;
+            /** @description Cloudflare's ID. */
+            id?: string | null;
+            /** @description Minimum TLS version (Kubeify asks for 1.2). */
+            min_tls_version?: string | null;
+            /** @description Cloudflare's status. */
+            status?: string | null;
+        };
         /** @description A customer domain's end-to-end check. */
         CustomHostnameCheck: {
             /** @description Last check. */
@@ -9893,8 +9962,13 @@ export interface components {
             /** @description Failing since. */
             failing_since?: string | null;
         };
-        /** @description A customer domain's conflict. */
+        /**
+         * @description A customer domain's conflict: Cloudflare has a custom hostname of the
+         *     name whose ID Cloudflare never returned to Kubeify's own create, so only
+         *     the owner can say whether it is the app's (Sol H5).
+         */
         CustomHostnameConflict: {
+            candidate?: components["schemas"]["CustomHostnameCandidate"] | null;
             /**
              * @description Cloudflare's ID of the custom hostname found: what "This is ours"
              *     adopts (send it back to confirm).
@@ -9902,9 +9976,16 @@ export interface components {
             cloudflare_id?: string | null;
             /**
              * @description `existing` (Cloudflare had it before Kubeify asked) or `unproven`
-             *     (found after an unclear create, not matching it exactly).
+             *     (found after a create of Kubeify's that got no clear answer, or was
+             *     refused as a duplicate).
              */
             reason: string;
+            /**
+             * @description `true`: the customer domain is being removed (state `deleting`):
+             *     "This is ours" removes the custom hostname found at Cloudflare,
+             *     "Not ours" forgets the customer domain here.
+             */
+            removal: boolean;
         };
         /** @description A resource's customer domains. */
         CustomHostnameList: {
@@ -19506,6 +19587,7 @@ export type SchemaCloudflareIpRanges = components['schemas']['CloudflareIpRanges
 export type SchemaCloudflareMissingZone = components['schemas']['CloudflareMissingZone'];
 export type SchemaCloudflareOnly = components['schemas']['CloudflareOnly'];
 export type SchemaCloudflareOrgNamesNotice = components['schemas']['CloudflareOrgNamesNotice'];
+export type SchemaCloudflareOriginPullTakeOver = components['schemas']['CloudflareOriginPullTakeOver'];
 export type SchemaCloudflareOwnershipReset = components['schemas']['CloudflareOwnershipReset'];
 export type SchemaCloudflareOwnershipResetRequest = components['schemas']['CloudflareOwnershipResetRequest'];
 export type SchemaCloudflarePermission = components['schemas']['CloudflarePermission'];
@@ -19575,6 +19657,7 @@ export type SchemaCronRunList = components['schemas']['CronRunList'];
 export type SchemaCronRunLogs = components['schemas']['CronRunLogs'];
 export type SchemaCronRunView = components['schemas']['CronRunView'];
 export type SchemaCurrentReleaseView = components['schemas']['CurrentReleaseView'];
+export type SchemaCustomHostnameCandidate = components['schemas']['CustomHostnameCandidate'];
 export type SchemaCustomHostnameCheck = components['schemas']['CustomHostnameCheck'];
 export type SchemaCustomHostnameCleanup = components['schemas']['CustomHostnameCleanup'];
 export type SchemaCustomHostnameConflict = components['schemas']['CustomHostnameConflict'];
@@ -22999,7 +23082,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Adopted (`ours`). */
+            /** @description Adopted (`ours`; for a customer domain being removed: removed at Cloudflare next). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -24083,6 +24166,60 @@ export interface operations {
             };
             /** @description No such domain (or no access). */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    takeOverDomainCloudflareOriginPull: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudflareOriginPullTakeOver"];
+            };
+        };
+        responses: {
+            /** @description Approved; Kubeify replaces the association within seconds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain or managed name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name has no such association any more (`reason: records_changed`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -27404,7 +27541,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A customer domain operation is talking to Cloudflare right now (`reason: operation_running`); nothing changed, try again in a few minutes. */
+            /** @description A Cloudflare pass or a customer domain operation is talking to Cloudflare right now (`reason: operation_running`; the reset waits up to 20 s for passes); nothing changed, try again in a few minutes. */
             409: {
                 headers: {
                     [name: string]: unknown;

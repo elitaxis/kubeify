@@ -147,10 +147,10 @@ export function CustomerDomains() {
           label={`Actions for ${row.hostname}`}
           items={[
             { id: "records", label: "Instructions for the customer…", onSelect: () => setInstructions(row) },
-            ...(row.state === "conflict" && row.conflict?.cloudflare_id && canSwitch
+            ...(row.conflict?.cloudflare_id && canSwitch
               ? [{ id: "ours", label: "This is ours…", onSelect: () => setResolving({ h: row, decision: "ours" as const }) }]
               : []),
-            ...(row.state === "conflict" && canManage
+            ...(row.conflict && canManage
               ? [{ id: "not-ours", label: "Not ours…", onSelect: () => setResolving({ h: row, decision: "not_ours" as const }) }]
               : []),
             ...(row.ssl_exception === "on" && canManage
@@ -297,19 +297,42 @@ export function CustomerDomains() {
           title={resolving.decision === "ours" ? `Is ${resolving.h.hostname} at Cloudflare this app’s?` : `Forget ${resolving.h.hostname}?`}
           description={
             resolving.decision === "ours"
-              ? `Kubeify adopts the custom hostname Cloudflare has (ID ${resolving.h.conflict?.cloudflare_id ?? ""}): it routes it to this app, polls it, and removes it from Cloudflare when you remove it here. Only choose this if this app created it.`
+              ? resolving.h.conflict?.removal
+                ? `Kubeify removes the custom hostname Cloudflare has (ID ${resolving.h.conflict?.cloudflare_id ?? ""}) from Cloudflare. Only choose this if this app created it: compare its settings below.`
+                : `Kubeify adopts the custom hostname Cloudflare has (ID ${resolving.h.conflict?.cloudflare_id ?? ""}): it routes it to this app, polls it, and removes it from Cloudflare when you remove it here. Only choose this if this app created it: compare its settings below.`
               : "Kubeify forgets it here and never touches the custom hostname at Cloudflare, which stays as it is."
           }
-          confirmLabel={resolving.decision === "ours" ? "This is ours" : "Not ours, forget it"}
-          tone={resolving.decision === "ours" ? "default" : "danger"}
+          confirmLabel={resolving.decision === "ours" ? (resolving.h.conflict?.removal ? "This is ours, remove it" : "This is ours") : "Not ours, forget it"}
+          tone={resolving.decision === "ours" && !resolving.h.conflict?.removal ? "default" : "danger"}
           onConfirm={async () => {
             const { h, decision } = resolving
             await api.post(`/custom-hostnames/${h.id}/conflict`, decision === "ours" ? { decision, cloudflare_id: h.conflict?.cloudflare_id } : { decision })
-            notify.success(decision === "ours" ? `${h.hostname} adopted` : `${h.hostname} forgotten`)
+            notify.success(decision === "ours" ? (h.conflict?.removal ? `${h.hostname} is removed at Cloudflare next` : `${h.hostname} adopted`) : `${h.hostname} forgotten`)
             setResolving(null)
             await refresh()
           }}
-        />
+        >
+          {resolving.h.conflict?.candidate ? (
+            <dl className={styles.candidate}>
+              {(
+                [
+                  ["Cloudflare ID", resolving.h.conflict.candidate.id],
+                  ["Custom origin", resolving.h.conflict.candidate.custom_origin_server],
+                  ["Origin SNI", resolving.h.conflict.candidate.custom_origin_sni],
+                  ["Certificate validation", resolving.h.conflict.candidate.certificate_validation],
+                  ["Minimum TLS", resolving.h.conflict.candidate.min_tls_version],
+                  ["Created", resolving.h.conflict.candidate.created_at],
+                  ["Status", resolving.h.conflict.candidate.status],
+                ] as const
+              ).map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd className="mono">{value ?? "—"}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
+        </ConfirmDialog>
       ) : null}
       {exception ? (
         <ConfirmDialog

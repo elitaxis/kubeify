@@ -105,10 +105,16 @@ export function ProxyAdoptedButton({ name, onDone }: { name: CloudflareDnsName; 
   )
 }
 
+// Names under an explicit wildcard route that Kubeify doesn't manage and nobody accepted yet. Before the rule is
+// applied they block it; once it is live, Kubeify keeps it and only asks (it never drops Full (strict) from a live site).
+export function unapprovedOverlap(name: CloudflareDnsName): string[] {
+  return name.wildcard_overlap.filter((h) => !name.wildcard_approved.includes(h))
+}
+
 // An explicit wildcard route's SSL rule would also cover names Kubeify doesn't manage: applied only once accepted.
 export function WildcardRuleButton({ name, onDone }: { name: CloudflareDnsName; onDone?: () => Promise<void> | void }) {
   const [open, setOpen] = useState(false)
-  if (!name.domain_id || name.wildcard_overlap.length === 0) return null
+  if (!name.domain_id || unapprovedOverlap(name).length === 0) return null
   return (
     <>
       <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
@@ -138,6 +144,33 @@ export function WildcardRuleButton({ name, onDone }: { name: CloudflareDnsName; 
   )
 }
 
+// Someone else's per-hostname origin-pull certificate on a name Kubeify proxies: its servers require no client
+// certificate for it until that association goes or Kubeify takes it over (explicit, audited).
+export function OriginPullTakeOverButton({ name, onDone }: { name: CloudflareDnsName; onDone?: () => Promise<void> | void }) {
+  const certificate = name.foreign_origin_pull_certificate
+  if (!name.domain_id || !name.trust_conflict || !certificate) return null
+  return (
+    <DestructiveConfirm
+      resourceName={name.hostname}
+      resourceKind="name"
+      actionLabel="Replace the origin-pull certificate of"
+      triggerLabel="Take over origin pulls…"
+      triggerSize="sm"
+      description={`Kubeify replaces the association of ${name.hostname} with the client certificate ${certificate} at Cloudflare by its own:`}
+      consequences={[
+        "Cloudflare then presents Kubeify’s certificate for this name, and your servers require it again.",
+        "Whoever uploaded the other certificate loses it for this name (it stays in Cloudflare for their other names).",
+        "If the association changes before Kubeify gets to it, nothing is replaced and you are asked again.",
+      ]}
+      onConfirm={async () => {
+        await api.post(`/domains/${name.domain_id}/cloudflare/origin-pull-take-over`, { hostname: name.hostname, certificate_id: certificate })
+        notify.success("Kubeify replaces the association within seconds")
+        await onDone?.()
+      }}
+    />
+  )
+}
+
 // The one-click fix for names blocked without a way to Full (strict): the zone's own SSL mode (every site in it).
 function ZoneStrictButton({ zone, onDone }: { zone: CloudflareZoneState; onDone: () => Promise<void> }) {
   return (
@@ -151,6 +184,7 @@ function ZoneStrictButton({ zone, onDone }: { zone: CloudflareZoneState; onDone:
       consequences={[
         "Every site in this zone, including ones Kubeify doesn’t manage, must then present a certificate Cloudflare trusts (a valid public or Cloudflare origin certificate), or visitors get error 526.",
         "Kubeify’s waiting names are published proxied once their origin certificate reached your servers.",
+        "It counts for Kubeify’s names only while the token can read the zone’s Configuration Rules (“Zone → Config Rules → Read”), so Kubeify can verify no rule overrides it.",
         "The alternative: add “Zone → Config Rules → Edit” to the token, so Kubeify sets Full (strict) for its own names only.",
       ]}
       onConfirm={async () => {
@@ -256,8 +290,10 @@ function Names({ names, onChanged }: { names: readonly CloudflareDnsName[]; onCh
               <TakeOverButton name={n} onDone={onChanged} />
             ) : n.adopted_dns_only ? (
               <ProxyAdoptedButton name={n} onDone={onChanged} />
-            ) : n.wildcard_overlap.length > 0 && n.state === "blocked" ? (
+            ) : unapprovedOverlap(n).length > 0 ? (
               <WildcardRuleButton name={n} onDone={onChanged} />
+            ) : n.trust_conflict ? (
+              <OriginPullTakeOverButton name={n} onDone={onChanged} />
             ) : null,
         },
       ]}

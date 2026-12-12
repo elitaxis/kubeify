@@ -873,3 +873,25 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* A conflict's candidate custom hostname: label / value rows. */
+.candidate {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+}
+
+.candidate > div {
+  display: grid;
+  grid-template-columns: minmax(8rem, auto) 1fr;
+  gap: var(--space-2);
+}
+
+.candidate dt {
+  color: var(--color-text-3);
+}
+
+.candidate dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
