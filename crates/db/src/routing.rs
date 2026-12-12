@@ -972,6 +972,33 @@ pub async fn record_applied<'e>(
     Ok(())
 }
 
+/// Records an edge status the agent reached between routing commands (the
+/// installer's Traefik took or released the HTTPS port): only while
+/// `revision` is still the applied one (a newer push records its own).
+/// Returns whether it was recorded.
+pub async fn record_edge_report<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    revision: i64,
+    front_door: bool,
+    warnings: &[String],
+    published: &[String],
+) -> Result<bool, DbError> {
+    let r = sqlx::query!(
+        r#"UPDATE server_routing SET front_door = $3, warnings = $4, published = $5,
+               applied_at = now(), updated_at = now()
+           WHERE server_id = $1 AND applied_revision = $2"#,
+        server as ServerId,
+        revision,
+        front_door,
+        warnings,
+        published,
+    )
+    .execute(e)
+    .await?;
+    Ok(r.rows_affected() > 0)
+}
+
 /// Records a failed push.
 pub async fn record_error<'e>(
     e: impl PgExecutor<'e>,

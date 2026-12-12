@@ -171,6 +171,16 @@ pub async fn run(
         stop.clone(),
     ));
     // The page unknown host names get from the edge (decision n65).
+    // The installer's Traefik may take or release the HTTPS port between
+    // routing commands (`kubeify install --join-port`): the edge follows.
+    {
+        let executor = executor.clone();
+        tokio::spawn(crate::docker::edge::watch_front_door(
+            rt.clone(),
+            move |s| executor.report_edge_status(s),
+            stop.clone(),
+        ));
+    }
     tokio::spawn(crate::not_found::run(rt, stop.clone()));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());

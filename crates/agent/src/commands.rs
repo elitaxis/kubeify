@@ -365,6 +365,12 @@ impl Executor {
         self.close_channels();
     }
 
+    /// Reports an edge status the agent reached on its own (the installer's
+    /// Traefik moved the HTTPS port); held until a stream is up.
+    pub fn report_edge_status(&self, status: pb::EdgeRoutingStatus) {
+        self.emit(envelope("", Payload::EdgeStatus(status)));
+    }
+
     fn emit(&self, env: pb::Envelope) {
         self.outbox.send(env);
     }

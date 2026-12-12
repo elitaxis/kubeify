@@ -836,6 +836,34 @@ async fn superseded_event(
 
 /// The agent says it stored the certificate with SHA-256 `fp` (after a
 /// renewal on this stream).
+/// The agent moved its edge's HTTPS port on its own (the installer's
+/// Traefik took or released it): record the front door it reported, then
+/// re-sync the server (its origin plan depends on who holds 443).
+async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingStatus) {
+    let Ok(revision) = i64::try_from(s.applied_revision) else {
+        return;
+    };
+    match kubeify_db::routing::record_edge_report(
+        hub.pool(),
+        server,
+        revision,
+        s.front_door,
+        &s.warnings,
+        &s.published,
+    )
+    .await
+    {
+        Ok(true) => {
+            tracing::info!(server = %server, front_door = s.front_door, "the agent moved the edge's HTTPS port");
+            hub.routing_changed(super::RoutingEvent::Connected(server));
+        }
+        Ok(false) => {
+            tracing::debug!(server = %server, "ignoring an edge status of an older revision")
+        }
+        Err(e) => tracing::warn!(server = %server, error = %e, "cannot record the edge status"),
+    }
+}
+
 async fn on_certificate_ack(hub: &AgentHub, server: ServerId, fp: &[u8]) {
     let r = async {
         let Some(c) = db::certificate_by_fingerprint(hub.pool(), server, fp).await? else {
@@ -1122,6 +1150,9 @@ async fn run(
                         Some(Payload::LogBatch(b)) => logs.submit(b),
                         Some(Payload::CertificateAck(a)) => {
                             on_certificate_ack(&hub, handle.server_id, &a.fingerprint_sha256).await;
+                        }
+                        Some(Payload::EdgeStatus(s)) => {
+                            on_edge_status(&hub, handle.server_id, &s).await;
                         }
                         Some(Payload::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
                         _ => tracing::debug!("ignoring an unexpected frame from the agent"),
