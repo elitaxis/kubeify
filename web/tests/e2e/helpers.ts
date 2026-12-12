@@ -7,6 +7,7 @@ export const sections = [
   { path: "/projects", label: "Projects", heading: "Projects" },
   { path: "/servers", label: "Servers", heading: "Servers" },
   { path: "/backups", label: "Backups", heading: "Backups" },
+  { path: "/chat", label: "AI chat", heading: "AI chat" },
   { path: "/settings", label: "Settings", heading: "Settings" },
 ] as const
 

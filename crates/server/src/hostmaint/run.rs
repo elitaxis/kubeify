@@ -931,7 +931,7 @@ impl Exec<'_> {
             self.log(&format!("{}: starting", item.label)).await;
             let outcome = match item.component.as_str() {
                 "k3s" => self.k3s(item, ctx).await,
-                "traefik" => self.traefik(&b).await,
+                "traefik" => self.traefik(item, &b).await,
                 _ => self.packages(i, item, &b, decision).await,
             };
             match outcome {
@@ -1361,12 +1361,40 @@ impl Exec<'_> {
 
     /// Traefik: push the routing again so the edge converges to the pinned
     /// image, then verify it serves.
-    async fn traefik(&mut self, b: &Baseline) -> Outcome {
+    async fn traefik(&mut self, item: &RunItem, b: &Baseline) -> Outcome {
+        let target = &self.state.config.deploy.edge_image;
+        if item.to.as_ref() != Some(target) {
+            return Outcome::Failed(
+                "The configured edge image changed after this update was planned. Check for updates again.".into(),
+                "edge_target_changed",
+            );
+        }
         if let Err(e) = crate::routing::repush(self.state, self.server.id).await {
             return Outcome::Failed(e.to_string(), "edge_update_failed");
         }
         match self.verify("traefik", b).await {
-            Ok(()) => Outcome::Done("the edge runs the pinned image".into()),
+            // A healthy old edge can still be serving, e.g. if the agent
+            // ignored a stale routing revision. Verify the image itself.
+            Ok(()) => {
+                match super::scan::detect(self.state, &self.server, false, "host_update:verify")
+                    .await
+                {
+                    Ok(report)
+                        if super::items::matches_image(
+                            &report.edge_image,
+                            &report.edge_repo_digests,
+                            target,
+                        ) =>
+                    {
+                        Outcome::Done("the edge runs the pinned image".into())
+                    }
+                    Ok(_) => Outcome::Failed(
+                        "The edge did not switch to the planned image.".into(),
+                        "edge_update_failed",
+                    ),
+                    Err(e) => Outcome::Failed(e.to_string(), "edge_update_failed"),
+                }
+            }
             Err(problem) => Outcome::Failed(
                 format!(
                     "{problem}. The image is pinned by this Kubeify release, so there is nothing to roll back to; check the server's routing state"

@@ -77,6 +77,24 @@ const ENGINE_WAIT: Duration = Duration::from_secs(120);
 /// How long each drained resource may take to become healthy.
 const START_WAIT: Duration = Duration::from_secs(180);
 
+/// A successful apt exit or an empty simulation is not proof of an
+/// upgrade. Check the exact versions the operator or policy selected.
+fn missing_apt_target(targets: &[Target], snap: &Snapshot) -> Option<RuntimeError> {
+    targets.iter().find_map(|t| {
+        let expected = t.version.as_ref()?;
+        let versions = pkg::versions_of(snap, &PkgKey::new(&t.name, ""));
+        (!versions.contains(expected)).then(|| {
+            RuntimeError::new(
+                "package_verification_failed",
+                format!(
+                    "apt did not install {} at the requested version {expected}",
+                    t.name
+                ),
+            )
+        })
+    })
+}
+
 /// Saved rollback state of a run (`saved.json`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
@@ -304,7 +322,7 @@ impl HostMaint {
                 "refreshing the package lists failed (results may be stale): {e}"
             ));
         }
-        match m.upgradable(self.host.as_ref()).await {
+        match m.upgradable(self.host.as_ref(), &mut out.warnings).await {
             Ok(list) => {
                 out.packages = list
                     .into_iter()
@@ -341,12 +359,16 @@ impl HostMaint {
         docker: Option<&bollard::Docker>,
         mut out: pb::HostUpdatesReport,
     ) -> pb::HostUpdatesReport {
-        if let Some(d) = docker
-            && let Some((image, id, digests)) = docker::edge_image(d).await
-        {
-            out.edge_image = image;
-            out.edge_image_id = id;
-            out.edge_repo_digests = digests;
+        if let Some(d) = docker {
+            if let Some((image, id, digests)) = docker::edge_image(d).await {
+                out.edge_image = image;
+                out.edge_image_id = id;
+                out.edge_repo_digests = digests;
+            }
+            if let Some(proxy) = crate::docker::edge::installer_traefik(d).await {
+                out.control_plane_traefik_image =
+                    proxy.config.and_then(|cfg| cfg.image).unwrap_or_default();
+            }
         }
         out
     }
@@ -873,6 +895,11 @@ impl HostMaint {
             // drain; the changes against the first attempt's state are
             // still reported.
             if plan.touched.is_empty() {
+                if m == Manager::Apt
+                    && let Some(e) = missing_apt_target(&targets, &current)
+                {
+                    return failed(e.code, e.message, result);
+                }
                 log("nothing to install: the packages are at the requested versions".into());
                 let mut watched = plan.watched.clone();
                 if let Some(sc) = &resumed {
@@ -1014,6 +1041,11 @@ impl HostMaint {
                 None
             }
         };
+        if m == Manager::Apt && failure.is_none() {
+            failure = after
+                .as_ref()
+                .and_then(|snap| missing_apt_target(&targets, snap));
+        }
         let changed = after.as_ref().map_or_else(BTreeMap::new, |a| {
             let d = pkg::diff(&before, a);
             if resumed.is_some() {

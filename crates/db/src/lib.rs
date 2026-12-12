@@ -42,6 +42,7 @@ pub mod auth;
 pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod chat;
 pub mod cluster_registry;
 pub mod clusters;
 pub mod dedication;

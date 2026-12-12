@@ -19,6 +19,35 @@ const server = http.createServer((request, response) => {
     response.end("ok")
     return
   }
+  // Exercise the real server's provider client without external requests or credentials.
+  if (request.url === "/__e2e/ai/v1/chat/completions") {
+    let body = ""
+    request.setEncoding("utf8")
+    request.on("data", (chunk) => { body += chunk })
+    request.on("end", () => {
+      try {
+        const { model, messages, tools } = JSON.parse(body)
+        if (request.method !== "POST" || request.headers.authorization !== "Bearer test-provider-key" ||
+            request.headers.cookie || model !== "test-model") {
+          return response.writeHead(401).end()
+        }
+        const last = messages.at(-1)
+        const message = { role: "assistant" }
+        if (last.role === "user" && tools.some((tool) => tool.function.name === "list_resources")) {
+          message.tool_calls = [{ id: "resources", type: "function", function: { name: "list_resources", arguments: "{}" } }]
+        } else if (last.role === "tool" && last.tool_call_id === "resources" && Array.isArray(JSON.parse(last.content).resources)) {
+          message.content = "The deployment looks healthy."
+        } else {
+          return response.writeHead(400).end()
+        }
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify({ choices: [{ message }] }))
+      } catch {
+        response.writeHead(400).end()
+      }
+    })
+    return
+  }
   const upstream = http.request(
     { host: "127.0.0.1", port: apiPort, method: request.method, path: request.url, headers: forwarded(request) },
     (reply) => {

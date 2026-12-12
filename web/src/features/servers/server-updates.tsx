@@ -157,6 +157,11 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
                 {data.scan_error}
               </Notice>
             ) : null}
+            {data.warnings.length > 0 ? (
+              <Notice tone="warning" title="Update check warnings">
+                {data.warnings.join(" ")}
+              </Notice>
+            ) : null}
             {data.reboot_required ? (
               <Notice
                 tone="warning"
@@ -179,7 +184,6 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
               rowKey={(row) => row.component}
               empty={data.scanned_at ? "Nothing detected." : "Not checked yet. Check now to see what can be updated."}
             />
-            {data.warnings.length > 0 ? <p className={styles.hint}>{data.warnings.join(" ")}</p> : null}
             {!canManage ? <p className={styles.hint}>{MANAGE_REASON}</p> : null}
             {!data.reboot_required && canManage ? (
               <p className={styles.hint}>
@@ -372,7 +376,8 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
   const [typed, setTyped] = useState("")
   const [errors, setErrors] = useState<Record<string, string>>({})
   const hasWindow = updates.windows.length > 0
-  const allPackages = os ? packages.length === os.packages.length : true
+  const allPackages = os ? packages.length === os.packages.length && os.packages.every((p) => packages.includes(p.name)) : true
+  const securityPackages = os?.packages.filter((p) => p.security).map((p) => p.name) ?? []
   const body = useMemo(
     () => ({
       items: showPackages && packages.length === 0 ? items.filter((i) => i !== "os") : items,
@@ -431,14 +436,21 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
     >
       {showPackages && os ? (
         <fieldset className={styles.packages}>
-          <legend className={styles.legend}>OS packages</legend>
-          <CheckboxField
-            label="All packages"
-            checked={allPackages ? true : packages.length === 0 ? false : "indeterminate"}
-            onCheckedChange={(checked) => setPackages(checked ? os.packages.map((p) => p.name) : [])}
-          />
+          <legend className={styles.legend}>OS packages{updates.package_manager ? ` (${updates.package_manager})` : ""}</legend>
+          <div className={styles.actions}>
+            <CheckboxField
+              label="All packages"
+              checked={allPackages ? true : packages.length === 0 ? false : "indeterminate"}
+              onCheckedChange={(checked) => setPackages(checked ? os.packages.map((p) => p.name) : [])}
+            />
+            {items.length === 1 && items[0] === "os" && securityPackages.length > 0 && securityPackages.length < os.packages.length ? (
+              <Button type="button" size="sm" variant="ghost" onClick={() => setPackages(securityPackages)}>
+                Select security fixes only
+              </Button>
+            ) : null}
+          </div>
           <div className={styles.packageList}>
-            {os.packages.map((p) => (
+            {os.packages.toSorted((a, b) => Number(b.security) - Number(a.security)).map((p) => (
               <CheckboxField
                 key={p.name}
                 mono

@@ -383,7 +383,7 @@ pub const DOCKER_PRUNE_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 pub const DETECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// The timeout of one request: `server.request_timeout`, or longer for
-/// the Docker prune and source detection routes (never shorter).
+/// Docker prune, AI tool calls and source detection (never shorter).
 fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
     let post = *method == http::Method::POST;
     let prune = post
@@ -394,7 +394,13 @@ fn request_limit(method: &http::Method, path: &str, default: Duration) -> Durati
         && path.starts_with("/api/v1/environments/")
         && path.ends_with("/source/detect")
         && path.matches('/').count() == 6;
-    if prune {
+    if post
+        && path.starts_with("/api/v1/orgs/")
+        && path.ends_with("/chats")
+        && path.matches('/').count() == 5
+    {
+        default.max(Duration::from_secs(125))
+    } else if prune {
         default.max(DOCKER_PRUNE_REQUEST_TIMEOUT)
     } else if detect {
         default.max(DETECT_REQUEST_TIMEOUT)

@@ -698,6 +698,35 @@ scope level for each permission. Instance permissions: `instance:settings`,
 `instance:keys`. Setting an environment's `protected` flag needs
 `settings:manage` (so a Maintainer cannot unprotect production).
 
+## AI chat
+
+Chat is opt-in through personal model settings. Each provider key is
+encrypted with the instance data key and bound to the account, provider
+and base URL. The API returns only whether a key exists. The control
+plane forwards no browser cookies or Kubeify tokens to the provider.
+It pins connections to checked addresses, disables proxies and redirects,
+and caps the response and number of tool calls. An operator can approve
+[one private base URL](install.md#choosing-an-ai-provider).
+
+Messages and validated action proposals are stored in Postgres as shared
+organization records. Keep secrets out of messages. When you send a
+message, the provider you currently selected gets that text and up to six
+prior turns, including when you change providers. A model requesting live
+data receives only authorized resource names, IDs, status and available
+operations or server names, availability and update counts. Tools exclude
+logs, configuration and credentials. Only the conversation, validated
+proposals and the access requirements for tool data are retained. Model
+replies can repeat what the tools returned. The audit log records settings
+changes and message sends without transcripts or keys.
+
+The server reloads the session and roles after provider calls. Only the
+author can continue a thread. Other readers need `member:read` at org
+scope. Access to thread titles and messages also depends on current read
+permission for every resource and the server pool consulted through tools,
+including for the author. Models cannot execute changes. The dashboard
+asks the author to review a proposal and uses the normal resource endpoint
+with its permission checks, audit and deploy controls.
+
 ## Audit log (Phase 1)
 
 - **What**: every successful mutation through the API, every secret

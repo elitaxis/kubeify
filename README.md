@@ -35,6 +35,22 @@ token: open the URL, compare the fingerprint, and create the owner account.
 Add more servers from **Servers → Add server**, which gives you a one-line
 `join` command with a single-use token. Full guide: [install](docs/install.md).
 
+## AI chat
+
+Open **AI chat → Model settings** to choose OpenRouter or an OpenAI-compatible
+base URL, enter your model ID and save your API key. Settings belong to your
+account. The provider receives the conversation and the results of any tools
+the model calls. Keep secrets out of messages.
+
+With a model that supports tool calling, ask which resources are unhealthy
+or which servers have pending security updates. The assistant can propose a
+deploy, start, stop or restart. Review the target and confirm in the dashboard
+to run it with your current permissions.
+
+**Other chats** lets organization members who can view members and read all
+resources and server data used in a conversation see its history. Only the
+author can reply or act on a proposal.
+
 ## Documentation
 
 | Document | What it covers |

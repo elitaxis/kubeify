@@ -930,6 +930,26 @@ days (Activity; notifications arrive in Phase 9).
 installer's Traefik; *Check panel domain* waits for it. The bootstrap port
 keeps its self-signed certificate.
 
+## Choosing an AI provider
+
+Open **AI chat → Model settings** and enter the model ID your provider
+accepts. OpenRouter requires your own API key. For an OpenAI-compatible
+provider, enter the base URL including the version path, for example
+`https://api.example.com/v1`. Kubeify appends `/chat/completions`.
+Choose a model with function calling for live resource and server queries.
+
+The control plane connects to public HTTPS providers by default. To use
+a private service, set `server.trusted_ai_base_url` in the server config
+or `KUBEIFY_SERVER_TRUSTED_AI_BASE_URL` in its environment and restart
+each control-plane instance. Use the exact base URL as reached from the
+server container. All users can select that service. Prefer HTTPS because
+HTTP sends prompts and any provider key in clear text. The setting allows
+only that URL, with no redirects. Link-local and cloud metadata addresses
+remain blocked.
+
+Read [AI chat privacy and permissions](security.md#ai-chat) before sending
+organization data to a provider.
+
 ## Connecting GitHub
 
 GitHub must be able to reach Kubeify to deliver webhooks (pushes, pull

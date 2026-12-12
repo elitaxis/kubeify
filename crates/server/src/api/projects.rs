@@ -98,7 +98,7 @@ pub async fn list_projects(
 }
 
 /// One resource's state in a project summary.
-fn summary_state(r: &tenancy::ProjectResourceState) -> Option<&'static str> {
+pub(super) fn summary_state(r: &tenancy::ProjectResourceState) -> Option<&'static str> {
     if matches!(r.kind.as_str(), "volume" | "cron") {
         return None;
     }

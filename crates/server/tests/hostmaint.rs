@@ -434,6 +434,20 @@ async fn host_maintenance_end_to_end() {
     assert_eq!(audit_actions(&api, "update.succeeded", &server).await, 1);
     assert_eq!(audit_actions(&api, "host_update.request", &server).await, 1);
 
+    // Even a same-minute rescan must not replay the original agent command.
+    let refreshed = expect(
+        &api.post(
+            &format!("/api/v1/servers/{server}/updates/detect"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    let remaining = item(&refreshed, "os");
+    assert_eq!(remaining["security_updates"], 0, "{remaining}");
+    assert_eq!(remaining["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["packages"][0]["name"], "base-files");
+
     // --------------------------------- Docker (typed confirmation)
     let run = expect(
         &api.post(

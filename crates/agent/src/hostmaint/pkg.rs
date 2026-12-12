@@ -91,6 +91,8 @@ pub struct Change {
     pub previous: String,
     /// Architecture (empty when not shown).
     pub arch: String,
+    /// Suites apt printed for this candidate.
+    pub suites: String,
     /// What happens to it.
     pub action: Action,
 }
@@ -609,7 +611,7 @@ impl Manager {
     pub async fn refresh(self, host: &dyn Host) -> Result<(), String> {
         let cmd = match self {
             Self::Apt => Cmd {
-                argv: Self::apt_get(&["update"]),
+                argv: Self::apt_get(&["-o", "APT::Update::Error-Mode=any", "update"]),
                 ..self.cmd(&[])
             },
             Self::Dnf => self.cmd(&["dnf", "-q", "-y", "makecache"]),
@@ -623,25 +625,58 @@ impl Manager {
         }
     }
 
+    async fn apt_candidates(self, host: &dyn Host) -> Result<Vec<Upgradable>, String> {
+        let cmd = self
+            .cmd(&["apt", "list", "--upgradable"])
+            .timeout(QUERY_TIMEOUT);
+        let out = host.run(&cmd).await?;
+        if !out.success() {
+            return Err(format!("apt list --upgradable failed: {}", out.tail()));
+        }
+        Ok(packages::parse_apt_upgradable(&out.stdout))
+    }
+
     /// Packages with newer candidates (security flagged).
     ///
     /// # Errors
     ///
     /// The tool failed.
-    pub async fn upgradable(self, host: &dyn Host) -> Result<Vec<Upgradable>, String> {
+    pub async fn upgradable(
+        self,
+        host: &dyn Host,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<Upgradable>, String> {
         match self {
             Self::Apt => {
-                let out = host
-                    .run(
-                        &self
-                            .cmd(&["apt", "list", "--upgradable"])
-                            .timeout(QUERY_TIMEOUT),
-                    )
-                    .await?;
-                if !out.success() {
-                    return Err(format!("apt list --upgradable failed: {}", out.tail()));
+                // Prefer the transaction apt can actually upgrade. It respects
+                // holds and phased rollouts and doesn't rely on the unstable,
+                // human-facing "upgradable from:" text of apt list.
+                let cmd = self
+                    .cmd(&["apt-get", "-s", "-q", "--with-new-pkgs", "upgrade"])
+                    .timeout(QUERY_TIMEOUT);
+                let result = host.run(&cmd).await.and_then(|out| {
+                    if out.success() {
+                        apt_upgrades(&out.stdout)
+                    } else {
+                        Err(out.tail())
+                    }
+                });
+                match result {
+                    Ok((list, 0)) => Ok(list),
+                    Ok((list, kept)) => {
+                        // A hold, phased rollout or dependency conflict can
+                        // keep even a security fix out of the safe plan.
+                        let candidates = self.apt_candidates(host).await.unwrap_or_default();
+                        warnings.push(apt_kept_back(kept, &list, candidates));
+                        Ok(list)
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Could not simulate apt upgrades ({e}). Showing apt list candidates, which can include held packages."
+                        ));
+                        self.apt_candidates(host).await
+                    }
                 }
-                Ok(packages::parse_apt_upgradable(&out.stdout))
             }
             Self::Dnf => {
                 let out = host
@@ -1383,6 +1418,55 @@ impl Manager {
     }
 }
 
+fn apt_kept_back(kept: u64, planned: &[Upgradable], mut candidates: Vec<Upgradable>) -> String {
+    let names: BTreeSet<_> = planned.iter().map(|p| p.name.as_str()).collect();
+    candidates.retain(|p| !names.contains(p.name.as_str()));
+    candidates.sort_by_key(|p| !p.security);
+    let noun = if kept == 1 { "update" } else { "updates" };
+    let mut message = format!("APT kept back {kept} {noun}");
+    if !candidates.is_empty() {
+        let skipped = candidates
+            .iter()
+            .take(20)
+            .map(|p| {
+                if p.security {
+                    format!("{} (security)", p.name)
+                } else {
+                    p.name.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        message.push_str(&format!(" including {}", skipped.join(", ")));
+    }
+    message
+        .push_str(". Check package holds, phased rollouts and dependency conflicts on the server.");
+    message
+}
+
+/// Read-only upgrade discovery. Newly pulled dependencies are resolved
+/// again at apply time, never submitted as installed packages to upgrade.
+fn apt_upgrades(out: &str) -> Result<(Vec<Upgradable>, u64), String> {
+    let (changes, kept) = apt_transaction(out)?;
+    let mut list: Vec<_> = changes
+        .into_iter()
+        .filter(|c| {
+            c.action == Action::Install && version::compare_deb(&c.version, &c.previous).is_gt()
+        })
+        .map(|c| Upgradable {
+            name: c.name,
+            current: c.previous,
+            candidate: c.version,
+            arch: c.arch,
+            security: packages::apt_security(&c.suites),
+            origin: c.suites,
+            advisories: Vec::new(),
+        })
+        .collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list.dedup_by(|a, b| a.name == b.name);
+    Ok((list, kept))
+}
+
 /// The rows of `apt-get -s` (`Inst NAME [OLD] (NEW SUITE [ARCH])`, `Remv
 /// NAME [OLD]`, `Purg NAME [OLD]`, `Conf NAME (VER SUITE [ARCH])`: dpkg
 /// configures it, Sol R4 K4), the installs and removals checked against
@@ -1395,8 +1479,12 @@ impl Manager {
 /// A row that cannot be read, no summary line, or rows that do not add up
 /// to the summary (fails closed).
 pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
+    apt_transaction(out).map(|(changes, _)| changes)
+}
+
+fn apt_transaction(out: &str) -> Result<(Vec<Change>, u64), String> {
     let mut rows = Vec::new();
-    let mut summary: Option<(u64, u64)> = None;
+    let mut summary = None;
     for line in out.lines() {
         let mut it = line.split_whitespace();
         match it.next() {
@@ -1416,6 +1504,7 @@ pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
                     .first()
                     .and_then(|t| t.strip_prefix('[')?.strip_suffix(']'))
                     .unwrap_or_default();
+                let mut suites = String::new();
                 let (action, version, arch) = if verb == "Inst" || verb == "Conf" {
                     let at = rest
                         .iter()
@@ -1424,6 +1513,16 @@ pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
                     let version = &rest[at][1..];
                     if !valid_version(version) {
                         return Err(format!("unreadable apt-get line: {line}"));
+                    }
+                    // One candidate can occur in both the updates and
+                    // security suites, separated by a comma and a space.
+                    if verb == "Inst" {
+                        suites = rest[at + 1..]
+                            .iter()
+                            .take_while(|t| !t.starts_with('['))
+                            .filter_map(|t| t.trim_end_matches(',').split_once('/').map(|(_, s)| s))
+                            .collect::<Vec<_>>()
+                            .join(",");
                     }
                     // `[amd64])` closes the parenthesis.
                     let arch = rest[at..]
@@ -1453,6 +1552,7 @@ pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
                     version,
                     previous: previous.to_owned(),
                     arch,
+                    suites,
                     action,
                 });
             }
@@ -1462,7 +1562,7 @@ pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
             _ => {}
         }
     }
-    let (changed, removed) = summary.ok_or("apt-get printed no transaction summary")?;
+    let (changed, removed, kept) = summary.ok_or("apt-get printed no transaction summary")?;
     let inst = rows.iter().filter(|r| r.installs()).count() as u64;
     let remv = rows.iter().filter(|r| r.removes()).count() as u64;
     if (inst, remv) != (changed, removed) {
@@ -1470,13 +1570,13 @@ pub fn parse_apt_simulation(out: &str) -> Result<Vec<Change>, String> {
             "the transaction rows ({inst} installed, {remv} removed) do not match apt-get's summary ({changed}, {removed})"
         ));
     }
-    Ok(rows)
+    Ok((rows, kept))
 }
 
-/// `(installed + upgraded + reinstalled + downgraded, removed)` of apt's
+/// `(installed + upgraded + reinstalled + downgraded, removed, kept back)` of apt's
 /// summary line.
-fn apt_summary(line: &str) -> Result<(u64, u64), String> {
-    let (mut changed, mut removed) = (0, 0);
+fn apt_summary(line: &str) -> Result<(u64, u64, u64), String> {
+    let (mut changed, mut removed, mut kept) = (0, 0, 0);
     let bad = || format!("unreadable apt-get summary: {line}");
     let line = line.trim().trim_end_matches('.');
     for part in line.split(", ").flat_map(|p| p.split(" and ")) {
@@ -1485,11 +1585,12 @@ fn apt_summary(line: &str) -> Result<(u64, u64), String> {
         match what {
             "upgraded" | "newly installed" | "reinstalled" | "downgraded" => changed += n,
             "to remove" => removed += n,
-            "not upgraded" | "not fully installed or removed" => {}
+            "not upgraded" => kept += n,
+            "not fully installed or removed" => {}
             _ => return Err(bad()),
         }
     }
-    Ok((changed, removed))
+    Ok((changed, removed, kept))
 }
 
 /// Where a dnf transaction table line is.
@@ -1573,6 +1674,7 @@ pub fn parse_dnf_transaction(out: &str) -> Result<Vec<Change>, String> {
                 version: String::new(),
                 previous: version.to_owned(),
                 arch: arch.to_owned(),
+                suites: String::new(),
                 action: Action::Replaced,
             });
             continue;
@@ -1606,6 +1708,7 @@ pub fn parse_dnf_transaction(out: &str) -> Result<Vec<Change>, String> {
                 String::new()
             },
             arch: (*arch).to_owned(),
+            suites: String::new(),
             action,
         });
     }
@@ -1812,6 +1915,27 @@ Conf libssl3t64:i386 (3.5.1-1+deb13u1 Debian-Security:13/stable-security [i386])
 Conf openssl-provider-legacy (3.5.1-1+deb13u1 Debian-Security:13/stable-security [amd64])
 Conf runc (1.1.15+ds1-2+b1 Debian:13/stable [amd64])
 ";
+
+    #[test]
+    fn apt_discovery_keeps_security_origins_and_only_installed_upgrades() {
+        let (list, kept) = apt_upgrades(
+            "3 upgraded, 1 newly installed, 0 to remove and 1 not upgraded.
+Inst linux-image-6.12 (6.12.1 Debian:13/stable [amd64])
+Inst apt [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64]) [apt-utils:amd64 ]
+Inst openssh-server [1:9.6p1-3ubuntu13] (1:9.6p1-3ubuntu13.1 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])
+Inst bash [5.2] (5.3 Ubuntu:24.04/noble-updates [amd64])
+Conf apt (3.0.4 Debian-Security:13/stable-security [amd64])"
+        ).unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            (&*list[0].name, &*list[0].candidate, list[0].security),
+            ("apt", "3.0.4", true)
+        );
+        assert!(!list[1].security);
+        assert_eq!(list[2].origin, "noble-updates,noble-security");
+        assert!(list[2].security);
+    }
 
     #[test]
     fn apt_simulation_rows_with_versions() {
