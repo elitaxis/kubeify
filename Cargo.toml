@@ -210,14 +210,15 @@ panic = "unwind"
 debug = false
 incremental = false
 
-# Release settings minus the slow parts (fat LTO, one codegen unit), for
-# binaries CI builds only to test with: the image and installer smoke test
+# Release settings minus the slow parts (opt-level 3, fat LTO, one codegen unit),
+# for binaries CI builds only to test with: the image and installer smoke test
 # (`cargo xtask dist --dev --profile ci-release`) and the installer distro
-# test. It keeps release's `panic = "unwind"` and stripping. Never use it for
-# published binaries: release.yml and the reproducible-build job use
-# `release`.
+# test. It keeps release's `panic = "unwind"`, stripping and no debug assertions.
+# Never use it for published binaries: release.yml and the reproducible-build job
+# use `release`.
 [profile.ci-release]
 inherits = "release"
+opt-level = 1
 lto = "off"
 codegen-units = 16
 
