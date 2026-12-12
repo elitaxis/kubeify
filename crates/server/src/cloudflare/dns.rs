@@ -2554,6 +2554,7 @@ async fn not_ready(
     view: &CertView,
     want: &Want,
     ctx: &NameCtx<'_>,
+    orange_takeover: bool,
 ) -> Result<Option<NotReady>, CoreError> {
     let zs = ctx.zone_state;
     let fresh =
@@ -2640,7 +2641,19 @@ async fn not_ready(
             _ => NotReady::Waiting("waiting for Kubeify's SSL Full (strict) rule".into()),
         }));
     }
-    if !view.delivered(state, want, |_| true).await? {
+    // A public ACME certificate can arrive during a conflict, before
+    // Origin CA is even ordered. On an orange takeover, wait for delivery
+    // of the intended certificate. Custom uploads still take precedence,
+    // and repeated issuance failures still allow the normal ACME fallback.
+    let wait_for_origin = orange_takeover
+        && !select::origin_for(&want.hostname, want.org_id, &view.certs).any(|c| {
+            c.failures >= crate::certs::reconcile::ORIGIN_FALLBACK_AFTER
+                && !select::usable(c, view.now)
+        });
+    if !view
+        .delivered(state, want, |c| !wait_for_origin || c.source != "acme")
+        .await?
+    {
         return Ok(Some(NotReady::Waiting(
             "waiting for its certificate to reach the servers".into(),
         )));
@@ -2875,7 +2888,14 @@ async fn sync_name(
                 ctx.zone.name
             )));
         } else if ordered {
-            hold = not_ready(state, view, want, ctx).await?;
+            hold = not_ready(
+                state,
+                view,
+                want,
+                ctx,
+                first_cutover && row.cert_mode == select::ORIGIN_CA,
+            )
+            .await?;
         }
     }
     if let Some(h) = hold {

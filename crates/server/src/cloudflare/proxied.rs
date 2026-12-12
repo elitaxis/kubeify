@@ -37,6 +37,9 @@ pub struct Entry {
     /// Records exist at Cloudflare (a name meant to be proxied is not
     /// published until its origin is ready, decision n78).
     pub published: bool,
+    /// A proxied record may still point at the previous origin while
+    /// Kubeify prepares its own edge for a takeover.
+    pub pending_orange: bool,
     /// Kubeify's last look at Cloudflare found nothing at the name it does
     /// not own (so "not published" is an observation, not a guess).
     pub authority: bool,
@@ -99,6 +102,13 @@ impl Proxied {
                             org_id: r.org_id,
                             connection_id: r.connection_id,
                             published: r.records.as_array().is_some_and(|a| !a.is_empty()),
+                            pending_orange: r.authority
+                                && r.proxied
+                                && !r.proxied_live
+                                && r.state == "waiting"
+                                && r.records.as_array().is_some_and(|records| {
+                                    records.iter().any(|rec| rec["proxied"] == true)
+                                }),
                             authority: r.authority,
                             foreign: if r.records.as_array().is_some_and(|a| !a.is_empty()) {
                                 Vec::new()
@@ -522,8 +532,9 @@ impl Proxied {
     /// How certificate selection treats `host`.
     #[must_use]
     pub fn cert_proxy(&self, host: &str) -> Proxy {
-        self.entry(host)
-            .map_or_else(Proxy::default, |e| Proxy::new(e.live, e.wanted))
+        self.entry(host).map_or_else(Proxy::default, |e| {
+            Proxy::new(e.live || e.pending_orange, e.wanted)
+        })
     }
 
     /// Whether `host` should get an Origin CA certificate.

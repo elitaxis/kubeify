@@ -4392,6 +4392,11 @@ async fn taken_over_proxied_record_waits_for_the_cutover_ordering() {
         n["detail"].as_str().unwrap().contains("stay as they are"),
         "{n}"
     );
+    // An automatic DNS-01 order can finish during the conflict. Its
+    // public certificate must not preempt Origin CA at the orange cutover.
+    fx.sql("INSERT INTO certificates(id,source,name,domains,sans,chain_pem,key_ciphertext,not_after,challenge)
+        VALUES(gen_random_uuid(),'acme','foreign.kbtest.net',ARRAY['foreign.kbtest.net'],
+        ARRAY['foreign.kbtest.net'],'chain','key',now()+interval '30 days','dns-01')").await;
     let held_passes = std::cell::Cell::new(0_u32);
     wait_for("the record repointed", || async {
         fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
@@ -4650,6 +4655,32 @@ async fn partial_dns_removal_audits_only_completed_deletes() {
             .any(|a| a["zone_id"] == fx.zone
                 && a["connection_id"] == fx.conn
                 && a["changes"][0]["id"] == first)
+    );
+    fx.s.shutdown().await;
+}
+
+/// Cloudflare retains the previous cert_id after removing an association.
+/// Its hostname status is still active, but the certificate is deleted.
+#[tokio::test]
+async fn deleted_origin_pull_association_allows_reconnecting_the_same_name() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    m.inner.lock().unwrap().aop_hosts.insert(
+        (zone.clone(), HANDOFF_HOST.into()),
+        json!({"hostname":HANDOFF_HOST, "cert_id":"deleted-id", "enabled":null,
+               "cert_status":"deleted", "status":"active", "zone_id":zone}),
+    );
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    fx.live(HANDOFF_HOST).await;
+    let n = name_state(&fx.api, &did, HANDOFF_HOST).await.unwrap();
+    assert!(n["trust_conflict"].is_null(), "{n}");
+    assert_eq!(n["origin_pull_certificate"], "own");
+    assert_ne!(
+        aop_cert_of(&fx.m, HANDOFF_HOST).as_deref(),
+        Some("deleted-id")
     );
     fx.s.shutdown().await;
 }

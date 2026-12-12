@@ -905,15 +905,24 @@ impl Client {
         zone_id: &str,
         hostname: &str,
     ) -> Result<HostnameAuth, CfError> {
-        self.get(
-            &format!(
-                "zones/{}/origin_tls_client_auth/hostnames/{}",
-                seg(zone_id),
-                seg(hostname)
-            ),
-            &[],
-        )
-        .await
+        let mut reply: Value = self
+            .get(
+                &format!(
+                    "zones/{}/origin_tls_client_auth/hostnames/{}",
+                    seg(zone_id),
+                    seg(hostname)
+                ),
+                &[],
+            )
+            .await?;
+        // Cloudflare retains the hostname and its old cert_id after
+        // removal. Only an explicit null with a deleted certificate is
+        // inert. A disabled or unreadable foreign certificate still owns
+        // its association.
+        if reply.get("enabled") == Some(&Value::Null) && reply["cert_status"] == "deleted" {
+            reply["cert_id"] = Value::Null;
+        }
+        decode(reply)
     }
 
     // ------------------------------------------------------ zone settings

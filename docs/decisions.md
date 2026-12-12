@@ -3911,7 +3911,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `cert_status: deleted`, and there is no delete call for it; such
     entries are inert (no certificate is presented for the name) and are
     left behind as harmless residue by name removal, disconnect and
-    uninstall. **Fixed:** (1) *Taking over proxied records* skipped the
+    uninstall. When reusing the name, Kubeify ignores the old certificate
+    ID only when the association explicitly reports both `enabled: null`
+    and `cert_status: deleted`. The hostname can still say `active`.
+    **Fixed:** (1) *Taking over proxied records* skipped the
     ordering: a foreign proxied `A 192.0.2.10` was repointed at the server
     in the take-over pass, before the name's Origin CA certificate existed
     and before Kubeify's strict rule covered it (`200` over plain HTTP
@@ -3922,7 +3925,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     readiness as publishing a new name; until then they stay exactly as
     they are (orange, pointing elsewhere: nothing of Kubeify's exposed;
     `proxied_live` stays false, so nothing relies on the shared
-    certificate). (2) That readiness now includes *the name's own
+    certificate). During an orange takeover an ACME certificate can
+    finish while the name is in conflict. Kubeify prefers and waits for
+    delivery of Origin CA before repointing, preserving the usual custom
+    certificate priority and ACME fallback after repeated issuance failures.
+    (2) That readiness now includes *the name's own
     origin-pull association decided*: active, or not coming (someone
     else's, refused, unreadable, AOP off, no SSL and Certificates Edit, or
     the zone's certificate cannot be written), or written more than 10
