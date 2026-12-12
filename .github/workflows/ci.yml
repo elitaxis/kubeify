@@ -28,13 +28,18 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # Smaller dev/test objects, faster linking and smaller rust-cache entries
+  # while keeping file:line in panic backtraces (matches [profile.ci]).
+  # Release / ci-release profiles inherit debug = false from [profile.release].
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
   # Compile-time checked SQL uses the committed .sqlx/ data; no database at build time.
   SQLX_OFFLINE: "true"
 
 jobs:
   # Which areas a pull request touches (deploy/ci/changed-areas.py); every
   # other event runs everything. Jobs below run only when an area they
-  # exercise changed. Also lists the Rust test shards (deploy/ci/test-shards.py).
+  # exercise changed. Also lists the Rust and Playwright test shards.
   changes:
     name: Changed areas
     runs-on: ubuntu-24.04
@@ -44,6 +49,7 @@ jobs:
       deploy: ${{ steps.areas.outputs.deploy }}
       docs: ${{ steps.areas.outputs.docs }}
       shards: ${{ steps.shards.outputs.shards }}
+      web_shards: ${{ steps.web_shards.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +71,11 @@ jobs:
       - name: Rust test shards
         id: shards
         run: echo "shards=$(python3 deploy/ci/test-shards.py names)" | tee -a "$GITHUB_OUTPUT"
+      - name: Playwright test shards
+        id: web_shards
+        run: |
+          node web/scripts/e2e-shards.mjs check
+          echo "shards=$(node web/scripts/e2e-shards.mjs names)" | tee -a "$GITHUB_OUTPUT"
 
   rust-lint:
     name: Rust format, clippy, SQLx offline build
@@ -86,7 +97,7 @@ jobs:
       - name: Clippy (SQLX_OFFLINE, -D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # `cargo test --workspace`, split by test binary across parallel jobs
+  # `cargo test --workspace`, split across parallel jobs
   # (deploy/ci/test-shards.py; tests not listed there run in `rest`). Each
   # shard keeps the workspace-wide feature set, so the shared dependency cache
   # fits every shard; `rest` builds a superset of the others and saves it.
@@ -95,6 +106,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
@@ -105,16 +118,72 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: mold@3.0.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'rest' }}
+      - name: Build shard tests (overlap Postgres start and Docker image pulls)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          # Start one shared Postgres for TestDatabase (each test gets its own
+          # CREATE DATABASE, never dropped) and pre-pull this shard's pinned test images while
+          # Cargo compiles the test binaries.
+          (
+            docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null
+            # --shm-size: parallel migrations overflow Docker's 64 MB /dev/shm
+            # ("could not resize shared memory segment"); each test server
+            # also holds LISTEN connections outside its pool, hence 600.
+            # Data stays on the runner disk, not a tmpfs: the per-test databases
+            # add up to several GB per shard. fsync=off keeps it in page cache.
+            docker run -d --name ci-test-pg \
+              --shm-size=1g \
+              -e POSTGRES_PASSWORD=postgres \
+              -p 127.0.0.1:5432:5432 \
+              mirror.gcr.io/library/postgres:16-alpine \
+              -c max_connections=600 \
+              -c fsync=off \
+              -c synchronous_commit=off \
+              -c full_page_writes=off >/dev/null
+            for _ in $(seq 1 60); do
+              if docker exec ci-test-pg pg_isready -U postgres >/dev/null 2>&1; then
+                exit 0
+              fi
+              sleep 0.5
+            done
+            echo "ci-test-pg did not become ready" >&2
+            exit 1
+          ) &
+          pg_pid=$!
+
+          python3 deploy/ci/test-shards.py prepull \
+            --exclude mirror.gcr.io/library/postgres:16-alpine "$SHARD" &
+          pull_pid=$!
+
+          python3 deploy/ci/test-shards.py run --no-run "$SHARD"
+
+          wait "$pg_pid"
+          wait "$pull_pid" || true
       - name: cargo test --workspace (this shard's test binaries)
         env:
           # The installer's reconcile test must not silently skip in CI.
           KUBEIFY_REQUIRE_DOCKER: "1"
+          KUBEIFY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           SHARD: ${{ matrix.shard }}
         run: python3 deploy/ci/test-shards.py run "$SHARD"
+      - name: Shared test Postgres log and disk space
+        if: failure()
+        run: |
+          docker logs --tail 80 ci-test-pg 2>&1 || true
+          docker exec ci-test-pg du -sh /var/lib/postgresql/data 2>&1 || true
+          df -h / 2>&1 || true
+      - name: Stop shared test Postgres
+        if: always()
+        run: docker rm -f -v ci-test-pg >/dev/null 2>&1 || true
       - name: No Docker objects left behind by the tests
         if: always()
         run: deploy/test/docker-leaks.sh --min-age 0
@@ -126,7 +195,7 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:16-alpine
+        image: mirror.gcr.io/library/postgres:16-alpine
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -159,30 +228,43 @@ jobs:
           cargo sqlx prepare --workspace --check -- --all-targets --all-features \
             || { echo "::error file=.sqlx::.sqlx/ is stale; refresh it with cargo sqlx prepare (docs/migrations.md)"; exit 1; }
 
+  # Builds kubeify-server once for both the OpenAPI drift check and all
+  # Playwright E2E shards (so web-e2e jobs never install Rust or recompile it).
   openapi:
-    name: OpenAPI drift
+    name: OpenAPI drift and server binary
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: mold@3.0.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The web job builds the same units (`-p kubeify-server`, dev
-          # profile, no extra flags) and restores this cache.
           shared-key: server-bin
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compare `kubeify-server openapi` with openapi/openapi.json
+      - name: Build kubeify-server and compare with openapi/openapi.json
         run: |
-          cargo run --locked --quiet -p kubeify-server -- openapi > "$RUNNER_TEMP/openapi.json"
+          cargo build --locked -p kubeify-server --bin kubeify-server
+          ./target/debug/kubeify-server openapi > "$RUNNER_TEMP/openapi.json"
           if ! diff -u openapi/openapi.json "$RUNNER_TEMP/openapi.json"; then
             echo "::error file=openapi/openapi.json::openapi/openapi.json is out of date. Regenerate it with: cargo run -p kubeify-server -- openapi > openapi/openapi.json (then: cd web && pnpm gen:api)"
             exit 1
           fi
+      - name: Upload kubeify-server binary for Playwright
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kubeify-server-bin
+          path: target/debug/kubeify-server
+          retention-days: 1
+          if-no-files-found: error
 
   deny:
     name: cargo deny
@@ -198,10 +280,9 @@ jobs:
           command: check
           arguments: --all-features
 
-  # Playwright runs against a real kubeify-server (web/scripts/e2e-backend.mjs
-  # builds it), so Rust changes run this job too.
-  web:
-    name: Web lint, typecheck, build, Playwright
+  # Static checks and Next.js static export (uploaded for the Playwright shards).
+  web-check:
+    name: Web lint, typecheck, unit, build
     needs: changes
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
@@ -212,15 +293,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned toolchain (rust-toolchain.toml)
-        working-directory: .
-        run: rustup toolchain install && rustup show active-toolchain
-      # The Playwright backend runs `cargo build -p kubeify-server --bin
-      # kubeify-server`: the same units as the openapi job, whose cache this is.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: server-bin
-          save-if: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -239,23 +311,78 @@ jobs:
           pnpm gen:api
           git diff --exit-code -- src/lib/api/schema.ts \
             || { echo "::error file=web/src/lib/api/schema.ts::schema.ts is stale; run: cd web && pnpm gen:api"; exit 1; }
-      # The Playwright suite reuses this build (E2E_SKIP_BUILD) and covers the design gallery,
-      # which only exists in builds made with KUBEIFY_GALLERY=1.
+      # The Playwright shards reuse this build (E2E_SKIP_BUILD) and cover the
+      # design gallery, which only exists in builds made with KUBEIFY_GALLERY=1.
       - run: pnpm build
         env:
           NEXT_TELEMETRY_DISABLED: "1"
           KUBEIFY_GALLERY: "1"
-      - name: Install Chromium for Playwright
-        run: pnpm exec playwright install --with-deps chromium
-      - name: Playwright (Chromium)
-        run: pnpm test:e2e
+      - name: Upload static dashboard build for Playwright
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-out
+          path: web/out
+          retention-days: 1
+          if-no-files-found: error
+
+  # Playwright runs against the prebuilt kubeify-server from `openapi` and the
+  # static export from `web-check`, sharded across parallel jobs
+  # (web/scripts/e2e-shards.mjs).
+  web-e2e:
+    name: Playwright (${{ matrix.shard }})
+    needs: [changes, web-check, openapi]
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.web_shards) }}
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download static dashboard build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-out
+          path: web/out
+      - name: Download prebuilt kubeify-server
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kubeify-server-bin
+          path: ${{ runner.temp }}/bin
+      - name: Mark kubeify-server executable
+        working-directory: .
+        run: chmod +x "$RUNNER_TEMP/bin/kubeify-server"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium and pre-pull Postgres image
+        run: |
+          docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null 2>&1 &
+          pull_pid=$!
+          pnpm exec playwright install --with-deps chromium
+          wait "$pull_pid" || true
+      - name: Playwright (Chromium, ${{ matrix.shard }})
+        run: node scripts/e2e-shards.mjs run "$SHARD"
         env:
+          SHARD: ${{ matrix.shard }}
           E2E_SKIP_BUILD: "1"
+          KUBEIFY_SERVER_BIN: ${{ runner.temp }}/bin/kubeify-server
       - name: Upload Playwright traces and screenshots
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: playwright-${{ github.run_attempt }}
+          name: playwright-${{ matrix.shard }}-${{ github.run_attempt }}
           path: |
             web/test-results/
             web/playwright-report/
@@ -271,6 +398,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     defaults:
       run:
         working-directory: web
@@ -280,6 +409,9 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: mold@3.0.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Its own key: the e2e_runtime example pulls in dev-dependency
@@ -375,9 +507,13 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
-      # The ci-release profile (Cargo.toml) is release without fat LTO and one
-      # codegen unit: these binaries only feed the smoke tests below.
+      # The ci-release profile (Cargo.toml) is release without optimization, fat
+      # LTO and one codegen unit: these binaries only feed the smoke tests below.
+      # Pinning SOURCE_DATE_EPOCH=0 on this dev build avoids busting cached C
+      # dependencies (ring, aws-lc-sys, zstd-sys) on every commit timestamp.
       - name: Static musl binaries (development build, no release key)
+        env:
+          SOURCE_DATE_EPOCH: "0"
         run: cargo xtask dist --target x86_64-unknown-linux-musl --dev --profile ci-release --out dist
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Stage the server binary for the image build
