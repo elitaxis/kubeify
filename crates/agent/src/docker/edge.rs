@@ -2204,6 +2204,26 @@ pub fn front_door_drift(
     edge_front != (desired.websecure.is_none())
 }
 
+fn needs_front_door_update(
+    edge_dir: &Path,
+    revision: u64,
+    current: Option<&(String, bool, String)>,
+    cp_running: bool,
+    desired: &Layout,
+) -> bool {
+    // An installer restart can interrupt recreate between stopping the
+    // old edge and saving the new status. The last applied layout then
+    // identifies the unfinished change even without a running container.
+    if !cp_running || !desired.http || revision == 0 {
+        return false;
+    }
+    current
+        .is_some_and(|(label, running, _)| front_door_drift(label, *running, cp_running, desired))
+        || stored_status(edge_dir).is_some_and(|status| {
+            status.applied_revision == revision && status.front_door != desired.websecure.is_none()
+        })
+}
+
 /// Re-converges the edge when the installer's Traefik took or released the
 /// HTTPS port since the last routing command (the edge's layout otherwise
 /// changes only with a new routing revision). Returns the new status to
@@ -2222,9 +2242,15 @@ pub async fn front_door_check(
     // A routing command may have run meanwhile: judge what is stored now.
     let spec = load_routing(edge_dir);
     let d = Desired::load(docker, edge_dir, &settings).await;
-    let (label, running, _) = current_edge(docker).await?;
+    let current = current_edge(docker).await;
     let cp_running = d.cp.as_ref().is_some_and(|c| c.running);
-    if !front_door_drift(&label, running, cp_running, &d.layout) {
+    if !needs_front_door_update(
+        edge_dir,
+        spec.revision,
+        current.as_ref(),
+        cp_running,
+        &d.layout,
+    ) {
         return None;
     }
     tracing::info!(
@@ -2232,6 +2258,12 @@ pub async fn front_door_check(
         "the installer's Traefik changed its HTTPS port: recreating the edge"
     );
     let result = async {
+        // A replacement started just before a restart can still hold the
+        // desired ports under its temporary name. Release them before
+        // converge checks the bindings, under the same edge lock.
+        if current.is_none() {
+            super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
+        }
         let d = converge(docker, edge_dir, &settings, &Change::Routing, report).await?;
         apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
         let status = routing_status(&d, &spec, Vec::new());
@@ -2280,11 +2312,15 @@ pub async fn watch_front_door(
 ) {
     let edge_dir = rt.edge_dir();
     let mut seen = false;
+    // Start checking immediately on agent restart. Confirm a change
+    // promptly instead of leaving HTTPS unavailable for two full polls.
+    let mut delay = Duration::ZERO;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(FRONT_DOOR_POLL) => {}
+            () = tokio::time::sleep(delay) => {}
         }
+        delay = FRONT_DOOR_POLL;
         let Ok(docker) = rt.client() else { continue };
         if !front_door_drifted(&docker, &edge_dir).await {
             seen = false;
@@ -2292,6 +2328,7 @@ pub async fn watch_front_door(
         }
         if !seen {
             seen = true;
+            delay = Duration::from_secs(1);
             continue;
         }
         seen = false;
@@ -2314,13 +2351,12 @@ async fn front_door_drifted(docker: &Docker, edge_dir: &Path) -> bool {
     let Some(settings) = load_settings(edge_dir) else {
         return false;
     };
-    let Some((label, running, _)) = current_edge(docker).await else {
-        return false;
-    };
+    let current = current_edge(docker).await;
     let d = Desired::load(docker, edge_dir, &settings).await;
-    front_door_drift(
-        &label,
-        running,
+    needs_front_door_update(
+        edge_dir,
+        d.routing.revision,
+        current.as_ref(),
         d.cp.as_ref().is_some_and(|c| c.running),
         &d.layout,
     )
@@ -3031,6 +3067,39 @@ mod tests {
             ..own.clone()
         };
         assert!(!front_door_drift(&front_label, true, true, &no_http));
+    }
+
+    #[test]
+    fn interrupted_front_door_swap_resumes_at_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let own = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..Layout::default()
+        };
+        let stopped = (";web=80;websecure=front".into(), false, "edge".into());
+        let started = (own.label(), true, "edge".into());
+        let needs = |edge| needs_front_door_update(path, 5, edge, true, &own);
+        assert!(!needs(Some(&stopped)));
+        let mut previous = pb::EdgeRoutingStatus {
+            applied_revision: 5,
+            front_door: true,
+            ..Default::default()
+        };
+        save_status(path, &previous);
+        // The installer can restart the agent after stop, after removal,
+        // or after rename but before the new status was saved.
+        assert!(needs(Some(&stopped)));
+        assert!(needs(None));
+        assert!(needs(Some(&started)));
+        assert!(!needs_front_door_update(path, 5, None, false, &own));
+        assert!(!needs_front_door_update(path, 6, None, true, &own));
+        previous.front_door = false;
+        save_status(path, &previous);
+        assert!(!needs(Some(&started)));
+        assert!(!needs(None));
     }
 
     #[test]
