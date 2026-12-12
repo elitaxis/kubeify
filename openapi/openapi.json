@@ -1660,7 +1660,7 @@
             }
           },
           "409": {
-            "description": "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`; never overridden), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).",
+            "description": "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`, or `customer_domains_stuck` when every removal is stuck: then `leave_at_cloudflare` leaves them), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3772,6 +3772,196 @@
         "responses": {
           "200": {
             "description": "Checked (or queued, when Cloudflare is slow).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/conflict": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Resolves a conflict (review round 2, decision M): Cloudflare has a\ncustom hostname of the name Kubeify did not create or cannot prove it\ncreated. \"This is ours\" needs `domain:manage` (Kubeify may later remove\nthe adopted custom hostname); \"Not ours\" needs `custom_hostname:manage`.\nBoth are audited.",
+        "operationId": "resolveCustomHostnameConflict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveConflictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Adopted (`ours`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Forgotten (`not_ours`)."
+          },
+          "403": {
+            "description": "Missing permission.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not a conflict, or Cloudflare's custom hostname changed since it was shown (check again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid decision, or `cloudflare_id` missing.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/ssl-exception": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Allows Kubeify's `ssl: full` exception for one customer domain again\n(after it was removed): Kubeify sets SSL Full for it only. Needs\n`domain:manage` (it relaxes how Cloudflare checks the origin).",
+        "operationId": "allowCustomHostnameSslException",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "On (the rule follows within seconds).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Removes Kubeify's `ssl: full` exception of one customer domain (review\nround 2, decision O): Cloudflare validates its origin certificate under\nFull (strict) again, and the exception is not added again by itself\n(a Cloudflare 526 is then reported as failing).",
+        "operationId": "removeCustomHostnameSslException",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed (the rule follows within seconds).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14064,7 +14254,7 @@
             }
           },
           "409": {
-            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which; `cloudflare_cleanup_stuck` when only customer domains whose removal is stuck remain: `leave_at_cloudflare` leaves them), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -31410,6 +31600,80 @@
           }
         }
       },
+      "CustomHostnameCheck": {
+        "type": "object",
+        "description": "A customer domain's end-to-end check.",
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In words."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`reached`, `cloudflare_526`, `edge_error`, `not_through` (null:\nnot checked yet)."
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check that reached the app."
+          }
+        }
+      },
+      "CustomHostnameCleanup": {
+        "type": "object",
+        "description": "A customer domain's failing removal.",
+        "properties": {
+          "blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`auth` (the token is refused) or `zone_gone` (the zone is not in\nthe account any more): it cannot succeed as things stand; the\nconnection or organization can then be deleted with\n`leave_at_cloudflare` (listed, audited)."
+          },
+          "failing_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failing since."
+          }
+        }
+      },
+      "CustomHostnameConflict": {
+        "type": "object",
+        "description": "A customer domain's conflict.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "cloudflare_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's ID of the custom hostname found: what \"This is ours\"\nadopts (send it back to confirm)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`existing` (Cloudflare had it before Kubeify asked) or `unproven`\n(found after an unclear create, not matching it exactly)."
+          }
+        }
+      },
       "CustomHostnameList": {
         "type": "object",
         "description": "A resource's customer domains.",
@@ -31574,7 +31838,9 @@
           "records",
           "errors",
           "created_at",
-          "next_check_at"
+          "next_check_at",
+          "ssl_exception",
+          "check"
         ],
         "properties": {
           "activated_at": {
@@ -31594,6 +31860,32 @@
           "certificate_validation": {
             "type": "string",
             "description": "Certificate validation: `http` (automatic once the CNAME is in\nplace) or `txt` (a TXT record, so the certificate exists before the\nswitch)."
+          },
+          "check": {
+            "$ref": "#/components/schemas/CustomHostnameCheck",
+            "description": "The end-to-end check through Cloudflare (active ones)."
+          },
+          "cleanup": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameCleanup",
+                "description": "Removal at Cloudflare failing (state `deleting`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conflict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameConflict",
+                "description": "A conflict: what Kubeify found (state `conflict`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "created_at": {
             "type": "string",
@@ -31648,6 +31940,10 @@
             "format": "uuid",
             "description": "Resource (null: the resource is gone; removal at Cloudflare pending)."
           },
+          "ssl_exception": {
+            "type": "string",
+            "description": "Kubeify's `ssl: full` exception for this customer domain only:\n`none`, `on` (Cloudflare refused Full (strict) with its own 526 on\ntwo checks at least 10 minutes apart), `declined` (removed by the\nowner; not added again by itself)."
+          },
           "ssl_status": {
             "type": [
               "string",
@@ -31657,7 +31953,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`pending` (validation or certificate under way), `active` (serving),\n`failed` (see `errors`), `deleting`."
+            "description": "`pending` (validation or certificate under way), `active` (serving),\n`failed` (see `errors`), `deleting`, `conflict` (Cloudflare has a\ncustom hostname of the name Kubeify did not create or cannot prove\nit created: see `conflict`)."
           },
           "status": {
             "type": [
@@ -31696,7 +31992,8 @@
           "zone_id",
           "zone_name",
           "origin_hostname",
-          "custom_hostnames"
+          "custom_hostnames",
+          "ip_restricted"
         ],
         "properties": {
           "connection_id": {
@@ -31711,6 +32008,17 @@
           "custom_hostnames": {
             "$ref": "#/components/schemas/CloudflareGrant",
             "description": "What the connection's last check found for custom hostnames on the\nzone: `granted`, `unavailable` (Cloudflare for SaaS not enabled),\n`denied`, `unknown`."
+          },
+          "ip_restricted": {
+            "type": "boolean",
+            "description": "The domain has an IP allowlist or a rate limit: with customer\ndomains on, its edges also accept Cloudflare's shared origin-pull\ncertificate, so those are only as strong as Cloudflare's shared\ntrust (the dialog warns; `ip_restriction_warning` says why)."
+          },
+          "ip_restriction_warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The warning, in words (when `ip_restricted`)."
           },
           "origin_hostname": {
             "type": "string",
@@ -31939,7 +32247,7 @@
           },
           "leave_at_cloudflare": {
             "type": "boolean",
-            "description": "Disconnect even though Kubeify still keeps DNS records,\nconfiguration rules, client certificates, Origin CA certificates or\na zone's customer domains setup (fallback origin, SSL rule) at\nCloudflare through it: they stay there as they are (listed in the\naudit entry), and Kubeify stops changing them. Never covers custom\nhostnames still being removed (`reason: customer_domains_remain`)."
+            "description": "Disconnect even though Kubeify still keeps DNS records,\nconfiguration rules, client certificates, Origin CA certificates or\na zone's customer domains setup (fallback origin, SSL rule) at\nCloudflare through it: they stay there as they are (listed in the\naudit entry), and Kubeify stops changing them. Covers custom\nhostnames still being removed (`reason: customer_domains_remain`)\nonly when every one's removal is stuck: the token is refused, the\nzone is no longer in the account, or it has failed for more than a\nday (they stay at Cloudflare, which keeps billing them; listed in\nthe audit entry)."
           }
         },
         "additionalProperties": false
@@ -31954,6 +32262,10 @@
           "confirm": {
             "type": "string",
             "description": "Must equal the org's slug."
+          },
+          "leave_at_cloudflare": {
+            "type": "boolean",
+            "description": "Delete although Kubeify cannot remove the organization's customer\ndomains at Cloudflare (every removal stuck: the token is refused,\nthe zone is no longer in the account, or failing for more than a\nday): they stay at Cloudflare, which keeps billing them, together\nwith the customer domains setup and SSL Full rules of its\nconnections' zones (listed in the audit entry; review round 2)."
           },
           "new_default_org_id": {
             "type": [
@@ -44168,6 +44480,27 @@
         },
         "additionalProperties": false
       },
+      "ResolveConflictRequest": {
+        "type": "object",
+        "description": "The owner's answer to a customer domain's conflict.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "cloudflare_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `conflict.cloudflare_id` shown (required for `ours`): Kubeify\nadopts exactly that one, or answers `409` when it changed."
+          },
+          "decision": {
+            "type": "string",
+            "description": "`ours`: the custom hostname found is this app's; Kubeify adopts it\n(polls, routes and later removes it). `not_ours`: Kubeify forgets\nthe customer domain here; nothing changes at Cloudflare."
+          }
+        },
+        "additionalProperties": false
+      },
       "ResolveProblem": {
         "type": "object",
         "description": "A variable that does not resolve.",
@@ -47565,7 +47898,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet), `ssl_full_rule` (Kubeify set SSL Full for the zone's\ncustomer domains after a `526`), `tls_failed` (still failing)."
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`,\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet, or some customer domains are not verified), `ssl_full_rule`\n(Kubeify set SSL Full for the customer domains Cloudflare refused\nunder Full (strict), or cannot), `tls_failed` (still failing),\n`connection_not_eligible` (new customer domains are refused through\nthe connection), `origin_ip_restrictions` (the origin domain's IP\nallowlist or rate limit also admits Cloudflare's shared trust)."
           },
           "message": {
             "type": "string",

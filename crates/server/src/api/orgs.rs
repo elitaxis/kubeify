@@ -397,7 +397,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which; `cloudflare_cleanup_stuck` when only customer domains whose removal is stuck remain: `leave_at_cloudflare` leaves them), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -582,7 +582,13 @@ pub async fn delete_org(
                     ""
                 }
             )),
-            "cloudflare_cleanup",
+            // Only stuck customer domains (and their zones) block it: the
+            // owner may leave them at Cloudflare explicitly.
+            if !dns_objects && hostnames > 0 && stuck {
+                "cloudflare_cleanup_stuck"
+            } else {
+                "cloudflare_cleanup"
+            },
         ));
     }
     // Its secrets leave the agent command queue with it: pending commands

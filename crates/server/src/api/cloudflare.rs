@@ -574,7 +574,12 @@ pub(crate) async fn delete(
                 left.len(),
                 short_list(&names)
             )),
-            "customer_domains_remain",
+            // Stuck: only the owner's explicit choice ends it.
+            if stuck {
+                "customer_domains_stuck"
+            } else {
+                "customer_domains_remain"
+            },
         ));
     }
     // A zone's customer domains setup (fallback origin and its record, the
@@ -898,7 +903,7 @@ pub async fn patch(
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`; `leave_at_cloudflare` leaves them only when every removal is stuck), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`, or `customer_domains_stuck` when every removal is stuck: then `leave_at_cloudflare` leaves them), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]

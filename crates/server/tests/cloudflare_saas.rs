@@ -2291,7 +2291,7 @@ async fn stuck_cleanup_can_be_left_explicitly() {
     // Without the explicit choice: refused, naming it and the way out.
     let r = fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await;
     expect(&r, 409);
-    assert_eq!(r.1["reason"], "customer_domains_remain", "{}", r.1);
+    assert_eq!(r.1["reason"], "customer_domains_stuck", "{}", r.1);
     assert!(r.1.to_string().contains("store.tara.net"), "{}", r.1);
     assert!(r.1.to_string().contains("disconnect anyway"), "{}", r.1);
     // With it: deleted, and the audit entry lists what stays (n78's
@@ -2419,6 +2419,7 @@ async fn stuck_cleanup_can_be_left_explicitly() {
         .await;
     expect(&r, 409);
     assert!(r.1.to_string().contains("shop.uma.net"), "{}", r.1);
+    assert_eq!(r.1["reason"], "cloudflare_cleanup_stuck", "{}", r.1);
     assert!(r.1.to_string().contains("leave_at_cloudflare"), "{}", r.1);
     expect(
         &fx.api
