@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pruned AS (\n               DELETE FROM cloudflare_origin_deliveries o USING cert_distributions d, servers s\n               WHERE (o.server_id, o.target) = (d.server_id, d.target) AND s.id = o.server_id\n                 AND (d.applied_revision > o.last_revision OR s.removed_at IS NOT NULL)\n           )\n           SELECT DISTINCT o.cloudflare_id FROM cloudflare_origin_deliveries o\n           JOIN cert_distributions d USING (server_id, target)\n           JOIN servers s ON s.id = o.server_id\n           WHERE d.applied_revision <= o.last_revision AND s.removed_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cloudflare_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_origin_deliveries",
+            "name": "cloudflare_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e359bddc0fc45193212077d599fceca0da6cd2de9d8ca1e9e824158395daf791"
+}

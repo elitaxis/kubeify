@@ -966,9 +966,10 @@ pub async fn connection_objects(
     .fetch_all(&mut *conn)
     .await?;
     let certificates = sqlx::query!(
-        r#"SELECT name, cloudflare_cert_id FROM certificates
+        r#"SELECT name AS "name!", cloudflare_cert_id FROM certificates
            WHERE source = 'origin_ca' AND dns_provider_id = $1 AND cloudflare_cert_id IS NOT NULL
-           ORDER BY name"#,
+           UNION ALL SELECT name, cloudflare_id FROM cloudflare_origin_revocations WHERE connection_id = $1
+           ORDER BY 1"#,
         connection
     )
     .fetch_all(&mut *conn)
@@ -1024,7 +1025,8 @@ pub async fn org_has_objects(conn: &mut sqlx::PgConnection, org: OrgId) -> Resul
                                  OR jsonb_array_length(z.aop_certs) > 0))
                OR EXISTS (SELECT 1 FROM certificates
                           WHERE org_id = $1 AND source = 'origin_ca'
-                            AND cloudflare_cert_id IS NOT NULL) AS "any!""#,
+                            AND cloudflare_cert_id IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM cloudflare_origin_revocations WHERE org_id = $1) AS "any!""#,
         org as OrgId
     )
     .fetch_one(&mut *conn)
@@ -1126,9 +1128,10 @@ pub async fn org_objects(
     .fetch_all(&mut *conn)
     .await?;
     let certificates = sqlx::query!(
-        r#"SELECT name, cloudflare_cert_id FROM certificates
+        r#"SELECT name AS "name!", cloudflare_cert_id FROM certificates
            WHERE org_id = $1 AND source = 'origin_ca' AND cloudflare_cert_id IS NOT NULL
-           ORDER BY name"#,
+           UNION ALL SELECT name, cloudflare_id FROM cloudflare_origin_revocations WHERE org_id = $1
+           ORDER BY 1"#,
         org as OrgId
     )
     .fetch_all(&mut *conn)
@@ -1384,6 +1387,14 @@ pub async fn reset_ownership(
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    let certificates = certificates
+        + sqlx::query!("DELETE FROM cloudflare_origin_revocations")
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    sqlx::query!("DELETE FROM cloudflare_origin_deliveries")
+        .execute(&mut *conn)
+        .await?;
     let custom_hostnames_dropped =
         sqlx::query!("DELETE FROM custom_hostnames WHERE state = 'deleting'")
             .execute(&mut *conn)

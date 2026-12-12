@@ -1340,8 +1340,12 @@ its www alias). `GET /instance/origin` adds `setting_behind_cloudflare`
 (the switch) and `managed_proxied` (a managed record is proxied);
 `behind_cloudflare` is now either. Certificates may have `source:
 "origin_ca"` (Cloudflare Origin CA, issued and renewed automatically;
-`POST /certificates/{id}/renew` reissues it; deleting one revokes it at
-Cloudflare).
+`POST /certificates/{id}/renew` reissues it). Deleting an Origin CA
+certificate during issuance returns `409`. Otherwise deletion returns
+`204` and queues revocation. After renewal or deletion the old serial
+stays in the cleanup list until the affected agents have acknowledged
+a later revision and Cloudflare has confirmed revocation. A removed
+server no longer delays cleanup.
 
 Notifications (group `cloudflare`): `cloudflare.connection_failing` once
 when a check finds the token refused (again only after it worked in

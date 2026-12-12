@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_origin_deliveries",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "33e6d660218c5aa9cfc51e9101fa6741498a322c6916d16f7d4a465c0694ee3e"
+}

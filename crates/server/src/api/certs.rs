@@ -1462,6 +1462,7 @@ pub async fn update_certificate(
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such certificate (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "An Origin CA order is running.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1476,6 +1477,21 @@ pub async fn delete_certificate(
     authorize_certs(&caller, owner)?;
     check_confirm(&req.confirm, &c.name)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if c.source == crate::certs::select::ORIGIN_CA {
+        db::lock_certificate(m.conn(), id).await?;
+        if let Some(current) = db::get_certificate(&mut *m.conn(), id).await?
+            && current.issue_state == "issuing"
+            && current.issue_started_at.is_some_and(|t| {
+                t > OffsetDateTime::now_utc()
+                    - time::Duration::seconds(crate::certs::issue::STALE_CLAIM_SECS)
+            })
+        {
+            return Err(
+                CoreError::Conflict("an order for this certificate is running".into()).into(),
+            );
+        }
+        db::queue_origin_revocation(m.conn(), id, None).await?;
+    }
     db::delete_certificate(&mut *m.conn(), id).await?;
     db::notify_changed(m.conn()).await?;
     m.commit(
@@ -1483,13 +1499,6 @@ pub async fn delete_certificate(
             .metadata(json!({"domains": c.domains, "source": c.source, "fingerprint_sha256": c.fingerprint_sha256})),
     )
     .await?;
-    // A Cloudflare Origin CA certificate is revoked at Cloudflare too
-    // (n78); a proxied name that still needs one gets a new one.
-    if c.source == crate::certs::select::ORIGIN_CA
-        && let Err(e) = crate::cloudflare::origin_ca::revoke(&state, &c).await
-    {
-        tracing::warn!(certificate = %c.id, error = %e, "cannot revoke a deleted Origin CA certificate; it expires on its own");
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 

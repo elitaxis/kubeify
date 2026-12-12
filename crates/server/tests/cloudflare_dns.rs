@@ -2952,10 +2952,23 @@ struct R4 {
 }
 
 async fn r4(m: MockCloudflare, zone: String) -> R4 {
+    controlled_leaders(m, zone, false).await.0
+}
+
+async fn controlled_leaders(
+    m: MockCloudflare,
+    zone: String,
+    hold_certs: bool,
+) -> (R4, Option<common::HeldRole>) {
     let base = m.serve().await;
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let certs = if hold_certs {
+        Some(common::hold_role(&db, kubeify_server::certs::ROLE).await)
+    } else {
+        None
+    };
     let s = common::start(
         &db,
         &[
@@ -2988,18 +3001,21 @@ async fn r4(m: MockCloudflare, zone: String) -> R4 {
         .unwrap()
         .to_owned();
     let res = app(&api, &org, "web", node).await;
-    R4 {
-        m,
-        zone,
-        db,
-        s,
-        api,
-        org,
-        node,
-        conn,
-        res,
-        _dns: dns,
-    }
+    (
+        R4 {
+            m,
+            zone,
+            db,
+            s,
+            api,
+            org,
+            node,
+            conn,
+            res,
+            _dns: dns,
+        },
+        certs,
+    )
 }
 
 impl R4 {
@@ -3614,4 +3630,327 @@ async fn round5_association_reads_rotate_over_every_wanted_host() {
             .unwrap();
     assert_eq!(hosts_state[&last]["foreign"], theirs.as_str());
     fx.s.shutdown().await;
+}
+
+const HANDOFF_HOST: &str = "handoff.kbtest.net";
+
+async fn handoff_fixture() -> (R4, uuid::Uuid, String) {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let fx = r4(m, zone).await;
+    add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    fx.live(HANDOFF_HOST).await;
+    let (id, remote) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+        "SELECT id, cloudflare_cert_id FROM certificates WHERE source = 'origin_ca' AND name = $1",
+    )
+    .bind(HANDOFF_HOST)
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    (fx, id, remote)
+}
+
+fn revoked(m: &MockCloudflare, remote: &str) -> bool {
+    m.origin_certs()
+        .iter()
+        .any(|c| c["id"] == remote && !c["revoked_at"].is_null())
+}
+
+#[tokio::test]
+async fn origin_retirement_waits_for_the_replacement_revision() {
+    let (fx, id, old) = handoff_fixture().await;
+    fx.sql("UPDATE certificates SET renew_after = now() WHERE source = 'origin_ca'")
+        .await;
+    wait_for("replacement scheduled for delivery", || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT c.cloudflare_cert_id FROM certificates c JOIN cert_distributions d
+             ON c.id = ANY(d.certificate_ids) WHERE c.id = $1 AND c.cloudflare_cert_id <> $2
+             AND d.desired_revision > d.applied_revision",
+        )
+        .bind(id)
+        .bind(&old)
+        .fetch_optional(&fx.db.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(
+        !revoked(&fx.m, &old),
+        "old certificate still served by the edge"
+    );
+    fx.m.fail_revocations(true);
+    deliver(&fx.db).await;
+    wait_for("first retirement attempt", || async {
+        fx.m.calls()
+            .contains(&format!("DELETE /certificates/{old}"))
+            .then_some(())
+    })
+    .await;
+    fx.m.fail_revocations(false);
+    wait_for("retirement retried", || async {
+        revoked(&fx.m, &old).then_some(())
+    })
+    .await;
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_retirement_waits_for_confirmed_removal() {
+    let (fx, _, old) = handoff_fixture().await;
+    fx.sql("DELETE FROM tls_routed_hosts").await;
+    for _ in 0..3 {
+        kubeify_server::certs::reconcile::pass(fx.s.state())
+            .await
+            .unwrap();
+    }
+    assert!(
+        !revoked(&fx.m, &old),
+        "the desired set changed but the edge is offline"
+    );
+    deliver(&fx.db).await;
+    wait_for("retirement after removal", || async {
+        revoked(&fx.m, &old).then_some(())
+    })
+    .await;
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_retirement_survives_manual_delete_and_provider_failure() {
+    let (fx, id, old) = handoff_fixture().await;
+    // A delete that raced renewal must leave the issuer's row intact.
+    assert!(
+        kubeify_db::certs::claim_issuance(&fx.db.pool, id, 1800, true)
+            .await
+            .unwrap()
+    );
+    expect(
+        &fx.api
+            .delete(
+                &format!("/api/v1/certificates/{id}"),
+                Some(json!({"confirm": HANDOFF_HOST})),
+            )
+            .await,
+        409,
+    );
+    kubeify_db::certs::release_issuance(&fx.db.pool, id)
+        .await
+        .unwrap();
+    fx.m.fail_revocations(true);
+    expect(
+        &fx.api
+            .delete(
+                &format!("/api/v1/certificates/{id}"),
+                Some(json!({"confirm": HANDOFF_HOST})),
+            )
+            .await,
+        204,
+    );
+    let mut db = fx.db.pool.acquire().await.unwrap();
+    let left = kubeify_db::cloudflare_dns::connection_objects(&mut db, fx.conn.parse().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        left.ids["origin_ca_certificates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["cloudflare_id"] == old),
+        "missing cleanup ID: {left:?}"
+    );
+    let org = kubeify_core::OrgId::from_uuid(fx.org.parse().unwrap());
+    let org_left = kubeify_db::cloudflare_dns::org_objects(&mut db, org)
+        .await
+        .unwrap();
+    assert_eq!(
+        org_left.ids["origin_ca_certificates"],
+        left.ids["origin_ca_certificates"]
+    );
+    drop(db);
+    wait_for("attempt to revoke deleted certificate", || async {
+        deliver(&fx.db).await;
+        fx.m.calls()
+            .contains(&format!("DELETE /certificates/{old}"))
+            .then_some(())
+    })
+    .await;
+    fx.m.fail_revocations(false);
+    wait_for("manual deletion retried", || async {
+        revoked(&fx.m, &old).then_some(())
+    })
+    .await;
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn unpublished_name_replans_an_earlier_http_order() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[(&zone, &[Perm::ZoneRead, Perm::Dns, Perm::ConfigRules])],
+    );
+    let fx = r4(m, zone).await;
+    add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    let challenge = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT challenge FROM certificates WHERE auto AND name = $1 AND source = 'acme'",
+        )
+        .bind(HANDOFF_HOST)
+        .fetch_optional(&fx.db.pool)
+        .await
+        .unwrap()
+    };
+    // The certificates leader sees the route first. DNS has not run.
+    let before = wait_for("automatic order", challenge).await;
+    assert_eq!(before, "http-01");
+    dns_pass(&fx.s).await;
+    assert!(fx.m.records_named(HANDOFF_HOST).is_empty());
+    kubeify_server::certs::reconcile::pass(fx.s.state())
+        .await
+        .unwrap();
+    assert_eq!(challenge().await.as_deref(), Some("dns-01"));
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn zone_evidence_expiring_within_one_record_set_stops_the_second_change() {
+    let (fx, _, _) = handoff_fixture().await;
+    let second = add_server(&fx.db, "node-2", false).await;
+    fx.sql("UPDATE mesh_settings SET provider = 'wireguard', overlay_cidr = '10.90.0.0/24'")
+        .await;
+    for (node, mesh, public) in [
+        (fx.node, "10.90.0.2", "203.0.113.20"),
+        (second, "10.90.0.3", "203.0.113.21"),
+    ] {
+        sqlx::query(
+            "UPDATE servers SET mesh = jsonb_build_object('overlay_ip', $2::text) WHERE id = $1",
+        )
+        .bind(node.as_uuid())
+        .bind(mesh)
+        .execute(&fx.db.pool)
+        .await
+        .unwrap();
+        expect(
+            &fx.api
+                .put(
+                    &format!("/api/v1/servers/{node}/routing"),
+                    json!({"public_address": public}),
+                )
+                .await,
+            200,
+        );
+    }
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        i.fail_zone_reads = true;
+        i.slow_record_writes = (1, Duration::from_secs(6));
+    }
+    fx.sql("UPDATE cloudflare_connections SET last_check_at = now() - interval '2 hours'")
+        .await;
+    fx.sql("UPDATE cloudflare_zone_state SET zone_status_at = now() - interval '5 minutes' + interval '4 seconds'").await;
+    dns_pass(&fx.s).await;
+    let records = fx.m.records_named(HANDOFF_HOST);
+    assert_eq!(
+        records.len(),
+        1,
+        "only the first operation had fresh evidence"
+    );
+    assert_eq!(records[0]["content"], "203.0.113.20");
+    let row = kubeify_db::cloudflare_dns::get_name(&fx.db.pool, HANDOFF_HOST)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "waiting");
+    assert_eq!(row.records[0]["content"], "203.0.113.20");
+    fx.m.inner.lock().unwrap().fail_zone_reads = false;
+    fx.drift_pass().await;
+    assert_eq!(fx.m.records_named(HANDOFF_HOST).len(), 2);
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_origin_order_does_not_also_order_acme() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let (fx, _certs) = controlled_leaders(m, zone, true).await;
+    add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    wait_for("routed host", || async {
+        (count(
+            &fx.db,
+            "SELECT count(*) FROM tls_routed_hosts WHERE hostname = 'handoff.kbtest.net'",
+        )
+        .await
+            > 0)
+        .then_some(())
+    })
+    .await;
+    dns_pass(&fx.s).await;
+    kubeify_server::certs::reconcile::pass(fx.s.state())
+        .await
+        .unwrap();
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT source FROM certificates WHERE auto AND name = $1 ORDER BY source",
+    )
+    .bind(HANDOFF_HOST)
+    .fetch_all(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(sources, ["origin_ca"]);
+    fx.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_retirement_tracks_skipped_revisions_per_target_and_resets_pending_ids() {
+    use kubeify_db::certs::{mark_applied, serving_origin_ids, set_desired};
+    let db = TestDatabase::migrated().await.unwrap();
+    let node = add_server(&db, "panel", true).await;
+    let mut conn = db.pool.acquire().await.unwrap();
+    let cert = uuid::Uuid::now_v7();
+    for target in ["edge", "control_plane"] {
+        set_desired(&mut conn, node, target, "first", &[cert], &["old".into()])
+            .await
+            .unwrap();
+        mark_applied(&mut *conn, node, target, 1).await.unwrap();
+        set_desired(&mut conn, node, target, "second", &[cert], &["new".into()])
+            .await
+            .unwrap();
+        set_desired(&mut conn, node, target, "empty", &[], &[])
+            .await
+            .unwrap();
+    }
+    mark_applied(&mut *conn, node, "edge", 3).await.unwrap();
+    let mut serving = serving_origin_ids(&mut *conn).await.unwrap();
+    serving.sort();
+    assert_eq!(serving, ["new", "old"]);
+    mark_applied(&mut *conn, node, "control_plane", 2)
+        .await
+        .unwrap();
+    assert_eq!(serving_origin_ids(&mut *conn).await.unwrap(), ["new"]);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("WITH c AS (
+        INSERT INTO cloudflare_connections (id, name, token) VALUES (gen_random_uuid(), 'test', 'test')
+        RETURNING id)
+        INSERT INTO cloudflare_origin_revocations (cloudflare_id, connection_id, name)
+        SELECT 'new', id, 'test' FROM c")
+        .execute(&mut *tx).await.unwrap();
+    let reset = kubeify_db::cloudflare_dns::reset_ownership(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset.certificates, 1);
+    assert!(
+        kubeify_db::certs::origin_revocations(&mut *tx)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(serving_origin_ids(&mut *tx).await.unwrap().is_empty());
 }

@@ -1613,7 +1613,6 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                 policy_kept: covered.contains(&item.want.hostname)
                     || aop_had.contains(&item.want.hostname),
                 connection: &c,
-                now,
             };
             match sync_name(state, &client, &view, &item.want, &item.row, &ctx).await {
                 Ok(changed) => {
@@ -2277,7 +2276,6 @@ struct NameCtx<'a> {
     /// An explicit wildcard route whose SSL rule waits: names under its
     /// base Kubeify does not manage (empty: not looked at yet).
     wildcard_blocked: Option<&'a [String]>,
-    now: OffsetDateTime,
 }
 
 /// Why a name meant to be proxied cannot turn proxied yet.
@@ -2304,7 +2302,8 @@ async fn not_ready(
     ctx: &NameCtx<'_>,
 ) -> Result<Option<NotReady>, CoreError> {
     let zs = ctx.zone_state;
-    let fresh = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > ctx.now - STRICT_FRESH);
+    let fresh =
+        |t: Option<OffsetDateTime>| t.is_some_and(|t| t > OffsetDateTime::now_utc() - STRICT_FRESH);
     let nothing_served = want.kind == NameKind::Base && want.covers.is_empty();
     let rule_ok = ctx.ssl_covered && zs.rules_state == "ok" && fresh(zs.rules_verified_at);
     // The zone's own mode only on a fresh read that found no other rule
@@ -2686,49 +2685,52 @@ async fn sync_name(
         Change::Create { record } | Change::Update { record, .. } => record.proxied == Some(true),
         Change::Delete { .. } => false,
     });
-    if protected_write && !zone_active_now(ctx) {
-        let known = ctx
-            .zone_state
-            .zone_status
-            .as_deref()
-            .filter(|s| *s != "active" && status_known(ctx));
-        let (st, why) = match known {
-            Some(s) => (
-                "blocked",
-                format!(
-                    "the zone {} is {s} at Cloudflare: Kubeify changes this name's proxied records only while the zone is active (the current records stay as they are)",
-                    ctx.zone.name
-                ),
-            ),
-            None => (
-                "waiting",
-                format!(
-                    "checking that the zone {} is active at Cloudflare before changing this name's proxied records (the current records stay as they are)",
-                    ctx.zone.name
-                ),
-            ),
-        };
-        let changed = db::record_sync(
-            &state.pool,
-            host,
-            &Synced {
-                state: st,
-                detail: Some(&why),
-                records: &plan::stored(&sorted.ours),
-                proxied_live: live,
-                conflicts: &json!([]),
-                consume_take_over: false,
-                keep_proxied: keep,
-                authority: Some(true),
-                adopted_grey,
-            },
-        )
-        .await?;
-        return Ok(changed);
-    }
     let mut ours = sorted.ours.clone();
     let mut applied: Vec<Value> = Vec::new();
     for ch in &changes {
+        // A slow response can spend the remaining window between
+        // two changes to the same name. Save exactly what succeeded.
+        if protected_write && !zone_active_now(ctx) {
+            audit_changes(state, want, &applied, &sorted).await;
+            let known = ctx
+                .zone_state
+                .zone_status
+                .as_deref()
+                .filter(|s| *s != "active" && status_known(ctx));
+            let (st, why) = match known {
+                Some(s) => (
+                    "blocked",
+                    format!(
+                        "the zone {} is {s} at Cloudflare: Kubeify changes this name's proxied records only while the zone is active (the current records stay as they are)",
+                        ctx.zone.name
+                    ),
+                ),
+                None => (
+                    "waiting",
+                    format!(
+                        "checking that the zone {} is active at Cloudflare before changing this name's proxied records (the current records stay as they are)",
+                        ctx.zone.name
+                    ),
+                ),
+            };
+            let changed = db::record_sync(
+                &state.pool,
+                host,
+                &Synced {
+                    state: st,
+                    detail: Some(&why),
+                    records: &plan::stored(&ours),
+                    proxied_live: plan::effectively_proxied(&ours) && ctx.zone_live,
+                    conflicts: &json!([]),
+                    consume_take_over: false,
+                    keep_proxied: keep,
+                    authority: Some(true),
+                    adopted_grey,
+                },
+            )
+            .await?;
+            return Ok(changed);
+        }
         let r = match ch {
             Change::Update { id, record } => client
                 .update_dns_record(&ctx.zone.id, id, record)

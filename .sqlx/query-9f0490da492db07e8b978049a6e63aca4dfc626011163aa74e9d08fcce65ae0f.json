@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET challenge = 'dns-01', next_attempt_at = NULL,\n                  updated_at = now()\n           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'http-01'\n             AND chain_pem IS NULL AND issue_state <> 'issuing'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9f0490da492db07e8b978049a6e63aca4dfc626011163aa74e9d08fcce65ae0f"
+}

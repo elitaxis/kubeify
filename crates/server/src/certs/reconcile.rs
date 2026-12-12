@@ -89,9 +89,16 @@ pub fn file_name(c: &Certificate) -> String {
 /// Digest of a desired set.
 #[must_use]
 pub fn set_digest(certs: &[&Certificate]) -> String {
-    let mut parts: Vec<String> = certs.iter().map(|c| file_name(c)).collect();
-    parts.sort();
+    digest_names(certs.iter().map(|c| file_name(c)).collect())
+}
+
+fn digest_names(mut parts: Vec<String>) -> String {
+    parts.sort_unstable();
     hex::encode(Sha256::digest(parts.join(",").as_bytes()))
+}
+
+fn matches_revision(cmd: &pb::ApplyCertificates, expected: &str) -> bool {
+    digest_names(cmd.certificates.iter().map(|c| c.name.clone()).collect()) == expected
 }
 
 /// `*.<instance wildcard base>` when the base is set and an instance DNS
@@ -144,8 +151,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         .chain(cluster_routed.iter().map(|r| (r.org_id, &r.hostname)));
     for (org, hostname) in all_routed {
         if let Some(o) = proxied.origin_target(hostname) {
-            let coming = select::origin_for(&o.1, o.0, &certs)
-                .any(|c| select::usable(c, now) || c.failures < ORIGIN_FALLBACK_AFTER);
+            // No row yet means we are about to order it below. ACME
+            // fallback starts only after repeated Origin CA failures.
+            let coming = {
+                let mut origins = select::origin_for(&o.1, o.0, &certs).peekable();
+                origins.peek().is_none()
+                    || origins.any(|c| select::usable(c, now) || c.failures < ORIGIN_FALLBACK_AFTER)
+            };
             origin_wanted.insert(o);
             if coming {
                 continue;
@@ -256,14 +268,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     }
 
     // 2. Due issuance and renewals; unused automatic certificates go.
-    let delivered: HashSet<Uuid> = db::list_distributions(&state.pool)
+    let serving: HashSet<String> = db::serving_origin_ids(&state.pool)
         .await?
         .into_iter()
-        .flat_map(|d| d.certificate_ids)
         .collect();
-    for c in &certs {
+    for c in &mut certs {
         if c.source == select::ORIGIN_CA {
-            origin_step(state, c, &origin_wanted, &delivered, now).await?;
+            origin_step(state, c, &origin_wanted, &serving, now).await?;
             continue;
         }
         if c.source != "acme" {
@@ -273,6 +284,24 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             || wanted.iter().any(|(org, h)| {
                 select::same_owner(c, *org) && c.domains.iter().any(|d| select::covers(d, h))
             });
+        // Routing can wake this leader before the DNS leader discovers
+        // the name. Its original HTTP order cannot validate an unpublished
+        // name. Replan only automatic orders without material.
+        if needed
+            && c.auto
+            && c.chain_pem.is_none()
+            && c.challenge.as_deref() == Some("http-01")
+            && c.domains.iter().any(|h| proxied.unpublished(h))
+            && c.issue_state != "issuing"
+        {
+            if !db::use_dns_challenge(&state.pool, c.id).await? {
+                continue;
+            }
+            let Some(updated) = db::get_certificate(&state.pool, c.id).await? else {
+                continue;
+            };
+            *c = updated;
+        }
         let due_retry = c.next_attempt_at.is_none_or(|t| t <= now);
         let stale = c.issue_state == "issuing"
             && c.issue_started_at
@@ -350,7 +379,19 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         }
         let ids: Vec<Uuid> = set.iter().map(|c| c.id).collect();
         let mut conn = state.pool.acquire().await?;
-        let d = db::set_desired(&mut conn, *server, target, &set_digest(set), &ids).await?;
+        let origin_ids: Vec<String> = set
+            .iter()
+            .filter_map(|c| c.cloudflare_cert_id.clone())
+            .collect();
+        let d = db::set_desired(
+            &mut conn,
+            *server,
+            target,
+            &set_digest(set),
+            &ids,
+            &origin_ids,
+        )
+        .await?;
         drop(conn);
         if !online.contains(server) {
             continue;
@@ -397,11 +438,40 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     }
 
     // 5. Alerts, housekeeping.
+    retire_origins(state).await?;
     alerts::check(state, &certs, &in_use, now).await;
     db::purge_http_challenges(&state.pool).await?;
     if let Err(e) = acme::sweep_dns_records(state).await {
         tracing::warn!(error = %e, "sweeping leftover DNS-01 records");
     }
+    Ok(())
+}
+
+/// Renewals keep the local certificate UUID, so compare remote serials
+/// after planning the desired sets. The reset must not forget an ID
+/// between the read and the provider call.
+async fn retire_origins(state: &AppState) -> Result<(), kubeify_db::DbError> {
+    if db::origin_revocations(&state.pool).await?.is_empty() {
+        return Ok(());
+    }
+    let fence = kubeify_db::cloudflare_dns::WriterFence::acquire(&state.pool).await?;
+    let pending = db::origin_revocations(&state.pool).await?;
+    let serving: HashSet<String> = db::serving_origin_ids(&state.pool)
+        .await?
+        .into_iter()
+        .collect();
+    for (id, connection) in pending {
+        if serving.contains(&id) {
+            continue;
+        }
+        match crate::cloudflare::origin_ca::revoke(state, connection, &id).await {
+            Ok(()) => db::finish_origin_revocation(&state.pool, &id).await?,
+            Err(e) => {
+                tracing::warn!(serial = %id, error = %e, "cannot revoke a retired Origin CA certificate; trying again later")
+            }
+        }
+    }
+    fence.release().await;
     Ok(())
 }
 
@@ -416,7 +486,7 @@ async fn origin_step(
     state: &AppState,
     c: &Certificate,
     wanted: &BTreeSet<(Option<OrgId>, String, Uuid)>,
-    delivered: &HashSet<Uuid>,
+    serving: &HashSet<String>,
     now: OffsetDateTime,
 ) -> Result<(), kubeify_db::DbError> {
     let needed = !c.auto
@@ -424,19 +494,33 @@ async fn origin_step(
             *org == c.org_id && c.domains.iter().any(|d| d.eq_ignore_ascii_case(name))
         });
     if !needed {
-        if c.issue_state != "issuing" && !delivered.contains(&c.id) {
-            // Unknown is not gone (Sol R2-11): a failed revocation keeps the
-            // row (the only record of the certificate at Cloudflare) and is
-            // tried again on the next pass; only a revocation Cloudflare
-            // confirmed, or an explicit handoff (connection disconnected
-            // leaving it there), forgets it.
-            if let Err(e) = crate::cloudflare::origin_ca::revoke(state, c).await {
-                tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; trying again later");
-                return Ok(());
-            }
-            db::delete_certificate(&state.pool, c.id).await?;
-            tracing::info!(certificate = %c.id, "removed an unused Origin CA certificate");
+        if c.issue_state == "issuing"
+            || c.cloudflare_cert_id
+                .as_ref()
+                .is_some_and(|id| serving.contains(id))
+        {
+            return Ok(());
         }
+        let fence = kubeify_db::cloudflare_dns::WriterFence::acquire(&state.pool).await?;
+        let mut tx = state.pool.begin().await?;
+        db::lock_certificate(&mut tx, c.id).await?;
+        if let Some(current) = db::get_certificate(&mut *tx, c.id).await?
+            && current.issue_state != "issuing"
+            && current.cloudflare_cert_id == c.cloudflare_cert_id
+        {
+            // A failed revocation leaves the row for another pass.
+            if let (Some(connection), Some(id)) =
+                (current.dns_provider_id, &current.cloudflare_cert_id)
+                && let Err(e) = crate::cloudflare::origin_ca::revoke(state, connection, id).await
+            {
+                tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; trying again later");
+            } else {
+                db::delete_certificate(&mut *tx, c.id).await?;
+                tracing::info!(certificate = %c.id, "removed an unused Origin CA certificate");
+            }
+        }
+        tx.commit().await?;
+        fence.release().await;
         return Ok(());
     }
     let due_retry = c.next_attempt_at.is_none_or(|t| t <= now);
@@ -554,6 +638,11 @@ impl JobHandler for DistributeHandler {
         let cmd = build_command(state, target, d.desired_revision, &d.certificate_ids)
             .await
             .map_err(|e| retry(&e))?;
+        // A renewal can change the material behind an ID while a job
+        // waits. Only the next revision tracks delivery of that serial.
+        if !matches_revision(&cmd, &d.desired_set) {
+            return Ok(());
+        }
         let outcome = hub
             .run(
                 job.server_id,
@@ -604,6 +693,22 @@ impl JobHandler for DistributeHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_revision_cannot_deliver_renewed_material_or_a_partial_set() {
+        let mut c = super::select::tests_support::cert("origin_ca", &["a.example.com"], 30);
+        let expected = set_digest(&[&c]);
+        let mut cmd = pb::ApplyCertificates::default();
+        assert!(!matches_revision(&cmd, &expected));
+        cmd.certificates.push(pb::TlsCertificate {
+            name: file_name(&c),
+            ..Default::default()
+        });
+        assert!(matches_revision(&cmd, &expected));
+        c.fingerprint_sha256 = Some("ab0123456789".into());
+        cmd.certificates[0].name = file_name(&c);
+        assert!(!matches_revision(&cmd, &expected));
+    }
 
     #[test]
     fn digests_follow_material() {

@@ -2176,6 +2176,19 @@ when not read yet, which then counts as no observation); round 4
 `fallback_attempt_at`: a fallback origin `PUT` under way or whose answer
 was lost, kept apart from `fallback_set`).
 
+**Origin CA retirement.** Migration `20280315120000` adds
+`cloudflare_origin_deliveries` and `cloudflare_origin_revocations`.
+A renewal keeps the local UUID. The desired-set write records each
+Cloudflare serial with the last revision that could deliver it, per
+server and Traefik target. Before sending a queued revision, the worker
+checks that the material it loaded still matches that revision's digest.
+A serial can be retired when each such target has confirmed a higher
+revision or its server was removed. This works when an
+agent skips revisions or is offline across several renewals. Renewal and
+explicit deletion queue the previous serial transactionally. The
+certificate leader retries revocation until Cloudflare confirms it.
+A reset clears both tables and waits for revocations in progress.
+
 **Readers.** `cloudflare::proxied::Proxied` (names, zones' AOP and the
 evidence) answers "managed?", "proxied now?" (`counts_proxied`: live in a
 zone read as active and unpaused within 30 minutes, or

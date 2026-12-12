@@ -1112,6 +1112,13 @@ in its DNS column.
   record another Kubeify installation manages (its comment names that
   installation) is never Kubeify's: two installations can share a zone.
   Kubeify never touches other records (TXT, MX, …) or other names.
+- **Certificate changes.** When Kubeify replaces or removes an Origin CA
+  certificate, it waits for the servers that could still serve it to
+  confirm the change before revoking it. An offline server can delay
+  revocation until it reconnects or you remove the server. Failed
+  revocations are retried and appear in the disconnect review. For a
+  new proxied name awaiting publication, Kubeify switches an automatic
+  first order from HTTP-01 to DNS-01 if needed.
 - **Removing a domain** removes Kubeify's records for it. Turning off
   *Manage DNS records* on a connection keeps every record as it is; Kubeify
   stops changing them but keeps watching whether Cloudflare proxies them

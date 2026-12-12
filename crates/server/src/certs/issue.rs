@@ -457,6 +457,11 @@ impl JobHandler for IssueHandler {
                 .await
                 .map_err(db_err)?;
                 if origin {
+                    // store_material locked the row. Save the actual old
+                    // serial in this transaction before overwriting it.
+                    db::queue_origin_revocation(&mut tx, cert.id, cloudflare_id.as_deref())
+                        .await
+                        .map_err(db_err)?;
                     db::set_cloudflare_cert_id(&mut *tx, cert.id, cloudflare_id.as_deref())
                         .await
                         .map_err(db_err)?;
@@ -485,16 +490,6 @@ impl JobHandler for IssueHandler {
                 tx.commit()
                     .await
                     .map_err(|e| JobError::retryable(e.to_string()))?;
-                // The renewed Origin CA certificate replaces the previous
-                // one at Cloudflare too.
-                if origin
-                    && renewal
-                    && cert.cloudflare_cert_id.is_some()
-                    && cert.cloudflare_cert_id != cloudflare_id
-                    && let Err(e) = crate::cloudflare::origin_ca::revoke(state, &cert).await
-                {
-                    tracing::warn!(certificate = %cert.id, error = %e, "cannot revoke the replaced Origin CA certificate; it expires on its own");
-                }
                 tracing::info!(certificate = %cert.id, domains = ?cert.domains, renewal, "certificate issued");
                 Ok(())
             }

@@ -2521,7 +2521,10 @@ What changes in exposure:
   are gone while their zone is still listed by their connection: a token
   that stops working or a zone listing that comes back empty never
   removes records, and never forgets them either; an Origin CA
-  certificate whose revocation fails stays recorded and is tried again. A connection that still holds such
+  certificate whose revocation fails stays recorded and is tried again.
+  Renewal and deletion retain the old serial until all relevant servers
+  acknowledge a later revision or are removed. This can delay revocation
+  while a server is offline. A connection that still holds such
   objects is deleted, and an org once they are gone, only with
   `leave_at_cloudflare` and the typed name, after one refusal listing all
   of them (DNS side and customer domains, stuck ones with why), with one

@@ -1438,6 +1438,16 @@
               }
             }
           },
+          "409": {
+            "description": "An Origin CA order is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Confirmation does not match.",
             "content": {

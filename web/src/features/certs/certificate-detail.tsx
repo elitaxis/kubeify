@@ -128,7 +128,12 @@ export function CertificateScreen({ id }: { id: string }) {
                   triggerLabel="Delete certificate"
                   consequences={[
                     "Traefik stops serving it on every server.",
-                    "Routed names it covered get a new one if automatic issuance is on; otherwise they fall back to Traefik’s default certificate.",
+                    ...(c.source === "origin_ca"
+                      ? [
+                          "Kubeify orders a replacement for names that still need an Origin CA certificate.",
+                          "Cloudflare revocation waits for affected servers to confirm the change. An offline server can delay it.",
+                        ]
+                      : ["Routed names it covered get a new one if automatic issuance is on; otherwise they fall back to Traefik’s default certificate."]),
                   ]}
                   onConfirm={async () => {
                     await api.delete(`/certificates/${id}`, { confirm: c.name })

@@ -645,6 +645,91 @@ pub async fn store_material(
         > 0)
 }
 
+/// An automatic first order made before its managed DNS record was
+/// known can no longer use HTTP-01 while publication waits for TLS.
+/// Leave manual orders and any order in flight alone.
+pub async fn use_dns_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'dns-01', next_attempt_at = NULL,
+                  updated_at = now()
+           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'http-01'
+             AND chain_pem IS NULL AND issue_state <> 'issuing'"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Remember the current serial before replacing or deleting the row.
+/// Run in the same transaction with the certificate row locked.
+pub async fn queue_origin_revocation(
+    conn: &mut PgConnection,
+    id: Uuid,
+    replacement: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO cloudflare_origin_revocations (cloudflare_id, connection_id, org_id, name)
+           SELECT cloudflare_cert_id, dns_provider_id, org_id, name FROM certificates
+           WHERE id = $1 AND source = 'origin_ca' AND dns_provider_id IS NOT NULL
+             AND cloudflare_cert_id IS NOT NULL AND cloudflare_cert_id IS DISTINCT FROM $2
+           ON CONFLICT DO NOTHING"#,
+        id,
+        replacement
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Serial numbers still in a desired set or a previous set that the
+/// corresponding agent has yet to confirm it replaced. Intermediate
+/// revisions can be skipped, so keep every such serial until then.
+pub async fn serving_origin_ids<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH pruned AS (
+               DELETE FROM cloudflare_origin_deliveries o USING cert_distributions d, servers s
+               WHERE (o.server_id, o.target) = (d.server_id, d.target) AND s.id = o.server_id
+                 AND (d.applied_revision > o.last_revision OR s.removed_at IS NOT NULL)
+           )
+           SELECT DISTINCT o.cloudflare_id FROM cloudflare_origin_deliveries o
+           JOIN cert_distributions d USING (server_id, target)
+           JOIN servers s ON s.id = o.server_id
+           WHERE d.applied_revision <= o.last_revision AND s.removed_at IS NULL"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Origin CA serials pending revocation and their issuing connections.
+pub async fn origin_revocations<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<(String, Uuid)>, DbError> {
+    Ok(
+        sqlx::query!("SELECT cloudflare_id, connection_id FROM cloudflare_origin_revocations")
+            .fetch_all(exec)
+            .await?
+            .into_iter()
+            .map(|r| (r.cloudflare_id, r.connection_id))
+            .collect(),
+    )
+}
+
+/// Cloudflare confirmed this serial was revoked.
+pub async fn finish_origin_revocation<'e>(
+    exec: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM cloudflare_origin_revocations WHERE cloudflare_id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
 /// Notes Cloudflare's ID of an Origin CA certificate (decision n78).
 pub async fn set_cloudflare_cert_id<'e>(
     exec: impl PgExecutor<'e>,
@@ -1082,9 +1167,11 @@ pub async fn set_desired(
     target: &str,
     digest: &str,
     certificate_ids: &[Uuid],
+    origin_ids: &[String],
 ) -> Result<Distribution, DbError> {
     sqlx::query!(
-        r#"INSERT INTO cert_distributions (server_id, target, desired_revision, desired_set,
+        r#"WITH changed AS (
+           INSERT INTO cert_distributions (server_id, target, desired_revision, desired_set,
                                            certificate_ids)
            VALUES ($1, $2, 1, $3, $4)
            ON CONFLICT (server_id, target) DO UPDATE
@@ -1092,11 +1179,18 @@ pub async fn set_desired(
                    desired_set = EXCLUDED.desired_set,
                    certificate_ids = EXCLUDED.certificate_ids,
                    updated_at = now()
-               WHERE cert_distributions.desired_set <> EXCLUDED.desired_set"#,
+               WHERE cert_distributions.desired_set <> EXCLUDED.desired_set
+           RETURNING server_id, target, desired_revision
+           )
+           INSERT INTO cloudflare_origin_deliveries (server_id, target, cloudflare_id, last_revision)
+           SELECT server_id, target, unnest($5::text[]), desired_revision FROM changed
+           ON CONFLICT (server_id, target, cloudflare_id)
+           DO UPDATE SET last_revision = EXCLUDED.last_revision"#,
         server_id as ServerId,
         target,
         digest,
-        certificate_ids
+        certificate_ids,
+        origin_ids
     )
     .execute(&mut *conn)
     .await?;

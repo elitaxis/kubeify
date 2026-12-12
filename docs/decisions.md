@@ -3164,7 +3164,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   the pool, so it leaves no lock behind (returned, it would have been
   drained with the lock request still pending and got the lock, with
   nobody left to release it, once the reset ended). The reset waits (`409 operation_running`) while
-  a pass is still running after 20 s or a customer
+  a pass or an Origin CA revocation is still running after 20 s or a customer
   domain operation holds its lease, since it may be talking to Cloudflare
   and record the forgotten ID again), Origin CA (`POST /certificates` with
   an API token holding SSL and Certificates Edit; validity 7…5475 days),
@@ -3521,9 +3521,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (stored before Kubeify read it) is no observation, and neither is a
     Cloudflare answer that omits that optional field (review round 5, Sol
     H2: unknown, never "not paused"; one saying the zone is not active
-    still counts as such). The observation must be fresh at each write,
-    not only when the pass started: a name later in the pass whose write
-    comes after the 5 minutes ran out waits like above. A record is proxied once
+    still counts as such). Kubeify checks the time before each record
+    change, including successive changes to one name. If the five minutes
+    run out, it records and audits completed changes and waits for fresh
+    evidence before continuing. A record is proxied once
     Cloudflare validates the origin with a
     **current, verified Full (strict)** for it — Kubeify's rule read back
     within the last 15 minutes, in place and after every other rule that
@@ -3683,14 +3684,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `certs` leader orders one for every routed name whose managed record
     is meant to be proxied (state ok, waiting or pending) when the token
     may use SSL and Certificates; it renews 30 days before expiry (same
-    `cert.issue` job, no challenge, no org order budget), revokes the
-    replaced one, and deletes and revokes one no proxied name needs once
-    no Traefik holds it any more. Selection: custom first; an Origin CA
+    `cert.issue` job, no challenge, no org order budget). Each target
+    records the last revision that could serve each Cloudflare serial.
+    The leader waits for every relevant agent to confirm a later revision
+    before revoking the serial, including on removal. Renewal and explicit
+    deletion save the old serial for retry in the same transaction.
+    Disconnect and org deletion count pending revocations among the
+    objects left at Cloudflare. Ownership reset clears them under the
+    writers' lock. Selection: custom first; an Origin CA
     certificate first for a name proxied now and meant to stay so, last
     for a name about to be proxied or leaving the proxy, never for a DNS
     only name. Let's Encrypt is ordered when no usable certificate serves
     the name as it will be served (leaving the proxy; Origin CA failing
-    twice) — HTTP-01 for DNS only names is unchanged.
+    twice). The first Origin CA request alone does not trigger an ACME
+    order. If routing started an automatic HTTP-01 order before Kubeify
+    discovered an unpublished name, the certificate leader switches the
+    unissued order to DNS-01 once any running attempt ends. Explicit
+    orders keep their chosen challenge.
   - **Authenticated Origin Pulls** (`cloudflare.authenticated_origin_pulls`,
     default on). *Kubeify's own certificate* (review fix, Opus M5): per
     zone and connection Kubeify generates a CA and a client certificate it
@@ -3791,9 +3801,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     one, 100 names per certificate; takes precedence for its host name;
     SSL and Certificates Write); a rule's position (`PATCH` with only
     `position: {after: ""}` makes it last); the origin-pull CA's download
-    URL; Origin CA request types and validities ([n76](#n76)). Not
-    verified: the per-hostname certificate list/delete paths (the mock
-    follows the API's naming). *Not verifiable
+    URL; Origin CA request types and validities ([n76](#n76)). The [hostname certificate API](https://developers.cloudflare.com/api/resources/origin_tls_client_auth/subresources/hostname_certificates/)
+    confirms both list and delete paths. *Not verifiable
     without an account*: that Cloudflare sends SNI matching the proxied
     name to the origin (documented for Full (strict)), and the 81053
     answer to a CNAME next to other records (the mock follows the
