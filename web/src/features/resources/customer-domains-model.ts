@@ -23,3 +23,24 @@ export function customerInstructions(h: Pick<CustomHostname, "hostname" | "recor
   lines.push("", "A name at the root of your domain (no subdomain) needs a DNS provider that supports CNAME flattening or ALIAS records.")
   return lines.join("\n")
 }
+
+// What to say under a customer domain's name besides Cloudflare's errors (review round 2): its SSL Full exception,
+// an end-to-end check that did not reach the app, a removal that cannot succeed.
+export function hostnameNotes(
+  h: Pick<CustomHostname, "state" | "errors" | "last_error" | "ssl_exception" | "check" | "cleanup">,
+): string[] {
+  const notes: string[] = []
+  if (h.errors.length) notes.push(h.errors.join(" "))
+  else if (h.last_error) notes.push(h.last_error)
+  if (h.ssl_exception === "on") notes.push("SSL Full for this name only: Cloudflare refused Full (strict) for it.")
+  if (h.ssl_exception === "declined") notes.push("SSL Full exception removed: Cloudflare checks it under Full (strict).")
+  if (h.state === "active" && h.check.result && h.check.result !== "reached" && h.check.detail) notes.push(`Not verified end to end: ${h.check.detail}.`)
+  if (h.state === "deleting" && h.cleanup?.blocked) {
+    notes.push(
+      h.cleanup.blocked === "auth"
+        ? "Kubeify cannot remove it: Cloudflare refuses the connection’s token. Update the token, or disconnect anyway to leave it at Cloudflare."
+        : "Kubeify cannot remove it: the zone is no longer in the Cloudflare account. Delete the connection or organization anyway to stop tracking it.",
+    )
+  }
+  return notes
+}

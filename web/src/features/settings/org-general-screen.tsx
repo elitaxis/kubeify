@@ -12,7 +12,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
 import { invalidate } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
@@ -35,6 +35,13 @@ function OrgSettings({ org }: { org: Org }) {
   const [name, setName] = useState(org.name)
   const [slug, setSlug] = useState(org.slug)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  // Customer domains whose removal at Cloudflare can no longer succeed: deleting anyway leaves them there.
+  const [stuck, setStuck] = useState<string | null>(null)
+  const deleted = async () => {
+    notify.success(`Deleted ${org.name}`)
+    await invalidate("/orgs")
+    router.replace(HOME_ROUTE)
+  }
 
   const canManage = permissions.can("org:manage")
   const canDelete = permissions.can("org:delete")
@@ -94,12 +101,36 @@ function OrgSettings({ org }: { org: Org }) {
                     disabledReason={deleteBlocked}
                     consequences={["Every member loses access to it right away.", "Its roles, invites and settings are deleted.", "This can’t be restored."]}
                     onConfirm={async () => {
-                      await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
-                      notify.success(`Deleted ${org.name}`)
-                      await invalidate("/orgs")
-                      router.replace(HOME_ROUTE)
+                      try {
+                        await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
+                      } catch (caught) {
+                        if (!isReason(caught, "cloudflare_cleanup_stuck")) throw caught
+                        setStuck(errorMessage(caught))
+                        return
+                      }
+                      await deleted()
                     }}
                   />
+                  {stuck ? (
+                    <DestructiveConfirm
+                      trigger={false}
+                      open
+                      onOpenChange={(open) => !open && setStuck(null)}
+                      resourceName={org.slug}
+                      resourceKind="organization"
+                      actionLabel="Delete anyway"
+                      description="Kubeify cannot remove some of its customer domains at Cloudflare any more:"
+                      consequences={[
+                        stuck,
+                        "They stay at Cloudflare (listed in the audit log), which keeps billing them and sending their visitors to your servers until you remove them in its dashboard.",
+                      ]}
+                      onConfirm={async () => {
+                        await api.delete(`/orgs/${org.id}`, { confirm: org.slug, leave_at_cloudflare: true })
+                        setStuck(null)
+                        await deleted()
+                      }}
+                    />
+                  ) : null}
                 </div>
               </Section>
             ) : null}

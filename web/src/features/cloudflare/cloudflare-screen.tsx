@@ -492,7 +492,9 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
             try {
               await api.delete(connectionPath(c.id), { confirm: c.name })
             } catch (caught) {
-              if (!isReason(caught, "cloudflare_objects")) throw caught
+              // Kubeify's objects, or customer domains whose removal can no longer succeed (the token refused, the
+              // zone gone): only the owner's explicit choice leaves them.
+              if (!isReason(caught, "cloudflare_objects", "customer_domains_stuck")) throw caught
               setLeftBehind(errorMessage(caught))
               setDialog("leave")
               return
@@ -514,6 +516,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
           consequences={[
             leftBehind ?? "Kubeify’s DNS records, SSL rules or certificates stay at Cloudflare.",
             "They stay there as they are (listed in the audit log); remove them in Cloudflare’s dashboard when you no longer need them.",
+            "Customer domains left there keep being billed by Cloudflare and keep sending their visitors to your servers until removed.",
           ]}
           onConfirm={async () => {
             await api.delete(connectionPath(c.id), { confirm: c.name, leave_at_cloudflare: true })

@@ -24,7 +24,7 @@ import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { CreatedToken, CustomHostname, CustomHostnameList, CustomHostnameSettings, CustomerRecord } from "@/lib/api/types"
 import { invalidate, useApi, usePolling } from "@/lib/data"
-import { customerInstructions, customerRecords, words } from "./customer-domains-model"
+import { customerInstructions, customerRecords, hostnameNotes, words } from "./customer-domains-model"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -76,6 +76,10 @@ export function CustomerDomains() {
   const [turningOff, setTurningOff] = useState(false)
   const [tokenOpen, setTokenOpen] = useState(false)
   const [checking, setChecking] = useState(false)
+  // A conflict's answer ("This is ours" adopts the custom hostname shown; "Not ours" forgets it here), and the SSL
+  // Full exception of one customer domain (remove, or allow again).
+  const [resolving, setResolving] = useState<{ h: CustomHostname; decision: "ours" | "not_ours" } | null>(null)
+  const [exception, setException] = useState<{ h: CustomHostname; allow: boolean } | null>(null)
   const pending = (list.data?.items ?? []).some((h) => h.state === "pending" || h.state === "deleting")
   usePolling(pending ? listKey(resource.id) : null, 10000)
 
@@ -117,7 +121,7 @@ export function CustomerDomains() {
               {row.hostname}
             </span>
           }
-          secondary={row.errors.length ? row.errors.join(" ") : row.last_error ?? undefined}
+          secondary={hostnameNotes(row).join(" ") || undefined}
         />
       ),
     },
@@ -143,6 +147,18 @@ export function CustomerDomains() {
           label={`Actions for ${row.hostname}`}
           items={[
             { id: "records", label: "Instructions for the customer…", onSelect: () => setInstructions(row) },
+            ...(row.state === "conflict" && row.conflict?.cloudflare_id && canSwitch
+              ? [{ id: "ours", label: "This is ours…", onSelect: () => setResolving({ h: row, decision: "ours" as const }) }]
+              : []),
+            ...(row.state === "conflict" && canManage
+              ? [{ id: "not-ours", label: "Not ours…", onSelect: () => setResolving({ h: row, decision: "not_ours" as const }) }]
+              : []),
+            ...(row.ssl_exception === "on" && canManage
+              ? [{ id: "strict", label: "Remove SSL Full exception…", onSelect: () => setException({ h: row, allow: false }) }]
+              : []),
+            ...(row.ssl_exception === "declined" && canSwitch
+              ? [{ id: "full", label: "Allow SSL Full again…", onSelect: () => setException({ h: row, allow: true }) }]
+              : []),
             ...(canManage && row.state !== "deleting"
               ? [
                   { id: "check", label: "Check now", onSelect: () => void checkOne(row) },
@@ -274,6 +290,48 @@ export function CustomerDomains() {
           }}
         />
       ) : null}
+      {resolving ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setResolving(null))}
+          title={resolving.decision === "ours" ? `Is ${resolving.h.hostname} at Cloudflare this app’s?` : `Forget ${resolving.h.hostname}?`}
+          description={
+            resolving.decision === "ours"
+              ? `Kubeify adopts the custom hostname Cloudflare has (ID ${resolving.h.conflict?.cloudflare_id ?? ""}): it routes it to this app, polls it, and removes it from Cloudflare when you remove it here. Only choose this if this app created it.`
+              : "Kubeify forgets it here and never touches the custom hostname at Cloudflare, which stays as it is."
+          }
+          confirmLabel={resolving.decision === "ours" ? "This is ours" : "Not ours, forget it"}
+          tone={resolving.decision === "ours" ? "default" : "danger"}
+          onConfirm={async () => {
+            const { h, decision } = resolving
+            await api.post(`/custom-hostnames/${h.id}/conflict`, decision === "ours" ? { decision, cloudflare_id: h.conflict?.cloudflare_id } : { decision })
+            notify.success(decision === "ours" ? `${h.hostname} adopted` : `${h.hostname} forgotten`)
+            setResolving(null)
+            await refresh()
+          }}
+        />
+      ) : null}
+      {exception ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setException(null))}
+          title={exception.allow ? `Allow SSL Full for ${exception.h.hostname}?` : `Remove the SSL Full exception of ${exception.h.hostname}?`}
+          description={
+            exception.allow
+              ? "Kubeify sets SSL Full (not strict) for this customer domain only, with its own configuration rule. Cloudflare then stops checking the origin certificate for it."
+              : "Cloudflare checks the origin certificate for it under Full (strict) again. If Cloudflare still refuses it (its 526), the customer domain fails until the cause is fixed; Kubeify does not add the exception again by itself."
+          }
+          confirmLabel={exception.allow ? "Allow SSL Full" : "Remove exception"}
+          tone={exception.allow ? "default" : "danger"}
+          onConfirm={async () => {
+            const { h, allow } = exception
+            if (allow) await api.post(`/custom-hostnames/${h.id}/ssl-exception`)
+            else await api.delete(`/custom-hostnames/${h.id}/ssl-exception`)
+            setException(null)
+            await refresh()
+          }}
+        />
+      ) : null}
       {tokenOpen ? <AppTokenDialog resourceId={resource.id} resourceName={resource.name} onClose={() => setTokenOpen(false)} /> : null}
     </Section>
   )
@@ -287,6 +345,7 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
     label: `${c.origin_hostname} · ${c.zone_name} (${c.connection_name})${c.custom_hostnames === "unavailable" ? " · Cloudflare for SaaS not enabled yet" : ""}`,
   }))
   const [choice, setChoice] = useState<string | null>(options[0]?.value ?? null)
+  const chosen = settings.candidates.find((c) => `${c.connection_id}|${c.origin_hostname}` === choice)
   const [busy, setBusy] = useState(false)
   const intro = "Let this app’s customers use their own domains: they add a CNAME, Cloudflare for SaaS issues the certificate, and Kubeify routes the requests here."
   if (!canSwitch) return <p className={styles.later}>{intro} Someone who manages this app’s domains can turn it on.</p>
@@ -304,6 +363,11 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
       <FormField label="Customers point their CNAME at" description="The app’s own domain is Cloudflare’s custom origin, so its certificate keeps working.">
         <SelectInput options={options} value={choice} onValueChange={setChoice} />
       </FormField>
+      {chosen?.ip_restricted ? (
+        <Notice tone="warning" title="IP allowlist or rate limit on this domain">
+          {chosen.ip_restriction_warning}
+        </Notice>
+      ) : null}
       <span className={styles.inline}>
         <Button
           size="sm"
