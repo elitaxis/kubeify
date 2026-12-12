@@ -2026,8 +2026,8 @@ their own implementation pointing at a throwaway k3s container.
    │  → allowed sources of the pulled images
    ├─ strategy: rolling │ blue-green │ canary, hooks as Jobs, automatic rollback
    └─ record k8s_workloads (release, color, replicas, applied hash), observe status
- `k8s` leader: every 60 s re-render + re-apply every deployed resource (drift),
-               prune, observe pods/events; every 5 s collect pod logs into the log store
+ `k8s` leader: every clusters.reconcile_interval (60 s) re-render + re-apply every deployed
+               resource (drift), prune, observe pods/events; every 5 s collect pod logs into the log store
 ```
 
 **Renderer** (`crates/server/src/k8s/render.rs`, pure, snapshot-tested in
@@ -2066,10 +2066,11 @@ successful rollout, objects of the resource of the pruned kinds selected by
 `managed-by=kubeify,kubeify.dev/resource-id=<id>` that were not rendered
 are deleted. Claims, hook Jobs and namespaces are never pruned.
 
-**Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every 60 s, for each
-cluster and each resource with a `k8s_workloads` row and no deployment in
-flight: re-render the recorded layout (serving release, color, replicas,
-restart nonce, the release's override patches), apply, prune, observe.
+**Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every
+`clusters.reconcile_interval` (60 s), for each cluster and each resource
+with a `k8s_workloads` row and no deployment in flight: re-render the
+recorded layout (serving release, color, replicas, restart nonce, the
+release's override patches), apply, prune, observe.
 A Postgres advisory lock per resource (`k8s/lock.rs`) serializes the pass
 with deploy runs: a run holds it from before it reads the recorded state
 until it recorded the outcome, and the reconciler only tries it (a held
@@ -2364,8 +2365,9 @@ has loaded it before any order; the
 certificates leader orders them (HTTP-01 through that route) and renews
 them, and the renderer delivers the org's own certificates as TLS Secrets
 in each resource's namespace — re-rendered every pass, so a renewal is
-re-delivered within a minute and a name that is no longer routed loses its
-Secret (pruned). Instance-owned certificates covering routed names (where
+re-delivered within one pass (a minute by default) and a name that is no
+longer routed loses its Secret (pruned). Instance-owned certificates
+covering routed names (where
 no certificate of the name's org does) go into the ingress namespace
 instead, as `kubeify-instance-tls-<id>` Secrets listed by Traefik's
 `default` TLSStore (`edge::apply_instance_tls`); routes on those names

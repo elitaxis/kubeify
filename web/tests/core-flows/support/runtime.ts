@@ -62,11 +62,15 @@ export function replicaOf(resourceId: string): string {
   return names.split("\n").filter(Boolean)[0] ?? ""
 }
 
-// psql inside a one-click Postgres database's container, as its own user.
+// psql inside a one-click Postgres database's container, as its administrator. Over TCP, not the
+// Unix socket: on the first start the image's entrypoint runs a temporary init-time server that
+// answers on the socket only and then shuts down ("the database system is shutting down"); only the
+// final server listens on 127.0.0.1 (the same signal as the database's own pg_isready probe).
 export function psql(resourceId: string, statement: string): string {
   const container = replicaOf(resourceId)
   expect(container, `no running container of ${resourceId}`).not.toBe("")
-  return execFileSync("docker", ["exec", "-e", `STATEMENT=${statement}`, container, "sh", "-c", 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$STATEMENT"'], {
+  const command = 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -h 127.0.0.1 -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$STATEMENT"'
+  return execFileSync("docker", ["exec", "-e", `STATEMENT=${statement}`, container, "sh", "-c", command], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim()

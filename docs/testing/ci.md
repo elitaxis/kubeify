@@ -39,11 +39,24 @@ git diff --name-only main... | deploy/ci/changed-areas.py
 ## Rust test shards
 
 `cargo test --workspace` runs as parallel jobs, split by test binary (and
-for heavy multi-test targets like `k8s_edge`, by test slice) via
+for heavy multi-test targets like `k8s_workloads`, by test slice) via
 [`deploy/ci/test-shards.py`](../../deploy/ci/test-shards.py). Shards are
-sized for about 4–6.5 minutes of tests each, plus ~1.7–2.5 minutes of
-compile (with `line-tables-only` debuginfo and the `mold` linker), keeping
-peak workflow concurrency within GitHub's 20-job public-repo limit.
+sized so each job (about 30 s of setup, 2–3 minutes of compile with
+`line-tables-only` debuginfo and the `mold` linker, 4.5–5.5 minutes of
+tests) ends in about 8.5 minutes; `rest` compiles the most and tests the
+least. There are 11 shards because, with the other jobs, the workflow
+already reaches GitHub's 20-job public-repo limit: a twelfth shard would
+wait for a free slot and push the Playwright shards back.
+
+Each k3s test starts a cluster of its own (about 75 s) and runs a few
+minutes, so a long one sets the floor of the whole workflow. Keep them
+around 2–4 minutes: split a test whose sections do not depend on each
+other into tests with their own cluster (`k8s_workloads` shares a `World`
+setup helper), run independent waits concurrently, and look for fixed
+intervals before anything else. The `k8s` leader's reconcile pass, for
+example, runs every `clusters.reconcile_interval` (60 s by default; the
+certificate test in `k8s_edge` sets 10 s, since each of its steps waits
+for a pass).
 
 The `rest` shard runs every test binary not listed in the script, the lib
 and bin unit tests and the doctests. Split targets always keep one
