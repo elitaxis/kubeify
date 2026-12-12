@@ -2109,9 +2109,10 @@ refresh.
                  / keep (connection failing: unknown, retried)
    names still routed but not writable ─▶ released (observed: records or lookup;
                  failed observation = unknown, kept) / untouched (connection failing)
-   pass holds db::WriterFence (shared advisory lock; the ownership reset takes it
-   exclusively) from before it reads the marker until it ends (so do the API's
-   customer-domain writers, saas::fenced)
+   pass holds db::WriterFence (shared advisory lock; a cancelled acquisition closes
+   its connection instead of pooling it; the ownership reset takes it exclusively)
+   from before it reads the marker until it ends (so do the API's customer-domain
+   writers, saas::fenced)
    per (zone, connection): zone status + paused (re-read every 5 min while names are
              or should be proxied; zone_active = fresh active & unpaused) ─▶ explicit
              wildcards' overlap (name.endswith, by remote ownership per connection:
@@ -2382,15 +2383,19 @@ through.
   `fallback_set` is true only after Cloudflare answered Kubeify's `PUT`
   (preceded by a fresh `GET /zones/{id}`: active and not paused), with
   the returned timestamps (`fallback_identity`); the attempt is stored
-  first (`fallback_attempt`, resolved by the next read with
-  `attempt_identity`: the attempted record set no earlier than the
-  attempt began is Kubeify's; while unresolved, `cleanup_zones` reads
-  before it drops anything and `dns::wanted` keeps the record); one
-  naming this installation's record without that is
-  `fallback_unconfirmed`. `dns::wanted` keeps an existing fallback record
-  whatever the eligibility but marks it `may_create` only while
-  `saas::may_provision` (`sync_name` never creates it otherwise: `blocked`,
-  setup problem `fallback_record_missing`).
+  first (`fallback_attempt`, cleared by the next read, never turned into
+  ownership — a same-label setting may be an operator's; while
+  unresolved, `cleanup_zones` reads before it drops anything and
+  `dns::wanted` keeps the record); one naming this installation's record
+  without that is `fallback_unconfirmed`, and once unused it is listed by
+  `saas::fallback_reviews` for the owner's choice
+  (`api::cloudflare_dns::resolve_fallback_review`: `ours` →
+  `saas::remove_reviewed_fallback`, fenced; `not_ours` → `release_name` +
+  zone row deleted under `db::fence_exclusive`). `dns::wanted` keeps an
+  existing fallback record whatever the eligibility but marks it
+  `may_create` only while `saas::may_provision` (`sync_name` drops every
+  planned create otherwise, also of a partly missing set: `blocked` with
+  `dns::NOT_CREATED_AGAIN`, setup problem `fallback_record_missing`).
   Without one, the zone row says so; n78's
   reconciler then keeps the proxied record `kubeify-saas-fallback-<marker>.<zone>`
   (a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain) through the

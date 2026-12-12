@@ -3158,7 +3158,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   customer domains take the same shared lock for their Cloudflare work
   (review round 4, Sol H10): the setup check of the settings `PUT` and of
   "Check now", a create, a customer domain's "Check now" and adopting a
-  conflict. The reset waits (`409 operation_running`) while
+  conflict. Taking the shared lock is cancellation-safe (review round 5,
+  Sol): a request whose time budget runs out while a reset holds the lock
+  exclusively closes the waiting connection instead of returning it to
+  the pool, so it leaves no lock behind (returned, it would have been
+  drained with the lock request still pending and got the lock, with
+  nobody left to release it, once the reset ended). The reset waits (`409 operation_running`) while
   a pass is still running after 20 s or a customer
   domain operation holds its lease, since it may be talking to Cloudflare
   and record the forgotten ID again), Origin CA (`POST /certificates` with
@@ -3513,7 +3518,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name is `waiting` ("checking that the zone … is active … before
     changing this name's proxied records") and its records stay as they
     are. An entry of the connection's zone cache without the `paused` flag
-    (stored before Kubeify read it) is no observation. A record is proxied once
+    (stored before Kubeify read it) is no observation, and neither is a
+    Cloudflare answer that omits that optional field (review round 5, Sol
+    H2: unknown, never "not paused"; one saying the zone is not active
+    still counts as such). The observation must be fresh at each write,
+    not only when the pass started: a name later in the pass whose write
+    comes after the 5 minutes ran out waits like above. A record is proxied once
     Cloudflare validates the origin with a
     **current, verified Full (strict)** for it — Kubeify's rule read back
     within the last 15 minutes, in place and after every other rule that
@@ -3596,7 +3606,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the name (a live site is never broken on missing information) and the
     name warns "Origin pull unverified" naming the permission. An
     `unverified` association is written later only on fresh authority,
-    like a `refused` one. Losing Config Rules Edit (or a failed rules
+    like a `refused` one. Those reads rotate (review round 5, Sol H4): at
+    most 50 per pass, least recently read first; a name found without any
+    association keeps its read time (`none`), so names past the first 50
+    are read within a few passes. A wanted name not read yet, or whose
+    last such read is more than an hour old, is `unread` — unknown like
+    `unverified`: the edges require no client certificate for it, and it
+    warns "Origin pull not verified yet". Like `unverified`, a `none` or
+    `unread` name gets an association only on fresh authority. Losing Config Rules Edit (or a failed rules
     write or read) keeps Kubeify's rules as Cloudflare last answered
     (review round 4, Opus N-1): a name covered then keeps its rule while
     live when the permission returns, whatever appeared there meanwhile;
@@ -3974,14 +3991,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     ownership (review round 4: `fallback_attempt` = the record name,
     `fallback_attempt_at`), and cleared once its outcome is known: an
     answer (Kubeify's), a refusal (nothing set), or a later read of the
-    setting — the attempted record set (created or updated, 5 minutes'
-    clock skew allowed) no earlier than the attempt began is the attempt's
-    and Kubeify's like an answered `PUT`; the same record without
-    timestamps is kept for review as above; none, or another origin, was
-    not Kubeify's. While an attempt is unresolved the zone row and the
-    fallback record stay, and cleanup reads Cloudflare's setting before
-    anything goes (the attempt's own: removed; someone else's: kept;
-    unreadable: the row stays and it is tried again). Anything else is used and never changed or removed. When no
+    setting. Without an answer nothing proves which write made a setting
+    naming the attempted record — a Cloudflare operator may have set the
+    same one since, even after the attempt began (review round 5, Sol) —
+    so it is never Kubeify's: kept with its record for review as above;
+    none, or another origin, was not Kubeify's. While an attempt is
+    unresolved the zone row and the fallback record stay, and cleanup
+    reads Cloudflare's setting before anything goes (naming the record:
+    kept for review; someone else's: kept; unreadable: the row stays and
+    it is tried again). A zone no resource uses any more whose setting is
+    kept for review is listed (`fallback_reviews` of the managed DNS
+    views) with the owner's explicit, audited choice (`POST
+    /cloudflare-connections/{id}/zones/{zone_id}/fallback-origin`): "This
+    is ours — remove it" (removed at Cloudflare while it still names the
+    record shown, then the record; `cloudflare.fallback_origin.remove`) or
+    "Not ours — forget it" (the setting and the record stay at
+    Cloudflare, Kubeify forgets both, with DNS passes fenced out meanwhile;
+    `cloudflare.fallback_origin.forget`). Anything else is used and never changed or removed. When no
     resource and no customer domain uses the zone any more, Kubeify
     removes the fallback origin only while it still has that identity
     (same origin and the same creation time, read again first; an
@@ -4006,7 +4032,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     round 4, Sol H6): kept while it exists and the setting names it (never
     removed because of eligibility), but never created again through a
     connection no longer eligible — its name is `blocked` and the setup
-    shows `fallback_record_missing` (blocking) with the fixes.
+    shows `fallback_record_missing` (blocking) with the fixes. That holds
+    for every planned create (review round 5, Sol H6): when only some of
+    the record set is gone (an address per forwarding server), the
+    missing ones are not created again either, while the existing ones
+    are still updated or removed as usual.
   - **Customer domains.** `POST /resources/{id}/custom-hostnames
     {hostname, certificate_validation: http | txt}` (`custom_hostname:manage`):
     exact names only (wildcards need Enterprise), not in the app's own zone

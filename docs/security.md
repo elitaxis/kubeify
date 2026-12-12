@@ -2508,7 +2508,10 @@ What changes in exposure:
   Associations are read with SSL and Certificates Read as well (review
   round 4, Sol H4); one Kubeify cannot read at all is unknown: no client
   certificate is required for that name either, and it warns "Origin pull
-  unverified" with the missing permission. When Kubeify loses write
+  unverified" with the missing permission. Such reads rotate over every
+  name (50 per pass, least recently read first); one not read within the
+  last hour is unknown the same way ("Origin pull not verified yet";
+  review round 5, Sol H4). When Kubeify loses write
   authority over a name (a second org appears, the connection stops
   managing DNS or is disconnected) it releases it: nothing is changed or
   deleted at Cloudflare, it only watches whether Cloudflare still proxies
@@ -2873,10 +2876,12 @@ DNS credentials.
     — never inferred from the name or the records there. The attempt is
     stored before the `PUT` (review round 4): while its outcome is
     unknown the zone row and the record stay, and cleanup reads the
-    setting first — the attempted record set after the attempt began is
-    Kubeify's and removed, someone else's is kept, an unreadable one is
-    tried again. One without a confirmed identity (no timestamps) is kept
-    and shown for review.
+    setting first — one naming the attempted record is still not
+    Kubeify's (an operator may have set the same one since; review round
+    5), someone else's is kept, an unreadable one is tried again. One
+    without a confirmed identity is kept with its record and shown for
+    review; only the owner's explicit, audited "This is ours — remove it"
+    removes it.
     Another installation's or the owner's is used and never changed or
     removed. A connection no longer eligible for the organization creates
     no zone setup, publishes no fallback record and sets no fallback

@@ -1279,7 +1279,8 @@ domains itself through the API.
    setting for it, and only while it is still that very setting (same
    creation time). If Kubeify's request to set it got no answer, the
    setup says so (*fallback unconfirmed*) and Kubeify never removes it by
-   itself. A zone set up through one connection is only read
+   itself; once no app uses the zone, *Settings → Cloudflare* lists it for
+   your choice: *This is ours – remove it* or *Not ours – forget it*. A zone set up through one connection is only read
    through the others (another organization's apps on the same zone). Anything left for you (Cloudflare for SaaS off, the
    origin record missing or grey, the SSL mode Off/Flexible) is listed
    with a link into Cloudflare's dashboard; *Check setup again* after
