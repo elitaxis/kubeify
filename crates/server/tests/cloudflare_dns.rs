@@ -4552,3 +4552,47 @@ async fn every_cloudflare_write_is_audited() {
     .await;
     fx.s.shutdown().await;
 }
+
+#[tokio::test]
+async fn takeover_uses_dns_challenge_while_the_old_origin_still_serves_http() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token(
+        "tok",
+        None,
+        &[(&zone, &[Perm::ZoneRead, Perm::Dns, Perm::ConfigRules])],
+    );
+    let foreign = m.add_record(&zone, "A", HANDOFF_HOST, "192.0.2.10");
+    edit_record(&m, &foreign, |r| r["proxied"] = json!(true));
+    let (fx, _certs) = controlled_leaders(m, zone, true).await;
+    let did = add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    wait_for("conflict", || async {
+        dns_pass(&fx.s).await;
+        (name_state(&fx.api, &did, HANDOFF_HOST).await?["state"] == "conflict").then_some(())
+    })
+    .await;
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/domains/{did}/cloudflare/take-over"),
+                json!({"hostname": HANDOFF_HOST, "record_ids": [foreign]}),
+            )
+            .await,
+        200,
+    );
+    dns_pass(&fx.s).await;
+    assert_eq!(fx.m.records_named(HANDOFF_HOST)[0]["content"], "192.0.2.10");
+    kubeify_server::certs::reconcile::pass(fx.s.state())
+        .await
+        .unwrap();
+    let challenge: String = sqlx::query_scalar(
+        "SELECT challenge FROM certificates WHERE auto AND name = $1 AND source = 'acme'",
+    )
+    .bind(HANDOFF_HOST)
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(challenge, "dns-01");
+    fx.s.shutdown().await;
+}

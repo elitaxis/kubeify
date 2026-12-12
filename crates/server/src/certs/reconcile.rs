@@ -220,10 +220,9 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         };
         for (org, host) in acme_now {
             let id = Uuid::now_v7();
-            // A name meant to be proxied is not published before its
-            // certificate is in place (decision n78): HTTP-01 cannot reach
-            // it, DNS-01 through the zone's connection can.
-            let wildcard = host.starts_with("*.") || proxied.unpublished(&host);
+            // Until cutover, the name may be absent or point at the old
+            // origin. Only DNS-01 can validate it reliably.
+            let dns_challenge = host.starts_with("*.") || proxied.needs_dns_challenge(&host);
             let c = db::insert_certificate(
                 &mut tx,
                 &db::NewCertificate {
@@ -233,7 +232,7 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                     name: &host,
                     domains: std::slice::from_ref(&host),
                     auto: true,
-                    challenge: Some(if wildcard { "dns-01" } else { "http-01" }),
+                    challenge: Some(if dns_challenge { "dns-01" } else { "http-01" }),
                     dns_provider_id: None,
                     key_type: &key_type,
                     created_by: None,
@@ -285,13 +284,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 select::same_owner(c, *org) && c.domains.iter().any(|d| select::covers(d, h))
             });
         // Routing can wake this leader before the DNS leader discovers
-        // the name. Its original HTTP order cannot validate an unpublished
-        // name. Replan only automatic orders without material.
+        // the name. HTTP-01 cannot validate a name that does not yet
+        // point here. Replan only automatic orders without material.
         if needed
             && c.auto
             && c.chain_pem.is_none()
             && c.challenge.as_deref() == Some("http-01")
-            && c.domains.iter().any(|h| proxied.unpublished(h))
+            && c.domains.iter().any(|h| proxied.needs_dns_challenge(h))
             && c.issue_state != "issuing"
         {
             if !db::use_dns_challenge(&state.pool, c.id).await? {

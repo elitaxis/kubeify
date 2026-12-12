@@ -3735,11 +3735,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the name as it will be served (leaving the proxy; Origin CA failing
     twice). The first Origin CA request alone does not trigger an ACME
     order. If routing started an automatic HTTP-01 order before Kubeify
-    discovered an unpublished name, the certificate leader switches the
-    unissued order to DNS-01 once any running attempt ends, and back to
+    discovered an unpublished name or a pending takeover, the certificate
+    leader switches the unissued order to DNS-01 once any running
+    attempt ends, and back to
     HTTP-01 once every name is published DNS only (live test 2026-12-12);
     both switches clear the old challenge's error. Explicit orders keep
-    their chosen challenge.
+    their chosen challenge. While a takeover waits for a certificate,
+    the previous record can still point to another server. Kubeify uses
+    DNS-01 even though the record exists.
   - **Authenticated Origin Pulls** (`cloudflare.authenticated_origin_pulls`,
     default on). *Kubeify's own certificate* (review fix, Opus M5): per
     zone and connection Kubeify generates a CA and a client certificate it

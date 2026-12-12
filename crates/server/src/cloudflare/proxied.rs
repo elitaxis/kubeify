@@ -269,6 +269,21 @@ impl Proxied {
             .is_some_and(|e| e.wanted && !e.published && e.state != "released")
     }
 
+    /// During a takeover the previous owner's record can still serve
+    /// HTTP while Kubeify waits for a certificate before repointing it.
+    /// Use DNS validation without treating that record as unpublished
+    /// for the firewall or the exposure report.
+    #[must_use]
+    pub fn needs_dns_challenge(&self, host: &str) -> bool {
+        self.unpublished(host)
+            || self.entry(host).is_some_and(|e| {
+                e.wanted
+                    && !e.live
+                    && e.authority
+                    && matches!(e.state.as_str(), "waiting" | "blocked")
+            })
+    }
+
     /// Reads the managed names and the zones with Authenticated Origin
     /// Pulls on.
     ///
