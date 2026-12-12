@@ -486,16 +486,21 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   its successor (instance admins).
   While Kubeify still keeps objects at Cloudflare for the org (DNS
   records, SSL rules, client or Origin CA certificates for its names; the
-  customer domains of its deleted projects and their zones' setup; removed
-  within a minute of its projects) it is `409 reason: cloudflare_cleanup`,
-  the detail naming which (the DNS records, zones and certificates by
-  name): the org's connections and their tokens go with it
-  ([n78](decisions.md#n78), [n79](decisions.md#n79)). When that cleanup
-  cannot finish (token revoked, zone deleted), `leave_at_cloudflare: true`
-  deletes the org anyway and leaves the DNS records, SSL rules and
-  certificates at Cloudflare as they are (forgotten; the `org.delete`
-  audit entry lists them under `left_at_cloudflare`); customer domains are
-  never covered by it.
+  customer domains of its deleted projects; its connections' zones'
+  customer domains setup and SSL Full rules; removed within a minute of
+  its projects) it is `409`, with one list of all of it in the detail and
+  in the problem's `left_at_cloudflare` (which customer domains are stuck
+  and why): the org's connections and their tokens go with it
+  ([n78](decisions.md#n78), [n79](decisions.md#n79)). `reason:
+  customer_domains_remain` while customer domains are still being removed
+  (Cloudflare bills them: never left while Kubeify can remove them);
+  `reason: cloudflare_cleanup_stuck` when customer domains whose removal
+  can no longer succeed (the token refused, the zone gone, or failing for
+  more than a day) are among them; `reason: cloudflare_cleanup` otherwise.
+  For the last two, `leave_at_cloudflare: true` deletes the org anyway and
+  leaves all of it at Cloudflare as it is (forgotten; the `org.delete`
+  audit entry lists every object with its Cloudflare ID under
+  `left_at_cloudflare`).
 - Custom roles: `PUT /roles/{id}` never changes the key (omit it or repeat
   it; a different one is `422 key_immutable`).
 - `GET /orgs/{id}/attention` lists what needs a look in the org and, for
@@ -1224,7 +1229,7 @@ returned. Every change is audited (`cloudflare_connection.create`,
 |---|---|
 | `GET /cloudflare/token-template` | Any signed-in user: `{user_token_url, account_token_url, permissions: [{label, capabilities, prefilled}]}`. The URLs open Cloudflare's "create API token" form with Zone Read, DNS Edit, SSL and Certificates Edit and Zone Settings Edit filled in (Cloudflare's documented template parameters); *Config Rules → Edit* has no documented short key and is listed with `prefilled: false`. |
 | `GET`/`POST /orgs/{org}/cloudflare-connections`, `GET`/`POST /instance/cloudflare-connections` | List; connect `{api_token, name?, account_id?, manage_dns?}` (`manage_dns` default `true`, n78). The token is checked before anything is stored: `422 token_refused` (field `api_token`) when Cloudflare refuses it, `409` when the same token (Cloudflare's token ID) is already connected for this owner or the name is taken. `name` defaults to the token's account name when it sees exactly one, else `Cloudflare`. `account_id` helps verify an account-owned token Kubeify cannot place through `/accounts`. When Cloudflare cannot be reached the connection is stored with status `error` and checked again later. `201` with the view. The list is `{items, org_names_unmanaged}`: `org_names_unmanaged` `[{org_id, org_name, hostnames (≤ 20), count, message}]` names organizations' domains in zones only instance connections hold while the instance has several organizations — Kubeify no longer manages them through the instance connection (it does while the instance has one org, n78), so that org should connect its own token (instance list: every org; an org's list: its own). |
-| `GET`/`PATCH`/`DELETE /cloudflare-connections/{id}` | Detail; `PATCH {name?, api_token?, account_id?, manage_dns?}` (a new token is verified like on connect; turning `manage_dns` off keeps the records Kubeify made, it stops changing them and only watches whether Cloudflare proxies them: `released`); delete with `{"confirm": "<name>", "leave_at_cloudflare"?: false}` (certificates that named it fall back to the choice by zone): `409` `reason: cloudflare_objects` while Kubeify still keeps DNS records, SSL rules, origin-pull client certificates, Origin CA certificates or a zone's customer domains setup (fallback origin, SSL Full rule; moved to another connection the zone's customer domains use when there is one) at Cloudflare through it (the detail lists them), unless `leave_at_cloudflare` (they stay there as they are; the audit entry lists them); `409` `reason: customer_domains_remain` while custom hostnames are still being removed through it, which `leave_at_cloudflare` never overrides (Cloudflare bills them and Kubeify's rows are their only record; a failing token is fixed by updating it). Members of another org get `404`. |
+| `GET`/`PATCH`/`DELETE /cloudflare-connections/{id}` | Detail; `PATCH {name?, api_token?, account_id?, manage_dns?}` (a new token is verified like on connect; turning `manage_dns` off keeps the records Kubeify made, it stops changing them and only watches whether Cloudflare proxies them: `released`); delete with `{"confirm": "<name>", "leave_at_cloudflare"?: false}` (certificates that named it fall back to the choice by zone): `409` while Kubeify still keeps objects at Cloudflare through it, one list of all of them in the detail and in `left_at_cloudflare` (DNS records, SSL rules, origin-pull client certificates, Origin CA certificates, a zone's customer domains setup — moved to another connection the zone's customer domains use when there is one — SSL Full rules for customer domains, custom hostnames with whether their removal is stuck and why): `reason: customer_domains_remain` while custom hostnames are still being removed (Cloudflare bills them and Kubeify's rows are their only record; never left then, a failing token is fixed by updating it), `reason: customer_domains_stuck` when custom hostnames whose removal can no longer succeed (the token refused, the zone gone, or failing for more than a day) are among them, `reason: cloudflare_objects` otherwise; for the last two `leave_at_cloudflare` disconnects anyway and leaves all of it there as it is (the audit entry lists every object with its Cloudflare ID). Members of another org get `404`. |
 | `POST /cloudflare-connections/{id}/check` | Checks now; returns the view. Probing stops after ~15 s (the panel answers within 30 s); zones left show `unknown` ("not checked yet") and a background check finishes them. |
 | `GET /instance/cloudflare/ip-ranges` | Instance admins: Cloudflare's edge ranges in force: `{source: "fetched" \| "built_in", ipv4, ipv6, fetched_at, last_attempt_at, last_error}`. |
 
@@ -1260,7 +1265,7 @@ through the DNS provider API until turned on); `last_check_at`,
 | `POST /cloudflare-connections/{id}/proxy-adopted` | The connection's managers, `{hostnames}`: names whose DNS-only records Kubeify adopted follow the automatic proxy from now on (they turn proxied once ready; audited `cloudflare.dns.proxy_adopted`). Returns `{names, adopted}`. |
 | `POST /cloudflare-connections/{id}/zones/{zone_id}/ssl-strict` | The connection's managers, `{confirm: "<zone name>"}`: sets the zone's own SSL mode to Full (strict) — the fix for names `blocked` because the token cannot write Configuration Rules; it applies to every site in the zone. Needs the token's Zone Settings Edit (`409` otherwise, or when Cloudflare refuses); `422` when the confirmation does not match. Audited `cloudflare.zone.ssl_strict` (before and after). Returns `{zone, ssl_mode}`. |
 | `POST /domains/{id}/cloudflare/wildcard-rule` | `domain:manage`, `{hostname, names}`: an explicit wildcard route's SSL Full (strict) rule (Cloudflare's wildcard operator matches every depth) is applied although `names` — exactly the `wildcard_overlap` shown — live under its base without being Kubeify's (`409 reason: records_changed` otherwise); names found there later need approval again. Audited `domain.cloudflare.wildcard_rule`. Returns the domain. |
-| `POST /instance/cloudflare/reset-ownership` | Instance admins, `{confirm: "reset cloudflare ownership"}`: for a database **cloned** from another installation — a new installation marker, and every stored Cloudflare ID forgotten (managed names, zones' rules and origin-pull certificates, Origin CA IDs, custom hostnames, fallback origins), so nothing the original created is changed or deleted from here. Not for a restore of the same installation. Audited `instance.cloudflare.reset_ownership`; returns the counts `{names, zones, certificates, custom_hostnames}`. Also `kubeify-server admin reset-cloudflare-ownership --yes`. |
+| `POST /instance/cloudflare/reset-ownership` | Instance admins, `{confirm: "reset cloudflare ownership"}`: for a database **cloned** from another installation — a new installation marker, and every stored Cloudflare ID forgotten (managed names, zones' rules and origin-pull certificates, Origin CA IDs, custom hostnames, fallback origins, `ssl: full` rule records), so nothing the original created is changed or deleted from here. Customer domains with a Cloudflare ID (or a create that may have reached Cloudflare) become conflicts their owner resolves (`POST /custom-hostnames/{id}/conflict`, the forgotten ID shown as `conflict.cloudflare_id`); ones being removed are dropped. `409 reason: operation_running` (nothing changed) while a customer domain operation is talking to Cloudflare. Not for a restore of the same installation. Audited `instance.cloudflare.reset_ownership`; returns the counts `{names, zones, certificates, custom_hostnames, custom_hostnames_dropped, full_rules}`. Also `kubeify-server admin reset-cloudflare-ownership --yes`. |
 
 `CloudflareDnsName`: `{hostname, kind, domain_id, zone, connection_id,
 state, detail, proxied, proxied_live, certificate, ssl_strict_rule,
@@ -1359,14 +1364,17 @@ zone's customer domains).
 
 | Method and path | What |
 |---|---|
-| `GET /resources/{id}/custom-hostnames/settings` | `custom_hostname:manage` or `resource:read`. `{enabled, connection_id, connection_name, zone_id, zone_name, origin_hostname, cname_target, status, problems, checked_at, count, max_per_resource, org_count, max_per_org, candidates}`. `status`: `off`, `ready` (an HTTPS request to an active customer domain went through Cloudflare to the app), `unverified` (nothing blocks, but no such request succeeded yet), `action_required` (a blocking problem), `error` (Cloudflare unreachable). `problems`: `[{kind, message, blocking, action_url?}]`, kinds `saas_not_enabled` (enable it in Cloudflare's dashboard: needs a payment method), `token_permission`, `origin_record_missing`, `origin_not_proxied`, `origin_pending` (Kubeify manages the origin's record and is turning its proxy on; not blocking), `fallback_origin`, `fallback_pending`, `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`, `tls_unverified` (not blocking: no active customer domain yet, its CNAME not in place, or Cloudflare answered another 52x), `ssl_full_rule` (Cloudflare answered 526 under Full (strict): Kubeify set SSL Full for the zone's customer domains with its own rule — blocking only when it cannot write the rule), `tls_failed` (blocking: still 526 with that rule). `candidates` (callers with `domain:manage`): the resource's exact domains routed at `/` that lie in a zone of a usable connection, with the zone's last-checked `custom_hostnames` grant. |
-| `PUT /resources/{id}/custom-hostnames/settings` | `domain:manage`. `{connection_id, origin_hostname}`: switch on (apps and services, Docker mode; the connection is the resource's org's, or the instance's for instance admins — and for the members of the only organization of a single-org instance, in zones the org's own connections lack). Checks the zone at once (≤ 20 s; the job finishes a slow one) and sets a fallback origin when the zone has none (`kubeify-saas-fallback-<installation marker>.<zone>`, a proxied record the managed DNS reconciler keeps, n78; `fallback_pending` until it is proxied and set; one of someone else's — the owner's, another Kubeify instance's — is used and never changed). `409` when customer domains exist under another zone or origin, for a database or Kubernetes environment, or when the origin domain's `cloudflare_proxy` is `off`; `422` (`not_found`, `not_a_domain`, `not_in_zone`, `zone_apex`). |
+| `GET /resources/{id}/custom-hostnames/settings` | `custom_hostname:manage` or `resource:read`. `{enabled, connection_id, connection_name, zone_id, zone_name, origin_hostname, cname_target, status, problems, checked_at, count, max_per_resource, org_count, max_per_org, candidates}`. `status`: `off`, `ready` (an HTTPS request to an active customer domain went through Cloudflare to the app), `unverified` (nothing blocks, but no such request succeeded yet), `action_required` (a blocking problem), `error` (Cloudflare unreachable). `problems`: `[{kind, message, blocking, action_url?}]`, kinds `saas_not_enabled` (enable it in Cloudflare's dashboard: needs a payment method), `token_permission`, `origin_record_missing`, `origin_not_proxied`, `origin_pending` (Kubeify manages the origin's record and is turning its proxy on; not blocking), `fallback_origin`, `fallback_pending`, `ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`, `tls_unverified` (not blocking: no active customer domain yet, its CNAME not in place, or Cloudflare answered another 52x), `ssl_full_rule` (Cloudflare answered its own 526 under Full (strict) twice for the customer domains named: Kubeify set SSL Full for those only with its own rule — blocking only when it cannot write the rule), `tls_failed` (blocking: still Cloudflare's 526 with that rule), `connection_not_eligible` (blocking: new customer domains are refused through the connection — the instance's, no longer serving this organization), `origin_ip_restrictions` (not blocking: the origin domain's IP allowlist or rate limit also admits Cloudflare's shared origin-pull certificate). `candidates` also carry `ip_restricted` and `ip_restriction_warning`. `candidates` (callers with `domain:manage`): the resource's exact domains routed at `/` that lie in a zone of a usable connection, with the zone's last-checked `custom_hostnames` grant. |
+| `PUT /resources/{id}/custom-hostnames/settings` | `domain:manage`. `{connection_id, origin_hostname}`: switch on (apps and services, Docker mode; the connection is the resource's org's, or the instance's for instance admins — and for the members of the only organization of a single-org instance, in zones the org's own connections lack). Checks the zone at once (≤ 20 s; the job finishes a slow one) and sets a fallback origin when the zone has none (`kubeify-saas-fallback-<installation marker>.<zone>`, a proxied record the managed DNS reconciler keeps, n78; `fallback_pending` until it is proxied and set; one of someone else's — the owner's, another Kubeify instance's, or one Kubeify did not record setting while none was set — is used and never changed; a zone set up through another connection is only read through this one). An instance admin choosing an instance connection delegates it (`delegated`: it keeps serving the resource when the instance gets more organizations). `409` when customer domains exist under another zone or origin, for a database or Kubernetes environment, or when the origin domain's `cloudflare_proxy` is `off`; `422` (`not_found`, `not_a_domain`, `not_in_zone`, `zone_apex`). |
 | `DELETE /resources/{id}/custom-hostnames/settings` | `domain:manage`. Switch off: every customer domain stops routing at once and is removed at Cloudflare in the background. `204`. |
 | `POST /resources/{id}/custom-hostnames/settings/check` | `domain:manage`. Re-runs the zone check; returns the settings. |
 | `GET /resources/{id}/custom-hostnames` | `custom_hostname:manage` or `resource:read`. `{items, cname_target}`. |
-| `POST /resources/{id}/custom-hostnames` | `custom_hostname:manage`. `{hostname, certificate_validation?: "http" \| "txt"}` (default `http`: automatic once the CNAME is in place; `txt`: a TXT record so the certificate exists before the switch). Created at Cloudflare in the request; `201` with the view. `202` with the view (`pending`, `last_error` set, not routed yet) when Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it answered: Kubeify finds out in the background and adopts only a custom hostname it created (Cloudflare created it after Kubeify asked, with its custom origin and validation method); one that is not becomes `conflict`. `409`: customer domains off, the name taken (another customer domain, a domain or redirect of any org, the panel, the public base URL, an instance or org wildcard base, under another org's wildcard), a cap reached (`cloudflare.custom_hostnames_per_resource` / `_per_org`), Cloudflare refused it (message included), or Cloudflare already has a custom hostname of that name Kubeify did not create (left alone; nothing kept). `422`: invalid name, wildcard (`wildcard`), in the app's own zone (`own_zone`). |
+| `POST /resources/{id}/custom-hostnames` | `custom_hostname:manage`. `{hostname, certificate_validation?: "http" \| "txt"}` (default `http`: automatic once the CNAME is in place; `txt`: a TXT record so the certificate exists before the switch). Created at Cloudflare in the request; `201` with the view. `202` with the view (`pending`, `last_error` set, not routed yet) when Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it answered: Kubeify finds out in the background and adopts only a custom hostname it created (created between Kubeify's pre-check and 60 s after the request's answer, with exactly Kubeify's settings: custom origin, no custom SNI, validation method, `dv`, minimum TLS 1.2); one that is not becomes `conflict`, also `202`. `409`: the connection no longer serves this organization (`reason: connection_not_eligible`), customer domains off, the name taken (another customer domain, a domain or redirect of any org, the panel, the public base URL, an instance or org wildcard base, under another org's wildcard), a cap reached (`cloudflare.custom_hostnames_per_resource` / `_per_org`), Cloudflare refused it (message included), or Cloudflare already had a custom hostname of that name when Kubeify looked before asking (left alone; nothing sent, nothing kept). `422`: invalid name, wildcard (`wildcard`), in the app's own zone (`own_zone`). |
 | `GET /custom-hostnames/{id}`, `DELETE /custom-hostnames/{id}` | Read (`custom_hostname:manage` or `resource:read`); remove (`custom_hostname:manage`, `204`: stops routing at once, removed at Cloudflare in the background). |
-| `POST /custom-hostnames/{id}/check` | `custom_hostname:manage`. Asks Cloudflare now and restarts the polling backoff; returns the view. |
+| `POST /custom-hostnames/{id}/check` | `custom_hostname:manage`. Asks Cloudflare now and restarts the polling backoff; returns the view (a conflict whose custom hostname is gone becomes `pending` again). Waits for nothing when another operation on it is running (it finishes on its own). |
+| `POST /custom-hostnames/{id}/conflict` | A conflict's answer. `{decision: "ours", cloudflare_id}` (`domain:manage`): adopts exactly the custom hostname shown in `conflict.cloudflare_id` (`409` when it changed meanwhile; `422` without the ID); `200` with the view; audited `custom_hostname.adopt`. `{decision: "not_ours"}` (`custom_hostname:manage`): forgets the customer domain here, Cloudflare untouched; `204`; audited `custom_hostname.forget`. `409` when it is not a conflict. |
+| `DELETE /custom-hostnames/{id}/ssl-exception` | `custom_hostname:manage`. Removes Kubeify's SSL Full exception for this customer domain (`ssl_exception: declined`): Cloudflare checks it under Full (strict) again, and Kubeify does not add the exception again by itself. Audited. |
+| `POST /custom-hostnames/{id}/ssl-exception` | `domain:manage`. Allows the exception again (`on`): Kubeify's `ssl: full` rule covers this customer domain only. Audited. |
 
 The view (`CustomHostnameView`): `id`, `resource_id`, `hostname`, `state`
 (`pending`, `active`, `failed`, `deleting`, `conflict`: Cloudflare has a
@@ -1379,7 +1387,20 @@ purpose, required}]`: `CNAME <hostname> → <origin>` (`routing`, required),
 name before the CNAME switch), certificate `TXT` records (`certificate`,
 required with `txt`) —, `errors` (Cloudflare's), `last_error` (the last
 failed call), `certificate_expires_at`, `created_at`, `activated_at`,
-`last_checked_at`, `next_check_at`.
+`last_checked_at`, `next_check_at`, `conflict` (state `conflict`:
+`{reason: existing | unproven, cloudflare_id}`), `ssl_exception` (`none`,
+`on`, `declined`), `check` (`{result, detail, checked_at, verified_at}`:
+the end-to-end check through Cloudflare — `reached` only when Kubeify's
+route answered its proof, `cloudflare_526`, `edge_error`, `not_through`),
+`cleanup` (state `deleting` with failing removals: `{failing_since,
+blocked: auth | zone_gone | null}`).
+
+**End-to-end check route.** `GET /.well-known/kubeify-origin-check/{nonce}`
+(outside `/api`, unauthenticated, like the ACME challenges): the edges
+route this path of customer domains to the control plane, which answers
+HMAC-SHA256 over the `Host` and the nonce with the installation's key for
+a customer domain it has (`Cache-Control: no-store`), `404` for anything
+else.
 
 **The app's own token.** `POST /me/tokens` takes `resource_id`: the token
 then acts on that resource only (any other target: `403`/`404`), takes only
@@ -1393,19 +1414,25 @@ Notifications (group `cloudflare`): `cloudflare.custom_hostname_failed`
 (Cloudflare stopped validating it: `moved`, `blocked`, `deleted`) and
 `cloudflare.custom_hostname_certificate` (certificate timed out, expired,
 deleted), once per state; `cloudflare.custom_hostnames_ssl_full` (warning)
-once per zone when a 526 made Kubeify set SSL Full for the zone's customer
-domains.
+once per customer domain when Cloudflare's own 526 on two checks made
+Kubeify set SSL Full for it.
 
 Removal at Cloudflare keeps its records: `DELETE
-/cloudflare-connections/{id}` answers `409` (`reason:
-customer_domains_remain`, never overridden by `leave_at_cloudflare`) while
-customer domains are still being removed through the connection, and
-`409` (`reason: cloudflare_objects`) while the zone's setup — its fallback
-origin, SSL rule — has no other connection to move to (`leave_at_cloudflare`
-leaves it there); `DELETE /orgs/{id}` answers `409` (`reason:
-cloudflare_cleanup`) while the org's customer domains or zone setups are
-still at Cloudflare. Both clear by themselves once the sync job removed
-them (seconds).
+/cloudflare-connections/{id}` and `DELETE /orgs/{id}` answer `409` with one
+list of everything Kubeify still keeps at Cloudflare through the
+connection / for the org (DNS side and customer domains side, in the
+detail and in `left_at_cloudflare`, each stuck customer domain with why):
+`reason: customer_domains_remain` while customer domains are still being
+removed (it clears by itself once the sync job removed them, seconds;
+never left while Kubeify can remove them); `customer_domains_stuck` /
+`cloudflare_cleanup_stuck` when customer domains whose removal can no
+longer succeed (the token refused, the zone gone, failing for more than a
+day) are among them; `cloudflare_objects` / `cloudflare_cleanup` when only
+the zones' setup (fallback origin), SSL Full rules and the DNS side are
+left (a zone's setup first moves to another connection its customer
+domains use, when there is one). A stuck removal is never dropped on its
+own: only `leave_at_cloudflare` (typed name, one audit entry listing every
+object left with its Cloudflare ID) ends it.
 
 ### Customer domains screen (n79)
 
@@ -1418,9 +1445,16 @@ Cloudflare*, the table of customer domains (status with Cloudflare's
 hostname and certificate status, polled while validating), *Add customer
 domain* (name, certificate validation), per row *Instructions for the
 customer…* (each record copyable, plus all of it as text to send), *Check
-now*, *Remove…*; the menu has *Check setup again*, *Create a token for the
-app…* (re-authentication, then the token once with an example request) and
-*Turn off…*.
+now*, *Remove…*, and when they apply *This is ours…* / *Not ours…* (a
+conflict), *Remove SSL Full exception…* / *Allow SSL Full again…*; under
+each name its notes (Cloudflare's errors, the exception, an end-to-end
+check that did not reach the app, a removal that cannot succeed); the menu
+has *Check setup again*, *Create a token for the app…* (re-authentication,
+then the token once with an example request) and *Turn off…*. Turning on
+warns when the chosen domain has an IP allowlist or a rate limit.
+Disconnecting a connection, and deleting an organization, offer *…anyway*
+(leaving them at Cloudflare) when stuck customer domains are all that
+remain.
 
 ### Certificates screens (Phase 5)
 
@@ -2063,8 +2097,8 @@ The reference implementation is `kubeify_server::notify::sign::verify`.
 `setup_completed`, `setup_token_missing`, `would_lock_out`,
 `totp_already_enabled`, `passkey_exists`, `session_revoked` (`401`: the
 session was signed out while the request ran), `default_org` /
-`only_org` / `projects_remain` / `cloudflare_cleanup` (`409` on org deletion),
-`cloudflare_objects` / `customer_domains_remain` (`409` on Cloudflare
+`only_org` / `projects_remain` / `cloudflare_cleanup` / `cloudflare_cleanup_stuck` / `customer_domains_remain` (`409` on org deletion),
+`cloudflare_objects` / `customer_domains_remain` / `customer_domains_stuck` (`409` on Cloudflare
 connection deletion),
 `webhook_signature_invalid` (`401` on the GitHub webhook receiver),
 deploy controls (`frozen`, `source_not_allowed`, `policy_violation`,
@@ -2077,6 +2111,7 @@ certificates (`key_mismatch`, `key_invalid`, `certificate_invalid`,
 clusters (`cluster_in_use`, `imported_cluster`, `control_plane_size`,
 `environment_has_resources`, `cluster_not_ready`, `server_in_cluster`),
 host maintenance (`run_active`),
+`operation_running` (`409` on `POST /instance/cloudflare/reset-ownership`),
 origin protection (`join_endpoint`, `edge_unknown`, `kubernetes_node` on
 `409` from `PUT /servers/{id}/origin`),
 plus

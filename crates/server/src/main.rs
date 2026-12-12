@@ -593,11 +593,17 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
         AdminCommand::ResetCloudflareOwnership { yes } => {
             if yes {
                 match kubeify_server::cloudflare::dns::reset_ownership(&pool).await {
-                    Ok(r) => out(&format!(
+                    Ok(Some(r)) => out(&format!(
                         "{}\n",
-                        serde_json::json!({"names": r.names, "zones": r.zones,
-                            "certificates": r.certificates, "custom_hostnames": r.custom_hostnames})
+                        kubeify_server::cloudflare::dns::ownership_reset_json(&r)
                     )),
+                    Ok(None) => {
+                        eprintln!(
+                            "kubeify-server admin reset-cloudflare-ownership: a customer domain operation is talking to Cloudflare; nothing changed, try again in {} seconds",
+                            kubeify_db::cloudflare_dns::OPERATION_LEASE_SECS
+                        );
+                        ExitCode::FAILURE
+                    }
                     Err(e) => {
                         eprintln!(
                             "kubeify-server admin reset-cloudflare-ownership: {}",

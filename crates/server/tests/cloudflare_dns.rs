@@ -1520,6 +1520,12 @@ async fn org_deletion_waits_for_cloudflare_cleanup() {
         "{}",
         r.1
     );
+    assert_eq!(
+        r.1["left_at_cloudflare"]["dns_records"][0]["record_ids"],
+        json!(["r1"]),
+        "{}",
+        r.1
+    );
     // When the cleanup cannot finish (the token was revoked, the zone is
     // gone), the owner may leave them there: forgotten, audited.
     expect(
@@ -1543,9 +1549,10 @@ async fn org_deletion_waits_for_cloudflare_cleanup() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    // Every object left, with its Cloudflare ID.
     assert_eq!(
         audit["left_at_cloudflare"]["dns_records"],
-        json!(["x.kbtest.net"]),
+        json!([{"hostname": "x.kbtest.net", "zone_id": "z", "record_ids": ["r1"]}]),
         "{audit}"
     );
     s.shutdown().await;

@@ -830,6 +830,12 @@ pub struct ConnectionObjects {
     pub zones: Vec<String>,
     /// Origin CA certificates issued through it (their names).
     pub certificates: Vec<String>,
+    /// The same with Cloudflare's IDs, for the audit entry of leaving them
+    /// there: `dns_records` (`hostname`, `zone_id`, `record_ids`),
+    /// `zones` (`zone_id`, `zone_name`, `rule_ids`,
+    /// `client_certificate_ids`), `origin_ca_certificates` (`name`,
+    /// `cloudflare_id`).
+    pub ids: Value,
 }
 
 impl ConnectionObjects {
@@ -837,6 +843,58 @@ impl ConnectionObjects {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && self.zones.is_empty() && self.certificates.is_empty()
+    }
+
+    fn build(
+        names: Vec<(String, String, String, Value)>,
+        zones: Vec<(String, String, Value, Value)>,
+        certificates: Vec<(String, Option<String>)>,
+    ) -> Self {
+        fn ids(v: &Value) -> Vec<Value> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r.get("id").filter(|i| i.is_string()).cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        let mut out = Self::default();
+        let mut records = Vec::new();
+        for (hostname, zone_id, state, recs) in names {
+            if state == "released" {
+                out.released.push(hostname);
+            } else if recs.as_array().is_some_and(|a| !a.is_empty()) {
+                records.push(serde_json::json!({
+                    "hostname": hostname, "zone_id": zone_id, "record_ids": ids(&recs),
+                }));
+                out.names.push(hostname);
+            }
+        }
+        let zones: Vec<Value> = zones
+            .into_iter()
+            .map(|(zone_id, zone_name, rules, certs)| {
+                out.zones.push(zone_name.clone());
+                serde_json::json!({
+                    "zone_id": zone_id, "zone_name": zone_name,
+                    "rule_ids": ids(&rules), "client_certificate_ids": ids(&certs),
+                })
+            })
+            .collect();
+        let certs: Vec<Value> = certificates
+            .into_iter()
+            .map(|(name, id)| {
+                out.certificates.push(name.clone());
+                serde_json::json!({"name": name, "cloudflare_id": id})
+            })
+            .collect();
+        out.ids = serde_json::json!({
+            "dns_records": records,
+            "released_names": out.released,
+            "zones": zones,
+            "origin_ca_certificates": certs,
+        });
+        out
     }
 }
 
@@ -846,14 +904,14 @@ pub async fn connection_objects(
     connection: Uuid,
 ) -> Result<ConnectionObjects, DbError> {
     let names = sqlx::query!(
-        r#"SELECT hostname, state, records FROM cloudflare_dns_names
+        r#"SELECT hostname, zone_id, state, records FROM cloudflare_dns_names
            WHERE connection_id = $1 ORDER BY hostname"#,
         connection
     )
     .fetch_all(&mut *conn)
     .await?;
-    let zones = sqlx::query_scalar!(
-        r#"SELECT zone_name FROM cloudflare_zone_state
+    let zones = sqlx::query!(
+        r#"SELECT zone_id, zone_name, rules, aop_certs FROM cloudflare_zone_state
            WHERE connection_id = $1
              AND (jsonb_array_length(rules) > 0 OR jsonb_array_length(aop_certs) > 0)
            ORDER BY zone_name"#,
@@ -861,27 +919,28 @@ pub async fn connection_objects(
     )
     .fetch_all(&mut *conn)
     .await?;
-    let certificates = sqlx::query_scalar!(
-        r#"SELECT name FROM certificates
+    let certificates = sqlx::query!(
+        r#"SELECT name, cloudflare_cert_id FROM certificates
            WHERE source = 'origin_ca' AND dns_provider_id = $1 AND cloudflare_cert_id IS NOT NULL
            ORDER BY name"#,
         connection
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut out = ConnectionObjects {
-        zones,
-        certificates,
-        ..ConnectionObjects::default()
-    };
-    for n in names {
-        if n.state == "released" {
-            out.released.push(n.hostname);
-        } else if n.records.as_array().is_some_and(|a| !a.is_empty()) {
-            out.names.push(n.hostname);
-        }
-    }
-    Ok(out)
+    Ok(ConnectionObjects::build(
+        names
+            .into_iter()
+            .map(|n| (n.hostname, n.zone_id, n.state, n.records))
+            .collect(),
+        zones
+            .into_iter()
+            .map(|z| (z.zone_id, z.zone_name, z.rules, z.aop_certs))
+            .collect(),
+        certificates
+            .into_iter()
+            .map(|c| (c.name, c.cloudflare_cert_id))
+            .collect(),
+    ))
 }
 
 /// Hands a zone's customer domains fallback records (`kind = 'fallback'`)
@@ -1004,14 +1063,14 @@ pub async fn org_objects(
     org: OrgId,
 ) -> Result<ConnectionObjects, DbError> {
     let names = sqlx::query!(
-        r#"SELECT hostname, state, records FROM cloudflare_dns_names
+        r#"SELECT hostname, zone_id, state, records FROM cloudflare_dns_names
            WHERE org_id = $1 ORDER BY hostname"#,
         org as OrgId
     )
     .fetch_all(&mut *conn)
     .await?;
-    let zones = sqlx::query_scalar!(
-        r#"SELECT z.zone_name FROM cloudflare_zone_state z
+    let zones = sqlx::query!(
+        r#"SELECT z.zone_id, z.zone_name, z.rules, z.aop_certs FROM cloudflare_zone_state z
            JOIN cloudflare_connections c ON c.id = z.connection_id
            WHERE c.org_id = $1
              AND (jsonb_array_length(z.rules) > 0 OR jsonb_array_length(z.aop_certs) > 0)
@@ -1020,27 +1079,28 @@ pub async fn org_objects(
     )
     .fetch_all(&mut *conn)
     .await?;
-    let certificates = sqlx::query_scalar!(
-        r#"SELECT name FROM certificates
+    let certificates = sqlx::query!(
+        r#"SELECT name, cloudflare_cert_id FROM certificates
            WHERE org_id = $1 AND source = 'origin_ca' AND cloudflare_cert_id IS NOT NULL
            ORDER BY name"#,
         org as OrgId
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut out = ConnectionObjects {
-        zones,
-        certificates,
-        ..ConnectionObjects::default()
-    };
-    for n in names {
-        if n.state == "released" {
-            out.released.push(n.hostname);
-        } else if n.records.as_array().is_some_and(|a| !a.is_empty()) {
-            out.names.push(n.hostname);
-        }
-    }
-    Ok(out)
+    Ok(ConnectionObjects::build(
+        names
+            .into_iter()
+            .map(|n| (n.hostname, n.zone_id, n.state, n.records))
+            .collect(),
+        zones
+            .into_iter()
+            .map(|z| (z.zone_id, z.zone_name, z.rules, z.aop_certs))
+            .collect(),
+        certificates
+            .into_iter()
+            .map(|c| (c.name, c.cloudflare_cert_id))
+            .collect(),
+    ))
 }
 
 /// Forgets what Kubeify keeps at Cloudflare for an org (the objects stay
@@ -1080,17 +1140,55 @@ pub struct OwnershipReset {
     pub zones: u64,
     /// Origin CA certificates no longer revoked by Kubeify.
     pub certificates: u64,
-    /// Customer domains whose Cloudflare IDs were forgotten (now conflicts).
+    /// Customer domains whose Cloudflare objects were forgotten (now
+    /// conflicts: their owner decides "This is ours" / "Not ours").
     pub custom_hostnames: u64,
+    /// Customer domains being removed that were forgotten (their custom
+    /// hostnames are the original installation's: never removed from
+    /// here).
+    pub custom_hostnames_dropped: u64,
+    /// Records of `ssl: full` rules for customer domains forgotten.
+    pub full_rules: u64,
 }
 
 /// Gives this installation a new marker and forgets every Cloudflare
 /// object ID it stored (a database cloned from another installation, Opus
 /// L-e): the copied installation's records, rules, client certificates,
-/// Origin CA certificates, custom hostnames and fallback origins are never
-/// changed or deleted from here; Kubeify starts over and treats what it
-/// finds as someone else's.
-pub async fn reset_ownership(conn: &mut sqlx::PgConnection) -> Result<OwnershipReset, DbError> {
+/// Origin CA certificates, custom hostnames, fallback origins and `ssl:
+/// full` rules are never changed or deleted from here; Kubeify starts over
+/// and treats what it finds as someone else's.
+///
+/// Customer domains are left in states the customer domains state machine
+/// (n79) handles: one with a Cloudflare ID, or whose create may have
+/// reached Cloudflare, becomes a `conflict` (`existing`, the forgotten ID
+/// as the one found, or `unproven`), looked at again now — "This is ours"
+/// adopts it, "Not ours" forgets it, and one gone at Cloudflare turns
+/// pending (Kubeify creates its own); its create window, end-to-end check
+/// and `ssl: full` exception are forgotten. One being removed is dropped
+/// (removing it would delete the original's). Fallback origins are no
+/// longer Kubeify's, and the records of its `ssl: full` rules go (rules
+/// are found by their ref, which carries the old marker: another
+/// installation's from now on).
+///
+/// None (nothing changed): a customer domain operation holds its lease
+/// (it may be talking to Cloudflare right now); try again once it ended
+/// (at most [`OPERATION_LEASE_SECS`]).
+pub async fn reset_ownership(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Option<OwnershipReset>, DbError> {
+    // Every customer domain row is locked first: no operation can take a
+    // lease until this commits, and none holds one now (an operation
+    // under way could otherwise record the forgotten ID again).
+    let busy = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM
+               (SELECT op_until FROM custom_hostnames FOR UPDATE) h
+           WHERE op_until > now()"#
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if busy > 0 {
+        return Ok(None);
+    }
     let marker = sqlx::query_scalar!(
         r#"UPDATE cloudflare_instance
            SET marker = left(replace(gen_random_uuid()::text, '-', ''), 10)
@@ -1113,23 +1211,58 @@ pub async fn reset_ownership(conn: &mut sqlx::PgConnection) -> Result<OwnershipR
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    let custom_hostnames_dropped =
+        sqlx::query!("DELETE FROM custom_hostnames WHERE state = 'deleting'")
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
     let custom_hostnames = sqlx::query!(
-        r#"UPDATE custom_hostnames
-           SET cf_id = NULL, state = 'conflict',
-               last_error = 'Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset); add it again if it is this installation''s'
+        r#"UPDATE custom_hostnames SET
+               state = 'conflict',
+               conflict_reason = CASE WHEN cf_id IS NOT NULL THEN 'existing' ELSE 'unproven' END,
+               conflict_cf_id = cf_id,
+               cf_id = NULL, cf_status = NULL, ssl_status = NULL, ownership = '{}',
+               ssl_records = '[]',
+               errors = ARRAY['Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset for a copied database): say whether the custom hostname at Cloudflare is this app''s'],
+               create_requested_at = NULL, create_answer_at = NULL, create_origin = NULL,
+               op_token = NULL, op_until = NULL,
+               cleanup_failing_since = NULL, cleanup_blocked = NULL, last_error = NULL,
+               probe_next_at = NULL, probe_result = NULL, probe_at = NULL, probe_detail = NULL,
+               tls_verified_at = NULL, strict_526_at = NULL,
+               ssl_exception = CASE WHEN ssl_exception = 'on' THEN 'none' ELSE ssl_exception END,
+               checks = 0, next_check_at = now(), updated_at = now()
            WHERE cf_id IS NOT NULL OR create_requested_at IS NOT NULL"#
     )
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    sqlx::query!("UPDATE cloudflare_saas_zones SET fallback_set = FALSE, ssl_full_rule = FALSE")
+    // Leases of the rest are gone too (none is live, see above).
+    sqlx::query!(
+        "UPDATE custom_hostnames SET op_token = NULL, op_until = NULL WHERE op_token IS NOT NULL"
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE cloudflare_saas_zones
+           SET fallback_set = FALSE, fallback_record_id = NULL, updated_at = now()"#
+    )
+    .execute(&mut *conn)
+    .await?;
+    let full_rules = sqlx::query!("DELETE FROM custom_hostname_full_rules")
         .execute(&mut *conn)
-        .await?;
-    Ok(OwnershipReset {
+        .await?
+        .rows_affected();
+    Ok(Some(OwnershipReset {
         marker,
         names,
         zones,
         certificates,
         custom_hostnames,
-    })
+        custom_hostnames_dropped,
+        full_rules,
+    }))
 }
+
+/// The longest a customer domain operation holds its lease (n79's
+/// `saas::LEASE`), for the message when a reset has to wait.
+pub const OPERATION_LEASE_SECS: u64 = 180;

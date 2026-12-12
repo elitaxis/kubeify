@@ -79,6 +79,14 @@ pub struct CustomerDomainCandidate {
     /// zone: `granted`, `unavailable` (Cloudflare for SaaS not enabled),
     /// `denied`, `unknown`.
     pub custom_hostnames: Grant,
+    /// The domain has an IP allowlist or a rate limit: with customer
+    /// domains on, its edges also accept Cloudflare's shared origin-pull
+    /// certificate, so those are only as strong as Cloudflare's shared
+    /// trust (the dialog warns; `ip_restriction_warning` says why).
+    pub ip_restricted: bool,
+    /// The warning, in words (when `ip_restricted`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_restriction_warning: Option<String>,
 }
 
 /// Customer domains of a resource: on or off, where, and what is missing.
@@ -147,7 +155,9 @@ pub struct CustomHostnameView {
     /// The customer's host name.
     pub hostname: String,
     /// `pending` (validation or certificate under way), `active` (serving),
-    /// `failed` (see `errors`), `deleting`.
+    /// `failed` (see `errors`), `deleting`, `conflict` (Cloudflare has a
+    /// custom hostname of the name Kubeify did not create or cannot prove
+    /// it created: see `conflict`).
     pub state: String,
     /// Cloudflare's hostname status (`pending`, `active`, `moved`,
     /// `blocked`, ...).
@@ -175,6 +185,56 @@ pub struct CustomHostnameView {
     pub last_checked_at: Option<String>,
     /// Next time Kubeify asks.
     pub next_check_at: String,
+    /// A conflict: what Kubeify found (state `conflict`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<CustomHostnameConflict>,
+    /// Kubeify's `ssl: full` exception for this customer domain only:
+    /// `none`, `on` (Cloudflare refused Full (strict) with its own 526 on
+    /// two checks at least 10 minutes apart), `declined` (removed by the
+    /// owner; not added again by itself).
+    pub ssl_exception: String,
+    /// The end-to-end check through Cloudflare (active ones).
+    pub check: CustomHostnameCheck,
+    /// Removal at Cloudflare failing (state `deleting`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<CustomHostnameCleanup>,
+}
+
+/// A customer domain's conflict.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CustomHostnameConflict {
+    /// `existing` (Cloudflare had it before Kubeify asked) or `unproven`
+    /// (found after an unclear create, not matching it exactly).
+    pub reason: String,
+    /// Cloudflare's ID of the custom hostname found: what "This is ours"
+    /// adopts (send it back to confirm).
+    pub cloudflare_id: Option<String>,
+}
+
+/// A customer domain's end-to-end check.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CustomHostnameCheck {
+    /// `reached`, `cloudflare_526`, `edge_error`, `not_through` (null:
+    /// not checked yet).
+    pub result: Option<String>,
+    /// In words.
+    pub detail: Option<String>,
+    /// Last check.
+    pub checked_at: Option<String>,
+    /// Last check that reached the app.
+    pub verified_at: Option<String>,
+}
+
+/// A customer domain's failing removal.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CustomHostnameCleanup {
+    /// Failing since.
+    pub failing_since: Option<String>,
+    /// `auth` (the token is refused) or `zone_gone` (the zone is not in
+    /// the account any more): it cannot succeed as things stand; the
+    /// connection or organization can then be deleted with
+    /// `leave_at_cloudflare` (listed, audited).
+    pub blocked: Option<String>,
 }
 
 fn records(h: &CustomHostname, cname_target: Option<&str>) -> Vec<CustomerRecord> {
@@ -239,6 +299,26 @@ fn view(h: &CustomHostname, cname_target: Option<&str>) -> CustomHostnameView {
         activated_at: rfc3339(h.activated_at),
         last_checked_at: rfc3339(h.last_checked_at),
         next_check_at: rfc3339(Some(h.next_check_at)).unwrap_or_default(),
+        conflict: (h.state == "conflict").then(|| CustomHostnameConflict {
+            reason: h
+                .conflict_reason
+                .clone()
+                .unwrap_or_else(|| "existing".into()),
+            cloudflare_id: h.conflict_cf_id.clone(),
+        }),
+        ssl_exception: h.ssl_exception.clone(),
+        check: CustomHostnameCheck {
+            result: h.probe_result.clone(),
+            detail: h.probe_detail.clone(),
+            checked_at: rfc3339(h.probe_at),
+            verified_at: rfc3339(h.tls_verified_at),
+        },
+        cleanup: (h.state == "deleting" && h.cleanup_failing_since.is_some()).then(|| {
+            CustomHostnameCleanup {
+                failing_since: rfc3339(h.cleanup_failing_since),
+                blocked: h.cleanup_blocked.clone(),
+            }
+        }),
     }
 }
 
@@ -391,6 +471,9 @@ async fn settings_view(
                         zone_name: z.name.clone(),
                         origin_hostname: d.hostname.clone(),
                         custom_hostnames: z.grant(Capability::CustomHostnames),
+                        ip_restricted: saas::ip_restricted(d),
+                        ip_restriction_warning: saas::ip_restricted(d)
+                            .then(|| saas::restriction_warning(&d.hostname)),
                     });
                 }
             }
@@ -620,6 +703,10 @@ pub async fn put_settings(
             zone_name: &zone.name,
             origin_hostname: &origin,
             created_by: caller.user_id(),
+            // An instance admin choosing an instance connection delegates
+            // it explicitly (it keeps serving the resource when the
+            // instance gets more organizations).
+            delegated: admin && conn.org_id.is_none(),
         },
     )
     .await?;
@@ -634,7 +721,8 @@ pub async fn put_settings(
                     })
                     .as_ref(),
                 Some(&json!({"connection_id": conn.id, "zone": zone.name,
-                             "origin_hostname": origin})),
+                             "origin_hostname": origin,
+                             "delegated": admin && conn.org_id.is_none()})),
             )
             .metadata(json!({"resource_id": r.id})),
     )
@@ -860,8 +948,19 @@ pub async fn create(
         }
     };
     fields.finish()?;
+    // The connection must still serve this organization for new customer
+    // domains (decision N of review round 2; existing ones keep working).
+    if let Err(why) = saas::eligible(&state, &s).await? {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!("new customer domains are refused: {why}")),
+            "connection_not_eligible",
+        ));
+    }
     let cfg = &state.config.cloudflare;
     let id = Uuid::now_v7();
+    // The lease of this request's create: the sync job leaves the row alone
+    // until it ends (one operation per customer domain at a time).
+    let token = Uuid::new_v4();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     // The same locks as domain writes: a domain and a customer domain of
     // one name cannot both pass.
@@ -919,6 +1018,8 @@ pub async fn create(
             hostname: &name,
             ssl_method: method,
             created_by: caller.user_id(),
+            op_token: token,
+            lease_secs: saas::LEASE.as_secs_f64(),
         },
     )
     .await
@@ -936,21 +1037,40 @@ pub async fn create(
         ),
     )
     .await?;
-    let created = match saas::register(&state, &s, &row).await {
-        Ok(Registered::Created(h)) => *h,
-        Ok(Registered::Conflict) => {
-            // Someone else's custom hostname of that name: left alone, and
-            // nothing of Kubeify's at Cloudflare.
-            db::delete_row(&state.pool, row.id).await?;
+    let outcome = tokio::time::timeout(saas::OP_BUDGET, saas::register(&state, &s, &row, token))
+        .await
+        .unwrap_or_else(|_| {
+            Err(RegisterError::Cf(CfError::Network(
+                "Cloudflare did not answer in time".into(),
+            )))
+        });
+    let created = match outcome {
+        Ok(Registered::Created(h)) => {
+            db::release(&state.pool, row.id, token).await?;
+            *h
+        }
+        Ok(Registered::Existing) => {
+            // Someone else's custom hostname of that name, there before
+            // Kubeify asked: left alone, and nothing of Kubeify's there.
+            db::delete_refused(&state.pool, row.id, token).await?;
             return Err(CoreError::Conflict(format!(
                 "Cloudflare already has a custom hostname '{name}' that Kubeify did not create (another Kubeify instance's or the zone owner's); remove it in Cloudflare first"
             ))
             .into());
         }
+        Ok(Registered::Unproven(h)) => {
+            // Found after an unclear answer, not matching Kubeify's request
+            // exactly: kept as a conflict for the owner to decide.
+            db::release(&state.pool, row.id, token).await?;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(view(&h, Some(&s.origin_hostname))),
+            ));
+        }
         Err(e) if e.unclear() => {
             // Cloudflare may have created it: the row stays (not routed
             // until Cloudflare's ID is known) and the sync job finds out,
-            // adopting only what Kubeify created.
+            // adopting only what Kubeify proves it created.
             let msg = e.to_string().chars().take(500).collect::<String>();
             db::record_failure(
                 &state.pool,
@@ -961,6 +1081,7 @@ pub async fn create(
                     + state.config.cloudflare.custom_hostnames_poll_interval,
             )
             .await?;
+            db::release(&state.pool, row.id, token).await?;
             saas::wake();
             let h = db::get(&state.pool, row.id).await?.unwrap_or(row);
             return Ok((
@@ -969,8 +1090,11 @@ pub async fn create(
             ));
         }
         Err(e) => {
-            // Cloudflare refused it: nothing there.
-            db::delete_row(&state.pool, row.id).await?;
+            // Cloudflare refused this request (the only one): nothing
+            // there. Removed only while this request still holds the row.
+            if !db::delete_refused(&state.pool, row.id, token).await? {
+                db::release(&state.pool, row.id, token).await?;
+            }
             return Err(match e {
                 RegisterError::Cf(cf) => cf_error(cf),
                 RegisterError::Core(c) => c.into(),
@@ -1056,11 +1180,11 @@ pub async fn check(
     let (h, r) = load_hostname(&state, &caller, id, true).await?;
     if h.state != "deleting" {
         db::poll_now(&state.pool, h.id).await?;
-        if tokio::time::timeout(SETUP_CHECK_BUDGET, saas::poll_one(&state, h.id))
-            .await
-            .is_err()
-        {
-            saas::wake();
+        match tokio::time::timeout(SETUP_CHECK_BUDGET, saas::poll_one(&state, h.id)).await {
+            Ok(Ok(true)) => {}
+            // Slow, or another operation holds it: the sync job goes on.
+            Ok(Ok(false)) | Err(_) => saas::wake(),
+            Ok(Err(e)) => return Err(e.into()),
         }
     }
     let h = db::get(&state.pool, id)
@@ -1073,6 +1197,189 @@ pub async fn check(
         ),
     )
     .await?;
+    let s = db::get_settings(&state.pool, r.id).await?;
+    Ok(Json(view(
+        &h,
+        s.as_ref().map(|s| s.origin_hostname.as_str()),
+    )))
+}
+
+/// The owner's answer to a customer domain's conflict.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveConflictRequest {
+    /// `ours`: the custom hostname found is this app's; Kubeify adopts it
+    /// (polls, routes and later removes it). `not_ours`: Kubeify forgets
+    /// the customer domain here; nothing changes at Cloudflare.
+    pub decision: String,
+    /// The `conflict.cloudflare_id` shown (required for `ours`): Kubeify
+    /// adopts exactly that one, or answers `409` when it changed.
+    #[serde(default)]
+    pub cloudflare_id: Option<String>,
+}
+
+/// Resolves a conflict (review round 2, decision M): Cloudflare has a
+/// custom hostname of the name Kubeify did not create or cannot prove it
+/// created. "This is ours" needs `domain:manage` (Kubeify may later remove
+/// the adopted custom hostname); "Not ours" needs `custom_hostname:manage`.
+/// Both are audited.
+#[utoipa::path(
+    post, path = "/api/v1/custom-hostnames/{id}/conflict", tag = "routing",
+    operation_id = "resolveCustomHostnameConflict",
+    params(("id" = Uuid, Path, description = "Customer domain ID")),
+    request_body = ResolveConflictRequest,
+    responses(
+        (status = 200, description = "Adopted (`ours`).", body = CustomHostnameView),
+        (status = 204, description = "Forgotten (`not_ours`)."),
+        (status = 403, description = "Missing permission.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such customer domain (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Not a conflict, or Cloudflare's custom hostname changed since it was shown (check again).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid decision, or `cloudflare_id` missing.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn resolve_conflict(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResolveConflictRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let (h, r) = load_hostname(&state, &caller, id, true).await?;
+    if h.state != "conflict" {
+        return Err(CoreError::Conflict("this customer domain has no conflict".into()).into());
+    }
+    match req.decision.as_str() {
+        "ours" => {
+            caller.authorize(Permission::DomainManage, &resource_target(&r))?;
+            let Some(cf_id) = req.cloudflare_id.as_deref().filter(|c| !c.is_empty()) else {
+                return Err(ApiError::invalid_field(
+                    "cloudflare_id",
+                    "required",
+                    "send the Cloudflare ID of the custom hostname shown",
+                ));
+            };
+            if h.conflict_cf_id.as_deref() != Some(cf_id) {
+                return Err(CoreError::Conflict(
+                    "Cloudflare's custom hostname changed since it was shown; check again and review it".into(),
+                )
+                .into());
+            }
+            let Some(s) = db::get_settings(&state.pool, r.id).await? else {
+                return Err(CoreError::Conflict(
+                    "customer domains are not switched on for this resource".into(),
+                )
+                .into());
+            };
+            let adopted =
+                saas::adopt_conflict(&state, &s, &h, cf_id)
+                    .await
+                    .map_err(|e| match e {
+                        RegisterError::Cf(cf) => cf_error(cf),
+                        RegisterError::Core(c) => c.into(),
+                    })?;
+            let m = Mutation::begin(&state.pool, &caller).await?;
+            m.commit(
+                AuditEntry::new("custom_hostname.adopt", audit_target(&h, &r))
+                    .metadata(json!({"resource_id": r.id, "cloudflare_id": cf_id,
+                           "reason": h.conflict_reason})),
+            )
+            .await?;
+            saas::kick_resource(&state, r.id).await;
+            Ok(Json(view(&adopted, Some(&s.origin_hostname))).into_response())
+        }
+        "not_ours" => {
+            let mut m = Mutation::begin(&state.pool, &caller).await?;
+            if !db::forget_conflict(m.conn(), h.id).await? {
+                return Err(CoreError::Conflict(
+                    "this customer domain has no conflict any more".into(),
+                )
+                .into());
+            }
+            m.commit(
+                AuditEntry::new("custom_hostname.forget", audit_target(&h, &r)).metadata(
+                    json!({"resource_id": r.id, "cloudflare_id": h.conflict_cf_id,
+                           "reason": h.conflict_reason, "left_at_cloudflare": true}),
+                ),
+            )
+            .await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        _ => Err(ApiError::invalid_field(
+            "decision",
+            "invalid",
+            "`ours` or `not_ours`",
+        )),
+    }
+}
+
+/// Removes Kubeify's `ssl: full` exception of one customer domain (review
+/// round 2, decision O): Cloudflare validates its origin certificate under
+/// Full (strict) again, and the exception is not added again by itself
+/// (a Cloudflare 526 is then reported as failing).
+#[utoipa::path(
+    delete, path = "/api/v1/custom-hostnames/{id}/ssl-exception", tag = "routing",
+    operation_id = "removeCustomHostnameSslException",
+    params(("id" = Uuid, Path, description = "Customer domain ID")),
+    responses(
+        (status = 200, description = "Removed (the rule follows within seconds).", body = CustomHostnameView),
+        (status = 403, description = "Missing custom_hostname:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such customer domain (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn remove_ssl_exception(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<CustomHostnameView>, ApiError> {
+    set_exception(&state, &caller, id, "declined").await
+}
+
+/// Allows Kubeify's `ssl: full` exception for one customer domain again
+/// (after it was removed): Kubeify sets SSL Full for it only. Needs
+/// `domain:manage` (it relaxes how Cloudflare checks the origin).
+#[utoipa::path(
+    post, path = "/api/v1/custom-hostnames/{id}/ssl-exception", tag = "routing",
+    operation_id = "allowCustomHostnameSslException",
+    params(("id" = Uuid, Path, description = "Customer domain ID")),
+    responses(
+        (status = 200, description = "On (the rule follows within seconds).", body = CustomHostnameView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such customer domain (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn allow_ssl_exception(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<CustomHostnameView>, ApiError> {
+    set_exception(&state, &caller, id, "on").await
+}
+
+async fn set_exception(
+    state: &AppState,
+    caller: &Caller,
+    id: Uuid,
+    value: &str,
+) -> Result<Json<CustomHostnameView>, ApiError> {
+    let (h, r) = load_hostname(state, caller, id, true).await?;
+    if value == "on" {
+        caller.authorize(Permission::DomainManage, &resource_target(&r))?;
+    }
+    let mut m = Mutation::begin(&state.pool, caller).await?;
+    if db::set_ssl_exception(m.conn(), h.id, value).await? {
+        m.commit(
+            AuditEntry::new("custom_hostname.ssl_exception", audit_target(&h, &r)).diff(
+                Some(&json!({"exception": h.ssl_exception})),
+                Some(&json!({"exception": value})),
+            ),
+        )
+        .await?;
+        saas::wake();
+        db::setup_due(&state.pool, r.id).await?;
+    }
+    let h = db::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found(KIND, id))?;
     let s = db::get_settings(&state.pool, r.id).await?;
     Ok(Json(view(
         &h,
@@ -1113,6 +1420,21 @@ mod tests {
             activated_at: None,
             create_requested_at: None,
             create_origin: None,
+            op_token: None,
+            op_until: None,
+            create_answer_at: None,
+            conflict_reason: None,
+            conflict_cf_id: None,
+            cleanup_failing_since: None,
+            cleanup_blocked: None,
+            probe_next_at: None,
+            probe_result: None,
+            probe_at: None,
+            probe_detail: None,
+            tls_verified_at: None,
+            strict_526_at: None,
+            ssl_exception: "none".into(),
+            ssl_exception_at: None,
         }
     }
 

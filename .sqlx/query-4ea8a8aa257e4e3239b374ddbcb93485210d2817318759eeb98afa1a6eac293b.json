@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames\n           SET create_requested_at = $3, create_answer_at = $4, create_origin = $5,\n               updated_at = now()\n           WHERE id = $1 AND op_token = $2 AND cf_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ea8a8aa257e4e3239b374ddbcb93485210d2817318759eeb98afa1a6eac293b"
+}

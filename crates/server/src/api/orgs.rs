@@ -368,12 +368,16 @@ pub struct DeleteOrgRequest {
     /// (needs `instance:orgs`). Refused (`422`) for any other org.
     #[serde(default)]
     pub new_default_org_id: Option<Uuid>,
-    /// Delete although Kubeify still keeps DNS records, SSL rules,
-    /// origin-pull or Origin CA certificates at Cloudflare for the org
-    /// (when their cleanup cannot finish: the token was revoked, the zone
-    /// is gone): they stay at Cloudflare as they are, listed in the `409`
-    /// before and in the audit entry, and Kubeify forgets them. Never
-    /// covers customer domains.
+    /// Delete although Kubeify still keeps objects at Cloudflare for the
+    /// org: DNS records, SSL rules, client and Origin CA certificates for
+    /// its names, its connections' zones' customer domains setup and SSL
+    /// Full rules, and customer domains whose removal is stuck (the token
+    /// is refused, the zone is no longer in the account, or it has failed
+    /// for more than a day; Cloudflare keeps billing them). They stay at
+    /// Cloudflare as they are, listed in the `409` before and in the audit
+    /// entry with their Cloudflare IDs, and Kubeify forgets them. Refused
+    /// while a customer domain is still being removed normally (`reason:
+    /// customer_domains_remain`).
     #[serde(default)]
     pub leave_at_cloudflare: bool,
 }
@@ -386,12 +390,15 @@ pub struct DeleteOrgRequest {
 /// the host-access acknowledgement), for the last remaining org
 /// (`reason: only_org`), for the default org unless
 /// `new_default_org_id` names its successor (`reason: default_org`), and
-/// while Kubeify is still removing its objects at Cloudflare — DNS
-/// records, SSL rules and certificates for its names, customer domains of
-/// its deleted projects and their zones' setup (`reason:
-/// cloudflare_cleanup`, the detail lists which; `leave_at_cloudflare`
-/// leaves the DNS records, rules and certificates there when their removal
-/// cannot finish, never customer domains).
+/// while Kubeify still keeps objects at Cloudflare for it, all listed in
+/// the detail and in `left_at_cloudflare` — DNS records, SSL rules and
+/// certificates for its names, customer domains of its deleted projects,
+/// its connections' zones' setup and SSL Full rules: `reason:
+/// customer_domains_remain` while customer domains are still being
+/// removed (never left then), `cloudflare_cleanup_stuck` when customer
+/// domains whose removal cannot succeed are among them,
+/// `cloudflare_cleanup` otherwise; for the last two `leave_at_cloudflare`
+/// deletes anyway and leaves all of it there.
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -399,7 +406,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify is still removing its objects at Cloudflare: DNS records, SSL rules, certificates, customer domains or their zones' setup (`reason: cloudflare_cleanup`; the detail lists which), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify still keeps objects at Cloudflare for it, all listed in the detail and in `left_at_cloudflare`: customer domains still being removed (`reason: customer_domains_remain`; never left), stuck customer domains among them (`reason: cloudflare_cleanup_stuck`), or DNS records, SSL rules, certificates, zones' customer domains setup or SSL Full rules (`reason: cloudflare_cleanup`); for the last two `leave_at_cloudflare` deletes anyway, it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -520,61 +527,27 @@ pub async fn delete_org(
     // the org's connections' tokens, which go with the org, and the rows
     // are the only record of what to remove: wait until the reconcilers
     // (woken now) removed them.
-    let dns_objects = kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await?;
-    let (hostnames, zones) =
-        kubeify_db::custom_hostnames::left_for_org(&mut *m.conn(), org.id).await?;
-    // What would stay at Cloudflare, exactly (Opus M-c: the escape hatch
-    // says what it leaves).
-    let left = if dns_objects {
-        kubeify_db::cloudflare_dns::org_objects(m.conn(), org.id).await?
+    let left = crate::api::cloudflare::Leftovers::of_org(m.conn(), org.id).await?;
+    let marker = if left.is_empty() {
+        String::new()
     } else {
-        kubeify_db::cloudflare_dns::ConnectionObjects::default()
+        kubeify_db::cloudflare_dns::instance_marker(&mut *m.conn()).await?
     };
-    if (dns_objects && !req.leave_at_cloudflare) || hostnames > 0 || zones > 0 {
-        crate::cloudflare::dns::changed(&state);
-        crate::cloudflare::saas::wake();
-        let mut parts = Vec::new();
-        if dns_objects {
-            let mut what = Vec::new();
-            if !left.names.is_empty() {
-                what.push(format!("DNS records of {}", left.names.join(", ")));
-            }
-            if !left.zones.is_empty() {
-                what.push(format!(
-                    "SSL rules or origin-pull certificates in {}",
-                    left.zones.join(", ")
-                ));
-            }
-            if !left.certificates.is_empty() {
-                what.push(format!(
-                    "Origin CA certificates for {}",
-                    left.certificates.join(", ")
-                ));
-            }
-            if what.is_empty() {
-                what.push("DNS records, SSL rules and certificates".to_owned());
-            }
-            parts.push(format!(
-                "{} (if their removal cannot finish, delete with leave_at_cloudflare to leave them at Cloudflare as they are)",
-                what.join("; ")
+    if !left.is_empty() {
+        if !req.leave_at_cloudflare || !left.removing().is_empty() {
+            crate::cloudflare::dns::changed(&state);
+            crate::cloudflare::saas::wake();
+            return Err(left.refusal(
+                "for this organization",
+                &marker,
+                "customer_domains_remain",
+                "cloudflare_cleanup_stuck",
+                "cloudflare_cleanup",
             ));
         }
-        if hostnames > 0 {
-            parts.push(format!("{hostnames} customer domain(s)"));
-        }
-        if zones > 0 {
-            parts.push(format!("the customer domains setup of {zones} zone(s)"));
-        }
-        return Err(crate::auth::with_reason(
-            CoreError::Conflict(format!(
-                "Kubeify is still removing this organization's {} at Cloudflare; try again in a minute",
-                parts.join(", ")
-            )),
-            "cloudflare_cleanup",
-        ));
-    }
-    // Left at Cloudflare (explicit): Kubeify forgets them.
-    if dns_objects {
+        // Left at Cloudflare (explicit, listed in the audit entry):
+        // Kubeify forgets them.
+        left.forget_saas(m.conn()).await?;
         kubeify_db::cloudflare_dns::forget_org_objects(m.conn(), org.id).await?;
     }
     // Its secrets leave the agent command queue with it: pending commands
@@ -589,21 +562,15 @@ pub async fn delete_org(
     // Recorded in the instance log: the org's own log is no longer
     // reachable through the API once the org is gone (its rows stay in the
     // table until retention removes them).
-    entries.push(
-        AuditEntry::new(
-            "org.delete",
-            AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
-        )
-        .diff::<_, ()>(Some(&before), None)
-        .metadata(serde_json::json!({
-            "left_at_cloudflare": {
-                "dns_records": left.names,
-                "released_names": left.released,
-                "zones": left.zones,
-                "origin_ca_certificates": left.certificates,
-            }
-        })),
-    );
+    let mut entry = AuditEntry::new(
+        "org.delete",
+        AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
+    )
+    .diff::<_, ()>(Some(&before), None);
+    if !left.is_empty() {
+        entry = entry.metadata(serde_json::json!({ "left_at_cloudflare": left.audit(&marker) }));
+    }
+    entries.push(entry);
     m.commit_many(entries).await?;
     for id in stopping {
         let _ = crate::agents::commands::request_cancel(

@@ -556,26 +556,23 @@ pub fn custom_hostname_failed(
 }
 
 /// `cloudflare.custom_hostnames_ssl_full`: a customer domain got
-/// Cloudflare's `526` under Full (strict), so Kubeify set SSL Full for the
-/// zone's customer domains with its own configuration rule.
+/// Cloudflare's own `526` under Full (strict) twice, so Kubeify set SSL Full
+/// for that customer domain only with its own configuration rule.
 #[must_use]
 pub fn custom_hostnames_ssl_full(s: &kubeify_db::custom_hostnames::Settings, host: &str) -> Event {
     let kind = "cloudflare.custom_hostnames_ssl_full";
-    Event::new(
-        kind,
-        format!("Customer domains in {} use SSL Full", s.zone_name),
-    )
-    .severity(Severity::Warning)
-    .detail(format!(
-        "Cloudflare answered 526 for {host}: its Full (strict) mode refuses customer domains that reach Kubeify through a custom origin ({}). Kubeify added its own configuration rule setting SSL Full for {}'s customer domains only; the zone's SSL mode and its other names are unchanged. Switching customer domains off removes the rule.",
-        s.origin_hostname, s.zone_name
-    ))
-    .org(s.org_id.as_uuid())
-    .resource(s.resource_id.as_uuid())
-    .link(format!("/resources/{}/domains", s.resource_id))
-    .coalesce(format!("{kind}:{}", s.zone_id))
-    .meta(json!({"zone": s.zone_name, "zone_id": s.zone_id, "hostname": host,
-                 "origin_hostname": s.origin_hostname}))
+    Event::new(kind, format!("Customer domain {host} uses SSL Full"))
+        .severity(Severity::Warning)
+        .detail(format!(
+            "Cloudflare answered its own 526 for {host} on two checks at least 10 minutes apart: its Full (strict) mode refuses this customer domain, which reaches Kubeify through a custom origin ({}). Kubeify added its own configuration rule setting SSL Full for {host} only; the zone's SSL mode, its other names and the other customer domains are unchanged. You can remove the exception on the customer domain (Domains tab).",
+            s.origin_hostname
+        ))
+        .org(s.org_id.as_uuid())
+        .resource(s.resource_id.as_uuid())
+        .link(format!("/resources/{}/domains", s.resource_id))
+        .coalesce(format!("{kind}:{}:{host}", s.zone_id))
+        .meta(json!({"zone": s.zone_name, "zone_id": s.zone_id, "hostname": host,
+                     "origin_hostname": s.origin_hostname}))
 }
 
 /// `cloudflare.token_expiring`.

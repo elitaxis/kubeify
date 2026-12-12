@@ -522,12 +522,16 @@ pub(crate) async fn update(
 pub struct DeleteConnectionRequest {
     /// The connection's name, typed to confirm.
     pub confirm: String,
-    /// Disconnect even though Kubeify still keeps DNS records,
-    /// configuration rules, client certificates, Origin CA certificates or
-    /// a zone's customer domains setup (fallback origin, SSL rule) at
-    /// Cloudflare through it: they stay there as they are (listed in the
-    /// audit entry), and Kubeify stops changing them. Never covers custom
-    /// hostnames still being removed (`reason: customer_domains_remain`).
+    /// Disconnect although Kubeify still keeps objects at Cloudflare
+    /// through it: DNS records, configuration rules, client certificates,
+    /// Origin CA certificates, a zone's customer domains setup (fallback
+    /// origin) or SSL Full rules for customer domains, and custom
+    /// hostnames whose removal is stuck (the token is refused, the zone is
+    /// no longer in the account, or it has failed for more than a day;
+    /// Cloudflare keeps billing them). They stay there as they are, listed
+    /// in the `409` before and in the audit entry with their Cloudflare
+    /// IDs, and Kubeify forgets them. Refused while a custom hostname is
+    /// still being removed normally (`reason: customer_domains_remain`).
     #[serde(default)]
     pub leave_at_cloudflare: bool,
 }
@@ -542,15 +546,270 @@ fn short_list(v: &[String]) -> String {
     }
 }
 
+/// A zone's customer domains setup Kubeify keeps through a connection:
+/// `(zone id, zone name, fallback origin Kubeify set)`.
+type SaasZoneLeft = (String, String, Option<String>);
+
+/// Everything Kubeify still keeps at Cloudflare for a connection or an
+/// organization: what deleting it with `leave_at_cloudflare` leaves there
+/// (review round 2, Opus M-c). One refusal lists all of it (which custom
+/// hostnames are stuck and why), one confirmation leaves all of it, one
+/// audit entry names every object with its Cloudflare ID.
+pub(crate) struct Leftovers {
+    /// DNS records, SSL rules, client and Origin CA certificates (n78).
+    pub dns: kubeify_db::cloudflare_dns::ConnectionObjects,
+    /// Custom hostnames still to be removed (n79).
+    pub hostnames: Vec<kubeify_db::custom_hostnames::Leftover>,
+    /// Zones' customer domains setup.
+    pub saas_zones: Vec<SaasZoneLeft>,
+    /// `ssl: full` rules for customer domains: `(zone id, zone name,
+    /// connection)`.
+    pub full_rules: Vec<kubeify_db::custom_hostnames::ZoneObject>,
+}
+
+impl Leftovers {
+    /// What an organization keeps at Cloudflare: for its names, its
+    /// customer domains, and through its connections.
+    pub(crate) async fn of_org(
+        conn: &mut sqlx::PgConnection,
+        org: OrgId,
+    ) -> Result<Self, ApiError> {
+        use kubeify_db::custom_hostnames as ch;
+        let dns = if kubeify_db::cloudflare_dns::org_has_objects(&mut *conn, org).await? {
+            kubeify_db::cloudflare_dns::org_objects(&mut *conn, org).await?
+        } else {
+            kubeify_db::cloudflare_dns::ConnectionObjects::default()
+        };
+        let hostnames = ch::leftovers_of_org(&mut *conn, org).await?;
+        let mut saas_zones = Vec::new();
+        for (zone, name, _) in ch::org_saas_zones(&mut *conn, org).await? {
+            saas_zones.push(Self::saas_zone(conn, zone, name).await?);
+        }
+        let full_rules = ch::org_full_rules(&mut *conn, org).await?;
+        Ok(Self {
+            dns,
+            hostnames,
+            saas_zones,
+            full_rules,
+        })
+    }
+
+    async fn saas_zone(
+        conn: &mut sqlx::PgConnection,
+        zone: String,
+        name: String,
+    ) -> Result<SaasZoneLeft, ApiError> {
+        let fallback = kubeify_db::custom_hostnames::get_zone(&mut *conn, &zone)
+            .await?
+            .filter(|z| z.fallback_set)
+            .and_then(|z| z.fallback_origin);
+        Ok((zone, name, fallback))
+    }
+
+    /// Nothing left at Cloudflare.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dns.is_empty()
+            && self.hostnames.is_empty()
+            && self.saas_zones.is_empty()
+            && self.full_rules.is_empty()
+    }
+
+    /// Custom hostnames whose removal is still under way (not stuck):
+    /// they are billed and their rows are the only record, so they are
+    /// never left while Kubeify can still remove them.
+    pub(crate) fn removing(&self) -> Vec<String> {
+        self.hostnames
+            .iter()
+            .filter(|l| !l.stuck)
+            .map(|l| l.hostname.clone())
+            .collect()
+    }
+
+    /// Whether stuck custom hostnames (billed by Cloudflare) are among
+    /// what would be left.
+    pub(crate) fn has_stuck(&self) -> bool {
+        self.hostnames.iter().any(|l| l.stuck)
+    }
+
+    /// Why one custom hostname's removal is stuck.
+    fn why(l: &kubeify_db::custom_hostnames::Leftover) -> String {
+        match l.blocked.as_deref() {
+            Some("auth") => "the token is refused".to_owned(),
+            Some("zone_gone") => "the zone is no longer in the account".to_owned(),
+            _ => match &l.last_error {
+                Some(e) => format!("failing for more than a day: {e}"),
+                None => "failing for more than a day".to_owned(),
+            },
+        }
+    }
+
+    /// Lists everything for a refusal.
+    pub(crate) fn describe(&self) -> String {
+        let d = &self.dns;
+        let mut parts = Vec::new();
+        if !d.names.is_empty() {
+            parts.push(format!("DNS records of {}", short_list(&d.names)));
+        }
+        if !d.zones.is_empty() {
+            parts.push(format!(
+                "SSL rules or origin-pull certificates in {}",
+                short_list(&d.zones)
+            ));
+        }
+        if !d.certificates.is_empty() {
+            parts.push(format!(
+                "Origin CA certificates for {}",
+                short_list(&d.certificates)
+            ));
+        }
+        if !self.saas_zones.is_empty() {
+            let names: Vec<String> = self.saas_zones.iter().map(|z| z.1.clone()).collect();
+            parts.push(format!(
+                "the customer domains setup (fallback origin) in {}",
+                short_list(&names)
+            ));
+        }
+        if !self.full_rules.is_empty() {
+            let names: Vec<String> = self.full_rules.iter().map(|z| z.1.clone()).collect();
+            parts.push(format!(
+                "SSL Full rules for customer domains in {}",
+                short_list(&names)
+            ));
+        }
+        let stuck: Vec<String> = self
+            .hostnames
+            .iter()
+            .filter(|l| l.stuck)
+            .map(|l| format!("{} ({})", l.hostname, Self::why(l)))
+            .collect();
+        let removing = self.removing();
+        if !removing.is_empty() {
+            parts.push(format!(
+                "{} customer domain(s) being removed ({})",
+                removing.len(),
+                short_list(&removing)
+            ));
+        }
+        if !stuck.is_empty() {
+            parts.push(format!(
+                "{} customer domain(s) whose removal cannot succeed as things stand: {}",
+                stuck.len(),
+                short_list(&stuck)
+            ));
+        }
+        parts.join("; ")
+    }
+
+    /// The refusal: `reason_wait` while custom hostnames are still being
+    /// removed (`leave_at_cloudflare` refused), `reason_stuck` when stuck
+    /// custom hostnames are among what would be left, else
+    /// `reason_objects`. Lists everything (also as `left_at_cloudflare`).
+    pub(crate) fn refusal(
+        &self,
+        what: &str,
+        marker: &str,
+        reason_wait: &str,
+        reason_stuck: &str,
+        reason_objects: &str,
+    ) -> ApiError {
+        let removing = !self.removing().is_empty();
+        let advice = if removing {
+            "; try again in a minute: customer domains are never left at Cloudflare while Kubeify can still remove them (Cloudflare bills them)"
+        } else if self.has_stuck() {
+            ". Update the token or add the zone back to let Kubeify remove them, or delete anyway (leave_at_cloudflare) to leave all of it at Cloudflare as it is (Cloudflare keeps billing the customer domains and sending their visitors to your servers until you remove them in its dashboard)"
+        } else {
+            ". Wait a minute for Kubeify to clean up (remove the domains first, or turn off DNS management to keep the records as yours), or delete anyway (leave_at_cloudflare) to leave all of it at Cloudflare as it is"
+        };
+        let reason = if removing {
+            reason_wait
+        } else if self.has_stuck() {
+            reason_stuck
+        } else {
+            reason_objects
+        };
+        crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "Kubeify still keeps {} at Cloudflare {what}{advice}",
+                self.describe()
+            )),
+            reason,
+        )
+        .with_extension("left_at_cloudflare", self.audit(marker))
+    }
+
+    /// Every object with its Cloudflare ID, for the audit entry.
+    pub(crate) fn audit(&self, marker: &str) -> serde_json::Value {
+        let mut v = match &self.dns.ids {
+            serde_json::Value::Object(m) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        v.insert(
+            "customer_domain_zones".into(),
+            json!(
+                self.saas_zones
+                    .iter()
+                    .map(|(id, name, fallback)| json!({
+                        "zone_id": id, "zone_name": name, "fallback_origin": fallback,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        v.insert(
+            "customer_domain_ssl_rules".into(),
+            json!(
+                self.full_rules
+                    .iter()
+                    .map(|(id, name, conn)| json!({
+                        "zone_id": id, "zone_name": name,
+                        "rule_ref_prefix": crate::cloudflare::saas::connection_rule_ref(marker, *conn),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        v.insert(
+            "custom_hostnames".into(),
+            json!(
+                self.hostnames
+                    .iter()
+                    .map(|l| json!({
+                        "hostname": l.hostname, "zone_id": l.zone_id,
+                        "cloudflare_id": l.cf_id, "stuck": l.stuck,
+                        "blocked": l.blocked, "last_error": l.last_error,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        serde_json::Value::Object(v)
+    }
+
+    /// Forgets the SaaS side (the rows are the only record; the objects
+    /// stay at Cloudflare). The DNS side is forgotten by the caller (by
+    /// connection or by organization).
+    pub(crate) async fn forget_saas(&self, conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
+        use kubeify_db::custom_hostnames as ch;
+        let ids: Vec<Uuid> = self.hostnames.iter().map(|l| l.id).collect();
+        ch::forget_rows(&mut *conn, &ids).await?;
+        for (zone, _, c) in &self.full_rules {
+            ch::delete_full_rule(&mut *conn, zone, *c).await?;
+        }
+        for (zone, _, _) in &self.saas_zones {
+            ch::delete_zone(&mut *conn, zone).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Deletes a connection (type its name to confirm). Refused while
-/// resources use it for customer domains; while custom hostnames are still
-/// being removed through it (`409`, `reason: customer_domains_remain`,
-/// always: they are billed and their rows are the only record); and while
-/// Kubeify keeps other objects at Cloudflare through it (`409`, `reason:
-/// cloudflare_objects`), unless `leave_at_cloudflare`: they would be left
-/// there with nothing to clean them up (Opus L2). A zone's customer
-/// domains setup moves to another connection the zone's customer domains
-/// use, when there is one.
+/// resources use it for customer domains. Refused (`409`) while Kubeify
+/// still keeps objects at Cloudflare through it, with one list of all of
+/// them (also as the problem's `left_at_cloudflare`): `reason:
+/// customer_domains_remain` while custom hostnames are still being
+/// removed (they are billed and their rows are the only record: never
+/// left then); `customer_domains_stuck` when custom hostnames whose
+/// removal cannot succeed are among them, `cloudflare_objects` otherwise —
+/// for both, `leave_at_cloudflare` disconnects anyway and leaves all of it
+/// there (Opus L2, M-c). A zone's customer domains setup moves to another
+/// connection the zone's customer domains use, when there is one.
 pub(crate) async fn delete(
     state: &AppState,
     caller: &Caller,
@@ -568,30 +827,10 @@ pub(crate) async fn delete(
         ))
         .into());
     }
-    // Customer domains (n79) still to be removed at Cloudflare through this
-    // connection keep it, even with `leave_at_cloudflare`: Cloudflare bills
-    // custom hostnames and keeps sending their visitors to the origin, and
-    // their rows are Kubeify's only record of them (the removal runs in the
-    // background; a failing token is fixed by updating it).
-    let left = kubeify_db::custom_hostnames::using_connection(&mut *m.conn(), c.id).await?;
-    if left > 0 {
-        let fix = if c.status == "failed" {
-            "; this connection's token fails its check, so update the token to let Kubeify remove them"
-        } else {
-            "; try again in a minute"
-        };
-        crate::cloudflare::saas::wake();
-        return Err(crate::auth::with_reason(
-            CoreError::Conflict(format!(
-                "Kubeify is still removing {left} customer domain(s) at Cloudflare through this connection (they are never left there without a record){fix}"
-            )),
-            "customer_domains_remain",
-        ));
-    }
-    // A zone's customer domains setup (fallback origin and its record, the
-    // SSL Full rule) moves to another connection the zone's customer
-    // domains use (the objects are the installation's, not a token's);
-    // otherwise it is one of the objects below.
+    // A zone's customer domains setup (fallback origin and its record)
+    // moves to another connection the zone's customer domains use (the
+    // objects are the installation's, not a token's); otherwise it is one
+    // of the objects below.
     let mut saas_zones = Vec::new();
     for zone in kubeify_db::custom_hostnames::zones_of_connection(&mut *m.conn(), c.id).await? {
         match kubeify_db::custom_hostnames::other_zone_connection(&mut *m.conn(), &zone, c.id)
@@ -606,50 +845,38 @@ pub(crate) async fn delete(
                 let name = kubeify_db::custom_hostnames::get_zone(&mut *m.conn(), &zone)
                     .await?
                     .map_or_else(|| zone.clone(), |z| z.zone_name);
-                saas_zones.push((zone, name));
+                saas_zones.push(Leftovers::saas_zone(m.conn(), zone, name).await?);
             }
         }
     }
-    let objects = kubeify_db::cloudflare_dns::connection_objects(m.conn(), c.id).await?;
-    if (!objects.is_empty() || !saas_zones.is_empty()) && !leave_at_cloudflare {
-        let mut parts = Vec::new();
-        if !objects.names.is_empty() {
-            parts.push(format!("DNS records of {}", short_list(&objects.names)));
-        }
-        if !objects.zones.is_empty() {
-            parts.push(format!(
-                "SSL rules or origin-pull certificates in {}",
-                short_list(&objects.zones)
-            ));
-        }
-        if !objects.certificates.is_empty() {
-            parts.push(format!(
-                "Origin CA certificates for {}",
-                short_list(&objects.certificates)
-            ));
-        }
-        if !saas_zones.is_empty() {
-            let names: Vec<String> = saas_zones.iter().map(|(_, n)| n.clone()).collect();
-            parts.push(format!(
-                "the customer domains setup (fallback origin, SSL rule) in {}",
-                short_list(&names)
-            ));
-        }
+    let left = Leftovers {
+        dns: kubeify_db::cloudflare_dns::connection_objects(m.conn(), c.id).await?,
+        hostnames: kubeify_db::custom_hostnames::leftovers_of_connection(&mut *m.conn(), c.id)
+            .await?,
+        saas_zones,
+        full_rules: kubeify_db::custom_hostnames::full_rules_of_connection(&mut *m.conn(), c.id)
+            .await?,
+    };
+    let marker = kubeify_db::cloudflare_dns::instance_marker(&mut *m.conn()).await?;
+    if !left.is_empty() && (!leave_at_cloudflare || !left.removing().is_empty()) {
         crate::cloudflare::dns::changed(state);
         crate::cloudflare::saas::wake();
-        return Err(crate::auth::with_reason(
-            CoreError::Conflict(format!(
-                "Kubeify still keeps {} at Cloudflare through this connection. Remove those domains, or turn off DNS management (the records then stay at Cloudflare as yours) and wait a minute for Kubeify to clean up; or disconnect anyway and leave them at Cloudflare",
-                parts.join("; ")
-            )),
+        let what = if c.status == "failed" {
+            "through this connection (its token fails its check: updating it lets Kubeify remove them)"
+        } else {
+            "through this connection"
+        };
+        return Err(left.refusal(
+            what,
+            &marker,
+            "customer_domains_remain",
+            "customer_domains_stuck",
             "cloudflare_objects",
         ));
     }
-    // Left at Cloudflare: Kubeify forgets the zones' setup (listed in the
-    // audit entry).
-    for (zone, _) in &saas_zones {
-        kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), zone).await?;
-    }
+    // Left at Cloudflare (explicit, listed in the audit entry): Kubeify
+    // forgets the customer domains, the zones' setup and the rules.
+    left.forget_saas(m.conn()).await?;
     db::delete_connection(m.conn(), c.id).await?;
     // The previous release's provider row with this ID goes too (Sol
     // R2-12): the contract migration would copy it back.
@@ -659,15 +886,7 @@ pub(crate) async fn delete(
             "cloudflare_connection.delete",
             audit_target(owner_of(c.org_id), KIND, c.id, &c.name),
         )
-        .metadata(json!({
-            "left_at_cloudflare": {
-                "dns_records": objects.names,
-                "released_names": objects.released,
-                "zones": objects.zones,
-                "origin_ca_certificates": objects.certificates,
-                "customer_domain_zones": saas_zones.iter().map(|(_, n)| n).collect::<Vec<_>>(),
-            }
-        })),
+        .metadata(json!({ "left_at_cloudflare": left.audit(&marker) })),
     )
     .await?;
     crate::cloudflare::dns::changed(state);
@@ -894,7 +1113,7 @@ pub async fn patch(
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such connection (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains use it, Kubeify is still removing custom hostnames through it (`reason: customer_domains_remain`; never overridden), or Kubeify still keeps DNS records, SSL rules, certificates or a zone's customer domains setup at Cloudflare through it (`reason: cloudflare_objects`; `leave_at_cloudflare` disconnects anyway).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains use it, or Kubeify still keeps objects at Cloudflare through it, all listed in the detail and in `left_at_cloudflare`: custom hostnames still being removed (`reason: customer_domains_remain`; never left), stuck custom hostnames among them (`reason: customer_domains_stuck`), or DNS records, SSL rules, certificates, a zone's customer domains setup or SSL Full rules (`reason: cloudflare_objects`); for the last two `leave_at_cloudflare` disconnects anyway.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]

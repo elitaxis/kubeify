@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT zone_id, zone_name, rules, aop_certs FROM cloudflare_zone_state\n           WHERE connection_id = $1\n             AND (jsonb_array_length(rules) > 0 OR jsonb_array_length(aop_certs) > 0)\n           ORDER BY zone_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rules",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "rules"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "aop_certs",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_zone_state",
+            "name": "aop_certs"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c8df653fe98e007e37371be9e7b170f0e4b74733b1156a5906a0317986c8f9df"
+}

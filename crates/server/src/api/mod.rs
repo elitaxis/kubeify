@@ -697,6 +697,11 @@ fn routing_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(custom_hostnames::list, custom_hostnames::create))
         .routes(routes!(custom_hostnames::get, custom_hostnames::delete))
         .routes(routes!(custom_hostnames::check))
+        .routes(routes!(custom_hostnames::resolve_conflict))
+        .routes(routes!(
+            custom_hostnames::remove_ssl_exception,
+            custom_hostnames::allow_ssl_exception
+        ))
         .routes(routes!(
             routing::get_domain,
             routing::update_domain,

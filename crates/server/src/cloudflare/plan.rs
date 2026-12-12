@@ -573,8 +573,17 @@ pub const SSL_RULE_REF: &str = "kubeify_ssl_";
 /// rules for their own); the last ones are random.
 #[must_use]
 pub fn ssl_rule_prefix(marker: &str, connection: Uuid) -> String {
+    format!("{SSL_RULE_REF}{marker}_{}_", connection_tag(connection))
+}
+
+/// A connection in the `ref`s of Kubeify's rules (its SSL Full (strict)
+/// rules and the customer domains' `ssl: full` rules alike): the last 8
+/// hex digits of its ID, the random part of a UUIDv7 (the first ones are
+/// its creation time, shared by connections made within a minute).
+#[must_use]
+pub fn connection_tag(connection: Uuid) -> String {
     let c = connection.simple().to_string();
-    format!("{SSL_RULE_REF}{marker}_{}_", &c[c.len() - 8..])
+    c[c.len() - 8..].to_owned()
 }
 /// Longest expression Kubeify writes (Cloudflare allows 4096 characters).
 pub const MAX_EXPRESSION: usize = 3800;
@@ -674,7 +683,7 @@ pub fn is_full_rule(r: &Rule, marker: &str) -> bool {
 
 /// `ref` prefix of the customer domains' `ssl: full` rules (n79), of any
 /// installation (followed by the marker).
-pub const FULL_RULE_REF: &str = "kubeify_saas_full_";
+pub const FULL_RULE_REF: &str = super::saas::FULL_RULE_REF;
 
 /// Whether a rule is one any Kubeify installation wrote (an SSL Full
 /// (strict) rule or a customer domains' `ssl: full` rule, whatever the

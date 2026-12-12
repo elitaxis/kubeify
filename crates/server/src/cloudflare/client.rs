@@ -1503,6 +1503,9 @@ pub struct CustomHostnameSsl {
     /// Expiry.
     #[serde(default)]
     pub expires_on: Option<String>,
+    /// TLS settings (`min_tls_version`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
 }
 
 /// A custom hostname (Cloudflare for SaaS).

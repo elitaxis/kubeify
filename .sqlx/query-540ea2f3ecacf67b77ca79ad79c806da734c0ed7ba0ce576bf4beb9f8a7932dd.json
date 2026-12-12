@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,\n                  fallback_record_id, fallback_status\n           FROM cloudflare_saas_zones WHERE zone_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "fallback_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_origin"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fallback_set",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_set"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "fallback_record_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_record_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "fallback_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "fallback_status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "540ea2f3ecacf67b77ca79ad79c806da734c0ed7ba0ce576bf4beb9f8a7932dd"
+}

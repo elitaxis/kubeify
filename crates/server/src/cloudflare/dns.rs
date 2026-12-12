@@ -1178,8 +1178,8 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
         // Not while only the owner can unblock them (no Config Rules
         // permission and a zone not in Full (strict): the fix wakes the
         // pass), nor in a zone that is not active.
-        let could_verify = plan::may(&zone, Capability::ConfigRules)
-            || zs.ssl_mode.as_deref() == Some("strict");
+        let could_verify =
+            plan::may(&zone, Capability::ConfigRules) || zs.ssl_mode.as_deref() == Some("strict");
         let needs_verify = zone_active
             && could_verify
             && cutover.iter().any(|i| i.row.authority)
@@ -1453,30 +1453,39 @@ pub async fn pass(state: &AppState) -> Result<PassOutcome, CoreError> {
 
 /// Resets this installation's Cloudflare ownership from the host (`kubeify-server
 /// admin reset-cloudflare-ownership`; audited as `system`): see
-/// [`kubeify_db::cloudflare_dns::reset_ownership`].
+/// [`kubeify_db::cloudflare_dns::reset_ownership`]. None: a customer
+/// domain operation is under way; nothing changed (try again shortly).
 ///
 /// # Errors
 ///
 /// Database errors.
 pub async fn reset_ownership(
     pool: &sqlx::PgPool,
-) -> Result<kubeify_db::cloudflare_dns::OwnershipReset, CoreError> {
+) -> Result<Option<kubeify_db::cloudflare_dns::OwnershipReset>, CoreError> {
     let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
-    let r = db::reset_ownership(&mut tx).await?;
+    let Some(r) = db::reset_ownership(&mut tx).await? else {
+        return Ok(None);
+    };
     record_system(
         &mut tx,
         AuditEntry::new(
             "instance.cloudflare.reset_ownership",
             AuditTarget::instance("cloudflare_dns", None, "Cloudflare ownership"),
         )
-        .metadata(
-            json!({"names": r.names, "zones": r.zones, "certificates": r.certificates,
-                         "custom_hostnames": r.custom_hostnames, "from": "cli"}),
-        ),
+        .metadata(json!({"from": "cli", "forgot": ownership_reset_json(&r)})),
     )
     .await?;
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
-    Ok(r)
+    Ok(Some(r))
+}
+
+/// What a reset forgot (counts; the marker stays out of logs).
+#[must_use]
+pub fn ownership_reset_json(r: &kubeify_db::cloudflare_dns::OwnershipReset) -> Value {
+    json!({"names": r.names, "zones": r.zones, "certificates": r.certificates,
+           "custom_hostnames": r.custom_hostnames,
+           "custom_hostnames_dropped": r.custom_hostnames_dropped,
+           "full_rules": r.full_rules})
 }
 
 /// A released name is observed again this often.

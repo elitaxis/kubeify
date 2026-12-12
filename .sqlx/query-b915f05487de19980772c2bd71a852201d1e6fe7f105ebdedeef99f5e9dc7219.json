@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET last_error = $2, cleanup_blocked = $3, checks = $4,\n               next_check_at = $5, cleanup_failing_since = COALESCE(cleanup_failing_since, now()),\n               last_checked_at = now(), updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b915f05487de19980772c2bd71a852201d1e6fe7f105ebdedeef99f5e9dc7219"
+}

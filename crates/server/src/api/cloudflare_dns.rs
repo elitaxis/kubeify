@@ -772,8 +772,14 @@ pub struct OwnershipResetView {
     /// Origin CA certificates Kubeify no longer revokes.
     pub certificates: u64,
     /// Customer domains whose Cloudflare objects were forgotten (now
-    /// conflicts).
+    /// conflicts: their owner says whether the custom hostname at
+    /// Cloudflare is the app's).
     pub custom_hostnames: u64,
+    /// Customer domains being removed that were forgotten (never removed
+    /// from here: their custom hostnames are the original's).
+    pub custom_hostnames_dropped: u64,
+    /// Records of SSL Full rules for customer domains forgotten.
+    pub full_rules: u64,
 }
 
 /// What must be typed to reset the installation's Cloudflare ownership.
@@ -791,6 +797,7 @@ pub const RESET_CONFIRM: &str = "reset cloudflare ownership";
     responses(
         (status = 200, description = "Reset; Kubeify starts over and treats what it finds at Cloudflare as someone else's.", body = OwnershipResetView),
         (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A customer domain operation is talking to Cloudflare right now (`reason: operation_running`); nothing changed, try again in a few minutes.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -802,16 +809,21 @@ pub async fn reset_ownership(
     caller.authorize_instance(InstancePermission::Settings)?;
     super::common::check_confirm(&req.confirm, RESET_CONFIRM)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let r = db::reset_ownership(m.conn()).await?;
+    let Some(r) = db::reset_ownership(m.conn()).await? else {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "A customer domain operation is talking to Cloudflare right now; nothing changed. Try again in {} minutes.",
+                db::OPERATION_LEASE_SECS.div_ceil(60)
+            )),
+            "operation_running",
+        ));
+    };
     m.commit(
         AuditEntry::new(
             "instance.cloudflare.reset_ownership",
             AuditTarget::instance("cloudflare_dns", None, "Cloudflare ownership"),
         )
-        .metadata(
-            json!({"names": r.names, "zones": r.zones, "certificates": r.certificates,
-                         "custom_hostnames": r.custom_hostnames}),
-        ),
+        .metadata(json!({"forgot": crate::cloudflare::dns::ownership_reset_json(&r)})),
     )
     .await?;
     crate::cloudflare::dns::changed(&state);
@@ -821,5 +833,7 @@ pub async fn reset_ownership(
         zones: r.zones,
         certificates: r.certificates,
         custom_hostnames: r.custom_hostnames,
+        custom_hostnames_dropped: r.custom_hostnames_dropped,
+        full_rules: r.full_rules,
     }))
 }

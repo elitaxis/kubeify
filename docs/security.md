@@ -2490,13 +2490,12 @@ What changes in exposure:
   that stops working or a zone listing that comes back empty never
   removes records, and never forgets them either; an Origin CA
   certificate whose revocation fails stays recorded and is tried again. A connection that still holds such
-  objects is deleted only with `leave_at_cloudflare` (audited list) and
-  never while custom hostnames are still being removed through it
-  (Cloudflare bills them; their rows are the only record), and an org only
-  once all of them, its customer domains included, are gone — or, when
-  that cleanup cannot finish, with `leave_at_cloudflare` and its typed
-  slug (DNS records, rules and certificates are then left at Cloudflare
-  and listed in the audit entry). Rules are
+  objects is deleted, and an org once they are gone, only with
+  `leave_at_cloudflare` and the typed name, after one refusal listing all
+  of them (DNS side and customer domains, stuck ones with why), with one
+  audit entry naming every object left and its Cloudflare ID; never while
+  custom hostnames are still being removed normally (Cloudflare bills
+  them; their rows are the only record). Rules are
   changed one at a time through the rule endpoints and kept after any
   other rule that sets the SSL mode (rules of any Kubeify installation,
   which name other hosts, excepted);
@@ -2795,36 +2794,61 @@ DNS credentials.
   `domain:manage` on the resource; the connection must be the resource's
   org's (instance connections: instance admins, and on a single-org
   instance that org's members for zones its own connections lack — the
-  same rule as n78's DNS names). Each customer domain is created, polled
-  and removed through its settings' connection only. Customer domains need
+  same rule as n78's DNS names), checked again for every new customer
+  domain and every new SSL exception (an instance connection keeps
+  serving only while the single-organization rule holds, unless an
+  instance admin chose it — an explicit delegation; existing ones keep
+  working and are still removed). Each customer domain is created, polled
+  and removed through its settings' connection only, one operation at a
+  time (a lease on the row: the API and the sync job never both talk to
+  Cloudflare about it); policy — `ssl: full` rules — is written only
+  through the connection serving that customer domain's organization, the
+  zone's fallback origin only through the connection holding the zone's
+  setup, never one organization's token for another's names. Customer domains need
   `custom_hostname:manage` (reads also `resource:read`). Caps per resource
   and org bound what a leaked app token can cost at Cloudflare ($0.10 per
   domain beyond 100). Every change is audited.
 - **Cloudflare objects.** Kubeify only adopts, changes or removes what
   this instance created, by proof, never by name alone:
   - *Custom hostnames*: Cloudflare's ID as answered to Kubeify's create.
-    Without one (a lost answer, a crash), the moment and custom origin of
-    the create are recorded before the call, and a custom hostname found
-    under the name is Kubeify's only when Cloudflare created it after that
-    moment (2 min clock skew) with that custom origin and validation
-    method; otherwise the row is a `conflict` and Cloudflare's object is
-    never touched (custom metadata, a better marker, is Enterprise-only).
+    Kubeify looks the name up before every create: one already there is
+    someone else's (refused, nothing sent). The pre-check's moment and the
+    latest moment the request can answer are recorded before it, the real
+    answer after; without an ID (a lost answer, a crash, a duplicate
+    answer) a custom hostname found under the name is Kubeify's only when
+    Cloudflare created it within [pre-check − 5 s, answer + 60 s] with
+    exactly the settings Kubeify sent (custom origin, no custom SNI,
+    validation method, `dv`, minimum TLS) — a missing field is no proof.
+    Otherwise the row is a `conflict` and Cloudflare's object is never
+    touched by Kubeify on its own; the owner may say it is the app's
+    ("This is ours", `domain:manage`, bound to the Cloudflare ID shown) or
+    forget it ("Not ours"), both audited (custom metadata, a better marker,
+    is Enterprise-only). A residual: someone who creates the same name
+    with identical settings within that minute of Kubeify's request is
+    indistinguishable from Kubeify's own create.
   - *Fallback origin*: its name carries this installation's marker (n76's
     random installation marker, the same one record comments and rule refs
-    carry; `kubeify-saas-fallback-<marker>.<zone>`); a fallback origin is
-    Kubeify's only when it names that record and the record there is this
-    installation's (its comment carries the marker; not a reconciler
-    conflict). Another installation's or the owner's is used and never
-    changed or removed.
-  - *SSL rule*: only rules whose `ref` starts with this installation's
-    `kubeify_saas_full_<marker>_` (see "SSL mode").
+    carry; `kubeify-saas-fallback-<marker>.<zone>`), but a fallback origin
+    is Kubeify's only when Kubeify recorded setting it while the zone had
+    none (written before the call) and it still names that record — never
+    inferred from the name or the records there. Another installation's or
+    the owner's is used and never changed or removed.
+  - *SSL rules*: only rules whose `ref` starts with this installation's
+    and the connection's `kubeify_saas_full_<marker>_<connection>_` (see
+    "SSL mode").
   Switching customer domains on lets the chosen connection write the one
   fallback record even when it does not manage DNS otherwise. Removal is
   retried until Cloudflare confirms it, and the rows are the only record of
   what to remove: neither their connection nor their org can be deleted
   meanwhile (`409`, foreign keys `RESTRICT` as a backstop); a zone setup
   another connection's customer domains still use moves to that
-  connection. Deleting an app or an org's projects removes their customer
+  connection. A failed lookup or removal is never taken for "gone". Only
+  when a removal can no longer succeed (the token refused, the zone gone
+  from the account, or failing for more than a day) may the owner delete
+  the connection or org anyway (`leave_at_cloudflare`, the name typed),
+  which leaves them at Cloudflare — still billed, still sending visitors to
+  the app's servers — and lists them with their Cloudflare IDs in the
+  audit entry. Deleting an app or an org's projects removes their customer
   domains at Cloudflare.
 - **Visitors' addresses.** Customer traffic always comes from Cloudflare;
   customer names count as proxied for the Cloudflare-only firewall, and the
@@ -2832,18 +2856,31 @@ DNS credentials.
   record included) is proxied, else the setup check asks for "Behind
   Cloudflare" (n77) so allowlists and rate limits see the visitor.
 - **SSL mode.** Kubeify's per-host Full (strict) rules (n78) never cover
-  customer names (their `Host`). The setup is `unverified` until an HTTPS
-  request to an active customer domain went through Cloudflare to the app
-  (sent from the control plane through the outbound guard: the customer's
-  name may resolve anywhere; no redirects, the body unread, only answers
-  carrying Cloudflare's `cf-ray` count). A `526` there means Cloudflare
-  validates Full (strict) against the customer's `Host`, which no
-  certificate of the app's can match; Kubeify then writes its own rule
-  `ssl: full` for exactly this instance's customer domains of that zone
-  (`http.host in {…}`), never the zone's mode or other names, notifies the
-  org and audits it. Full still encrypts Cloudflare → origin; what it gives
-  up is the name check, for names Cloudflare only routes to the app's own
-  domain (the custom origin) anyway.
+  customer names (their `Host`). Each active customer domain is checked
+  end to end: the control plane resolves the name itself and connects
+  only when every address is Cloudflare's (to one of them; no redirects,
+  at most 8 KiB read), asking for a fresh nonce on
+  `/.well-known/kubeify-origin-check/`, which the edges route for customer
+  domains to the control plane; only the HMAC of the name and nonce under
+  the installation's key (never cached) counts as reaching the app.
+  Cloudflare's `526` counts only as Cloudflare's structured error (an app's
+  own `526` does not), and only on two checks at least 10 minutes apart;
+  then Kubeify writes its own rule `ssl: full` for exactly that customer
+  domain (`http.host in {…}` of the customer domains with the exception,
+  per connection), never the zone's mode, other names or other customer
+  domains, notifies the org and audits it; the owner can remove it per
+  customer domain. A customer who controls their name's DNS can make
+  Cloudflare answer `526` for it (their own zone in front), which relaxes
+  only their own name. Full still encrypts Cloudflare → origin; what it
+  gives up is the name check, for names Cloudflare only routes to the
+  app's own domain (the custom origin) anyway. The proof route answers
+  only customer domains Kubeify has and reveals nothing secret.
+- **Shared origin-pull trust.** An origin domain with customer domains
+  accepts Cloudflare's shared origin-pull certificate besides Kubeify's
+  own (Cloudflare does not document which it presents for custom
+  hostnames), so its IP allowlist or rate limit is only as strong as
+  Cloudflare's shared trust boundary: the setup (`origin_ip_restrictions`)
+  and the switch-on dialog say so.
 
 ## Cloudflare connections (n76)
 

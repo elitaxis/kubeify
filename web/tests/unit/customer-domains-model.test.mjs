@@ -33,3 +33,15 @@ test("instructions are plain text with every record", () => {
   assert.equal(words("pending_validation"), "pending validation")
   assert.equal(words(null), "")
 })
+
+test("notes name the SSL Full exception, a failed end-to-end check and a stuck removal", async () => {
+  const { hostnameNotes } = await import("../../src/features/resources/customer-domains-model.ts")
+  const base = { state: "active", errors: [], last_error: null, ssl_exception: "none", check: { result: "reached", detail: "ok" }, cleanup: null }
+  assert.deepEqual(hostnameNotes(base), [])
+  assert.match(hostnameNotes({ ...base, ssl_exception: "on" })[0], /SSL Full for this name only/)
+  assert.match(hostnameNotes({ ...base, check: { result: "edge_error", detail: "Cloudflare answered 403" } })[0], /Not verified end to end: Cloudflare answered 403/)
+  assert.deepEqual(hostnameNotes({ ...base, state: "pending", check: { result: "edge_error", detail: "x" } }), [])
+  assert.match(hostnameNotes({ ...base, state: "deleting", cleanup: { blocked: "auth" } })[0], /refuses the connection’s token/)
+  assert.match(hostnameNotes({ ...base, state: "deleting", cleanup: { blocked: "zone_gone" } })[0], /no longer in the Cloudflare account/)
+  assert.deepEqual(hostnameNotes({ ...base, errors: ["a", "b"], last_error: "c" }), ["a b"])
+})
