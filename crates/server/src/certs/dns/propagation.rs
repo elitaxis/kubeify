@@ -8,6 +8,12 @@
 //! (split-horizon setups, test servers), the resolvers themselves are
 //! asked. Each check is bounded; the whole wait is bounded by
 //! `certs.propagation_timeout`.
+//!
+//! Only name servers this server can route to are required: many hosts
+//! (and the `kubeify-edge` network) have no IPv6 route, and an address of
+//! a family that cannot be reached says nothing about propagation. Every
+//! reachable authoritative server must still answer; when none of them is
+//! reachable, the recursive resolvers are asked instead.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -124,18 +130,66 @@ pub async fn authoritative_servers(fqdn: &str, resolvers: &[SocketAddr]) -> Vec<
     Vec::new()
 }
 
-/// Waits until every authoritative server (or every resolver, when none
-/// were found) answers `value` at `fqdn`.
+/// Whether this host has a route to `addr` (a UDP `connect` only looks
+/// the route up; nothing is sent). "Network unreachable", "address not
+/// available" and "family not supported" mean the address family is not
+/// routed here (typically IPv6 on IPv4-only hosts and containers).
+#[must_use]
+pub fn routable(addr: SocketAddr) -> bool {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0_u16; 8], 0))
+    };
+    std::net::UdpSocket::bind(bind).is_ok_and(|s| s.connect(addr).is_ok())
+}
+
+/// Splits `servers` into the ones this host can reach and the ones it
+/// cannot (`reachable` decides; [`routable`] in production).
+fn split_reachable(
+    servers: Vec<SocketAddr>,
+    reachable: impl Fn(SocketAddr) -> bool,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    servers.into_iter().partition(|s| reachable(*s))
+}
+
+/// Waits until every reachable authoritative server (or every resolver,
+/// when none were found or none can be reached) answers `value` at `fqdn`.
 pub async fn wait_for_txt(
     fqdn: &str,
     value: &str,
     resolvers: &[SocketAddr],
     timeout: Duration,
 ) -> Result<(), DnsError> {
+    let servers = authoritative_servers(fqdn, resolvers).await;
+    wait_on(fqdn, value, servers, resolvers, timeout, routable).await
+}
+
+async fn wait_on(
+    fqdn: &str,
+    value: &str,
+    authoritative: Vec<SocketAddr>,
+    resolvers: &[SocketAddr],
+    timeout: Duration,
+    reachable: impl Fn(SocketAddr) -> bool,
+) -> Result<(), DnsError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut servers = authoritative_servers(fqdn, resolvers).await;
+    let (mut servers, skipped) = split_reachable(authoritative, reachable);
+    if !skipped.is_empty() {
+        tracing::debug!(
+            fqdn,
+            skipped = ?skipped,
+            "DNS-01: not waiting on name server addresses this host cannot route to"
+        );
+    }
     let recursive = servers.is_empty();
     if recursive {
+        if !skipped.is_empty() {
+            tracing::warn!(
+                fqdn,
+                "DNS-01: no authoritative name server is reachable from this host; asking the resolvers"
+            );
+        }
         servers = resolvers.to_vec();
     }
     let name = format!("{}.", fqdn.trim_end_matches('.'));
@@ -164,6 +218,97 @@ pub async fn wait_for_txt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::op::{Message, MessageType};
+    use hickory_proto::rr::rdata::TXT;
+    use hickory_proto::rr::{Name, Record};
+
+    /// A one-record TXT server on 127.0.0.1 (random port).
+    async fn txt_server(value: &'static str) -> SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = vec![0_u8; 4096];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let Ok(q) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let mut r = Message::new(q.metadata.id, MessageType::Response, q.metadata.op_code);
+                if let Some(query) = q.queries.first().cloned() {
+                    let name: Name = query.name().clone();
+                    r.add_query(query);
+                    let Ok(data) = TXT::try_new([value.as_bytes().to_vec()].into_iter()) else {
+                        continue;
+                    };
+                    r.add_answer(Record::from_rdata(name, 60, RData::TXT(data)));
+                }
+                if let Ok(bytes) = r.to_vec() {
+                    let _ = sock.send_to(&bytes, peer).await;
+                }
+            }
+        });
+        addr
+    }
+
+    /// Regression (live test): the zone's name servers have A and AAAA
+    /// addresses; on a host without an IPv6 route the AAAA ones can never
+    /// answer, which is no evidence that the record has not propagated.
+    #[tokio::test]
+    async fn unreachable_family_is_not_required() {
+        let v4 = txt_server("token").await;
+        let v6: SocketAddr = "[2606:4700:58::a29f:2c0a]:53".parse().expect("addr");
+        let r = wait_on(
+            "_acme-challenge.example.com",
+            "token",
+            vec![v4, v6],
+            &[],
+            Duration::from_secs(4),
+            |s| s.is_ipv4(),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Every reachable name server must still answer.
+    #[tokio::test]
+    async fn every_reachable_server_is_still_required() {
+        let good = txt_server("token").await;
+        let stale = txt_server("other").await;
+        let r = wait_on(
+            "_acme-challenge.example.com",
+            "token",
+            vec![good, stale],
+            &[],
+            Duration::from_secs(4),
+            |_| true,
+        )
+        .await;
+        let err = r.expect_err("a reachable server without the value fails");
+        assert!(err.to_string().contains(&stale.to_string()), "{err}");
+    }
+
+    /// No reachable authoritative server: the resolvers are asked.
+    #[tokio::test]
+    async fn no_reachable_server_falls_back_to_resolvers() {
+        let resolver = txt_server("token").await;
+        let v6: SocketAddr = "[2606:4700:58::a29f:2c0a]:53".parse().expect("addr");
+        let r = wait_on(
+            "_acme-challenge.example.com",
+            "token",
+            vec![v6],
+            &[resolver],
+            Duration::from_secs(4),
+            |s| s.is_ipv4(),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn loopback_is_routable() {
+        assert!(routable(SocketAddr::from(([127, 0, 0, 1], 53))));
+    }
 
     #[test]
     fn resolv_conf() {
