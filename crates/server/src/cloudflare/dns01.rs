@@ -3,6 +3,9 @@
 //! else looked up by name) and removed afterwards.
 
 use async_trait::async_trait;
+use serde_json::json;
+
+use crate::state::AppState;
 
 use super::client::{CfError, Client, NewDnsRecord, owned_comment};
 use crate::certs::dns::{DnsError, DnsProvider, TxtRecord, candidate_zones, configured_zone};
@@ -10,6 +13,9 @@ use crate::certs::dns::{DnsError, DnsProvider, TxtRecord, candidate_zones, confi
 /// A connection as a DNS-01 provider.
 #[derive(Debug)]
 pub struct CloudflareDns {
+    state: AppState,
+    connection_id: uuid::Uuid,
+    org: Option<kubeify_core::OrgId>,
     client: Client,
     /// Zones the connection holds: `(name, id)` (ID empty when not known).
     zones: Vec<(String, String)>,
@@ -45,12 +51,36 @@ impl CloudflareDns {
     /// A provider for `client` with the connection's zones (`marker`:
     /// this installation's).
     #[must_use]
-    pub const fn new(client: Client, zones: Vec<(String, String)>, marker: String) -> Self {
+    pub fn new(
+        state: &AppState,
+        connection: &kubeify_db::cloudflare::Connection,
+        client: Client,
+        zones: Vec<(String, String)>,
+        marker: String,
+    ) -> Self {
         Self {
+            state: state.clone(),
+            connection_id: connection.id,
+            org: connection.org_id,
             client,
             zones,
             marker,
         }
+    }
+
+    // Never include the challenge value or the request body.
+    async fn audit(&self, zone_id: &str, zone_name: &str, hostname: &str, id: &str, op: &str) {
+        super::audit::zone(
+            &self.state,
+            super::audit::ZoneRef {
+                org: self.org,
+                connection_id: self.connection_id,
+                zone_id,
+                zone_name,
+            },
+            "cloudflare.dns.challenge",
+            json!({"hostname": hostname, "record_id": id, "op": op, "type": "TXT", "reason": "dns-01"}),
+        ).await;
     }
 
     /// Zone ID and name for `fqdn`.
@@ -87,6 +117,7 @@ impl DnsProvider for CloudflareDns {
             .create_dns_record(&zone_id, &record_body(&self.marker, fqdn, value))
             .await
             .map_err(dns_err)?;
+        self.audit(&zone_id, &zone, fqdn, &rec.id, "create").await;
         Ok(TxtRecord {
             fqdn: fqdn.to_owned(),
             value: value.to_owned(),
@@ -99,10 +130,16 @@ impl DnsProvider for CloudflareDns {
         let Some((zone_id, id)) = record.provider_ref.split_once('/') else {
             return Ok(());
         };
-        self.client
-            .delete_dns_record(zone_id, id)
+        if self
+            .client
+            .remove_dns_record(zone_id, id)
             .await
-            .map_err(dns_err)
+            .map_err(dns_err)?
+        {
+            self.audit(zone_id, &record.zone, &record.fqdn, id, "delete")
+                .await;
+        }
+        Ok(())
     }
 
     async fn test(&self) -> Result<String, DnsError> {

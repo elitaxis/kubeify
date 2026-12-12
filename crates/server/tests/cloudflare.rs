@@ -733,6 +733,22 @@ async fn dns_providers_bridge_and_dns01() {
     }
     dns.cleanup(&rec).await.unwrap();
     assert!(m.inner.lock().unwrap().records.is_empty());
+    dns.cleanup(&rec).await.unwrap(); // Already gone, no new write.
+    let changes: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE actor_type = 'system' AND action = 'cloudflare.dns.challenge' ORDER BY occurred_at",
+    ).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(changes.len(), 2);
+    for (change, op) in changes.iter().zip(["create", "delete"]) {
+        assert_eq!(change["op"], op);
+        assert_eq!(change["connection_id"], id);
+        assert_eq!(change["zone_id"], z);
+        assert_eq!(
+            change["record_id"],
+            rec.provider_ref.split_once('/').unwrap().1
+        );
+        assert_eq!(change["hostname"], rec.fqdn);
+        assert!(!change.to_string().contains(&rec.value));
+    }
     // A name outside every zone has no provider.
     let other =
         kubeify_server::certs::acme::provider_row_for(s.state(), &cert, "*.elsewhere.test").await;

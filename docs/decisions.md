@@ -3940,8 +3940,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `cloudflare.fallback_origin.set` / `.delete`,
     `cloudflare.custom_hostname.create` / `.delete` (with Cloudflare's
     ID), next to the existing `cloudflare.dns.*` and
-    `cloudflare.zone_setting.update`. Not audited: the permission probes'
-    deliberately invalid writes and DNS-01 TXT records.
+    `cloudflare.zone_setting.update`. DNS-01 TXT creation and removal
+    use `cloudflare.dns.challenge` with the record ID and no challenge
+    value. Rejected permission probes make no change and have no entry.
 - <a id="n79"></a>**2026-12-11, spec §6 (routing, certificates): customer
   domains through Cloudflare for SaaS** (Cloudflare integration, phase D;
   builds on [n76](#n76), [n77](#n77) and [n60](#n60); built in parallel

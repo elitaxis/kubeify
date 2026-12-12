@@ -2531,9 +2531,9 @@ What changes in exposure:
   certificates and associations (`cloudflare.origin_pull.sync`), the
   fallback origin (`cloudflare.fallback_origin.set` / `.delete`), customer
   domains at Cloudflare (`cloudflare.custom_hostname.create` / `.delete`)
-  and zone settings (`cloudflare.zone_setting.update`). Only the
-  permission probes' deliberately invalid writes (refused by Cloudflare)
-  and DNS-01 challenge TXT records are not. An org's names are
+  and zone settings (`cloudflare.zone_setting.update`). DNS-01 TXT creation
+  and removal use `cloudflare.dns.challenge` and omit the challenge value.
+  Permission probes rejected by Cloudflare make no change. An org's names are
   managed only with that org's connections (the instance's only under the
   instance's wildcard base, or while the instance has a single org — then
   the instance and that org are the same team, as in n63), and each name

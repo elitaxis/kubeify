@@ -5,8 +5,7 @@
 //! object IDs and why. DNS record changes (`cloudflare.dns.*`) and zone
 //! settings (`cloudflare.zone_setting.update`) are audited where they are
 //! made. Not audited: the permission probes' deliberately invalid writes
-//! (Cloudflare refuses them; nothing changes) and DNS-01 challenge TXT
-//! records (short-lived, as with every DNS provider).
+//! (Cloudflare refuses them). DNS-01 events exclude the challenge value.
 
 use kubeify_core::OrgId;
 use serde_json::{Value, json};
