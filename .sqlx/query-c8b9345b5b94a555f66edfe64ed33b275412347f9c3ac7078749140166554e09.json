@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ai_chats (id, org_id, owner_id, title, read_scope, messages)\n           VALUES ($1, $2, $3, $4, $5, $6)\n           ON CONFLICT (id) DO UPDATE SET\n               messages = ai_chats.messages || EXCLUDED.messages,\n               read_scope = EXCLUDED.read_scope, updated_at = now()\n           WHERE ai_chats.org_id = $2 AND ai_chats.owner_id = $3\n             AND jsonb_array_length(ai_chats.messages) = $7\n           RETURNING updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ai_chats",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c8b9345b5b94a555f66edfe64ed33b275412347f9c3ac7078749140166554e09"
+}

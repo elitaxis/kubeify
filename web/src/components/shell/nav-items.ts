@@ -1,5 +1,5 @@
 import type { Route } from "next"
-import { Archive, Gauge, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
+import { Archive, Gauge, MessagesSquare, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
 
 export interface NavItem {
   href: Route
@@ -18,6 +18,7 @@ export const navItems: readonly NavItem[] = [
   { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"], chord: "p" },
   { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"], chord: "s" },
   { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"], chord: "b" },
+  { href: "/chat", label: "AI chat", icon: MessagesSquare, keywords: ["assistant", "model", "openrouter", "openai", "conversations"], chord: "c" },
   { href: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"], chord: "," },
 ]
 

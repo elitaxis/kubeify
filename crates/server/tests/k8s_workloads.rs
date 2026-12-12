@@ -1,17 +1,23 @@
 //! Kubernetes mode end to end (Phase 6, workloads): a real kubeify-server
 //! (Postgres, the in-process agent for image pinning), a throwaway k3s
 //! cluster in Docker (Traefik, ServiceLB, local-path storage, the network
-//! policy controller), and the deploy pipeline through the public API:
-//! rolling deploy with a domain (IngressRoute + TLS Secret), environment
-//! change → pod restart, scale + PDB, HPA, blue-green switch, canary with
-//! rollback on failed probes, pre-deploy hook failure, override patches
-//! (privileged refused), CronJob runs, drift correction, pod logs (cluster
-//! and store), a pod terminal, a database as StatefulSet with a claim, and
-//! NetworkPolicy isolation between two project namespaces.
+//! policy controller), and the deploy pipeline through the public API. Two
+//! tests, each with a cluster of its own (CI runs them on separate runners):
 //!
-//! The cluster container is named `kubeify-p6wl-k3s-*` and removed (with
-//! its volumes) when the test ends; images come from `mirror.gcr.io`
-//! (k3s pulls docker.io images through it).
+//! 1. `kubernetes_workloads_rollouts`: rolling deploy with a domain
+//!    (IngressRoute + TLS Secret), environment change → pod restart, scale +
+//!    PDB, HPA, blue-green switch (and a failed post-deploy hook), canary
+//!    with rollback on failed probes, pre-deploy hook failure and override
+//!    patches (privileged refused), one app through them in sequence; and,
+//!    concurrently, a crash-looping first release.
+//! 2. `kubernetes_workloads_cron_storage_and_isolation`: CronJob runs,
+//!    drift correction, pod logs (cluster and store), a pod terminal, a
+//!    database as StatefulSet with a claim and NetworkPolicy isolation
+//!    between two project namespaces.
+//!
+//! The cluster containers are named `kubeify-p6wl-k3s-*` and removed (with
+//! their volumes) when a test ends; images come from `mirror.gcr.io` (k3s
+//! pulls docker.io images through it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::print_stderr, clippy::too_many_lines)]
@@ -516,16 +522,163 @@ fn web_spec() -> Value {
     })
 }
 
-/// In debug builds the body's poll frame alone holds a stack slot for
+/// What each test starts with: a k3s cluster, a kubeify-server with an
+/// enrolled in-process agent (image pinning) and a project with two
+/// environments, each bound to its own namespace.
+struct World {
+    // Dropped in this order: the server's tasks stop before the cluster
+    // goes away.
+    s: kubeify_server::RunningServer,
+    k3s: K3s,
+    _db: TestDatabase,
+    kube: kube::Client,
+    api: Http,
+    owner: kubeify_db::tenancy::User,
+    org: Uuid,
+    server_id: String,
+    prod: String,
+    staging: String,
+    ns_prod: String,
+    ns_staging: String,
+    stop: CancellationToken,
+    agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>>,
+    _agent_dir: tempfile::TempDir,
+}
+
+impl World {
+    /// `None` when Docker is unavailable (the test is skipped).
+    async fn start() -> Option<Self> {
+        if docker(&["version"]).is_err() {
+            eprintln!("docker unavailable; skipping");
+            return None;
+        }
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let k3s = K3s::start().await;
+        let kube = k3s.client().await;
+
+        let db = TestDatabase::migrated().await.unwrap();
+        let (owner, org) = common::first_owner(&db).await;
+        let (enroll, ctl) = (free_port(), free_port());
+        let s = common::start_with_key(
+            &db,
+            &common::master_key(),
+            &[
+                (
+                    "KUBEIFY_AGENT_ENROLL_LISTEN",
+                    &format!("127.0.0.1:{enroll}"),
+                ),
+                ("KUBEIFY_AGENT_CONTROL_LISTEN", &format!("127.0.0.1:{ctl}")),
+                ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
+                (
+                    "KUBEIFY_AGENT_CONTROL_ENDPOINTS",
+                    &format!("127.0.0.1:{ctl}"),
+                ),
+                ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+                ("KUBEIFY_DEPLOY_ROLLOUT_TIMEOUT", "180s"),
+            ],
+        )
+        .await;
+        let api = Http::new(&s, Some(&owner));
+
+        // A server for image pinning.
+        let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+            .await
+            .unwrap();
+        let server_id = enrolled.server_id.clone();
+        let _ = AgentConfig::load(&p).unwrap();
+        let stop = CancellationToken::new();
+        let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
+            control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
+        );
+        wait_for("server online", Duration::from_secs(60), || async {
+            let v = expect(&api.get(&format!("/api/v1/servers/{server_id}")).await, 200);
+            v["status"] == "online" && v["facts"]["docker"]["state"] == "running"
+        })
+        .await;
+
+        // Two environments, each bound to its own namespace.
+        let project = expect(
+            &api.post(
+                &format!("/api/v1/orgs/{org}/projects"),
+                json!({"name": "Shop", "environments": ["production", "staging"]}),
+            )
+            .await,
+            201,
+        );
+        let prod = project["environments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let staging = project["environments"][1]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let suffix = &Uuid::now_v7().simple().to_string()[26..];
+        let ns_prod = format!("shop-production-{suffix}");
+        let ns_staging = format!("shop-staging-{suffix}");
+        let access = Arc::new(TestAccess {
+            kubeconfig: k3s.kubeconfig.clone(),
+            cluster: Uuid::now_v7(),
+            bound: Mutex::new(
+                [
+                    (
+                        EnvironmentId::from_uuid(prod.parse().unwrap()),
+                        ns_prod.clone(),
+                    ),
+                    (
+                        EnvironmentId::from_uuid(staging.parse().unwrap()),
+                        ns_staging.clone(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        });
+        s.state().k8s.install_access(access);
+        Some(Self {
+            s,
+            k3s,
+            _db: db,
+            kube,
+            api,
+            owner,
+            org,
+            server_id,
+            prod,
+            staging,
+            ns_prod,
+            ns_staging,
+            stop,
+            agent,
+            _agent_dir: dir,
+        })
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        let _ = self.agent.await;
+    }
+}
+
+/// In debug builds a test body's poll frame alone holds a stack slot for
 /// every future it awaits (~150 of them; debug code does not reuse stack
 /// slots), more than the 2 MiB of a test or runtime worker thread — that
 /// was the stack overflow, wherever the body ran. It runs on a thread of
 /// its own with a large stack; the server's tasks still run on ordinary
 /// runtime workers.
-#[test]
-fn kubernetes_workloads_end_to_end() {
+fn run_on_large_stack<F, Fut>(name: &str, body: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
     let body = std::thread::Builder::new()
-        .name("k8s-workloads-e2e".into())
+        .name(name.into())
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -533,7 +686,7 @@ fn kubernetes_workloads_end_to_end() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(end_to_end());
+                .block_on(body());
         })
         .unwrap();
     if let Err(e) = body.join() {
@@ -541,100 +694,36 @@ fn kubernetes_workloads_end_to_end() {
     }
 }
 
-async fn end_to_end() {
-    if docker(&["version"]).is_err() {
-        eprintln!("docker unavailable; skipping");
+/// One app (`web`) through the rollout features in sequence, each step
+/// starting from the state the previous one left; alongside, a
+/// crash-looping first release.
+#[test]
+fn kubernetes_workloads_rollouts() {
+    run_on_large_stack("k8s-workloads-rollouts", rollouts);
+}
+
+/// What does not depend on that sequence: cron, drift, logs and the
+/// terminal on an app of its own, a database and NetworkPolicy isolation.
+#[test]
+fn kubernetes_workloads_cron_storage_and_isolation() {
+    run_on_large_stack("k8s-workloads-isolation", cron_storage_and_isolation);
+}
+
+async fn rollouts() {
+    let Some(w) = World::start().await else {
         return;
-    }
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let k3s = K3s::start().await;
-    let kube = k3s.client().await;
+    };
+    // The crash-looping release fails only after the kubelet's back-off
+    // (minutes of waiting): it runs alongside the sequence, which never
+    // touches it.
+    tokio::join!(rollout_sequence(&w), crash_looping_first_release(&w));
+    w.finish().await;
+}
 
-    let db = TestDatabase::migrated().await.unwrap();
-    let (owner, org) = common::first_owner(&db).await;
-    let (enroll, ctl) = (free_port(), free_port());
-    let s = common::start_with_key(
-        &db,
-        &common::master_key(),
-        &[
-            (
-                "KUBEIFY_AGENT_ENROLL_LISTEN",
-                &format!("127.0.0.1:{enroll}"),
-            ),
-            ("KUBEIFY_AGENT_CONTROL_LISTEN", &format!("127.0.0.1:{ctl}")),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
-            (
-                "KUBEIFY_AGENT_CONTROL_ENDPOINTS",
-                &format!("127.0.0.1:{ctl}"),
-            ),
-            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
-            ("KUBEIFY_DEPLOY_ROLLOUT_TIMEOUT", "180s"),
-        ],
-    )
-    .await;
-    let api = Http::new(&s, Some(&owner));
-
-    // A server for image pinning.
-    let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let dir = tempfile::tempdir().unwrap();
-    let p = paths(dir.path());
-    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
-        .await
-        .unwrap();
-    let server_id = enrolled.server_id.clone();
-    let _ = AgentConfig::load(&p).unwrap();
-    let stop = CancellationToken::new();
-    let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
-        control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
-    );
-    wait_for("server online", Duration::from_secs(60), || async {
-        let v = expect(&api.get(&format!("/api/v1/servers/{server_id}")).await, 200);
-        v["status"] == "online" && v["facts"]["docker"]["state"] == "running"
-    })
-    .await;
-
-    // Two environments, each bound to its own namespace.
-    let project = expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/projects"),
-            json!({"name": "Shop", "environments": ["production", "staging"]}),
-        )
-        .await,
-        201,
-    );
-    let prod = project["environments"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let staging = project["environments"][1]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let suffix = &Uuid::now_v7().simple().to_string()[26..];
-    let ns_prod = format!("shop-production-{suffix}");
-    let ns_staging = format!("shop-staging-{suffix}");
-    let access = Arc::new(TestAccess {
-        kubeconfig: k3s.kubeconfig.clone(),
-        cluster: Uuid::now_v7(),
-        bound: Mutex::new(
-            [
-                (
-                    EnvironmentId::from_uuid(prod.parse().unwrap()),
-                    ns_prod.clone(),
-                ),
-                (
-                    EnvironmentId::from_uuid(staging.parse().unwrap()),
-                    ns_staging.clone(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        ),
-    });
-    s.state().k8s.install_access(access.clone());
+async fn rollout_sequence(w: &World) {
+    let (k3s, kube, api) = (&w.k3s, w.kube.clone(), w.api.clone());
+    let (org, server_id, prod) = (w.org, w.server_id.clone(), w.prod.clone());
+    let ns_prod = w.ns_prod.clone();
 
     // ------------------------------------------------ rolling + domain + TLS
     expect(
@@ -1046,8 +1135,80 @@ async fn end_to_end() {
     deploy_ok(&api, &rid).await;
     let anns = deps.get("web").await.unwrap().metadata.annotations.unwrap();
     assert_eq!(anns["team"], "web");
+}
+
+async fn crash_looping_first_release(w: &World) {
+    let (kube, api, prod) = (w.kube.clone(), w.api.clone(), w.prod.clone());
+    let deps: Api<Deployment> = Api::namespaced(kube.clone(), &w.ns_prod);
+    let secrets: Api<Secret> = Api::namespaced(kube.clone(), &w.ns_prod);
+
+    // ------------------------ a crash-looping first release (DS 6 N5)
+    // Nothing to roll back to: its objects are removed, and deleting the
+    // resource leaves nothing of it behind.
+    let crashy = create_app(
+        &api,
+        &prod,
+        "crashy",
+        json!({"source": {"type": "image", "image": BUSYBOX},
+               "command": ["sh", "-c", "echo crashing; exit 1"],
+               "replicas": 1, "stop_grace_seconds": 1}),
+    )
+    .await;
+    let bad = deploy(&api, &crashy).await;
+    assert_eq!(bad["state"], "failed", "{bad}");
+    let bad_logs = logs(&api, bad["id"].as_str().unwrap()).await;
+    assert!(
+        bad_logs.contains("the first release failed: removed its objects"),
+        "{bad_logs}"
+    );
+    assert!(deps.get_opt("crashy").await.unwrap().is_none());
+    let owned = ListParams::default().labels(&format!(
+        "{}={crashy}",
+        kubeify_server::k8s::labels::RESOURCE
+    ));
+    let del = api
+        .delete(
+            &format!("/api/v1/resources/{crashy}"),
+            Some(json!({"confirm": "crashy"})),
+        )
+        .await;
+    assert!(del.0.is_success(), "{del:?}");
+    wait_for("crashy's objects removed", Duration::from_secs(60), || {
+        let (deps, secrets, owned) = (deps.clone(), secrets.clone(), owned.clone());
+        async move {
+            deps.list(&owned).await.unwrap().items.is_empty()
+                && secrets.list(&owned).await.unwrap().items.is_empty()
+        }
+    })
+    .await;
+}
+
+async fn cron_storage_and_isolation() {
+    let Some(w) = World::start().await else {
+        return;
+    };
+    let (s, owner, kube, api) = (&w.s, &w.owner, w.kube.clone(), w.api.clone());
+    let (prod, staging) = (w.prod.clone(), w.staging.clone());
+    let (ns_prod, ns_staging) = (w.ns_prod.clone(), w.ns_staging.clone());
+    let deps: Api<Deployment> = Api::namespaced(kube.clone(), &ns_prod);
+    let svcs: Api<Service> = Api::namespaced(kube.clone(), &ns_prod);
+
+    // An app of this test's own (no domain: everything below reaches it
+    // inside the cluster).
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{prod}/variables"),
+            json!({"name": "GREETING", "value": "net"}),
+        )
+        .await,
+        201,
+    );
+    let rid = create_app(&api, &prod, "web", web_spec()).await;
+    deploy_ok(&api, &rid).await;
 
     // --------------------------------------------------------------- cron
+    // Created first; its first run (at the next minute) is checked after
+    // the database and NetworkPolicy sections, which do not change `web`.
     let job = expect(
         &api.post(&format!("/api/v1/resources/{rid}/cron-jobs"), json!({"name": "Tick", "schedule": "* * * * *", "command": ["sh", "-c", "echo cron-ran"], "timeout_seconds": 60})).await,
         201,
@@ -1066,98 +1227,7 @@ async fn end_to_end() {
     ))
     .await
     .unwrap();
-    wait_for("a CronJob run", Duration::from_secs(150), || async {
-        let runs = expect(
-            &api.get(&format!(
-                "/api/v1/resources/{rid}/kubernetes/cron-jobs/{job_id}/runs"
-            ))
-            .await,
-            200,
-        );
-        runs["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["state"] == "succeeded")
-    })
-    .await;
-
-    // -------------------------------------------------------------- drift
-    svcs.delete("web", &DeleteParams::default()).await.unwrap();
-    let pass = Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
-        s.state(),
-        &res,
-    ))
-    .await
-    .unwrap();
-    assert!(pass.drift, "drift detected: {pass:?}");
-    assert!(
-        svcs.get_opt("web").await.unwrap().is_some(),
-        "Service re-created"
-    );
-    let st = expect(
-        &api.get(&format!("/api/v1/resources/{rid}/kubernetes"))
-            .await,
-        200,
-    );
-    assert!(st["drift_corrections"].as_i64().unwrap() >= 1);
-
-    // ---------------------------------------------------- logs + terminal
-    let pod = pod_names(&kube, &ns_prod, "web").await[0].clone();
-    let pl = expect(
-        &api.get(&format!(
-            "/api/v1/resources/{rid}/kubernetes/pods/{pod}/logs?tail=5000"
-        ))
-        .await,
-        200,
-    );
-    assert!(pl["lines"].to_string().contains("started-four"), "{pl}");
-    wait_for("pod logs in the store", Duration::from_secs(60), || async {
-        let l = expect(
-            &api.get(&format!("/api/v1/resources/{rid}/logs?q=started-four"))
-                .await,
-            200,
-        );
-        !l["items"].as_array().unwrap().is_empty()
-    })
-    .await;
-    let ws_url = format!(
-        "ws://{}/api/v1/resources/{rid}/terminal?cols=100&rows=30",
-        s.local_addr()
-    );
-    let mut req =
-        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
-            .unwrap();
-    req.headers_mut()
-        .insert("x-kubeify-test-user", owner.id.to_string().parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({"type": "input", "data": "echo kubeify-$((40+2))\n"})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let mut seen = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !seen.contains("kubeify-42") {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "terminal output: {seen}"
-        );
-        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
-            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
-                seen.push_str(&String::from_utf8_lossy(&b))
-            }
-            Ok(Some(Ok(_))) | Err(_) => {}
-            Ok(None) | Ok(Some(Err(_))) => panic!("terminal closed: {seen}"),
-        }
-    }
-    let _ = ws
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type": "close"}).to_string().into(),
-        ))
-        .await;
+    let cron_created = tokio::time::Instant::now();
 
     // ------------------------------------------ database as StatefulSet
     let dbr = expect(
@@ -1256,7 +1326,7 @@ async fn end_to_end() {
     )
     .await;
     assert!(
-        ok && body.trim() == "ok-four",
+        ok && body.trim() == "ok-net",
         "same namespace reaches web: {body}"
     );
     let (body, ok) = exec(
@@ -1271,45 +1341,101 @@ async fn end_to_end() {
         "another project's namespace must not reach web, got {body:?}"
     );
 
-    // ------------------------ a crash-looping first release (DS 6 N5)
-    // Nothing to roll back to: its objects are removed, and deleting the
-    // resource leaves nothing of it behind.
-    let crashy = create_app(
-        &api,
-        &prod,
-        "crashy",
-        json!({"source": {"type": "image", "image": BUSYBOX},
-               "command": ["sh", "-c", "echo crashing; exit 1"],
-               "replicas": 1, "stop_grace_seconds": 1}),
-    )
-    .await;
-    let bad = deploy(&api, &crashy).await;
-    assert_eq!(bad["state"], "failed", "{bad}");
-    let bad_logs = logs(&api, bad["id"].as_str().unwrap()).await;
-    assert!(
-        bad_logs.contains("the first release failed: removed its objects"),
-        "{bad_logs}"
-    );
-    assert!(deps.get_opt("crashy").await.unwrap().is_none());
-    let owned = ListParams::default().labels(&format!(
-        "{}={crashy}",
-        kubeify_server::k8s::labels::RESOURCE
-    ));
-    let del = api
-        .delete(
-            &format!("/api/v1/resources/{crashy}"),
-            Some(json!({"confirm": "crashy"})),
-        )
-        .await;
-    assert!(del.0.is_success(), "{del:?}");
-    wait_for("crashy's objects removed", Duration::from_secs(60), || {
-        let (deps, secrets, owned) = (deps.clone(), secrets.clone(), owned.clone());
-        async move {
-            deps.list(&owned).await.unwrap().items.is_empty()
-                && secrets.list(&owned).await.unwrap().items.is_empty()
-        }
+    // ------------------------------------------------------ cron (a run)
+    // Within 150 s, counted from where the single test started waiting.
+    let cron_left = Duration::from_secs(150).saturating_sub(cron_created.elapsed());
+    wait_for("a CronJob run", cron_left, || async {
+        let runs = expect(
+            &api.get(&format!(
+                "/api/v1/resources/{rid}/kubernetes/cron-jobs/{job_id}/runs"
+            ))
+            .await,
+            200,
+        );
+        runs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["state"] == "succeeded")
     })
     .await;
+
+    // -------------------------------------------------------------- drift
+    svcs.delete("web", &DeleteParams::default()).await.unwrap();
+    let pass = Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
+        s.state(),
+        &res,
+    ))
+    .await
+    .unwrap();
+    assert!(pass.drift, "drift detected: {pass:?}");
+    assert!(
+        svcs.get_opt("web").await.unwrap().is_some(),
+        "Service re-created"
+    );
+    let st = expect(
+        &api.get(&format!("/api/v1/resources/{rid}/kubernetes"))
+            .await,
+        200,
+    );
+    assert!(st["drift_corrections"].as_i64().unwrap() >= 1);
+
+    // ---------------------------------------------------- logs + terminal
+    let pod = pod_names(&kube, &ns_prod, "web").await[0].clone();
+    let pl = expect(
+        &api.get(&format!(
+            "/api/v1/resources/{rid}/kubernetes/pods/{pod}/logs?tail=5000"
+        ))
+        .await,
+        200,
+    );
+    assert!(pl["lines"].to_string().contains("started-net"), "{pl}");
+    wait_for("pod logs in the store", Duration::from_secs(60), || async {
+        let l = expect(
+            &api.get(&format!("/api/v1/resources/{rid}/logs?q=started-net"))
+                .await,
+            200,
+        );
+        !l["items"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let ws_url = format!(
+        "ws://{}/api/v1/resources/{rid}/terminal?cols=100&rows=30",
+        s.local_addr()
+    );
+    let mut req =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+            .unwrap();
+    req.headers_mut()
+        .insert("x-kubeify-test-user", owner.id.to_string().parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        json!({"type": "input", "data": "echo kubeify-$((40+2))\n"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.contains("kubeify-42") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "terminal output: {seen}"
+        );
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
+                seen.push_str(&String::from_utf8_lossy(&b))
+            }
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(None) | Ok(Some(Err(_))) => panic!("terminal closed: {seen}"),
+        }
+    }
+    let _ = ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "close"}).to_string().into(),
+        ))
+        .await;
 
     // ------------------------------------------------------------ teardown
     let del = api
@@ -1325,7 +1451,5 @@ async fn end_to_end() {
     })
     .await;
 
-    stop.cancel();
-    let _ = agent.await;
-    drop(k3s);
+    w.finish().await;
 }

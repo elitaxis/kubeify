@@ -28,12 +28,10 @@ export function ToastViewport() {
             <ToastTitle className={styles.title} />
             <ToastDescription className={styles.description} />
           </div>
-          <div className={styles.actions}>
-            {toast.action ? <ToastAction className={buttonClass({ variant: "secondary", size: "sm" })} /> : null}
-            <ToastClose className={buttonClass({ variant: "ghost", size: "sm", iconOnly: true })} aria-label="Dismiss">
-              <X aria-hidden="true" />
-            </ToastClose>
-          </div>
+          {toast.action ? <ToastAction className={buttonClass({ variant: "secondary", size: "sm", className: styles.action })} /> : null}
+          <ToastClose className={buttonClass({ variant: "ghost", size: "sm", iconOnly: true, className: styles.close })} aria-label="Dismiss">
+            <X aria-hidden="true" />
+          </ToastClose>
         </Toast>
       )}
     </ToastRegion>

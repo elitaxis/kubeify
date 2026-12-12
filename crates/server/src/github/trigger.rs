@@ -216,12 +216,8 @@ pub fn target_url(
     resource: ResourceId,
     deployment: Option<DeploymentId>,
 ) -> Option<String> {
-    let base = state
-        .config
-        .server
-        .public_base_url
-        .as_deref()?
-        .trim_end_matches('/');
+    let base = state.public_base_url()?;
+    let base = base.trim_end_matches('/');
     Some(match deployment {
         Some(d) => format!("{base}/resources/{resource}/deployments/{d}"),
         None => format!("{base}/resources/{resource}"),

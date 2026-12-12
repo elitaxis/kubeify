@@ -45,20 +45,22 @@
 
 .header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-4) var(--space-5);
+  padding: max(var(--space-4), env(safe-area-inset-top)) var(--space-5);
+  background: var(--color-bg-sunken);
   border-bottom: 1px solid var(--color-border);
 }
 
 .heading {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
 .title {
+  letter-spacing: var(--tracking-title);
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-md);
@@ -71,6 +73,7 @@
 
 .body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--space-6);
   flex: 1;
@@ -83,5 +86,16 @@
   .panel,
   .backdrop {
     transition: none;
+  }
+}
+
+@media (max-width: 36rem) {
+  .panel {
+    border-left: 0;
+  }
+
+  .header,
+  .body {
+    padding-inline: var(--space-4);
   }
 }

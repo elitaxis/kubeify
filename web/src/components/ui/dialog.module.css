@@ -13,17 +13,19 @@
 
 .content {
   position: fixed;
-  top: 14dvh;
-  left: 50%;
+  inset: 0;
   z-index: 51;
   display: grid;
-  gap: var(--space-4);
-  width: min(31rem, calc(100vw - 2rem));
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  width: min(30rem, calc(100vw - 2rem));
   /* The UA caps modal dialogs at 100% - 2em; the phone sheet is full width. */
   max-width: none;
-  max-height: 78dvh;
-  margin: 0;
-  padding: var(--space-5) var(--space-6);
+  height: fit-content;
+  max-height: calc(100dvh - var(--space-8));
+  margin: auto;
+  padding: var(--space-5) var(--space-5) 0;
+  overflow-wrap: anywhere;
   overflow-y: auto;
   /* Focus that scrolls the dialog stops above the sticky footer, never under it. */
   scroll-padding-bottom: 5rem;
@@ -35,8 +37,6 @@
   color: var(--color-text);
   box-shadow: var(--shadow-float);
   overscroll-behavior: contain;
-  translate: -50% 0;
-  transform-origin: top center;
   transition:
     opacity var(--duration-base) var(--ease-out),
     translate var(--duration-base) var(--ease-out);
@@ -45,7 +45,7 @@
 .content[data-starting-style],
 .content[data-ending-style] {
   opacity: 0;
-  translate: -50% -4px;
+  translate: 0 4px;
 }
 
 .content:focus-visible {
@@ -54,13 +54,14 @@
 
 .header {
   display: grid;
+  min-width: 0;
   gap: var(--space-1);
 }
 
 .title {
-  font-size: var(--text-md);
+  font-size: var(--text-lg);
   font-weight: var(--weight-semibold);
-  line-height: var(--leading-md);
+  line-height: var(--leading-lg);
   letter-spacing: var(--tracking-title);
 }
 
@@ -70,21 +71,21 @@
 
 .body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
 }
 
 .footer {
   position: sticky;
-  bottom: calc(var(--space-5) * -1);
+  bottom: 0;
   z-index: 2;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin: var(--space-2) calc(var(--space-6) * -1) calc(var(--space-5) * -1);
-  padding: var(--space-3) var(--space-6);
+  margin: 0 calc(var(--space-5) * -1);
+  padding: var(--space-4) var(--space-5);
   border-top: 1px solid var(--color-border);
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: var(--color-bg-sunken);
 }
 
@@ -97,16 +98,8 @@
 }
 
 .consequences li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: baseline;
-  gap: var(--space-3);
   padding: var(--space-2) 0;
   border-bottom: 1px solid var(--color-border);
-}
-
-.consequenceDot {
-  translate: 0 -2px;
 }
 
 .name {
@@ -119,8 +112,6 @@
 /* Phones: a full-screen sheet. The body scrolls; the buttons stay at the bottom, full width, 44 px. */
 @media (max-width: 47.99rem) {
   .content {
-    top: 0;
-    bottom: 0;
     display: flex;
     flex-direction: column;
     width: 100vw;
@@ -137,28 +128,31 @@
   }
 
   /* A form dialog's body holds its footer: it fills the sheet so the footer sits at the bottom. */
-  .content > .body {
+  .content > form.body {
     display: flex;
     flex: 1 0 auto;
     flex-direction: column;
   }
 
   .footer {
-    position: sticky;
-    bottom: 0;
-    margin: auto calc(var(--space-5) * -1) 0;
+    margin-top: auto;
     padding: var(--space-3) var(--space-5) max(var(--space-3), env(safe-area-inset-bottom));
     border-radius: 0;
   }
 
   .footer > * {
-    flex: 1 1 0;
-    min-height: 2.75rem;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: auto;
+    min-height: var(--control-height);
+    padding-block: var(--space-2);
+    white-space: normal;
+    line-height: var(--leading-sm);
   }
 
   .content[data-starting-style],
   .content[data-ending-style] {
-    translate: -50% 1.5rem;
+    translate: 0 1.5rem;
   }
 }
 

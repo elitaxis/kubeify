@@ -1,15 +1,15 @@
 //! The drift reconciler (leader role `k8s`).
 //!
-//! Every [`INTERVAL`] the leader visits each cluster and, for every
-//! resource deployed there with no deployment in flight, re-renders its
-//! current release (the recorded layout: color, replicas, restart nonce,
-//! overrides of the release) and server-side applies it. Applying is
-//! idempotent: unchanged objects keep their resourceVersion. When the
-//! desired set is the one last applied but objects changed anyway, someone
-//! edited Kubeify's fields in the cluster (or deleted an object) — that is
-//! drift: it is corrected, counted and logged. Objects of the resource that
-//! are no longer rendered are pruned. Finally the pods' status is observed
-//! and stored in plain language.
+//! Every `clusters.reconcile_interval` ([`INTERVAL`] by default) the leader
+//! visits each cluster and, for every resource deployed there with no
+//! deployment in flight, re-renders its current release (the recorded
+//! layout: color, replicas, restart nonce, overrides of the release) and
+//! server-side applies it. Applying is idempotent: unchanged objects keep
+//! their resourceVersion. When the desired set is the one last applied but
+//! objects changed anyway, someone edited Kubeify's fields in the cluster
+//! (or deleted an object) — that is drift: it is corrected, counted and
+//! logged. Objects of the resource that are no longer rendered are pruned.
+//! Finally the pods' status is observed and stored in plain language.
 //!
 //! Between passes the same leader collects pod logs every five seconds
 //! ([`super::logs`]).
@@ -31,7 +31,7 @@ use crate::state::AppState;
 
 /// Leader role.
 pub const ROLE: &str = "k8s";
-/// Pass interval.
+/// Default pass interval (`clusters.reconcile_interval`).
 pub const INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a pass waits for a restore that holds a resource's claims
@@ -267,7 +267,7 @@ async fn run(state: AppState, leadership: Leadership) {
             if let Some(c) = &clusters {
                 pass_over(&state, c).await;
             }
-            next_pass = tokio::time::Instant::now() + INTERVAL;
+            next_pass = tokio::time::Instant::now() + state.config.clusters.reconcile_interval;
         }
         if logs_due {
             // With no cluster to read from, look again only now and then.

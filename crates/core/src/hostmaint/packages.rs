@@ -4,7 +4,7 @@
 //! Security flagging:
 //!
 //! - **apt**: a candidate comes from a security suite when one of the
-//!   suites `apt list --upgradable` names for it ends in `-security`
+//!   suites apt names for it ends in `-security`
 //!   (`trixie-security`, `jammy-security`) — Debian and Ubuntu publish
 //!   security fixes only there.
 //! - **dnf**: a package is a security update when `dnf updateinfo list
@@ -34,6 +34,16 @@ pub struct Upgradable {
     pub advisories: Vec<String>,
 }
 
+/// A Debian or Ubuntu security suite, including Debian's older
+/// `codename/updates` spelling and Ubuntu's ESM security pockets.
+#[must_use]
+pub fn apt_security(suites: &str) -> bool {
+    suites
+        .split(',')
+        .map(str::trim)
+        .any(|s| s.ends_with("-security") || s.ends_with("/updates"))
+}
+
 /// Parses `apt list --upgradable` (warning and `Listing...` lines are
 /// skipped):
 ///
@@ -61,9 +71,7 @@ pub fn parse_apt_upgradable(text: &str) -> Vec<Upgradable> {
             .split_once("upgradable from:")
             .map(|(_, v)| v.trim().trim_end_matches(']').trim().to_owned())
             .unwrap_or_default();
-        let security = suites
-            .split(',')
-            .any(|s| s.ends_with("-security") || s.ends_with("/updates"));
+        let security = apt_security(suites);
         out.push(Upgradable {
             name: name.to_owned(),
             current,

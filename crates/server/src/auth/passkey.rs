@@ -7,13 +7,18 @@
 //!   unavailable until a domain is configured; password + TOTP still work.
 //! - **Origins**: the origin of `server.public_base_url` plus
 //!   `auth.webauthn_origins`; any port of the RP ID host is accepted, so the
-//!   bootstrap port and 443 both work.
+//!   bootstrap port and 443 both work. The active panel domain's origin is
+//!   added at run time ([`RelyingParty::set_panel`], following routing
+//!   settings changes) when its host is the RP ID or below it (browsers
+//!   refuse any other origin for this RP ID anyway). The RP ID itself never
+//!   follows the panel domain: passkeys are bound to it, and registered ones
+//!   would stop working.
 //! - User verification is required for every ceremony, so a passkey is a
 //!   complete second factor (and passkey-only sign-in is multi-factor).
 //! - Ceremony state is stored server-side (`auth_challenges`), never sent
 //!   to the client.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use url::Url;
 use webauthn_rs::prelude::{
@@ -23,13 +28,22 @@ use webauthn_rs::prelude::{
 
 use crate::config::Config;
 
-/// The configured relying party.
+/// The configured relying party (cheap to clone; clones share the panel
+/// origin).
 #[derive(Clone)]
 pub struct RelyingParty {
-    /// The `webauthn-rs` handle.
-    pub webauthn: Arc<Webauthn>,
     /// RP ID.
     pub rp_id: String,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    /// The origin of `server.public_base_url`.
+    origin: Url,
+    /// `auth.webauthn_origins`.
+    extra: Vec<Url>,
+    /// The `webauthn-rs` handle and the panel origin it was built with.
+    current: RwLock<(Arc<Webauthn>, Option<Url>)>,
 }
 
 impl std::fmt::Debug for RelyingParty {
@@ -38,6 +52,30 @@ impl std::fmt::Debug for RelyingParty {
             .field("rp_id", &self.rp_id)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `host` may serve passkeys of `rp_id` (it is the RP ID or a
+/// name below it).
+fn fits_rp_id(rp_id: &str, host: &str) -> bool {
+    host == rp_id || host.ends_with(&format!(".{rp_id}"))
+}
+
+fn build(
+    rp_id: &str,
+    origin: &Url,
+    extra: &[Url],
+    panel: Option<&Url>,
+) -> Result<Webauthn, String> {
+    let mut builder = WebauthnBuilder::new(rp_id, origin)
+        .map_err(|e| format!("invalid WebAuthn configuration: {e}"))?
+        .rp_name("Kubeify")
+        .allow_any_port(true);
+    for o in extra.iter().chain(panel) {
+        builder = builder.append_allowed_origin(o);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("invalid WebAuthn configuration: {e}"))
 }
 
 impl RelyingParty {
@@ -58,32 +96,80 @@ impl RelyingParty {
                 if bare.parse::<std::net::IpAddr>().is_ok() {
                     return Err(format!(
                         "the dashboard URL uses an IP address ({host}); passkeys need a domain name \
-                         (set a panel domain or auth.webauthn_rp_id)"
+                         (set auth.webauthn_rp_id, or point server.public_base_url at a domain)"
                     ));
                 }
                 host.clone()
             }
         };
-        let mut builder = WebauthnBuilder::new(&rp_id, &origin)
-            .map_err(|e| format!("invalid WebAuthn configuration: {e}"))?
-            .rp_name("Kubeify")
-            .allow_any_port(true);
         let extra: Vec<Url> = config
             .auth
             .webauthn_origins
             .iter()
             .filter_map(|o| Url::parse(o).ok())
             .collect();
-        for o in &extra {
-            builder = builder.append_allowed_origin(o);
-        }
-        let webauthn = builder
-            .build()
-            .map_err(|e| format!("invalid WebAuthn configuration: {e}"))?;
+        let webauthn = build(&rp_id, &origin, &extra, None)?;
         Ok(Self {
-            webauthn: Arc::new(webauthn),
             rp_id,
+            inner: Arc::new(Inner {
+                origin,
+                extra,
+                current: RwLock::new((Arc::new(webauthn), None)),
+            }),
         })
+    }
+
+    /// The `webauthn-rs` handle (with the current panel origin allowed).
+    #[must_use]
+    pub fn webauthn(&self) -> Arc<Webauthn> {
+        self.inner
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
+    }
+
+    /// Follows the active panel domain's base URL (`https://<panel>[:port]`,
+    /// `None` without one): its origin is accepted when its host is the RP
+    /// ID or below it. Ceremonies in progress are unaffected (their state
+    /// carries no origins).
+    pub fn set_panel(&self, panel_base_url: Option<&str>) {
+        let panel = panel_base_url.and_then(|u| Url::parse(u).ok()).filter(|u| {
+            u.host_str()
+                .is_some_and(|h| fits_rp_id(&self.rp_id, &h.to_ascii_lowercase()))
+        });
+        let mut current = self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.1 == panel {
+            return;
+        }
+        match build(
+            &self.rp_id,
+            &self.inner.origin,
+            &self.inner.extra,
+            panel.as_ref(),
+        ) {
+            Ok(w) => *current = (Arc::new(w), panel),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot add the panel domain's origin for passkeys")
+            }
+        }
+    }
+
+    /// The panel domain's origin, when it is accepted.
+    #[must_use]
+    pub fn panel_origin(&self) -> Option<String> {
+        self.inner
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
     }
 
     /// Starts registering a passkey for a user. Asks for a discoverable
@@ -98,7 +184,7 @@ impl RelyingParty {
     ) -> Result<(serde_json::Value, PasskeyRegistration), webauthn_rs::prelude::WebauthnError> {
         let exclude = (!existing.is_empty()).then_some(existing);
         let (ccr, state) =
-            self.webauthn
+            self.webauthn()
                 .start_passkey_registration(user_id, email, display_name, exclude)?;
         Ok((prefer_resident_key(&ccr), state))
     }
@@ -120,4 +206,54 @@ fn prefer_resident_key(ccr: &CreationChallengeResponse) -> serde_json::Value {
 /// Deserializes a stored credential.
 pub fn decode(credential: &serde_json::Value) -> Option<Passkey> {
     serde_json::from_value(credential.clone()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rp(base: &str) -> RelyingParty {
+        let env = [
+            ("KUBEIFY_DATABASE_URL", "postgres://u@db/k"),
+            ("KUBEIFY_SERVER_PUBLIC_BASE_URL", base),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        let config = crate::config::load_from(None, &env).unwrap().config;
+        RelyingParty::from_config(&config).unwrap()
+    }
+
+    #[test]
+    fn the_panel_origin_is_added_but_the_rp_id_never_moves() {
+        let rp = rp("https://example.com:8443");
+        assert_eq!(rp.rp_id, "example.com");
+        assert_eq!(rp.panel_origin(), None);
+        let before = rp.webauthn();
+
+        rp.set_panel(Some("https://dash.example.com"));
+        assert_eq!(rp.rp_id, "example.com", "registered passkeys keep working");
+        assert_eq!(
+            rp.panel_origin().as_deref(),
+            Some("https://dash.example.com")
+        );
+        assert!(!Arc::ptr_eq(&before, &rp.webauthn()), "rebuilt");
+        let clone = rp.clone();
+        assert_eq!(
+            clone.panel_origin().as_deref(),
+            Some("https://dash.example.com"),
+            "clones share it"
+        );
+
+        // A name the browser would refuse for this RP ID is not added.
+        rp.set_panel(Some("https://panel.example.org"));
+        assert_eq!(rp.panel_origin(), None);
+        rp.set_panel(Some("https://notexample.com"));
+        assert_eq!(rp.panel_origin(), None);
+        rp.set_panel(Some("https://example.com"));
+        assert_eq!(rp.panel_origin().as_deref(), Some("https://example.com"));
+        rp.set_panel(None);
+        assert_eq!(rp.panel_origin(), None);
+        assert_eq!(rp.rp_id, "example.com");
+    }
 }

@@ -1,6 +1,8 @@
 .content {
   z-index: 80;
   display: inline-flex;
+  overflow-wrap: anywhere;
+  font-weight: var(--weight-medium);
   align-items: center;
   gap: var(--space-2);
   max-width: 18rem;

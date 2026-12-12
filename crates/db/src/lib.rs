@@ -44,6 +44,7 @@ pub mod auth;
 pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod chat;
 pub mod cloudflare;
 pub mod cloudflare_dns;
 pub mod cluster_registry;

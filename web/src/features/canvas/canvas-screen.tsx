@@ -593,7 +593,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       data-new-resource=""
     >
       <Plus aria-hidden="true" />
-      New resource
+      <span>New resource</span>
       {keys ? (
         <kbd aria-hidden="true" data-shortcut-hint="">
           N
@@ -639,15 +639,17 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               ) : null}
               {!phone ? (
                 <div className={styles.desktopOnly} data-empty-header="">
-                  <div className={styles.header}>
-                    <span className={styles.headerFacts}>
-                      <span className={styles.headerEnv} translate="no">
-                        {selected.name}
+                  <div className={styles.toolbar}>
+                    <div className={styles.header}>
+                      <span className={styles.headerFacts}>
+                        <span className={styles.headerEnv} translate="no">
+                          {selected.name}
+                        </span>
+                        <span>{plural(0, "resource")}</span>
                       </span>
-                      <span>{plural(0, "resource")}</span>
-                    </span>
+                    </div>
+                    {newResourceButton}
                   </div>
-                  {newResourceButton}
                 </div>
               ) : null}
               {addOpen && !phone ? null : (
@@ -683,35 +685,37 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                 ) : (
                   <CanvasTable label={`Resources in ${selected.name}`} nodes={nodes} edges={edges} openId={openId} onOpen={openResource} />
                 )}
-                <div className={styles.header}>
-                  <Segmented
-                    aria-label="View"
-                    aria-keyshortcuts={keys ? "V" : undefined}
-                    data-focus-key="view"
-                    value={view}
-                    onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
-                    options={[
-                      { value: "canvas", label: "Canvas" },
-                      { value: "table", label: "Table" },
-                    ]}
-                  />
-                  {keys ? (
-                    <kbd aria-hidden="true" data-shortcut-hint="">
-                      V
-                    </kbd>
-                  ) : null}
-                  <span className={styles.headerFacts}>
-                    <span className={styles.headerEnv} translate="no">
-                      {selected.name}
+                <div className={styles.toolbar}>
+                  <div className={styles.header}>
+                    <Segmented
+                      aria-label="View"
+                      aria-keyshortcuts={keys ? "V" : undefined}
+                      data-focus-key="view"
+                      value={view}
+                      onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
+                      options={[
+                        { value: "canvas", label: "Canvas" },
+                        { value: "table", label: "Table" },
+                      ]}
+                    />
+                    {keys ? (
+                      <kbd aria-hidden="true" data-shortcut-hint="">
+                        V
+                      </kbd>
+                    ) : null}
+                    <span className={styles.headerFacts}>
+                      <span className={styles.headerEnv} translate="no">
+                        {selected.name}
+                      </span>
+                      <span>{plural(resources.length, "resource")}</span>
+                      <span className={styles.headerStatus}>
+                        <StatusDot tone={summary.tone} />
+                        {summary.status}
+                      </span>
                     </span>
-                    <span>{plural(resources.length, "resource")}</span>
-                    <span className={styles.headerStatus}>
-                      <StatusDot tone={summary.tone} />
-                      {summary.status}
-                    </span>
-                  </span>
+                  </div>
+                  {newResourceButton}
                 </div>
-                {newResourceButton}
                 <div className={styles.hints} aria-hidden="true">
                   <span>
                     <kbd>

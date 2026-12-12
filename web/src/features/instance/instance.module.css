@@ -1,6 +1,6 @@
 .secret {
   display: grid;
-  gap: 6px;
+  gap: var(--space-1);
 }
 
 .secretLabel {

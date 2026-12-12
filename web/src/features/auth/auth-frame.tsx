@@ -34,12 +34,29 @@ export function AuthFrame({ children }: { children: ReactNode }) {
   const host = useInstanceHost()
   const secure = useSecureConnection()
   return (
+    <AuthFrameView host={host} secure={secure} version={version?.version}>
+      {children}
+    </AuthFrameView>
+  )
+}
+
+type AuthFrameViewProps = {
+  host: string
+  secure: boolean | null
+  version?: string
+  badge?: ReactNode
+  children: ReactNode
+}
+
+export function AuthFrameView({ host, secure, version, badge, children }: AuthFrameViewProps) {
+  return (
     <div className={styles.page} data-controls="ruled">
       <header className={styles.top}>
         <span className={styles.brand} translate="no">
           <BrandMark />
           Kubeify
         </span>
+        {badge}
       </header>
       <main id="main" tabIndex={-1} className={styles.body}>
         {children}
@@ -57,7 +74,7 @@ export function AuthFrame({ children }: { children: ReactNode }) {
               <div>
                 <dt>Version</dt>
                 <dd className="mono" translate="no">
-                  {version?.version ?? "…"}
+                  {version ?? "…"}
                 </dd>
               </div>
               {secure === null ? null : (
@@ -74,7 +91,7 @@ export function AuthFrame({ children }: { children: ReactNode }) {
           </div>
         ) : null}
         <p className={styles.footMeta}>
-          <span translate="no">{version ? `Kubeify ${version.version}` : "Kubeify"}</span>
+          <span translate="no">{version ? `Kubeify ${version}` : "Kubeify"}</span>
           <span>Self-hosted</span>
         </p>
       </footer>

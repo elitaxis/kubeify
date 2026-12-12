@@ -10,9 +10,10 @@
 
 .toolbar {
   display: flex;
+  min-height: 2.75rem;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg-sunken);
 }
@@ -104,40 +105,6 @@
   user-select: none;
 }
 
-.switch {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  width: 1.75rem;
-  height: 1rem;
-  padding: 2px;
-  border: 0;
-  border-radius: var(--radius-full);
-  background: var(--color-control-edge);
-  cursor: pointer;
-  transition: background-color var(--duration-base) ease;
-}
-
-.switch[data-checked] {
-  background: var(--color-ink);
-}
-
-.thumb {
-  display: block;
-  width: 0.75rem;
-  height: 0.75rem;
-  border-radius: 50%;
-  background: var(--color-surface);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.2);
-  transition: translate var(--duration-base) var(--ease-out);
-}
-
-.thumb[data-checked] {
-  translate: 0.75rem 0;
-  background: var(--color-ink-text);
-}
-
 .scroller {
   position: relative;
   height: var(--log-height, 24rem);
@@ -146,7 +113,7 @@
   scroll-padding-block: var(--space-2);
   font-family: var(--font-mono);
   font-size: var(--text-mono);
-  line-height: 1.25rem;
+  line-height: var(--leading-sm);
 }
 
 .scroller:focus-visible {

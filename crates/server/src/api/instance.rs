@@ -599,10 +599,7 @@ pub async fn test_mail(
     caller.authorize_instance(InstancePermission::Mail)?;
     let to = parse_email(&req.to).map_err(CoreError::from)?;
     let instance = state
-        .config
-        .server
-        .public_base_url
-        .clone()
+        .public_base_url()
         .unwrap_or_else(|| "your Kubeify instance".to_owned());
     let result = state
         .mail

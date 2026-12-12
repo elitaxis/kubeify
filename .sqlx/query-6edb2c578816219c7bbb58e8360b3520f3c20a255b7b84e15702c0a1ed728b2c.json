@@ -1,0 +1,69 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ai_settings (user_id, provider, base_url, model, api_key)\n           VALUES ($1, $2, $3, $4, $5)\n           ON CONFLICT (user_id) DO UPDATE SET\n               provider = EXCLUDED.provider, base_url = EXCLUDED.base_url, model = EXCLUDED.model,\n               api_key = CASE WHEN $6 THEN NULL\n                              WHEN ai_settings.provider = EXCLUDED.provider AND\n                                   ai_settings.base_url IS NOT DISTINCT FROM EXCLUDED.base_url\n                              THEN COALESCE(EXCLUDED.api_key, ai_settings.api_key)\n                              ELSE EXCLUDED.api_key END\n           RETURNING provider, base_url, model, api_key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "base_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "base_url"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "api_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "api_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "6edb2c578816219c7bbb58e8360b3520f3c20a255b7b84e15702c0a1ed728b2c"
+}

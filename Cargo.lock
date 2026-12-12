@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-agent"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-backup"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-cli"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-db"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "futures",
  "kubeify-core",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-proto"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-release"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "hex",
  "minisign",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "kubeify-server"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "argon2 0.5.3",
  "async-trait",
@@ -7307,7 +7307,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "clap",
  "hex",

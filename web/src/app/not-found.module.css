@@ -15,6 +15,7 @@
 }
 
 .text {
+  max-width: 52ch;
   color: var(--color-text-2);
 }
 

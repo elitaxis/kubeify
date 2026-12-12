@@ -843,7 +843,7 @@ pub async fn register_passkey(
     let pending: PasskeyRegistration =
         serde_json::from_value(ch.state).map_err(|_| login::invalid_challenge())?;
     let key = rp
-        .webauthn
+        .webauthn()
         .finish_passkey_registration(&req.credential, &pending)
         .map_err(|e| {
             ApiError::invalid_field(

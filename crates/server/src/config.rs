@@ -149,6 +149,12 @@ pub const KEYS: &[Key] = &[
         "Maximum time to produce a response.",
     ),
     key(
+        "server.trusted_ai_base_url",
+        Kind::Str,
+        "",
+        "Exact OpenAI-compatible base URL users may select for a private AI service, including plain HTTP. Leave empty for public HTTPS only.",
+    ),
+    key(
         "server.body_limit",
         Kind::Int,
         "2097152",
@@ -972,7 +978,7 @@ pub const KEYS: &[Key] = &[
     key(
         "clusters.traefik_image",
         Kind::Str,
-        DEFAULT_EDGE_IMAGE,
+        DEFAULT_CLUSTER_TRAEFIK_IMAGE,
         "Traefik image Kubeify installs as each cluster's ingress controller (pinned by digest).",
     ),
     key(
@@ -980,6 +986,12 @@ pub const KEYS: &[Key] = &[
         Kind::Duration,
         "30s",
         "How often the clusters leader checks every cluster (API reachability, version, nodes, permissions).",
+    ),
+    key(
+        "clusters.reconcile_interval",
+        Kind::Duration,
+        "60s",
+        "How often the `k8s` leader re-applies every resource deployed in a cluster (drift correction, pruning, status) and each cluster's edge objects (HTTP-01 route, routed TLS names, instance certificates), and removes purged objects.",
     ),
     key(
         "clusters.registry_credential_rotation",
@@ -1139,6 +1151,8 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Per-request timeout.
     pub request_timeout: Duration,
+    /// Exact operator-approved private AI endpoint, without a trailing slash.
+    pub trusted_ai_base_url: Option<String>,
     /// Maximum request body size (bytes).
     pub body_limit: usize,
     /// HTTP drain timeout on shutdown.
@@ -1374,6 +1388,8 @@ fn build_job_classes(r: &mut Reader<'_>) -> Vec<kubeify_db::queue::ClassSpec> {
 pub use kubeify_core::deploy::system_images::{
     DEFAULT_BUILDKIT_IMAGE, DEFAULT_EDGE_IMAGE, DEFAULT_PROBE_IMAGE, DEFAULT_REGISTRY_IMAGE,
 };
+/// Cluster ingress tracks the bundled v3.5 CRDs independently.
+const DEFAULT_CLUSTER_TRAEFIK_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2";
 
 /// Docker deployments.
 #[derive(Debug, Clone)]
@@ -1923,6 +1939,8 @@ pub struct ClustersConfig {
     pub traefik_image: String,
     /// Health check period.
     pub health_interval: Duration,
+    /// Period of the `k8s` leader's reconcile pass.
+    pub reconcile_interval: Duration,
     /// Node registry credential rotation period.
     pub registry_credential_rotation: Duration,
     /// HTTP-01 upstream override for clusters' Traefik (`ip:port`; tests).
@@ -2559,7 +2577,7 @@ fn build_clusters(r: &mut Reader<'_>) -> ClustersConfig {
         .string("clusters.traefik_image")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_EDGE_IMAGE.to_owned());
+        .unwrap_or_else(|| DEFAULT_CLUSTER_TRAEFIK_IMAGE.to_owned());
     if let Err(e) = kubeify_core::validate::ImageRef::parse(&image) {
         r.err("clusters.traefik_image", e);
     }
@@ -2570,6 +2588,14 @@ fn build_clusters(r: &mut Reader<'_>) -> ClustersConfig {
             "clusters.health_interval",
             Duration::from_secs(30),
             Duration::from_millis(200),
+        ),
+        // At least a few seconds: a pass registers a cluster's names for
+        // HTTP-01 only once the route existed for a whole interval, so
+        // Traefik has loaded it before the CA calls.
+        reconcile_interval: r.duration(
+            "clusters.reconcile_interval",
+            crate::k8s::reconcile::INTERVAL,
+            Duration::from_secs(5),
         ),
         registry_credential_rotation: r.duration(
             "clusters.registry_credential_rotation",
@@ -3419,6 +3445,19 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
             secs(30),
             Duration::from_millis(100),
         ),
+        trusted_ai_base_url: r
+            .string("server.trusted_ai_base_url")
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| match parse_ai_base_url(&v) {
+                Some(url) => Some(url.as_str().trim_end_matches('/').to_owned()),
+                None => {
+                    r.err(
+                        "server.trusted_ai_base_url",
+                        "expected an HTTP(S) base URL without credentials, query or fragment",
+                    );
+                    None
+                }
+            }),
         body_limit: r.int(
             "server.body_limit",
             2 * 1024 * 1024,
@@ -3657,6 +3696,23 @@ fn build_log(r: &mut Reader<'_>) -> LogConfig {
         r.err("log.level", format_args!("invalid filter '{level}': {e}"));
     }
     LogConfig { format, level }
+}
+
+/// Canonicalize operator and user endpoints with the same URL parser as the client.
+pub(crate) fn parse_ai_base_url(raw: &str) -> Option<url::Url> {
+    let raw = raw.trim();
+    if raw.len() > 2048 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port() != Some(0))
+    .then_some(url)
 }
 
 /// Validates an absolute http(s) URL and strips a trailing slash.
@@ -4142,6 +4198,17 @@ mod tests {
         .unwrap()
         .config;
         assert_eq!(c.deploy.edge_websecure_port, 8443);
+    }
+
+    #[test]
+    fn trusted_ai_url_matches_the_normalized_provider_url() {
+        let key = "KUBEIFY_SERVER_TRUSTED_AI_BASE_URL";
+        let loaded = load_from(None, &env(&[DB, (key, "http://AI.internal:80/v1/")])).unwrap();
+        assert_eq!(
+            loaded.config.server.trusted_ai_base_url.as_deref(),
+            Some("http://ai.internal/v1")
+        );
+        assert!(load_from(None, &env(&[DB, (key, "https://ai.internal/v1#fragment")])).is_err());
     }
 
     #[test]

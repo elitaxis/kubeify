@@ -12,7 +12,7 @@ interface Slots {
 
 const SlotContext = createContext<Slots | null>(null)
 
-export function TopbarSlotProvider({ slots, children }: { slots: Slots; children: ReactNode }) {
+export function TopbarSlotProvider({ slots, children }: { slots: Slots | null; children: ReactNode }) {
   return <SlotContext value={slots}>{children}</SlotContext>
 }
 

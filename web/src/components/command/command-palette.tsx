@@ -325,6 +325,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           }}
         >
           <div className={styles.searchRow}>
+            <Search aria-hidden="true" />
             {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
             <CommandInput
               className={styles.input}

@@ -73,6 +73,7 @@ pub mod metrics;
 pub mod notify;
 pub mod ops;
 pub mod outbound;
+pub mod public_url;
 pub mod routing;
 pub mod secrets;
 pub mod selfbackup;

@@ -10,7 +10,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use super::items::{self, ClusterContext, Context, ScanReport, UpdateItemView};
-use super::{agent_latest, events, hub, membership};
+use super::{events, hub, latest_release, membership};
 use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::state::AppState;
 
@@ -32,12 +32,15 @@ pub async fn detect(
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(60),
         timeout: Some(SCAN_TIMEOUT),
-        // One detection at a time per server and minute.
-        idempotency_key: Some(format!(
-            "hostmaint:scan:{}:{}",
-            server.id,
-            OffsetDateTime::now_utc().unix_timestamp() / 60
-        )),
+        // Reusing a completed command can return the pre-update report
+        // even after the server has changed. Only coalesce periodic work.
+        idempotency_key: (requested_by == "host_maintenance").then(|| {
+            format!(
+                "hostmaint:scan:{}:{}",
+                server.id,
+                OffsetDateTime::now_utc().unix_timestamp() / 60
+            )
+        }),
         requested_by: requested_by.to_owned(),
     };
     let now = OffsetDateTime::now_utc();
@@ -85,9 +88,23 @@ pub async fn items_for(
     report: &ScanReport,
 ) -> Result<Vec<UpdateItemView>, CoreError> {
     let m = membership(state, server.id).await?;
+    let latest = latest_release(state).await;
+    let control_plane_traefik = latest
+        .as_ref()
+        .filter(|_| !report.control_plane_traefik_image.is_empty())
+        .and_then(|r| kubeify_release::Manifest::parse(&r.manifest).ok())
+        .filter(|m| m.version > crate::selfupdate::current_version())
+        .and_then(|m| {
+            let image = m.dependency(kubeify_release::manifest::DEP_TRAEFIK).ok()?;
+            Some(format!(
+                "{}:{}@{}",
+                image.repository, image.tag, image.digest
+            ))
+        });
     let ctx = Context {
         agent_version: server.agent_version.clone(),
-        agent_latest: agent_latest(state).await,
+        agent_latest: latest.map(|r| r.version),
+        control_plane_traefik,
         edge_image: state.config.deploy.edge_image.clone(),
         cluster: m.cluster_id.map(|_| ClusterContext {
             name: m.cluster_name.clone().unwrap_or_default(),

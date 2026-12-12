@@ -5,7 +5,7 @@
   z-index: 70;
   margin: 0;
   padding: 0;
-  width: min(22.5rem, calc(100vw - 2rem));
+  width: min(25rem, calc(100% - 2rem));
   height: var(--toast-front-height);
 }
 
@@ -20,14 +20,14 @@
   bottom: 0;
   z-index: calc(100 - var(--toast-index));
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
-  gap: var(--space-1) var(--space-3);
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
   height: var(--toast-height);
   padding: var(--space-3) var(--space-2) var(--space-3) var(--space-4);
   overflow: hidden;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   translate: var(--toast-swipe-x, 0px) calc(var(--y) + var(--toast-swipe-y, 0px));
@@ -64,12 +64,14 @@
 }
 
 .dot {
-  margin-top: 7px;
+  align-self: start;
+  margin-top: calc((var(--leading-sm) - 6px) / 2);
 }
 
 .text {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 
@@ -79,12 +81,49 @@
 
 .description {
   color: var(--color-text-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
-.actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
+.close {
+  grid-column: -2;
+  align-self: start;
+  margin-block: -4px;
+}
+
+.toast .action {
+  max-width: 10rem;
+  height: auto;
+  min-height: 1.75rem;
+  padding-block: var(--space-1);
+  white-space: normal;
+  line-height: var(--leading-xs);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 56.25rem) {
+  .region {
+    bottom: calc(var(--tabbar-height) + var(--space-3));
+  }
+}
+
+@media (max-width: 30rem), (pointer: coarse) {
+  .toast {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .close {
+    grid-row: 1;
+    margin-block: -12px;
+  }
+
+  .toast .action {
+    grid-row: 2;
+    grid-column: 2 / -1;
+    justify-self: start;
+    max-width: 100%;
+    min-height: var(--control-height);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

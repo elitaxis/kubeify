@@ -24,7 +24,7 @@
 .specimens {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-7);
+  gap: var(--space-6);
 }
 
 .specimen {
@@ -46,11 +46,13 @@
 }
 
 .specimenNote {
+  font-size: var(--text-xs);
   color: var(--color-text-3);
 }
 
 .specimenBody {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
   min-width: 0;
 }
@@ -130,6 +132,14 @@
   color: var(--color-text-3);
   font-family: var(--font-mono);
   font-size: var(--text-mono);
+}
+
+@media (max-width: 24rem) {
+  .typeRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+    overflow-wrap: anywhere;
+  }
 }
 
 .spaceBar {

@@ -6,8 +6,8 @@
 //! container uses them any more (their containers may be gone already:
 //! scans and idle BuildKit daemons are short-lived).
 
-/// Default edge router image (Traefik v3.5, multi-arch index digest).
-pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2";
+/// Default edge router image (Traefik v3.8.0, multi-arch index digest).
+pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17";
 /// Default probe helper image (busybox 1.37, multi-arch index digest); the
 /// backup and file helpers use the same image.
 pub const DEFAULT_PROBE_IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn references_by_digest_drop_the_tag_only() {
         assert_eq!(
-            by_digest("mirror.gcr.io/library/traefik:v3.5@sha256:abc"),
+            by_digest("mirror.gcr.io/library/traefik:v3.8.0@sha256:abc"),
             "mirror.gcr.io/library/traefik@sha256:abc"
         );
         assert_eq!(

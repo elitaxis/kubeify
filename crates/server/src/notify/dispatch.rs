@@ -378,7 +378,7 @@ impl JobHandler for DeliverHandler {
             &ev,
             &d.id.to_string(),
             d.coalesced,
-            state.config.server.public_base_url.as_deref(),
+            state.public_base_url().as_deref(),
         );
         let mut channel = None;
         let result = if let Some(cid) = d.channel_id {

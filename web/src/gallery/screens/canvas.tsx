@@ -133,48 +133,50 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
             ) : (
               <CanvasTable label="Resources in production" nodes={nodes} edges={edges} openId={open} onOpen={onOpen} />
             )}
-            <div className={styles.header}>
-              <Segmented
-                aria-label="View"
-                aria-keyshortcuts={keys ? "V" : undefined}
-                value={view}
-                onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
-                options={[
-                  { value: "canvas", label: "Canvas" },
-                  { value: "table", label: "Table" },
-                ]}
-              />
-              {keys ? (
-                    <kbd aria-hidden="true" data-shortcut-hint="">
-                      V
-                    </kbd>
-                  ) : null}
-              <span className={styles.headerFacts}>
-                <span className={styles.headerEnv}>production</span>
-                <span>5 resources</span>
-                <span className={styles.headerStatus}>
-                  <StatusDot tone="warning" />1 degraded
+            <div className={styles.toolbar}>
+              <div className={styles.header}>
+                <Segmented
+                  aria-label="View"
+                  aria-keyshortcuts={keys ? "V" : undefined}
+                  value={view}
+                  onValueChange={(next: string | null) => setView(next === "table" ? "table" : "canvas")}
+                  options={[
+                    { value: "canvas", label: "Canvas" },
+                    { value: "table", label: "Table" },
+                  ]}
+                />
+                {keys ? (
+                      <kbd aria-hidden="true" data-shortcut-hint="">
+                        V
+                      </kbd>
+                    ) : null}
+                <span className={styles.headerFacts}>
+                  <span className={styles.headerEnv}>production</span>
+                  <span>5 resources</span>
+                  <span className={styles.headerStatus}>
+                    <StatusDot tone="warning" />1 degraded
+                  </span>
                 </span>
-              </span>
+              </div>
+              <button
+                type="button"
+                className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}
+                aria-expanded={addOpen}
+                onClick={() => {
+                  setOpen(null)
+                  setActivityOpen(false)
+                  setAddOpen(true)
+                }}
+              >
+                <Plus aria-hidden="true" />
+                <span>New resource</span>
+                {keys ? (
+                  <kbd aria-hidden="true" data-shortcut-hint="">
+                    N
+                  </kbd>
+                ) : null}
+              </button>
             </div>
-            <button
-              type="button"
-              className={`${buttonClass({ variant: "secondary" })} ${styles.newResource}`}
-              aria-expanded={addOpen}
-              onClick={() => {
-                setOpen(null)
-                setActivityOpen(false)
-                setAddOpen(true)
-              }}
-            >
-              <Plus aria-hidden="true" />
-              New resource
-              {keys ? (
-                <kbd aria-hidden="true" data-shortcut-hint="">
-                  N
-                </kbd>
-              ) : null}
-            </button>
           </div>
           <div className={styles.phoneList}>
             <div className={styles.phoneApprovals}>

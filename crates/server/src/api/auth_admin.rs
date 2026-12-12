@@ -173,8 +173,9 @@ pub struct ProviderView {
     /// page, and its group mapping is never applied. Delete it and
     /// configure it again.
     pub settings_unreadable: bool,
-    /// Register this redirect (callback) URI at the provider. Absent
-    /// until `server.public_base_url` is set.
+    /// Register this redirect (callback) URI at the provider: on the panel
+    /// domain (`https://<panel>/...`) once one is set, else on
+    /// `server.public_base_url`. Absent without either.
     pub redirect_uri: Option<String>,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]

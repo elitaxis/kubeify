@@ -2018,6 +2018,8 @@ message HostUpdatesReport {
   google.protobuf.Timestamp scanned_at = 13;
   // `ID` from os-release (changelog links).
   string os_id = 14;
+  // Installer-managed control-plane proxy, updated with Kubeify.
+  string control_plane_traefik_image = 15;
 }
 
 // Upgrades (or pins) the named packages. Never reboots.

@@ -2505,8 +2505,8 @@ their own implementation pointing at a throwaway k3s container.
    │  → allowed sources of the pulled images
    ├─ strategy: rolling │ blue-green │ canary, hooks as Jobs, automatic rollback
    └─ record k8s_workloads (release, color, replicas, applied hash), observe status
- `k8s` leader: every 60 s re-render + re-apply every deployed resource (drift),
-               prune, observe pods/events; every 5 s collect pod logs into the log store
+ `k8s` leader: every clusters.reconcile_interval (60 s) re-render + re-apply every deployed
+               resource (drift), prune, observe pods/events; every 5 s collect pod logs into the log store
 ```
 
 **Renderer** (`crates/server/src/k8s/render.rs`, pure, snapshot-tested in
@@ -2545,10 +2545,11 @@ successful rollout, objects of the resource of the pruned kinds selected by
 `managed-by=kubeify,kubeify.dev/resource-id=<id>` that were not rendered
 are deleted. Claims, hook Jobs and namespaces are never pruned.
 
-**Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every 60 s, for each
-cluster and each resource with a `k8s_workloads` row and no deployment in
-flight: re-render the recorded layout (serving release, color, replicas,
-restart nonce, the release's override patches), apply, prune, observe.
+**Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every
+`clusters.reconcile_interval` (60 s), for each cluster and each resource
+with a `k8s_workloads` row and no deployment in flight: re-render the
+recorded layout (serving release, color, replicas, restart nonce, the
+release's override patches), apply, prune, observe.
 A Postgres advisory lock per resource (`k8s/lock.rs`) serializes the pass
 with deploy runs: a run holds it from before it reads the recorded state
 until it recorded the outcome, and the reconciler only tries it (a held
@@ -2843,8 +2844,9 @@ has loaded it before any order; the
 certificates leader orders them (HTTP-01 through that route) and renews
 them, and the renderer delivers the org's own certificates as TLS Secrets
 in each resource's namespace — re-rendered every pass, so a renewal is
-re-delivered within a minute and a name that is no longer routed loses its
-Secret (pruned). Instance-owned certificates covering routed names (where
+re-delivered within one pass (a minute by default) and a name that is no
+longer routed loses its Secret (pruned). Instance-owned certificates
+covering routed names (where
 no certificate of the name's org does) go into the ingress namespace
 instead, as `kubeify-instance-tls-<id>` Secrets listed by Traefik's
 `default` TLSStore (`edge::apply_instance_tls`); routes on those names
@@ -3406,7 +3408,7 @@ mechanics to that process.
  agent (root, D5)                         control plane
  ───────────────                          ─────────────
  HostUpdatesScan  ◀── leader: every detect_interval, or POST …/detect
-   apt list --upgradable / dnf check-update + updateinfo --security
+   apt-get -s --with-new-pkgs upgrade / dnf check-update + updateinfo --security
    installed tracked packages, kernels, reboot state, k3s, edge image
                   ──▶ host_update_scans → Updates list (+ k3s catalogue,
                       pinned edge image, newest Kubeify release)
@@ -3434,10 +3436,17 @@ The agent drives the host's package manager through a `Host` trait
 Parsers and version ordering are pure code in
 `kubeify_core::hostmaint`:
 
-- **apt**: `apt list --upgradable` gives name, candidate, suites and the
-  installed version. A candidate is a **security update** when one of its
-  suites ends in `-security` (Debian and Ubuntu publish security fixes only
-  there). Installed versions come from `dpkg-query`.
+- **apt**: `apt-get -s --with-new-pkgs upgrade` previews the upgrades
+  apt would apply while respecting holds and phased rollouts. Only installed
+  packages appear as targets. A warning identifies packages that apt
+  kept back, listing security fixes first when available. The agent resolves new dependencies when
+  applying the selected versions. If simulation fails, detection falls
+  back to `apt list --upgradable` with a warning. A candidate from any
+  `-security` suite or Debian's legacy `/updates` suite counts as a
+  **security update**. The dashboard lists these first and lets an operator
+  select just the security fixes in OS packages. After installation, the
+  agent checks each requested version against the configured packages in
+  `dpkg-query`.
 - **dnf**: `dnf check-update` (exit 100 = updates) and `dnf updateinfo
   list --security` (dnf4 and dnf5 layouts); a package named by a security
   advisory is flagged and carries the advisory IDs (linked to the
@@ -3452,7 +3461,9 @@ Parsers and version ordering are pure code in
   installer configured. k3s: the node's version against the pinned
   catalogue (`kubeify_core::cluster::k3s`; the next target is at most one
   minor version up). Traefik: the edge container's image digest against
-  the pinned `deploy.edge_image`. Agent: the server's agent version against
+  the pinned `deploy.edge_image`, which defaults to the release's Traefik
+  tag and digest. The installer's control-plane Traefik appears separately
+  and updates with a newer verified Kubeify release. Agent: the server's agent version against
   the newest verified release (`self_update_releases`).
 - Changelog links: Docker release notes per major, containerd/k3s/Traefik
   GitHub releases, the distribution's security tracker or advisory page.
@@ -3529,7 +3540,8 @@ and a capped log. At most one unfinished run per server (unique index).
     gets its previous binary back). The run waits for the cluster
     operation.
   - *Traefik*: the server's routing is pushed again (`routing::repush`), so
-    the edge converges to the pinned image; verification checks it serves.
+    the edge converges to the pinned image. A fresh agent report verifies the
+    image after the health check. A changed configuration requires a new plan.
     Nothing to roll back to (the image is pinned by the release).
   - *Agent*: not run here (self-update).
 - **Failure**: the run ends `rolled_back` (previous versions restored and
@@ -3709,7 +3721,8 @@ security events; per-project and per-user subscriptions. Code:
 (info < warning < error < critical), scope (`org_id`, `project_id`,
 `environment_id`, `resource_id`, `server_id`, or `subject_user_id` for
 security events), `actor`, a one-line `title`, `detail`, a dashboard
-`link` (a path; channels turn it into `server.public_base_url` + path),
+`link` (a path; channels turn it into the public URL + path: the panel
+domain once one is set, else `server.public_base_url`),
 `metadata` (passed through the audit redaction, so secret-looking keys
 never leave) and an optional `coalesce_key`. Sources build events with
 the typed constructors in `notify::sources` and call `notify::emit` inside

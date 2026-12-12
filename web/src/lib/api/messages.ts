@@ -32,7 +32,7 @@ const reasonMessages: Record<string, string> = {
   identity_in_use: "That account is already linked to another Kubeify user.",
   identity_belongs_to_other_account:
     "That provider account’s email belongs to another Kubeify user, so it wasn’t linked here. Sign in to that account to link it.",
-  oauth_denied: "Sign-in was cancelled at the provider.",
+  oauth_denied: "The sign-in provider refused or cancelled the sign-in.",
   oauth_invalid_state: "That sign-in link expired. Try again.",
   oauth_failed: "The provider didn’t complete the sign-in. Try again.",
   provider_unavailable: "That sign-in provider isn’t available right now.",

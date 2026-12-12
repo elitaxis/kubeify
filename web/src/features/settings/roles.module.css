@@ -5,6 +5,7 @@
 
 .group {
   display: grid;
+  min-width: 0;
   grid-template-columns: 13rem minmax(0, 1fr);
   column-gap: var(--space-6);
   margin: 0;
@@ -16,7 +17,7 @@
 .groupHead {
   display: grid;
   align-content: start;
-  gap: 2px;
+  gap: var(--space-1);
 }
 
 .groupName {
@@ -32,7 +33,7 @@
 
 .items {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
   gap: var(--space-3) var(--space-5);
 }
 
@@ -56,6 +57,7 @@
 
 .listValue {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .listValue ul {
@@ -74,12 +76,6 @@
 
 .desc {
   color: var(--color-text-2);
-}
-
-@media (max-width: 73.75rem) {
-  .items {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (max-width: 56.25rem) {

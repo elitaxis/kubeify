@@ -16,6 +16,7 @@
 .top {
   display: flex;
   grid-area: top;
+  justify-content: space-between;
   align-items: center;
   padding: var(--space-5) var(--space-6);
 }
@@ -24,6 +25,8 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  font-size: var(--text-md);
+  letter-spacing: var(--tracking-title);
   font-weight: var(--weight-semibold);
 }
 
@@ -31,7 +34,7 @@
   display: grid;
   grid-area: body;
   align-content: center;
-  justify-items: start;
+  justify-items: center;
   min-width: 0;
   padding: var(--space-8) clamp(var(--space-6), 4.5vw, var(--space-9));
   border-left: 1px solid var(--color-border-strong);
@@ -67,11 +70,30 @@
 }
 
 /* Fields stack as one ruled block (the cells share their rules, see forms.module.css). */
-.fields {
+.fields,
+.credentials {
   display: grid;
 }
 
-.submit {
+/* Align the field text, button labels and provider icons 16px inside the outer edge. */
+.credentials {
+  --ruled-inset: calc(var(--space-4) - 1px);
+  --ruled-spacing: var(--space-2);
+  --ruled-label-size: var(--text-sm);
+}
+
+.credentials .caps {
+  right: var(--ruled-inset);
+}
+
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .credentials {
+    --ruled-value-size: 1rem;
+  }
+}
+
+.submit,
+.signIn {
   margin-top: var(--space-4);
 }
 
@@ -110,67 +132,67 @@
   }
 }
 
-/* Other ways in: "or" on the rule that opens a list of ruled rows, not a second set of boxed buttons. */
-.or {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: var(--space-6);
-  color: var(--color-text-3);
-  font-size: var(--text-xs);
-  line-height: var(--leading-xs);
+.page .signIn,
+.page .alts .alt {
+  padding-inline: calc(var(--space-4) - 1px);
+  font-size: var(--text-md);
+  line-height: var(--leading-md);
 }
 
+.signIn .trail > svg,
+.alt .trail > svg,
+.alt > svg:first-child {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.or {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: var(--space-3);
+  margin-block: var(--space-4);
+  color: var(--color-text-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.or::before,
 .or::after {
   content: "";
   height: 1px;
-  background: var(--color-border);
+  background: var(--color-border-strong);
 }
 
 .alts {
   display: grid;
-  border-top: 1px solid var(--color-border);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
 }
 
-.or + .alts {
-  border-top: 0;
-}
-
-.page .alt {
-  justify-content: flex-start;
-  gap: var(--space-3);
-  height: 3rem;
-  padding: 0 var(--space-3);
-  border: 0;
-  border-bottom: 1px solid var(--color-border);
-  background: transparent;
-  color: var(--color-text);
-}
-
-.page .alt:hover {
-  background: var(--color-fill-hover);
-}
-
-.page .alt:focus-visible {
-  outline-offset: -2px;
-}
-
-.alt > svg:first-child {
-  color: var(--color-text-2);
+/* A configured provider name can take more than one line on a phone. */
+.page .alts .alt {
+  height: auto;
+  min-height: 3rem;
+  padding-block: var(--space-2);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .alt .trail {
-  color: var(--color-text-3);
+  color: var(--color-text-2);
 }
 
-.alt:hover .trail {
+.alt:is(:hover, :focus-visible) .trail {
   color: var(--color-text);
 }
 
 .hint {
+  flex: none;
   margin-left: auto;
-  color: var(--color-text-3);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
   font-weight: var(--weight-regular);
 }
 
@@ -181,11 +203,11 @@
 /* Caps Lock, said at the end of the password field while it is on. */
 .caps {
   position: absolute;
-  top: calc(var(--space-1) + 1.5rem);
+  top: calc(var(--ruled-spacing, var(--space-1)) + 1.5rem);
   right: var(--space-3);
   display: flex;
   align-items: center;
-  height: 2rem;
+  height: calc(2.25rem - var(--ruled-spacing, var(--space-1)));
   color: var(--color-warn-text);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
@@ -199,7 +221,7 @@
 
 @media (max-width: 56.25rem), (pointer: coarse) {
   .caps {
-    height: calc(var(--control-height) - var(--space-1));
+    height: calc(var(--control-height) - var(--ruled-spacing, var(--space-1)));
   }
 }
 
@@ -211,7 +233,8 @@
 
 .fingerprint {
   display: grid;
-  gap: 6px;
+  gap: var(--space-2);
+  margin-bottom: var(--space-5);
 }
 
 .fingerprintLabel {
@@ -237,7 +260,7 @@
 
 .instance {
   display: grid;
-  gap: var(--space-1);
+  gap: var(--space-3);
   min-width: 0;
 }
 
@@ -276,14 +299,14 @@
 .facts {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-4) var(--space-8);
+  gap: var(--space-4) var(--space-6);
   padding-top: var(--space-3);
   border-top: 1px solid var(--color-border-strong);
 }
 
 .facts > div {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
@@ -314,11 +337,11 @@
 
   .top {
     padding: var(--space-4);
+    border-bottom: 1px solid var(--color-border);
   }
 
   .body {
     align-content: start;
-    justify-items: stretch;
     padding: var(--space-6) var(--space-4);
     border-left: 0;
     background: none;
@@ -327,6 +350,7 @@
   .foot {
     align-self: auto;
     padding: var(--space-4);
+    border-top: 1px solid var(--color-border);
   }
 
   .plate {

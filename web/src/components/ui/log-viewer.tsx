@@ -8,6 +8,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { Button } from "./button"
 import { useCopy } from "./copyable"
 import { StatusDot } from "./status"
+import forms from "./forms.module.css"
 import styles from "./log-viewer.module.css"
 
 export type LogLevel = "info" | "warn" | "error" | "debug"
@@ -220,14 +221,14 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
         <span className={styles.end}>
           <label className={styles.follow}>
             <Switch
-              className={styles.switch}
+              className={forms.switch}
               checked={following}
               onCheckedChange={(checked: boolean) => {
                 if (checked) stick.scrollToBottom()
                 else stick.release()
               }}
             >
-              <SwitchThumb className={styles.thumb} />
+              <SwitchThumb className={forms.thumb} />
             </Switch>
             <span className={styles.followLabel}>Follow</span>
           </label>

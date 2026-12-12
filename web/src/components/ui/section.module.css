@@ -1,5 +1,6 @@
 .section {
   min-width: 0;
+  scroll-margin-top: var(--space-3);
 }
 
 .section + .section {
@@ -10,22 +11,35 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: var(--space-3);
+  gap: var(--space-2);
   margin-bottom: var(--space-3);
 }
 
 .title {
-  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-title);
+  font-size: var(--text-md);
   font-weight: var(--weight-semibold);
+  line-height: var(--leading-md);
+}
+
+.section[data-layout="aside"] .title,
+:global([data-canvas-panel]) .title {
+  font-size: var(--text-sm);
   line-height: var(--leading-sm);
+  letter-spacing: normal;
 }
 
 .description {
-  color: var(--color-text-3);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  overflow-wrap: anywhere;
 }
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: var(--space-2);
   margin-left: auto;
@@ -37,8 +51,8 @@
 
 .section[data-layout="aside"] {
   display: grid;
-  grid-template-columns: 15rem minmax(0, 1fr);
-  column-gap: var(--space-8);
+  grid-template-columns: min(32%, 15rem) minmax(0, 1fr);
+  column-gap: var(--space-6);
   padding: var(--space-5) 0;
   border-top: 1px solid var(--color-border);
 }
@@ -72,6 +86,7 @@
 
 .section[data-layout="aside"] .description {
   display: block;
+  font-size: var(--text-sm);
   max-width: 32ch;
   margin-top: var(--space-1);
   color: var(--color-text-2);
@@ -84,6 +99,18 @@
 
 /* Stacked, the line runs the full width like the controls under it. */
 @media (max-width: 56.25rem) {
+  .section[data-layout="aside"] {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--space-4);
+  }
+
+  .section[data-layout="aside"] .description {
+    max-width: none;
+  }
+}
+
+/* A settings column can be narrow even on a laptop with both navigation lists open. */
+@container settings (max-width: 36rem) {
   .section[data-layout="aside"] {
     grid-template-columns: minmax(0, 1fr);
     row-gap: var(--space-4);

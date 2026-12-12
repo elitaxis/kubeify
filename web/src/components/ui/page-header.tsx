@@ -16,7 +16,7 @@ export interface PageHeaderProps {
   title: string
   description?: ReactNode
   trail?: readonly TrailItem[]
-  // The last breadcrumb, when it should be shorter than the title ("#1483" for "Deploy #1483").
+  // Explicit label for the top bar, even on a page without a trail.
   crumb?: string
   status?: ReactNode
   meta?: ReactNode
@@ -65,7 +65,7 @@ export function PageHeader({ title, description, trail, crumb, status, meta, act
       </ol>
     </nav>
   ) : (
-    <div className={styles.crumbs} aria-hidden="true">
+    <div className={styles.crumbs} aria-hidden={crumb ? undefined : true}>
       <span className={styles.current}>{crumb ?? title}</span>
     </div>
   )

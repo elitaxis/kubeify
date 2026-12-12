@@ -959,9 +959,10 @@ pub fn parse_cp_static(text: &str) -> (u16, bool) {
     (port, proxy)
 }
 
-/// Finds the installer's Traefik (labels `dev.kubeify.managed=true`,
-/// `dev.kubeify.component=traefik`). `None` on other servers.
-pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
+/// The installer's proxy, distinct from the per-server workload edge.
+pub(crate) async fn installer_traefik(
+    docker: &Docker,
+) -> Option<bollard::models::ContainerInspectResponse> {
     let filters = HashMap::from([(
         "label".to_owned(),
         vec![
@@ -977,15 +978,20 @@ pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
         }))
         .await
         .ok()?;
-    let c = list.into_iter().next()?;
-    let id = c.id?;
-    let info = docker
+    let id = list.into_iter().next()?.id?;
+    docker
         .inspect_container(
             &id,
             None::<bollard::query_parameters::InspectContainerOptions>,
         )
         .await
-        .ok()?;
+        .ok()
+}
+
+/// Finds the installer's Traefik (labels `dev.kubeify.managed=true`,
+/// `dev.kubeify.component=traefik`). `None` on other servers.
+pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
+    let info = installer_traefik(docker).await?;
     let prefix = info
         .config
         .as_ref()

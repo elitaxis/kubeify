@@ -15,6 +15,7 @@ pub mod auth_admin;
 pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod chat;
 pub mod cloudflare;
 pub mod cloudflare_dns;
 pub mod clusters;
@@ -88,6 +89,7 @@ use crate::state::AppState;
     tags(
         (name = "system", description = "Health, readiness, version and API metadata."),
         (name = "auth", description = "First-admin setup, sign-in (password, second factor, passkeys, OAuth/OIDC), sign-up, email verification, password reset, the current session."),
+        (name = "chat", description = "AI chat using personal provider settings. Requires a browser session. Only the owner can add messages to an organization thread."),
         (name = "account", description = "The signed-in user's profile, password, two-factor, passkeys, linked identities, sessions and API tokens."),
         (name = "me", description = "The caller's effective permissions and the permission catalogue."),
         (name = "orgs", description = "Organizations."),
@@ -191,6 +193,9 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
 fn account_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
+        .routes(routes!(chat::get_settings, chat::save_settings))
+        .routes(routes!(chat::list_chats, chat::send_message))
+        .routes(routes!(chat::get_chat))
         .routes(routes!(account::get_account, account::update_account))
         .routes(routes!(account::send_my_verification))
         .routes(routes!(account::change_password))
@@ -975,6 +980,9 @@ mod tests {
             "/api/v1/jobs/{id}/events",
             "/api/v1/dev/jobs/demo",
             "/api/v1/me/permissions",
+            "/api/v1/account/ai",
+            "/api/v1/orgs/{org_id}/chats",
+            "/api/v1/orgs/{org_id}/chats/{id}",
             "/api/v1/permissions",
             "/api/v1/orgs",
             "/api/v1/orgs/{org_id}",

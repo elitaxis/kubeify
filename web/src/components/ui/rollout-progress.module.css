@@ -47,7 +47,7 @@
 }
 
 .phase[data-state="current"] {
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-semibold);
 }
 
 .phase[data-state="waiting"] {

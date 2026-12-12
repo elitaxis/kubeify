@@ -350,6 +350,9 @@ pub struct Grant {
     pub code_challenge: String,
     /// Overrides the nonce in the ID token (tests a mismatch).
     pub nonce_override: Option<String>,
+    /// The authorization request's `redirect_uri`: the token request must
+    /// repeat it (RFC 6749 §4.1.3).
+    pub redirect_uri: Option<String>,
 }
 
 #[derive(Clone)]
@@ -365,6 +368,9 @@ pub struct MockIdp {
     pub token_gate: Arc<tokio::sync::RwLock<()>>,
     /// Token requests received (before passing the gate).
     pub token_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `redirect_uri` of every token request that matched its
+    /// authorization request.
+    pub token_redirect_uris: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockIdp {
@@ -387,6 +393,7 @@ impl MockIdp {
             github_emails: Arc::new(Mutex::new(json!([]))),
             token_gate: Arc::default(),
             token_requests: Arc::default(),
+            token_redirect_uris: Arc::default(),
         };
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -431,6 +438,7 @@ impl MockIdp {
                 claims,
                 code_challenge: q["code_challenge"].clone(),
                 nonce_override,
+                redirect_uri: q.get("redirect_uri").cloned(),
             },
         );
         (code, q["state"].clone())
@@ -495,6 +503,15 @@ async fn token(
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_grant", "error_description": "PKCE"})),
         );
+    }
+    if form.get("redirect_uri") != grant.redirect_uri.as_ref() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant", "error_description": "redirect_uri mismatch"})),
+        );
+    }
+    if let Some(r) = &grant.redirect_uri {
+        idp.token_redirect_uris.lock().unwrap().push(r.clone());
     }
     let access = format!("at-{}", form["code"]);
     idp.tokens

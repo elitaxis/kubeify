@@ -63,11 +63,6 @@
   white-space: nowrap;
 }
 
-/* The tag sits right after the label, never pushed to the far edge. */
-.stateCell > * {
-  margin-left: 0;
-}
-
 /* A phone has no room for both on one line: the tag stacks under the label, on its left edge. */
 @media (max-width: 30rem) {
   .stateCell {
@@ -200,32 +195,8 @@
 }
 
 .code {
-  width: 100%;
-  min-height: 14rem;
-  padding: var(--space-3);
-  border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-family: var(--font-mono);
-  font-size: var(--text-mono);
-  line-height: var(--leading-mono, 1.65);
-  resize: vertical;
-  tab-size: 2;
-}
-
-.code:hover {
-  border-color: var(--color-text-2);
-}
-
-.code:focus-visible {
-  border-color: var(--color-text);
-  outline: none;
-  box-shadow: 0 0 0 1px var(--color-text);
-}
-
-.code[aria-invalid="true"] {
-  border-color: var(--color-bad);
+  composes: codeEditor from "../../components/ui/forms.module.css";
+  --editor-height: 14rem;
 }
 
 .errors {
@@ -408,6 +379,7 @@
     "title actions window"
     "meta meta meta";
   align-items: center;
+  background: var(--color-bg-sunken);
   column-gap: var(--space-2);
   padding: var(--space-4) var(--space-4) var(--space-2) var(--panel-gutter, var(--space-5));
 }
@@ -425,14 +397,14 @@
   grid-area: title;
   display: flex;
   align-items: center;
-  gap: 0.625rem;
+  gap: var(--space-3);
   min-width: 0;
   min-height: 2rem;
   margin: 0;
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-md);
-  letter-spacing: -0.01em;
+  letter-spacing: var(--tracking-title);
 }
 
 .panelTitle > span:last-child {
@@ -450,12 +422,11 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  border: 1px solid var(--color-border);
+  width: 2rem;
+  height: 2rem;
   border-radius: var(--radius-sm);
   background: var(--color-fill-hover);
-  color: var(--color-text-2);
+  color: var(--color-text);
 }
 
 .panelIcon svg {
@@ -539,7 +510,12 @@
   }
 
   .panelActions > :not([aria-haspopup]) {
-    flex: 1 1 0;
+    flex: 1 1 auto;
+    height: auto;
+    min-height: var(--control-height);
+    padding-inline: var(--space-2);
+    white-space: normal;
+    line-height: var(--leading-sm);
     min-width: 0;
   }
 
@@ -603,10 +579,6 @@
     margin-top: var(--space-3);
   }
 
-  .panelActions > :not([aria-haspopup]) {
-    flex: 1 1 0;
-    min-width: 0;
-  }
 }
 
 /* The panel's Deployments tab: list, then the picked deploy (head, stages, log). */

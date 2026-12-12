@@ -133,7 +133,7 @@ export function DataTable<T>({
     const table = wrap?.querySelector("table")
     if (!wrap || !table) return
     const mark = () => {
-      const overflow = table.offsetWidth > wrap.clientWidth + 1
+      const overflow = wrap.scrollWidth > wrap.clientWidth + 1
       wrap.toggleAttribute("data-overflow", overflow)
       wrap.toggleAttribute("data-scrolled", overflow && wrap.scrollLeft > 0)
       if (overflow) wrap.style.setProperty("--table-width", `${table.offsetWidth}px`)

@@ -213,7 +213,7 @@ pub async fn check_passkey(
         return Ok(false);
     };
     let Ok(result) = rp
-        .webauthn
+        .webauthn()
         .finish_passkey_authentication(credential, &pending)
     else {
         return Ok(false);
@@ -258,7 +258,7 @@ pub async fn start_passkey_assertion(
         ));
     }
     let (rcr, pending) = rp
-        .webauthn
+        .webauthn()
         .start_passkey_authentication(&keys)
         .map_err(|e| CoreError::internal(std::io::Error::other(e.to_string())))?;
     let options = serde_json::to_value(&rcr).map_err(CoreError::internal)?;

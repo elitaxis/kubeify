@@ -4,6 +4,24 @@
  */
 
 export interface paths {
+    "/api/v1/account/ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Personal settings. The API key is write-only. */
+        get: operations["getChatSettings"];
+        /** Set a provider and model. Changing destination discards the old key. */
+        put: operations["saveChatSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/email/resend": {
         parameters: {
             query?: never;
@@ -4519,6 +4537,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists up to 100 recent personal and 100 recent team chats, subject to read access. */
+        get: operations["listChats"];
+        put?: never;
+        /** Starts or continues the signed-in user's chat. Provider errors leave it unchanged. */
+        post: operations["sendChatMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/chats/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads a thread only if the caller can still read all data used to answer it. */
+        get: operations["getChat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/cloudflare-connections": {
         parameters: {
             query?: never;
@@ -8376,6 +8429,65 @@ export interface components {
             role_id: string;
         };
         /**
+         * @description The dashboard asks for confirmation and uses the ordinary resource API,
+         *     which re-checks access, freezes, approvals and audit requirements.
+         */
+        ChatAction: {
+            operation: components["schemas"]["ChatOperation"];
+            /** Format: uuid */
+            resource_id: string;
+            resource_name: string;
+        };
+        ChatList: {
+            chats: components["schemas"]["ChatSummary"][];
+        };
+        ChatMessage: {
+            action?: components["schemas"]["ChatAction"] | null;
+            content: string;
+            /** Format: date-time */
+            created_at: string;
+            role: components["schemas"]["ChatRole"];
+        };
+        /** @enum {string} */
+        ChatOperation: "restart" | "start" | "stop" | "deploy";
+        /** @enum {string} */
+        ChatProvider: "openrouter" | "openai_compatible";
+        /** @enum {string} */
+        ChatRole: "user" | "assistant";
+        ChatSettings: {
+            base_url?: string | null;
+            has_api_key: boolean;
+            model: string;
+            provider: components["schemas"]["ChatProvider"];
+        };
+        ChatSettingsInput: {
+            /**
+             * Format: password
+             * @description Leave unset to preserve the key at the same endpoint.
+             */
+            api_key?: string | null;
+            /** @description Compatible provider's base URL including any /v1 prefix. */
+            base_url?: string | null;
+            clear_api_key?: boolean;
+            model: string;
+            provider: components["schemas"]["ChatProvider"];
+        };
+        ChatSummary: {
+            /** Format: uuid */
+            id: string;
+            mine: boolean;
+            /** Format: uuid */
+            owner_id: string;
+            owner_name: string;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        ChatThread: {
+            chat: components["schemas"]["ChatSummary"];
+            messages: components["schemas"]["ChatMessage"][];
+        };
+        /**
          * @description Outcome of one readiness check.
          * @enum {string}
          */
@@ -9599,8 +9711,8 @@ export interface components {
              */
             role_id: string;
             /**
-             * @description Email the invite (default true; needs a mail provider and
-             *     `server.public_base_url`).
+             * @description Email the invite (default true; needs a mail provider and a public
+             *     URL: the panel domain or `server.public_base_url`).
              */
             send_email?: boolean;
         };
@@ -9761,8 +9873,8 @@ export interface components {
         /** @description A newly created invite. `token` and `accept_url` are shown only once. */
         CreatedInvite: {
             /**
-             * @description Acceptance link (`{public_base_url}/invite#token=...`), when
-             *     `server.public_base_url` is set.
+             * @description Acceptance link (`{public URL}/invite#token=...`; the panel domain
+             *     once one is set, else `server.public_base_url`), when there is one.
              */
             accept_url?: string | null;
             /** @description Whether an invitation email was queued. */
@@ -15821,8 +15933,9 @@ export interface components {
             /** @description Button label. */
             name: string;
             /**
-             * @description Register this redirect (callback) URI at the provider. Absent
-             *     until `server.public_base_url` is set.
+             * @description Register this redirect (callback) URI at the provider: on the panel
+             *     domain (`https://<panel>/...`) once one is set, else on
+             *     `server.public_base_url`. Absent without either.
              */
             redirect_uri?: string | null;
             /** @description Kind-specific settings (empty when `settings_unreadable`). */
@@ -17466,6 +17579,14 @@ export interface components {
              */
             verified: boolean;
         };
+        SendChatMessage: {
+            /**
+             * Format: uuid
+             * @description Omit to start a new thread.
+             */
+            chat_id?: string | null;
+            content: string;
+        };
         /** @description A managed server. */
         Server: {
             /** @description Agent version. */
@@ -18767,7 +18888,7 @@ export interface components {
             changelog_url?: string | null;
             /**
              * @description `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`,
-             *     `wireguard`, `tailscale`, `agent`.
+             *     `control_plane_traefik`, `wireguard`, `tailscale`, `agent`.
              */
             component: string;
             /** @description Installed version (OS packages: none; see `packages`). */
@@ -19643,6 +19764,16 @@ export type SchemaCertificateResult = components['schemas']['CertificateResult']
 export type SchemaCertificateView = components['schemas']['CertificateView'];
 export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
+export type SchemaChatAction = components['schemas']['ChatAction'];
+export type SchemaChatList = components['schemas']['ChatList'];
+export type SchemaChatMessage = components['schemas']['ChatMessage'];
+export type SchemaChatOperation = components['schemas']['ChatOperation'];
+export type SchemaChatProvider = components['schemas']['ChatProvider'];
+export type SchemaChatRole = components['schemas']['ChatRole'];
+export type SchemaChatSettings = components['schemas']['ChatSettings'];
+export type SchemaChatSettingsInput = components['schemas']['ChatSettingsInput'];
+export type SchemaChatSummary = components['schemas']['ChatSummary'];
+export type SchemaChatThread = components['schemas']['ChatThread'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
 export type SchemaCloudflareAccount = components['schemas']['CloudflareAccount'];
@@ -20126,6 +20257,7 @@ export type SchemaSelfBackupProblem = components['schemas']['SelfBackupProblem']
 export type SchemaSelfBackupRetention = components['schemas']['SelfBackupRetention'];
 export type SchemaSelfBackupSettingsView = components['schemas']['SelfBackupSettingsView'];
 export type SchemaSelfBackupView = components['schemas']['SelfBackupView'];
+export type SchemaSendChatMessage = components['schemas']['SendChatMessage'];
 export type SchemaServer = components['schemas']['Server'];
 export type SchemaServerClusterView = components['schemas']['ServerClusterView'];
 export type SchemaServerContainerView = components['schemas']['ServerContainerView'];
@@ -20252,6 +20384,59 @@ export type SchemaWouldPublishItem = components['schemas']['WouldPublishItem'];
 export type SchemaWwwRedirect = components['schemas']['WwwRedirect'];
 export type $defs = Record<string, never>;
 export interface operations {
+    getChatSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current settings, or defaults when unset. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSettings"];
+                };
+            };
+        };
+    };
+    saveChatSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description Saved settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSettings"];
+                };
+            };
+            /** @description Invalid provider, model or key. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     resendVerification: {
         parameters: {
             query?: never;
@@ -20480,6 +20665,8 @@ export interface operations {
                 state?: string;
                 /** @description Provider error. */
                 error?: string;
+                /** @description The provider's explanation of the error (logged for administrators, never shown). */
+                error_description?: string;
             };
             header?: never;
             path: {
@@ -32112,6 +32299,135 @@ export interface operations {
             };
             /** @description Invalid chain, key or names. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listChats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Chat summaries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatList"];
+                };
+            };
+        };
+    };
+    sendChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendChatMessage"];
+            };
+        };
+        responses: {
+            /** @description Updated thread. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatThread"];
+                };
+            };
+            /** @description Another user's chat is read-only. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or inaccessible chat. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Concurrent modification or full transcript. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid message or missing configuration. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Provider unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+                /** @description Chat ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Transcript. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatThread"];
+                };
+            };
+            /** @description Unknown or inaccessible chat. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

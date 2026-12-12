@@ -17,7 +17,7 @@ import styles from "./shell.module.css"
 
 const CHORD_MS = 1500
 
-// Only shortcuts that work are registered: G then O/P/S/B/comma always; [ to collapse or expand the sidebar (not
+// Only shortcuts that work are registered: G then O/P/S/B/C/comma always; [ to collapse or expand the sidebar (not
 // on phones, which have none); A while the indicator shows; V while the page has a Canvas/Table switch (not on
 // phones, where there's only the list).
 export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {

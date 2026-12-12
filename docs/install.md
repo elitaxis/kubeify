@@ -767,9 +767,24 @@ name with a trusted certificate:
    The port then answers 403 for the dashboard; it keeps carrying the
    agents' join endpoint, and `/api/v1/ready` for `kubeify status`.
 
-Set `server.public_base_url` (re-run `kubeify install --host
-kubeify.example.com`) so emails, OAuth callbacks and GitHub webhooks use the
-panel domain.
+Once a panel domain is saved (not while it is only *pending*), the links
+Kubeify builds use `https://<panel domain>` with no port, whether or not
+the bootstrap port is still open: sign-in provider redirect URIs, invite
+and password-reset links, notification links and GitHub commit-status and
+preview-comment links. Every server instance picks the change up without a
+restart. **Sign-in providers:** register the new redirect URI (shown on
+the provider's settings page) at the provider when you set or change the
+panel domain; sign-ins started before the change still finish on the old
+one. Sign-in from the bootstrap address keeps working only while it has
+the same host name as the panel domain (the browser-binding cookie is per
+host).
+
+GitHub Apps already created keep the webhook URL registered at GitHub
+(built from `server.public_base_url`, the bootstrap URL by default); new
+apps also use `server.public_base_url`. To move webhooks to the panel
+domain, set `server.public_base_url` to it (re-run `kubeify install --host
+kubeify.example.com`) before creating the app, or change the app's webhook
+URL at GitHub.
 
 **Changing the panel domain** while the bootstrap port is disabled: the new
 name does not replace the current one until it works. Saving it keeps it as
@@ -1387,6 +1402,26 @@ log): remove them in Cloudflare's dashboard, which keeps billing them
 until then. With Authenticated Origin Pulls on, Cloudflare presents its
 client certificate for customer domains too and the servers require it
 for them like for the origin domain.
+
+## Choosing an AI provider
+
+Open **AI chat → Model settings** and enter the model ID your provider
+accepts. OpenRouter requires your own API key. For an OpenAI-compatible
+provider, enter the base URL including the version path, for example
+`https://api.example.com/v1`. Kubeify appends `/chat/completions`.
+Choose a model with function calling for live resource and server queries.
+
+The control plane connects to public HTTPS providers by default. To use
+a private service, set `server.trusted_ai_base_url` in the server config
+or `KUBEIFY_SERVER_TRUSTED_AI_BASE_URL` in its environment and restart
+each control-plane instance. Use the exact base URL as reached from the
+server container. All users can select that service. Prefer HTTPS because
+HTTP sends prompts and any provider key in clear text. The setting allows
+only that URL, with no redirects. Link-local and cloud metadata addresses
+remain blocked.
+
+Read [AI chat privacy and permissions](security.md#ai-chat) before sending
+organization data to a provider.
 
 ## Connecting GitHub
 

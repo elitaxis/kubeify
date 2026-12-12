@@ -59,6 +59,8 @@ pub struct Inner {
     /// daily-fetched list, else the built-in one), kept current by
     /// `crate::cloudflare::ranges::listen`.
     pub cloudflare_ranges: crate::cloudflare::ranges::Cache,
+    /// The dashboard's effective public URL (follows the panel domain).
+    pub public_url: crate::public_url::PublicUrl,
     migrations_ok: AtomicBool,
 }
 
@@ -82,8 +84,10 @@ impl AppState {
     ) -> Self {
         let cloudflare_trust = crate::http::rate_limit::CloudflareTrust::default();
         let auth = Auth::new(&config, metrics.clone(), cloudflare_trust.clone());
+        let public_url = crate::public_url::PublicUrl::new(&config);
         Self(Arc::new(Inner {
             auth,
+            public_url,
             config,
             queue: JobQueue::new(pool.clone()),
             pool,
@@ -113,6 +117,14 @@ impl AppState {
     #[must_use]
     pub fn migrations_verified(&self) -> bool {
         self.migrations_ok.load(Ordering::Relaxed)
+    }
+
+    /// The dashboard's effective public URL (no trailing `/`): the active
+    /// panel domain's, else `server.public_base_url` (see
+    /// [`crate::public_url`]). For absolute links users follow.
+    #[must_use]
+    pub fn public_base_url(&self) -> Option<String> {
+        self.public_url.base()
     }
 
     /// Records that migrations are applied.

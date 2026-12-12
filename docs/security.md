@@ -716,6 +716,35 @@ scope level for each permission. Instance permissions: `instance:settings`,
 `instance:keys`. Setting an environment's `protected` flag needs
 `settings:manage` (so a Maintainer cannot unprotect production).
 
+## AI chat
+
+Chat is opt-in through personal model settings. Each provider key is
+encrypted with the instance data key and bound to the account, provider
+and base URL. The API returns only whether a key exists. The control
+plane forwards no browser cookies or Kubeify tokens to the provider.
+It pins connections to checked addresses, disables proxies and redirects,
+and caps the response and number of tool calls. An operator can approve
+[one private base URL](install.md#choosing-an-ai-provider).
+
+Messages and validated action proposals are stored in Postgres as shared
+organization records. Keep secrets out of messages. When you send a
+message, the provider you currently selected gets that text and up to six
+prior turns, including when you change providers. A model requesting live
+data receives only authorized resource names, IDs, status and available
+operations or server names, availability and update counts. Tools exclude
+logs, configuration and credentials. Only the conversation, validated
+proposals and the access requirements for tool data are retained. Model
+replies can repeat what the tools returned. The audit log records settings
+changes and message sends without transcripts or keys.
+
+The server reloads the session and roles after provider calls. Only the
+author can continue a thread. Other readers need `member:read` at org
+scope. Access to thread titles and messages also depends on current read
+permission for every resource and the server pool consulted through tools,
+including for the author. Models cannot execute changes. The dashboard
+asks the author to review a proposal and uses the normal resource endpoint
+with its permission checks, audit and deploy controls.
+
 ## Audit log (Phase 1)
 
 - **What**: every successful mutation through the API, every secret
@@ -1173,9 +1202,12 @@ decides. Everything below produces that identity.
   same step.
 - **Passkeys** (`webauthn-rs`): RP ID = `auth.webauthn_rp_id` or the host of
   `server.public_base_url` (D8); origins = that URL plus
-  `auth.webauthn_origins`, any port. WebAuthn needs a domain: on a bare-IP
-  bootstrap URL passkeys report `passkeys_unavailable` until a domain is
-  configured. User verification is required, so a passkey is
+  `auth.webauthn_origins`, any port, plus the active panel domain's origin
+  when its host is the RP ID or below it (followed at run time). The RP ID
+  never follows the panel domain (registered passkeys are bound to it).
+  WebAuthn needs a domain: on a bare-IP bootstrap URL passkeys report
+  `passkeys_unavailable` until `auth.webauthn_rp_id` (or a domain-name
+  `server.public_base_url`) is configured. User verification is required, so a passkey is
   multi-factor: passkey-only sign-in with discoverable credentials needs no
   further step. Registering a passkey needs re-authentication (as for
   TOTP) and mails a "new sign-in method added" notice. Multiple passkeys
@@ -1194,8 +1226,15 @@ decides. Everything below produces that identity.
 - Every flow: authorization code + **PKCE S256**, random `state` (stored
   hashed, single use, 10 minutes), OIDC **nonce**, and a browser-binding
   cookie (`__Host-kubeify_oauth`, 10 minutes) checked on the callback, so a
-  callback URL replayed in another browser fails. ID tokens are verified by
-  `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
+  callback URL replayed in another browser fails. The redirect URI (on
+  the panel domain once one is set) is stored with the flow, so the token
+  exchange repeats the one the authorization request sent even if the
+  panel domain changed in between. A provider `error` /
+  `error_description` (once the flow state checks out) is logged at
+  `warn` with the provider slug (control and bidi characters removed,
+  length capped) and never reflected into the page: the dashboard only
+  says the provider refused or cancelled the sign-in. ID tokens are
+  verified by `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
   RS/PS/ES/EdDSA algorithms). Provider URLs must be `https` (`http` only to
   loopback); the provider HTTP client follows no redirects and reads at
   most 1 MiB. Discovery is done by hand so that the endpoints a discovery
@@ -3818,7 +3857,8 @@ Verification example: `docs/api.md` (Webhook payloads).
 per channel: Slack `&<>` (no `<!channel>` or forged links), Discord
 Markdown plus a word joiner after `@` and `allowed_mentions: {parse: []}`,
 Telegram MarkdownV2, email HTML-escaped (subject without line breaks).
-Links are only `server.public_base_url` + a dashboard path.
+Links are only the dashboard's public URL (the panel domain once one is
+set, else `server.public_base_url`) + a dashboard path.
 
 **Abuse.** Per-channel rate limits (reserved under a lock, so they hold
 across workers and instances; a delivery on its final attempt is sent

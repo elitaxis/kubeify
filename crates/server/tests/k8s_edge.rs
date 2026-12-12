@@ -1209,6 +1209,12 @@ async fn cluster_http01_certificates_delivered_as_secrets() {
             ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
             ("KUBEIFY_DEPLOY_ROLLOUT_TIMEOUT", "180s"),
             ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+            // Every step below (route registered, Secret delivered,
+            // TLSStore, re-delivery, pruning) waits for the next `k8s`
+            // leader pass: six 60 s passes were most of this test's time.
+            // Still long enough for Traefik to load the HTTP-01 route
+            // before the pass that registers the names.
+            ("KUBEIFY_CLUSTERS_RECONCILE_INTERVAL", "10s"),
             (
                 "KUBEIFY_CERTS_ACME_DIRECTORY_URL",
                 &format!("https://127.0.0.1:{acme_port}/dir"),
@@ -1465,6 +1471,27 @@ async fn cluster_http01_certificates_delivered_as_secrets() {
         .unwrap()
         .parse()
         .unwrap();
+    // Object names carry only the first 8 hex digits of a domain's ID
+    // (`k8s::labels::short_id`): for a UUIDv7 the top of its millisecond
+    // timestamp, shared by IDs made within the same ~65.5 s. Two domains of
+    // one resource made that close render two IngressRoutes under one name
+    // and every pass fails to apply them (a known bug). With 10 s passes
+    // this test gets here within that window, so the second domain waits
+    // for the next one (1 s of margin).
+    let window = |id: &str| u64::from_str_radix(&id.replace('-', "")[..12], 16).unwrap() >> 16;
+    let first_window = window(&dom_id);
+    wait_for(
+        "the next domain ID window",
+        Duration::from_secs(70),
+        || async {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            (u64::try_from(now_ms).unwrap() - 1_000) >> 16 > first_window
+        },
+    )
+    .await;
     expect(
         &api.post(
             &format!("/api/v1/resources/{rid}/domains"),
