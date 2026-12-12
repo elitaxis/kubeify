@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM custom_hostname_full_rules WHERE zone_id = $1 AND connection_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3974a0a27b90ebcb9fe61e9447d24d4ca0c89063430483df8562b2cefe709193"
+}

@@ -109,10 +109,18 @@ pub struct Inner {
     /// Custom hostname creates still to "lose" their answer: created, but
     /// answered with a 500.
     pub lose_create_answers: u32,
-    /// `/probe/{host}` answers 526 for an active custom hostname whose
-    /// effective SSL mode is Full (strict) (Cloudflare checking the origin
-    /// certificate against the customer's `Host` with a custom origin).
+    /// `/probe/{host}/…` answers Cloudflare's own 526 for an active custom
+    /// hostname whose effective SSL mode is Full (strict) (Cloudflare
+    /// checking the origin certificate against the customer's `Host` with
+    /// a custom origin).
     pub strict_checks_host: bool,
+    /// Where `/probe/{host}/…` sends the request when it "reaches the
+    /// origin" (the Kubeify server under test: `http://addr`); `None`:
+    /// answers `200 probe` (an origin that is not Kubeify's route).
+    pub origin: Option<String>,
+    /// Host names whose probes answer an application's own 526 (with
+    /// `cf-ray`, but not Cloudflare's structured error).
+    pub app_526: BTreeSet<String>,
     next_id: u64,
 }
 
@@ -240,7 +248,7 @@ impl MockCloudflare {
         let id = format!("ext-ch{:04}", i.next_id);
         let h = json!({"id": id, "zone_id": zone, "hostname": host, "status": "active",
             "ssl": {"id": format!("ssl-{id}"), "status": "active", "method": "http", "type": "dv",
-                    "validation_records": []},
+                    "settings": {"min_tls_version": "1.2"}, "validation_records": []},
             "custom_origin_server": origin, "custom_origin_sni": null,
             "verification_errors": [], "created_at": created_at});
         i.custom_hostnames.insert(id.clone(), h);
@@ -271,6 +279,17 @@ impl MockCloudflare {
             .values()
             .find(|h| h["hostname"] == hostname)
             .cloned()
+    }
+
+    /// Where probes that reach the origin go (the server under test).
+    pub fn set_origin(&self, url: &str) {
+        self.inner.lock().unwrap().origin = Some(url.to_owned());
+    }
+
+    /// Removes a zone (deleted or moved to another account): every request
+    /// for it answers 404 from now on.
+    pub fn remove_zone(&self, zone: &str) {
+        self.inner.lock().unwrap().zones.retain(|z| z.id != zone);
     }
 
     /// Enables Cloudflare for SaaS on a zone.
@@ -425,7 +444,7 @@ impl MockCloudflare {
     pub async fn serve(&self) -> String {
         let app = Router::new()
             .route("/ips", get(ips))
-            .route("/probe/{host}", get(probe))
+            .route("/probe/{host}/{*rest}", get(probe))
             .fallback(any(dispatch))
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -436,48 +455,92 @@ impl MockCloudflare {
 }
 
 /// An HTTPS request to a customer domain "through Cloudflare": answered
-/// (with `cf-ray`) only for an active custom hostname; `526` when
-/// [`Inner::strict_checks_host`] is set and the effective SSL mode is
-/// strict (the zone's mode, then each `ssl` rule naming the host, in
-/// order); else `200`.
-async fn probe(State(m): State<MockCloudflare>, Path(host): Path<String>) -> Response {
-    let mut i = m.inner.lock().unwrap();
-    i.calls.push(format!("PROBE {host}"));
-    let Some(h) = i
-        .custom_hostnames
-        .values()
-        .find(|h| h["hostname"] == host.as_str() && h["status"] == "active")
-        .cloned()
-    else {
-        return (StatusCode::NOT_FOUND, "not through Cloudflare").into_response();
-    };
-    let zone = h["zone_id"].as_str().unwrap_or_default().to_owned();
-    let mut mode = i
-        .settings
-        .get(&(zone.clone(), "ssl".to_owned()))
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "full".to_owned());
-    if let Some(rs) = i
-        .rulesets
-        .values()
-        .find(|r| r["zone_id"] == zone.as_str() && r["phase"] == "http_config_settings")
-    {
-        for r in rs["rules"].as_array().cloned().unwrap_or_default() {
-            if r["expression"]
-                .as_str()
-                .is_some_and(|e| e.contains(&format!("\"{host}\"")))
-                && let Some(m) = r["action_parameters"]["ssl"].as_str()
-            {
-                mode = m.to_owned();
+/// (with `cf-ray`) only for an active custom hostname; Cloudflare's own
+/// structured `526` when [`Inner::strict_checks_host`] is set and the
+/// effective SSL mode is strict (the zone's mode, then each `ssl` rule
+/// naming the host, in order); else passed on to [`Inner::origin`] with
+/// the customer's `Host` (the edge routing the end-to-end check's path to
+/// the control plane), or `200 probe`.
+async fn probe(
+    State(m): State<MockCloudflare>,
+    Path((host, rest)): Path<(String, String)>,
+) -> Response {
+    let (status, origin, app_526) = {
+        let mut i = m.inner.lock().unwrap();
+        i.calls.push(format!("PROBE {host}"));
+        let Some(h) = i
+            .custom_hostnames
+            .values()
+            .find(|h| h["hostname"] == host.as_str() && h["status"] == "active")
+            .cloned()
+        else {
+            return (StatusCode::NOT_FOUND, "not through Cloudflare").into_response();
+        };
+        let zone = h["zone_id"].as_str().unwrap_or_default().to_owned();
+        let mut mode = i
+            .settings
+            .get(&(zone.clone(), "ssl".to_owned()))
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "full".to_owned());
+        if let Some(rs) = i
+            .rulesets
+            .values()
+            .find(|r| r["zone_id"] == zone.as_str() && r["phase"] == "http_config_settings")
+        {
+            for r in rs["rules"].as_array().cloned().unwrap_or_default() {
+                if r["expression"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(&format!("\"{host}\"")))
+                    && let Some(m) = r["action_parameters"]["ssl"].as_str()
+                {
+                    mode = m.to_owned();
+                }
             }
         }
-    }
-    let status = if i.strict_checks_host && mode == "strict" {
-        StatusCode::from_u16(526).unwrap()
-    } else {
-        StatusCode::OK
+        let strict = i.strict_checks_host && mode == "strict";
+        (strict, i.origin.clone(), i.app_526.contains(&host))
     };
-    (status, [("cf-ray", "mock-ray")], "probe").into_response()
+    if status {
+        return (
+            StatusCode::from_u16(526).unwrap(),
+            [("cf-ray", "mock-ray"), ("content-type", "application/problem+json")],
+            json!({"type": "https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-526/",
+                   "title": "Error 526: Invalid SSL certificate", "status": 526,
+                   "error_code": 526, "error_name": "invalid_ssl_certificate",
+                   "cloudflare_error": true, "ray_id": "mock-ray"})
+            .to_string(),
+        )
+            .into_response();
+    }
+    if app_526 {
+        return (
+            StatusCode::from_u16(526).unwrap(),
+            [("cf-ray", "mock-ray")],
+            "the app's own 526",
+        )
+            .into_response();
+    }
+    let Some(origin) = origin else {
+        return (StatusCode::OK, [("cf-ray", "mock-ray")], "probe").into_response();
+    };
+    let resp = reqwest::Client::new()
+        .get(format!("{origin}/{rest}"))
+        .header("host", &host)
+        .send()
+        .await;
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            (status, [("cf-ray", "mock-ray")], body).into_response()
+        }
+        Err(_) => (
+            StatusCode::from_u16(522).unwrap(),
+            [("cf-ray", "mock-ray")],
+            json!({"cloudflare_error": true, "error_code": 522}).to_string(),
+        )
+            .into_response(),
+    }
 }
 
 async fn ips(State(m): State<MockCloudflare>) -> Response {
@@ -970,6 +1033,7 @@ async fn dispatch(
                     let id = next_id(&mut i, "ch");
                     let h = json!({"id": id, "zone_id": zone, "hostname": host, "status": "pending",
                         "ssl": {"id": format!("ssl-{id}"), "status": "pending_validation", "method": body["ssl"]["method"], "type": "dv",
+                                "settings": body["ssl"]["settings"],
                                 "validation_records": [{"txt_name": format!("_acme-challenge.{host}"), "txt_value": "tok"}]},
                         "ownership_verification": {"type": "txt", "name": format!("_cf-custom-hostname.{host}"), "value": "own"},
                         "custom_origin_server": body["custom_origin_server"], "custom_origin_sni": body["custom_origin_sni"],

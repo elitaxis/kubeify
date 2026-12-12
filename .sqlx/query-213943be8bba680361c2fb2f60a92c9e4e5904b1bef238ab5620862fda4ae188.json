@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET create_answer_at = now()\n           WHERE id = $1 AND op_token = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "213943be8bba680361c2fb2f60a92c9e4e5904b1bef238ab5620862fda4ae188"
+}

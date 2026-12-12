@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM custom_hostnames WHERE org_id = $1) AS \"hostnames!\",\n                  (SELECT count(*) FROM cloudflare_saas_zones z\n                   JOIN cloudflare_connections c ON c.id = z.connection_id\n                   WHERE c.org_id = $1)\n                  + (SELECT count(*) FROM custom_hostname_full_rules r\n                     JOIN cloudflare_connections c ON c.id = r.connection_id\n                     WHERE c.org_id = $1) AS \"zones!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostnames!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "zones!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "6bcd055e3aa9c8d8d933a39785d8c5f1b2f70b66c095bc99d2b49c411d366d79"
+}

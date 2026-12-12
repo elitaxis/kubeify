@@ -368,6 +368,14 @@ pub struct DeleteOrgRequest {
     /// (needs `instance:orgs`). Refused (`422`) for any other org.
     #[serde(default)]
     pub new_default_org_id: Option<Uuid>,
+    /// Delete although Kubeify cannot remove the organization's customer
+    /// domains at Cloudflare (every removal stuck: the token is refused,
+    /// the zone is no longer in the account, or failing for more than a
+    /// day): they stay at Cloudflare, which keeps billing them, together
+    /// with the customer domains setup and SSL Full rules of its
+    /// connections' zones (listed in the audit entry; review round 2).
+    #[serde(default)]
+    pub leave_at_cloudflare: bool,
 }
 
 /// Deletes an organization and everything in it (`org:delete`, owners
@@ -513,6 +521,39 @@ pub async fn delete_org(
     let dns_objects = kubeify_db::cloudflare_dns::org_has_objects(m.conn(), org.id).await?;
     let (hostnames, zones) =
         kubeify_db::custom_hostnames::left_for_org(&mut *m.conn(), org.id).await?;
+    // Customer domains whose removal cannot succeed (stuck) may be left at
+    // Cloudflare explicitly (Opus M-c): listed, audited, with the setup of
+    // the org's connections' zones.
+    let left = kubeify_db::custom_hostnames::leftovers_of_org(&mut *m.conn(), org.id).await?;
+    let stuck = left.iter().all(|l| l.stuck);
+    let leave_saas = req.leave_at_cloudflare && stuck && !dns_objects;
+    let mut left_saas = serde_json::Value::Null;
+    if leave_saas && (hostnames > 0 || zones > 0) {
+        let saas_zones =
+            kubeify_db::custom_hostnames::org_saas_zones(&mut *m.conn(), org.id).await?;
+        let rules = kubeify_db::custom_hostnames::org_full_rules(&mut *m.conn(), org.id).await?;
+        let ids: Vec<Uuid> = left.iter().map(|l| l.id).collect();
+        kubeify_db::custom_hostnames::forget_rows(&mut *m.conn(), &ids).await?;
+        for (zone, _, conn) in &rules {
+            kubeify_db::custom_hostnames::delete_full_rule(&mut *m.conn(), zone, *conn).await?;
+        }
+        for (zone, _, _) in &saas_zones {
+            kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), zone).await?;
+        }
+        left_saas = serde_json::json!({
+            "custom_hostnames": left.iter().map(|l| serde_json::json!({
+                "hostname": l.hostname, "zone_id": l.zone_id,
+                "cloudflare_id": l.cf_id, "last_error": l.last_error,
+            })).collect::<Vec<_>>(),
+            "customer_domain_zones": saas_zones.iter().map(|(_, n, _)| n).collect::<Vec<_>>(),
+            "customer_domain_ssl_rules": rules.iter().map(|(_, n, _)| n).collect::<Vec<_>>(),
+        });
+    }
+    let (hostnames, zones) = if leave_saas {
+        (0, 0)
+    } else {
+        (hostnames, zones)
+    };
     if dns_objects || hostnames > 0 || zones > 0 {
         crate::cloudflare::dns::changed(&state);
         crate::cloudflare::saas::wake();
@@ -521,15 +562,25 @@ pub async fn delete_org(
             parts.push("DNS records, SSL rules and certificates".to_owned());
         }
         if hostnames > 0 {
-            parts.push(format!("{hostnames} customer domain(s)"));
+            let names: Vec<&str> = left.iter().take(5).map(|l| l.hostname.as_str()).collect();
+            parts.push(format!(
+                "{hostnames} customer domain(s) ({}{})",
+                names.join(", "),
+                if left.len() > 5 { ", …" } else { "" }
+            ));
         }
         if zones > 0 {
             parts.push(format!("the customer domains setup of {zones} zone(s)"));
         }
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "Kubeify is still removing this organization's {} at Cloudflare; try again in a minute",
-                parts.join(", ")
+                "Kubeify is still removing this organization's {} at Cloudflare; try again in a minute{}",
+                parts.join(", "),
+                if hostnames > 0 && stuck && !left.is_empty() {
+                    ". The customer domains' removal cannot succeed as things stand (the token is refused, the zone is gone, or it has failed for more than a day): delete anyway with leave_at_cloudflare to leave them at Cloudflare, which keeps billing them until you remove them in its dashboard"
+                } else {
+                    ""
+                }
             )),
             "cloudflare_cleanup",
         ));
@@ -546,13 +597,15 @@ pub async fn delete_org(
     // Recorded in the instance log: the org's own log is no longer
     // reachable through the API once the org is gone (its rows stay in the
     // table until retention removes them).
-    entries.push(
-        AuditEntry::new(
-            "org.delete",
-            AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
-        )
-        .diff::<_, ()>(Some(&before), None),
-    );
+    let mut entry = AuditEntry::new(
+        "org.delete",
+        AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
+    )
+    .diff::<_, ()>(Some(&before), None);
+    if !left_saas.is_null() {
+        entry = entry.metadata(serde_json::json!({ "left_at_cloudflare": left_saas }));
+    }
+    entries.push(entry);
     m.commit_many(entries).await?;
     for id in stopping {
         let _ = crate::agents::commands::request_cancel(

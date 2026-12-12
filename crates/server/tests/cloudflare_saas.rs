@@ -218,6 +218,8 @@ async fn customer_domains_end_to_end() {
         ],
     )
     .await;
+    // Probes that reach the origin go to this server's check route.
+    m.set_origin(&format!("http://{}", s.local_addr()));
     let fallback = saas::fallback_name(
         &kubeify_db::cloudflare_dns::instance_marker(&s.state().pool)
             .await
@@ -506,12 +508,21 @@ async fn customer_domains_end_to_end() {
     assert_eq!(v["state"], "active", "{v}");
     assert_eq!(v["ssl_status"], "active");
     assert!(v["activated_at"].is_string());
-    // Active: the setup is checked end to end (an HTTPS request through
-    // Cloudflare reaches the app: the zone's Full mode works) and ready.
+    // Active: the customer domain is checked end to end (an HTTPS request
+    // through Cloudflare reaches Kubeify's route: the zone's Full mode
+    // works) and the setup is ready.
+    saas::pass(s.state()).await.unwrap();
     saas::pass(s.state()).await.unwrap();
     let v = expect(&api.get(&settings).await, 200);
     assert_eq!(v["status"], "ready", "{v}");
     assert!(m.calls().contains(&"PROBE store.alice.net".to_owned()));
+    let v = expect(
+        &api.get(&format!("/api/v1/custom-hostnames/{hid}")).await,
+        200,
+    );
+    assert_eq!(v["check"]["result"], "reached", "{v}");
+    assert!(v["check"]["verified_at"].is_string());
+    assert_eq!(v["ssl_exception"], "none");
     // Cloudflare gives up on another: a notification, once.
     m.set_hostname_status("shop.bob.net", "moved", "pending_validation");
     pass(&s).await;
@@ -1060,7 +1071,8 @@ async fn unclear_creates_are_resolved_by_proof() {
         200,
     );
     assert_eq!(v["state"], "conflict", "{v}");
-    assert!(v["errors"].to_string().contains("did not create"), "{v}");
+    assert!(v["errors"].to_string().contains("cannot prove"), "{v}");
+    assert_eq!(v["conflict"]["reason"], "unproven", "{v}");
     assert!(
         !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
             .contains(&"store.frank.net".to_owned())
@@ -1275,24 +1287,60 @@ async fn cleanup_records_outlive_connection_and_org_deletion_attempts() {
     fx.s.shutdown().await;
 }
 
-/// Decision 10 (Sol S12, Opus M4): setup stays `unverified` until an HTTPS
-/// request through Cloudflare reached the app; Cloudflare's 526 under Full
-/// (strict) gets this instance's own `ssl: full` rule for the zone's
-/// customer domains only — the zone's mode, the owner's rules and another
-/// instance's rules untouched — once, with a notification; switching off
-/// removes it.
+/// Makes every active customer domain's end-to-end check due now.
+async fn probes_due(fx: &Fixture) {
+    sqlx::query("UPDATE custom_hostnames SET probe_next_at = now() - interval '1 second' WHERE state = 'active'")
+        .execute(&fx.db.pool)
+        .await
+        .unwrap();
+}
+
+/// Moves the first Cloudflare 526 of each run 11 minutes back (the second
+/// one then counts).
+async fn age_526(fx: &Fixture) {
+    sqlx::query(
+        "UPDATE custom_hostnames SET strict_526_at = strict_526_at - interval '11 minutes'
+         WHERE strict_526_at IS NOT NULL",
+    )
+    .execute(&fx.db.pool)
+    .await
+    .unwrap();
+}
+
+async fn hostname_view(fx: &Fixture, id: &str) -> Value {
+    expect(
+        &fx.api.get(&format!("/api/v1/custom-hostnames/{id}")).await,
+        200,
+    )
+}
+
+/// Decision O of review round 2 (Opus M-a, Sol R2-10; was decision 10 of
+/// round 1): a customer domain is verified only by Kubeify's own proof
+/// through Cloudflare; Cloudflare's own structured 526 on two checks at
+/// least 10 minutes apart gets this installation's `ssl: full` rule for
+/// *that* customer domain only, through its connection — the zone's mode,
+/// the owner's rules, another installation's rules and the other customer
+/// domains untouched — once, with a notification; the owner can remove the
+/// exception (not added again by itself); switching off removes the rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strict_526_gets_a_scoped_ssl_full_rule() {
     let fx = fixture(&[]).await;
+    fx.m.set_origin(&format!("http://{}", fx.s.local_addr()));
     fx.m.set_setting(&fx.zone, "ssl", json!("strict"));
     fx.m.inner.lock().unwrap().strict_checks_host = true;
     let owner_rule = json!({"ref": "owner_rule", "expression": "(http.host eq \"blog.example.com\")",
                             "action": "set_config", "action_parameters": {"ssl": "flexible"}, "enabled": true});
     let other_instance = json!({"ref": "kubeify_saas_full_deadbeef00_0", "expression": "(http.host in {\"other.net\"})",
                                 "action": "set_config", "action_parameters": {"ssl": "full"}, "enabled": true});
+    // The owner already sets Full for one customer domain: it works under
+    // strict and never needs Kubeify's exception.
+    let owner_full = json!({"ref": "owner_full", "expression": "(http.host in {\"store.kate.net\"})",
+                            "action": "set_config", "action_parameters": {"ssl": "full"}, "enabled": true});
     fx.m.add_foreign_rule(&fx.zone, "http_config_settings", owner_rule);
     fx.m.add_foreign_rule(&fx.zone, "http_config_settings", other_instance);
-    let ours = format!("kubeify_saas_full_{}_0", fx.marker);
+    fx.m.add_foreign_rule(&fx.zone, "http_config_settings", owner_full);
+    let conn8 = fx.conn_id.replace('-', "")[24..].to_owned();
+    let ours = format!("kubeify_saas_full_{}_{conn8}_0", fx.marker);
     let rules = || fx.m.phase_rules(&fx.zone, "http_config_settings");
     let foreign_intact = |rs: &[Value]| {
         rs.iter().any(|r| {
@@ -1304,94 +1352,98 @@ async fn strict_526_gets_a_scoped_ssl_full_rule() {
                 && r["expression"] == "(http.host in {\"other.net\"})"
         })
     };
+    let notified = || async {
+        count(&fx.db, "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.custom_hostnames_ssl_full'").await
+    };
 
-    expect(
+    let jack = expect(
         &fx.api
             .post(&fx.coll(), json!({"hostname": "store.jack.net"}))
             .await,
         201,
-    );
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let kate = expect(
+        &fx.api
+            .post(&fx.coll(), json!({"hostname": "store.kate.net"}))
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let v = expect(&fx.api.get(&fx.settings()).await, 200);
     assert_eq!(v["status"], "unverified", "{v}");
     fx.m.set_hostname_status("store.jack.net", "active", "active");
-    pass(&fx.s).await; // active: the setup is due
-    pass(&fx.s).await; // the check: 526, the rule, checked again
-    let v = expect(&fx.api.get(&fx.settings()).await, 200);
-    assert_eq!(v["status"], "ready", "{v}");
-    assert!(
-        kinds(&v["problems"]).contains(&"ssl_full_rule".to_owned()),
-        "{v}"
-    );
+    fx.m.set_hostname_status("store.kate.net", "active", "active");
+    // Active: each is checked. Jack: Cloudflare's own 526, once — nothing
+    // relaxed yet (a transient cause would heal). Kate: Kubeify's proof.
+    pass(&fx.s).await;
+    let j = hostname_view(&fx, &jack).await;
+    assert_eq!(j["check"]["result"], "cloudflare_526", "{j}");
+    assert_eq!(j["ssl_exception"], "none", "{j}");
+    assert!(!rules().iter().any(|r| r["ref"] == ours.as_str()));
+    let k = hostname_view(&fx, &kate).await;
+    assert_eq!(k["check"]["result"], "reached", "{k}");
+    assert_eq!(notified().await, 0);
+    // Checked again within 10 minutes: still nothing.
+    probes_due(&fx).await;
+    pass(&fx.s).await;
+    assert!(!rules().iter().any(|r| r["ref"] == ours.as_str()));
+    // At least 10 minutes after the first: the exception, for Jack only.
+    age_526(&fx).await;
+    probes_due(&fx).await;
+    pass(&fx.s).await;
+    let j = hostname_view(&fx, &jack).await;
+    assert_eq!(j["ssl_exception"], "on", "{j}");
+    assert_eq!(hostname_view(&fx, &kate).await["ssl_exception"], "none");
     let rs = rules();
     let r = rs.iter().find(|r| r["ref"] == ours.as_str()).unwrap();
     assert_eq!(r["expression"], "(http.host in {\"store.jack.net\"})");
     assert_eq!(r["action_parameters"], json!({"ssl": "full"}));
     assert!(foreign_intact(&rs), "{rs:?}");
     assert_eq!(fx.m.setting(&fx.zone, "ssl"), json!("strict"));
-    assert_eq!(
-        count(&fx.db, "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.custom_hostnames_ssl_full'").await,
-        1
-    );
-    assert_eq!(audited(&fx.db, "custom_hostnames.ssl_full_rule").await, 1);
-
-    // A second customer domain joins the rule; checking again adds no
-    // notification.
-    expect(
-        &fx.api
-            .post(&fx.coll(), json!({"hostname": "store.kate.net"}))
-            .await,
-        201,
-    );
+    assert_eq!(notified().await, 1);
+    assert_eq!(audited(&fx.db, "custom_hostname.ssl_exception").await, 1);
+    // With the rule, Jack's next check reaches Kubeify: ready.
+    probes_due(&fx).await;
     pass(&fx.s).await;
-    let rs = rules();
-    let r = rs.iter().find(|r| r["ref"] == ours.as_str()).unwrap();
+    pass(&fx.s).await;
     assert_eq!(
-        r["expression"],
-        "(http.host in {\"store.jack.net\" \"store.kate.net\"})"
+        hostname_view(&fx, &jack).await["check"]["result"],
+        "reached"
     );
-    let v = expect(
-        &fx.api
-            .post(&format!("{}/check", fx.settings()), json!({}))
-            .await,
-        200,
-    );
+    let v = expect(&fx.api.get(&fx.settings()).await, 200);
     assert_eq!(v["status"], "ready", "{v}");
-    assert_eq!(
-        count(&fx.db, "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.custom_hostnames_ssl_full'").await,
-        1
+    let p = v["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "ssl_full_rule")
+        .cloned()
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(
+        p["message"].as_str().unwrap().contains("store.jack.net"),
+        "{p}"
+    );
+    assert!(
+        !p["message"].as_str().unwrap().contains("store.kate.net"),
+        "{p}"
     );
 
-    // A later rule of the owner setting Full (strict) for a customer
-    // domain would decide again (Configuration Rules: a later setting
-    // wins): Kubeify's `ssl: full` rule moves behind it — and behind this
-    // installation's strict rules (n78), which never name customer domains
-    // — only its position changing; then nothing moves any more, between
-    // the two kinds or passes.
+    // A later rule of the owner setting Full (strict) for Jack would decide
+    // again (Configuration Rules: a later setting wins): Kubeify's rule
+    // moves behind it — only its position changing; then nothing moves any
+    // more (another installation's rules never move it).
     let late = json!({"ref": "owner_late", "expression": "(http.host in {\"store.jack.net\"})",
                       "action": "set_config", "action_parameters": {"ssl": "strict"}, "enabled": true});
     fx.m.add_foreign_rule(&fx.zone, "http_config_settings", late);
-    let check = || async {
-        expect(
-            &fx.api
-                .post(&format!("{}/check", fx.settings()), json!({}))
-                .await,
-            200,
-        )
-    };
-    // The strict rules (n78's reconciler) and the `ssl: full` rule (the
-    // check's 526) each settle.
-    for _ in 0..2 {
-        kubeify_server::cloudflare::dns::pass(fx.s.state())
-            .await
-            .unwrap();
-        check().await;
-    }
-    let v = check().await;
-    assert_eq!(v["status"], "ready", "{v}");
-    assert!(
-        !kinds(&v["problems"]).contains(&"tls_failed".to_owned()),
-        "{v}"
-    );
+    // Jack's next check gets Cloudflare's 526 again with the exception
+    // on: the rules are read again and moved.
+    probes_due(&fx).await;
+    pass(&fx.s).await;
     let rs = rules();
     let at = |prefix: &str| {
         rs.iter()
@@ -1399,14 +1451,6 @@ async fn strict_526_gets_a_scoped_ssl_full_rule() {
     };
     let full_at = at(&ours).unwrap();
     assert!(full_at > at("owner_late").unwrap(), "{rs:?}");
-    assert_eq!(
-        rs[full_at]["expression"],
-        "(http.host in {\"store.jack.net\" \"store.kate.net\"})"
-    );
-    let strict = format!("kubeify_ssl_{}_", fx.marker);
-    if let Some(strict_at) = at(&strict) {
-        assert!(full_at > strict_at, "{rs:?}");
-    }
     assert!(foreign_intact(&rs), "{rs:?}");
     let rule_writes = || {
         fx.m.calls()
@@ -1416,14 +1460,50 @@ async fn strict_526_gets_a_scoped_ssl_full_rule() {
     };
     let before = rule_writes();
     for _ in 0..2 {
+        probes_due(&fx).await;
         pass(&fx.s).await;
-        kubeify_server::cloudflare::dns::pass(fx.s.state())
-            .await
-            .unwrap();
-        check().await;
     }
     assert_eq!(rule_writes(), before, "{:?}", fx.m.calls());
-    assert_eq!(rules(), rs);
+
+    // The owner removes Jack's exception: the rule goes, and it is not
+    // added again by itself — Cloudflare's 526 is then reported.
+    let v = expect(
+        &fx.api
+            .delete(
+                &format!("/api/v1/custom-hostnames/{jack}/ssl-exception"),
+                None,
+            )
+            .await,
+        200,
+    );
+    assert_eq!(v["ssl_exception"], "declined", "{v}");
+    pass(&fx.s).await;
+    assert!(
+        !rules().iter().any(|r| r["ref"] == ours.as_str()),
+        "{:?}",
+        rules()
+    );
+    for _ in 0..2 {
+        age_526(&fx).await;
+        probes_due(&fx).await;
+        pass(&fx.s).await;
+    }
+    let j = hostname_view(&fx, &jack).await;
+    assert_eq!(j["ssl_exception"], "declined", "{j}");
+    assert_eq!(j["check"]["result"], "cloudflare_526", "{j}");
+    assert!(!rules().iter().any(|r| r["ref"] == ours.as_str()));
+    // Allowed again (domain:manage): back.
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{jack}/ssl-exception"),
+                json!({}),
+            )
+            .await,
+        200,
+    );
+    pass(&fx.s).await;
+    assert!(rules().iter().any(|r| r["ref"] == ours.as_str()));
 
     // Off: Kubeify's rule goes, everything else stays.
     expect(&fx.api.delete(&fx.settings(), None).await, 204);
@@ -1433,6 +1513,10 @@ async fn strict_526_gets_a_scoped_ssl_full_rule() {
     assert!(!rs.iter().any(|r| r["ref"] == ours.as_str()), "{rs:?}");
     assert!(foreign_intact(&rs), "{rs:?}");
     assert_eq!(fx.m.setting(&fx.zone, "ssl"), json!("strict"));
+    assert_eq!(
+        count(&fx.db, "SELECT count(*) FROM custom_hostname_full_rules").await,
+        0
+    );
     assert!(
         !fx.m
             .calls()
@@ -1442,11 +1526,12 @@ async fn strict_526_gets_a_scoped_ssl_full_rule() {
     fx.s.shutdown().await;
 }
 
-/// Decision 10: without Config Rules → Edit, a 526 is a blocking problem
-/// naming the permission (or the zone mode Full); nothing is written.
+/// Decision O: without Config Rules → Edit, the exception is a blocking
+/// problem naming the permission; nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strict_526_without_rule_permission_is_reported() {
     let fx = fixture(&[]).await;
+    fx.m.set_origin(&format!("http://{}", fx.s.local_addr()));
     fx.m.set_setting(&fx.zone, "ssl", json!("strict"));
     fx.m.inner.lock().unwrap().strict_checks_host = true;
     let zone = fx.zone.clone();
@@ -1472,6 +1557,9 @@ async fn strict_526_without_rule_permission_is_reported() {
     );
     fx.m.set_hostname_status("store.liam.net", "active", "active");
     pass(&fx.s).await;
+    age_526(&fx).await;
+    probes_due(&fx).await;
+    pass(&fx.s).await;
     pass(&fx.s).await;
     let v = expect(&fx.api.get(&fx.settings()).await, 200);
     assert_eq!(v["status"], "action_required", "{v}");
@@ -1493,6 +1581,102 @@ async fn strict_526_without_rule_permission_is_reported() {
         "nothing written"
     );
     assert_eq!(fx.m.setting(&fx.zone, "ssl"), json!("strict"));
+    fx.s.shutdown().await;
+}
+
+/// Decision O (Opus M-a, Sol R2-10): only Kubeify's own proof verifies a
+/// customer domain (any other answer through Cloudflare — a cache, a WAF,
+/// another origin — does not), and an application's own 526 is not
+/// Cloudflare's: nothing is relaxed for it. The proof route answers only
+/// customer domains Kubeify has, never cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_to_end_check_needs_kubeifys_proof() {
+    let fx = fixture(&[]).await;
+    let mumu = expect(
+        &fx.api
+            .post(&fx.coll(), json!({"hostname": "store.mumu.net"}))
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.m.set_hostname_status("store.mumu.net", "active", "active");
+    // Cloudflare answers 200, but not with Kubeify's proof.
+    pass(&fx.s).await;
+    pass(&fx.s).await;
+    let h = hostname_view(&fx, &mumu).await;
+    assert_eq!(h["check"]["result"], "edge_error", "{h}");
+    assert!(h["check"]["verified_at"].is_null(), "{h}");
+    let v = expect(&fx.api.get(&fx.settings()).await, 200);
+    assert_eq!(v["status"], "unverified", "{v}");
+    // The app's own 526 (through Cloudflare, but not its structured
+    // error): never the exception.
+    fx.m.inner
+        .lock()
+        .unwrap()
+        .app_526
+        .insert("store.mumu.net".into());
+    for _ in 0..3 {
+        age_526(&fx).await;
+        probes_due(&fx).await;
+        pass(&fx.s).await;
+    }
+    let h = hostname_view(&fx, &mumu).await;
+    assert_eq!(h["ssl_exception"], "none", "{h}");
+    assert_eq!(h["check"]["result"], "edge_error", "{h}");
+    assert_eq!(
+        count(&fx.db, "SELECT count(*) FROM custom_hostname_full_rules").await,
+        0
+    );
+    // Kubeify's route answers: verified.
+    fx.m.inner.lock().unwrap().app_526.clear();
+    fx.m.set_origin(&format!("http://{}", fx.s.local_addr()));
+    probes_due(&fx).await;
+    pass(&fx.s).await;
+    pass(&fx.s).await;
+    let h = hostname_view(&fx, &mumu).await;
+    assert_eq!(h["check"]["result"], "reached", "{h}");
+    let v = expect(&fx.api.get(&fx.settings()).await, 200);
+    assert_eq!(v["status"], "ready", "{v}");
+    // The proof route: only customer domains Kubeify has, never cached.
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/.well-known/kubeify-origin-check/00112233445566778899aabbccddeeff",
+        fx.s.local_addr()
+    );
+    let r = http
+        .get(&url)
+        .header("host", "store.mumu.net")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let key = kubeify_db::custom_hostnames::probe_key(&fx.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.text().await.unwrap(),
+        saas::origin_check_answer(&key, "store.mumu.net", "00112233445566778899aabbccddeeff")
+    );
+    let r = http
+        .get(&url)
+        .header("host", "unknown.example.org")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = http
+        .get(format!(
+            "http://{}/.well-known/kubeify-origin-check/nope",
+            fx.s.local_addr()
+        ))
+        .header("host", "store.mumu.net")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
     fx.s.shutdown().await;
 }
 
@@ -1648,11 +1832,40 @@ async fn single_org_members_use_the_instance_connection() {
         200,
     );
     assert_eq!(v["enabled"], true, "{v}");
-    // With a second organization, the instance's token is an admin's again.
-    expect(&mapi.delete(&settings, None).await, 204);
+    let coll = format!("/api/v1/resources/{res}/custom-hostnames");
+    expect(
+        &mapi
+            .post(&coll, json!({"hostname": "store.nina.net"}))
+            .await,
+        201,
+    );
+    // With a second organization, the instance's token is an admin's again
+    // (Sol R2-5): no new customer domains through it — the existing one
+    // keeps working and is still removed through it.
     expect(
         &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
         201,
+    );
+    let r = mapi
+        .post(&coll, json!({"hostname": "store.otto.net"}))
+        .await;
+    expect(&r, 409);
+    assert_eq!(r.1["reason"], "connection_not_eligible", "{}", r.1);
+    assert!(m.hostname("store.otto.net").is_none());
+    let v = expect(
+        &mapi.post(&format!("{settings}/check"), json!({})).await,
+        200,
+    );
+    assert!(
+        kinds(&v["problems"]).contains(&"connection_not_eligible".to_owned()),
+        "{v}"
+    );
+    assert!(m.hostname("store.nina.net").is_some());
+    expect(&mapi.delete(&settings, None).await, 204);
+    saas::pass(s.state()).await.unwrap();
+    assert!(
+        m.hostname("store.nina.net").is_none(),
+        "cleanup keeps its authority"
     );
     let v = expect(&mapi.get(&settings).await, 200);
     assert!(v["candidates"].as_array().unwrap().is_empty(), "{v}");
@@ -1663,5 +1876,570 @@ async fn single_org_members_use_the_instance_connection() {
         )
         .await;
     expect(&r, 422);
+    // An instance admin choosing it delegates it explicitly: allowed.
+    let v = expect(
+        &api.put(
+            &settings,
+            json!({"connection_id": conn, "origin_hostname": "shop.example.com"}),
+        )
+        .await,
+        200,
+    );
+    assert!(
+        !kinds(&v["problems"]).contains(&"connection_not_eligible".to_owned()),
+        "{v}"
+    );
+    expect(
+        &mapi
+            .post(&coll, json!({"hostname": "store.otto.net"}))
+            .await,
+        201,
+    );
     s.shutdown().await;
+}
+
+// ======================================================= review round 2
+
+/// Sol R2-4 / S6, decision M: Kubeify looks the name up before it asks;
+/// one there first is someone else's (refused, untouched). After an
+/// unclear create only a custom hostname created inside that attempt's
+/// window with exactly Kubeify's settings is adopted; anything else is a
+/// conflict the owner resolves ("This is ours" with the ID shown, or "Not
+/// ours"), audited. One operation per customer domain at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_by_pre_check_window_and_owner_choice() {
+    let fx = fixture(&[("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0")]).await;
+    let coll = fx.coll();
+    // Created a minute before Kubeify asks, with Kubeify's very settings:
+    // round 1 adopted it on a duplicate answer; now the pre-check finds it.
+    let ext = fx.m.add_custom_hostname(
+        &fx.zone,
+        "early.olga.net",
+        "shop.example.com",
+        &(time::OffsetDateTime::now_utc() - time::Duration::minutes(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+    );
+    let posts = |m: &MockCloudflare| {
+        m.calls()
+            .iter()
+            .filter(|c| c.starts_with("POST") && c.ends_with("/custom_hostnames"))
+            .count()
+    };
+    let posts_before = posts(&fx.m);
+    let r = fx
+        .api
+        .post(&coll, json!({"hostname": "early.olga.net"}))
+        .await;
+    assert!(
+        expect(&r, 409).to_string().contains("did not create"),
+        "{}",
+        r.1
+    );
+    assert_eq!(fx.at_cf("early.olga.net")[0]["id"], ext.as_str());
+    assert_eq!(fx.rows("early.olga.net").await, 0);
+    // No create was even sent for it.
+    assert_eq!(posts_before, posts(&fx.m), "{:?}", fx.m.calls());
+
+    // An unclear create; what Cloudflare then has lacks a setting Kubeify
+    // sends (no proof): a conflict, shown with its ID.
+    fx.m.inner.lock().unwrap().lose_create_answers = 1;
+    let h = expect(
+        &fx.api
+            .post(&coll, json!({"hostname": "store.pia.net"}))
+            .await,
+        202,
+    );
+    let pia = h["id"].as_str().unwrap().to_owned();
+    let cf_id = {
+        let mut i = fx.m.inner.lock().unwrap();
+        let h = i
+            .custom_hostnames
+            .values_mut()
+            .find(|h| h["hostname"] == "store.pia.net")
+            .unwrap();
+        h["ssl"].as_object_mut().unwrap().remove("settings");
+        h["id"].as_str().unwrap().to_owned()
+    };
+    pass(&fx.s).await;
+    let v = hostname_view(&fx, &pia).await;
+    assert_eq!(v["state"], "conflict", "{v}");
+    assert_eq!(v["conflict"]["reason"], "unproven", "{v}");
+    assert_eq!(v["conflict"]["cloudflare_id"], cf_id.as_str(), "{v}");
+    assert!(
+        !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
+            .contains(&"store.pia.net".to_owned())
+    );
+    // "This is ours" needs the ID shown.
+    let res_url = format!("/api/v1/custom-hostnames/{pia}/conflict");
+    expect(
+        &fx.api.post(&res_url, json!({"decision": "ours"})).await,
+        422,
+    );
+    expect(
+        &fx.api
+            .post(
+                &res_url,
+                json!({"decision": "ours", "cloudflare_id": "other"}),
+            )
+            .await,
+        409,
+    );
+    let v = expect(
+        &fx.api
+            .post(
+                &res_url,
+                json!({"decision": "ours", "cloudflare_id": cf_id}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(v["state"], "pending", "{v}");
+    assert!(v["conflict"].is_null(), "{v}");
+    assert_eq!(audited(&fx.db, "custom_hostname.adopt").await, 1);
+    assert!(
+        customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
+            .contains(&"store.pia.net".to_owned())
+    );
+
+    // Another unclear create, found created long after the request's
+    // answer (outside the window): a conflict; "Not ours" forgets it here,
+    // Cloudflare's object untouched.
+    fx.m.inner.lock().unwrap().lose_create_answers = 1;
+    let h = expect(
+        &fx.api
+            .post(&coll, json!({"hostname": "store.quinn.net"}))
+            .await,
+        202,
+    );
+    let quinn = h["id"].as_str().unwrap().to_owned();
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        for h in i.custom_hostnames.values_mut() {
+            if h["hostname"] == "store.quinn.net" {
+                h["created_at"] = json!(
+                    (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap()
+                );
+            }
+        }
+    }
+    pass(&fx.s).await;
+    assert_eq!(hostname_view(&fx, &quinn).await["state"], "conflict");
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{quinn}/conflict"),
+                json!({"decision": "not_ours"}),
+            )
+            .await,
+        204,
+    );
+    assert_eq!(fx.rows("store.quinn.net").await, 0);
+    assert_eq!(fx.at_cf("store.quinn.net").len(), 1, "never removed");
+    assert_eq!(audited(&fx.db, "custom_hostname.forget").await, 1);
+
+    // One operation at a time: while another holds a row's lease (the
+    // API's create), the sync job neither polls nor creates it.
+    fx.m.inner.lock().unwrap().lose_create_answers = 1;
+    let h = expect(
+        &fx.api
+            .post(&coll, json!({"hostname": "store.rosa.net"}))
+            .await,
+        202,
+    );
+    let rosa = h["id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE custom_hostnames SET op_token = gen_random_uuid(), op_until = now() + interval '1 minute'
+         WHERE id = $1::uuid",
+    )
+    .bind(&rosa)
+    .execute(&fx.db.pool)
+    .await
+    .unwrap();
+    let posts = || {
+        fx.m.calls()
+            .iter()
+            .filter(|c| c.starts_with("POST") && c.ends_with("/custom_hostnames"))
+            .count()
+    };
+    let before = posts();
+    pass(&fx.s).await;
+    assert_eq!(posts(), before);
+    let v = hostname_view(&fx, &rosa).await;
+    assert!(v["last_error"].is_string(), "not polled while held: {v}");
+    assert!(
+        !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
+            .contains(&"store.rosa.net".to_owned())
+    );
+    // Once the lease ends, the sync job resolves it by proof.
+    sqlx::query(
+        "UPDATE custom_hostnames SET op_until = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&rosa)
+    .execute(&fx.db.pool)
+    .await
+    .unwrap();
+    pass(&fx.s).await;
+    let v = hostname_view(&fx, &rosa).await;
+    assert_eq!(v["state"], "pending", "{v}");
+    assert!(v["last_error"].is_null(), "{v}");
+    assert_eq!(fx.at_cf("store.rosa.net").len(), 1);
+    fx.s.shutdown().await;
+}
+
+/// Decision M: a fallback origin is Kubeify's only when Kubeify recorded
+/// setting it while none was set — never inferred from its name or the
+/// records there; decision N: the zone's setup is written only through
+/// the connection holding it, and `ssl: full` rules only through the
+/// connection serving each customer domain's organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zone_setup_and_rules_stay_with_their_connection() {
+    let fx = fixture(&[]).await;
+    fx.m.set_origin(&format!("http://{}", fx.s.local_addr()));
+    let ours = saas::fallback_name(&fx.marker, "example.com");
+    // The fixture's switch-on: the reconciler's record, then the setting.
+    kubeify_server::cloudflare::dns::pass(fx.s.state())
+        .await
+        .unwrap();
+    saas::pass(fx.s.state()).await.unwrap();
+    assert_eq!(
+        fx.m.inner
+            .lock()
+            .unwrap()
+            .fallback
+            .get(&fx.zone)
+            .map(String::as_str),
+        Some(ours.as_str())
+    );
+    let set: bool = sqlx::query_scalar("SELECT fallback_set FROM cloudflare_saas_zones")
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert!(set, "recorded as Kubeify's: it set it while none was set");
+    // The owner replaces it, then puts Kubeify's name back by hand: no
+    // longer Kubeify's (never inferred from the name).
+    fx.m.inner
+        .lock()
+        .unwrap()
+        .fallback
+        .insert(fx.zone.clone(), "own.example.com".into());
+    expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    fx.m.inner
+        .lock()
+        .unwrap()
+        .fallback
+        .insert(fx.zone.clone(), ours.clone());
+    expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    let set: bool = sqlx::query_scalar("SELECT fallback_set FROM cloudflare_saas_zones")
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert!(!set);
+
+    // A second organization's connection to the same zone and its app.
+    fx.m.token("tok-b", None, &[(&fx.zone, &ALL_PERMS)]);
+    let bravo = expect(
+        &fx.api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let bravo_id = bravo["id"].as_str().unwrap().to_owned();
+    let bconn = expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/orgs/{bravo_id}/cloudflare-connections"),
+                json!({"api_token": "tok-b", "name": "bravo", "manage_dns": false}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bres = app(&fx.api, &bravo_id, "store", fx.node).await;
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/resources/{bres}/domains"),
+                json!({"hostname": "store.example.com"}),
+            )
+            .await,
+        201,
+    );
+    fx.m.add_record(&fx.zone, "A", "store.example.com", "192.0.2.11");
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        for r in i.records.values_mut() {
+            if r["name"] == "store.example.com" {
+                r["proxied"] = json!(true);
+            }
+        }
+    }
+    // Cloudflare's fallback origin gone: Bravo's setup check never sets
+    // one through its connection — the zone's setup is Acme's.
+    fx.m.inner.lock().unwrap().fallback.remove(&fx.zone);
+    let before = fx.m.calls().len();
+    expect(
+        &fx.api
+            .put(
+                &format!("/api/v1/resources/{bres}/custom-hostnames/settings"),
+                json!({"connection_id": bconn, "origin_hostname": "store.example.com"}),
+            )
+            .await,
+        200,
+    );
+    assert!(
+        !fx.m.calls()[before..]
+            .iter()
+            .any(|c| c.starts_with("PUT") && c.ends_with("/fallback_origin")),
+        "{:?}",
+        &fx.m.calls()[before..]
+    );
+    let holder: uuid::Uuid = sqlx::query_scalar("SELECT connection_id FROM cloudflare_saas_zones")
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(holder.to_string(), fx.conn_id);
+
+    // Bravo's customer domain gets the exception: its rule goes through
+    // Bravo's connection (its ref), never Acme's.
+    fx.m.set_setting(&fx.zone, "ssl", json!("strict"));
+    fx.m.inner.lock().unwrap().strict_checks_host = true;
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/resources/{bres}/custom-hostnames"),
+                json!({"hostname": "shop.sam.net"}),
+            )
+            .await,
+        201,
+    );
+    fx.m.set_hostname_status("shop.sam.net", "active", "active");
+    pass(&fx.s).await;
+    age_526(&fx).await;
+    probes_due(&fx).await;
+    pass(&fx.s).await;
+    let rs = fx.m.phase_rules(&fx.zone, "http_config_settings");
+    let bref = format!(
+        "kubeify_saas_full_{}_{}_0",
+        fx.marker,
+        &bconn.replace('-', "")[24..]
+    );
+    let aref = format!(
+        "kubeify_saas_full_{}_{}_",
+        fx.marker,
+        &fx.conn_id.replace('-', "")[24..]
+    );
+    let r = rs
+        .iter()
+        .find(|r| r["ref"] == bref.as_str())
+        .unwrap_or_else(|| panic!("{rs:?}"));
+    assert_eq!(r["expression"], "(http.host in {\"shop.sam.net\"})");
+    assert!(
+        !rs.iter()
+            .any(|r| r["ref"].as_str().is_some_and(|x| x.starts_with(&aref))),
+        "{rs:?}"
+    );
+    let rows: Vec<(uuid::Uuid,)> =
+        sqlx::query_as("SELECT connection_id FROM custom_hostname_full_rules")
+            .fetch_all(&fx.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.to_string(), bconn);
+    fx.s.shutdown().await;
+}
+
+/// Opus M-c, decision P: a removal that cannot succeed (the token refused,
+/// the zone gone) keeps its record — never silently dropped — and then
+/// lets the owner delete the connection or organization with
+/// `leave_at_cloudflare`, listing what stays at Cloudflare in the audit
+/// log; a removal that may still succeed never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stuck_cleanup_can_be_left_explicitly() {
+    let fx = fixture(&[]).await;
+    expect(
+        &fx.api
+            .post(&fx.coll(), json!({"hostname": "store.tara.net"}))
+            .await,
+        201,
+    );
+    expect(&fx.api.delete(&fx.settings(), None).await, 204);
+    let del = format!("/api/v1/cloudflare-connections/{}", fx.conn_id);
+    // The token is revoked: the removal fails, the row stays.
+    fx.m.edit_token("tok", |t| t.status = "disabled".into());
+    pass(&fx.s).await;
+    let (blocked, last_error): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cleanup_blocked, last_error FROM custom_hostnames WHERE hostname = 'store.tara.net'",
+    )
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(blocked.as_deref(), Some("auth"), "{last_error:?}");
+    assert_eq!(fx.at_cf("store.tara.net").len(), 1);
+    // Without the explicit choice: refused, naming it and the way out.
+    let r = fx.api.delete(&del, Some(json!({"confirm": "Acme"}))).await;
+    expect(&r, 409);
+    assert_eq!(r.1["reason"], "customer_domains_remain", "{}", r.1);
+    assert!(r.1.to_string().contains("store.tara.net"), "{}", r.1);
+    assert!(r.1.to_string().contains("disconnect anyway"), "{}", r.1);
+    // With it: deleted, and the audit entry lists what stays (n78's
+    // objects too).
+    expect(
+        &fx.api
+            .delete(
+                &del,
+                Some(json!({"confirm": "Acme", "leave_at_cloudflare": true})),
+            )
+            .await,
+        204,
+    );
+    assert_eq!(fx.rows("store.tara.net").await, 0);
+    assert_eq!(fx.at_cf("store.tara.net").len(), 1, "left at Cloudflare");
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'cloudflare_connection.delete'",
+    )
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert!(
+        meta["left_at_cloudflare"]["custom_hostnames"]
+            .to_string()
+            .contains("store.tara.net"),
+        "{meta}"
+    );
+
+    // An organization whose zone is gone from the account: its customer
+    // domain's removal is stuck (`zone_gone`); deleting the org needs the
+    // explicit choice, then leaves it, listed.
+    let zone_b = fx.m.zone("bravo.org", "acc1", true);
+    fx.m.token("tok-b", None, &[(&zone_b, &ALL_PERMS)]);
+    let bravo = expect(
+        &fx.api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let bravo_id = bravo["id"].as_str().unwrap().to_owned();
+    let bravo_slug = bravo["slug"].as_str().unwrap().to_owned();
+    let bconn = expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/orgs/{bravo_id}/cloudflare-connections"),
+                json!({"api_token": "tok-b", "name": "bravo", "manage_dns": false}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bres = app(&fx.api, &bravo_id, "store", fx.node).await;
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/resources/{bres}/domains"),
+                json!({"hostname": "app.bravo.org"}),
+            )
+            .await,
+        201,
+    );
+    expect(
+        &fx.api
+            .put(
+                &format!("/api/v1/resources/{bres}/custom-hostnames/settings"),
+                json!({"connection_id": bconn, "origin_hostname": "app.bravo.org"}),
+            )
+            .await,
+        200,
+    );
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/resources/{bres}/custom-hostnames"),
+                json!({"hostname": "shop.uma.net"}),
+            )
+            .await,
+        201,
+    );
+    let pid: String = sqlx::query_scalar(
+        "SELECT en.project_id::text FROM resources r JOIN environments en ON en.id = r.environment_id
+         WHERE r.id = $1",
+    )
+    .bind(bres.parse::<uuid::Uuid>().unwrap())
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    expect(
+        &fx.api
+            .delete(
+                &format!("/api/v1/projects/{pid}"),
+                Some(json!({"confirm": "store"})),
+            )
+            .await,
+        200,
+    );
+    // A transient failure first: never stuck, never left.
+    fx.m.inner.lock().unwrap().throttle = 50;
+    pass(&fx.s).await;
+    fx.m.inner.lock().unwrap().throttle = 0;
+    let org_del = format!("/api/v1/orgs/{bravo_id}");
+    let r = fx
+        .api
+        .delete(
+            &org_del,
+            Some(json!({"confirm": bravo_slug, "leave_at_cloudflare": true})),
+        )
+        .await;
+    expect(&r, 409);
+    assert_eq!(r.1["reason"], "cloudflare_cleanup", "{}", r.1);
+    // The zone goes: stuck.
+    fx.m.remove_zone(&zone_b);
+    pass(&fx.s).await;
+    pass(&fx.s).await;
+    let blocked: Option<String> = sqlx::query_scalar(
+        "SELECT cleanup_blocked FROM custom_hostnames WHERE hostname = 'shop.uma.net'",
+    )
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(blocked.as_deref(), Some("zone_gone"));
+    let r = fx
+        .api
+        .delete(&org_del, Some(json!({"confirm": bravo_slug})))
+        .await;
+    expect(&r, 409);
+    assert!(r.1.to_string().contains("shop.uma.net"), "{}", r.1);
+    assert!(r.1.to_string().contains("leave_at_cloudflare"), "{}", r.1);
+    expect(
+        &fx.api
+            .delete(
+                &org_del,
+                Some(json!({"confirm": bravo_slug, "leave_at_cloudflare": true})),
+            )
+            .await,
+        204,
+    );
+    assert_eq!(fx.rows("shop.uma.net").await, 0);
+    let meta: Value =
+        sqlx::query_scalar("SELECT metadata FROM audit_log WHERE action = 'org.delete'")
+            .fetch_one(&fx.db.pool)
+            .await
+            .unwrap();
+    assert!(
+        meta["left_at_cloudflare"]["custom_hostnames"]
+            .to_string()
+            .contains("shop.uma.net"),
+        "{meta}"
+    );
+    fx.s.shutdown().await;
 }

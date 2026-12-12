@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.zone_id, s.zone_name, s.connection_id,\n                  h.resource_id AS \"resource_id!: ResourceId\", h.hostname\n           FROM custom_hostnames h\n           JOIN customer_domain_settings s ON s.resource_id = h.resource_id\n           WHERE h.ssl_exception = 'on' AND h.cf_id IS NOT NULL\n             AND h.state NOT IN ('deleting', 'conflict') AND s.zone_id = h.zone_id\n           ORDER BY h.zone_id, s.connection_id, h.hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id!: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "df835b8cf0592b20b91efca5664a3ceb8356f73ccbf8abd81ebcfeac15a38630"
+}

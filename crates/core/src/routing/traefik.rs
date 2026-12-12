@@ -9,6 +9,7 @@
 //! | Router | Priority |
 //! |---|---|
 //! | `kubeify-acme-http01` (`/.well-known/acme-challenge/`, port 80) | [`PRIORITY_ACME`] |
+//! | a customer domain's `/.well-known/kubeify-origin-check/` (HTTPS) | [`PRIORITY_ACME`] |
 //! | panel domain on port 80 (redirect to HTTPS) | [`PRIORITY_PANEL`] |
 //! | exact host (+ path prefix length) | [`PRIORITY_EXACT`] + len |
 //! | wildcard host `*.base` (+ path prefix length) | [`PRIORITY_WILDCARD`] + len |
@@ -75,6 +76,11 @@ pub const PRIORITY_WILDCARD: u64 = 100_000;
 pub const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
 /// Router name of the challenge route (shared contract with certificates).
 pub const ACME_ROUTER: &str = "kubeify-acme-http01";
+/// The path of the end-to-end check of customer domains (decision n79,
+/// review round 2): on a customer domain's HTTPS routers the edge sends
+/// it to the control plane (the challenge route's upstreams), which
+/// answers a proof only Kubeify's route can carry.
+pub const ORIGIN_CHECK_PREFIX: &str = "/.well-known/kubeify-origin-check/";
 /// Path of the managed registry's token endpoint (k3s nodes exchange their
 /// cluster's node credential for short-lived pull tokens). Routed only on
 /// the control-plane Traefik's `mesh` entrypoint.
@@ -575,6 +581,21 @@ pub fn edge_routing_guarded(
     } else {
         vec!["websecure"]
     };
+    let acme_urls: Vec<String> = match &spec.acme {
+        AcmeTarget::None => Vec::new(),
+        AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
+        AcmeTarget::Mesh { urls } => urls.clone(),
+    };
+    // The end-to-end check of customer domains (n79): their HTTPS routers'
+    // names (so the same TLS options) under the check's path, to the
+    // challenge route's upstreams, before anything of the app's.
+    let origin_check = |hostname: &str, customers: &[String]| {
+        json!({"entryPoints": ["websecure", MESH_WEBSECURE],
+               "rule": format!("{} && PathPrefix(`{ORIGIN_CHECK_PREFIX}`)",
+                               route_rule(hostname, customers, "/")),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+               "service": "kubeify-acme", "tls": {}})
+    };
     let mut insecure = false;
     for r in &spec.routes {
         let id = compact(&r.id);
@@ -583,6 +604,11 @@ pub fn edge_routing_guarded(
         insecure |= r.upstream.insecure_skip_verify;
         let plain = route_rule(&r.hostname, &r.customer_hosts, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
+        if !r.customer_hosts.is_empty() && !acme_urls.is_empty() {
+            let mut check = origin_check(&r.hostname, &r.customer_hosts);
+            check["entryPoints"] = json!(tls_eps);
+            routers.insert(format!("d-{id}-origin-check"), check);
+        }
         // Allowlisted: this server's own containers never pass.
         let guard = internal_match
             .as_deref()
@@ -684,11 +710,6 @@ pub fn edge_routing_guarded(
             );
         }
     }
-    let acme_urls: Vec<String> = match &spec.acme {
-        AcmeTarget::None => Vec::new(),
-        AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
-        AcmeTarget::Mesh { urls } => urls.clone(),
-    };
     if !acme_urls.is_empty() {
         mw.insert(
             "kubeify-acme-rl".into(),
@@ -705,6 +726,21 @@ pub fn edge_routing_guarded(
             "kubeify-acme".into(),
             json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
         );
+        // A customer domain this edge relays (TLS ends here): the check
+        // is answered here too (this edge routes the name for Kubeify).
+        if mesh.is_some() {
+            for h in spec
+                .forwarding
+                .relay
+                .iter()
+                .filter(|h| !h.customer_hosts.is_empty())
+            {
+                routers.insert(
+                    format!("f-{}-origin-check", tag(&[&h.hostname, &h.path_prefix])),
+                    origin_check(&h.hostname, &h.customer_hosts),
+                );
+            }
+        }
     }
     let mut panel_names: Vec<&str> = Vec::new();
     if let Some(cp) = spec.control_plane.as_ref() {
@@ -1264,6 +1300,14 @@ pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
                "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
                "service": "kubeify-server"}),
     );
+    // The end-to-end check of customer domains (n79) from other servers'
+    // edges over the mesh, like the challenges.
+    routers.insert(
+        "kubeify-origin-check-mesh".into(),
+        json!({"entryPoints": ["mesh"], "rule": format!("PathPrefix(`{ORIGIN_CHECK_PREFIX}`)"),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+               "service": "kubeify-server"}),
+    );
     // The registry token endpoint for k3s nodes: mesh only (no public
     // entrypoint routes the path to the server), rate limited here and
     // per credential in the server.
@@ -1657,6 +1701,10 @@ mod tests {
         assert_eq!(
             c["http"]["routers"]["kubeify-acme-mesh"]["entryPoints"],
             json!(["mesh"])
+        );
+        assert_eq!(
+            c["http"]["routers"]["kubeify-origin-check-mesh"]["rule"],
+            "PathPrefix(`/.well-known/kubeify-origin-check/`)"
         );
         // The registry token endpoint: only on the mesh entrypoint, exact
         // path, rate limited; no router on a public entrypoint matches it.
@@ -2692,5 +2740,58 @@ mod tests {
         // without customer domains do not change).
         let plain = serde_json::to_value(route("p", "p.example.com", "/")).unwrap();
         assert!(plain.get("customer_hosts").is_none());
+    }
+
+    /// Review round 2 (Opus M-a, Sol R2-10): a customer domain's HTTPS
+    /// routers send the end-to-end check's path to the control plane
+    /// (the challenge route's upstreams), on the local route and on a
+    /// relay, with the route's names (so the same TLS options); nothing
+    /// without customer domains or without a challenge upstream.
+    #[test]
+    fn customer_domains_answer_the_origin_check() {
+        use crate::routing::model::HttpForward;
+        let mut r = route("a-1", "shop.example.com", "/");
+        r.customer_hosts = vec!["store.alice.test".into()];
+        let mut spec = mesh_spec(vec![r.clone(), route("b-2", "plain.example.com", "/")]);
+        spec.acme = AcmeTarget::Mesh {
+            urls: vec!["http://10.0.0.1:8445".into()],
+        };
+        spec.forwarding.relay = vec![HttpForward {
+            hostname: "api.example.com".into(),
+            path_prefix: "/".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+            customer_hosts: vec!["api.carol.test".into()],
+        }];
+        let c = edge_routing(&spec, None);
+        let routers = c["http"]["routers"].as_object().unwrap();
+        let local = &routers["d-a1-origin-check"];
+        assert_eq!(
+            local["rule"],
+            "(Host(`shop.example.com`) || Host(`store.alice.test`)) && PathPrefix(`/.well-known/kubeify-origin-check/`)"
+        );
+        assert_eq!(local["service"], "kubeify-acme");
+        assert_eq!(local["priority"], PRIORITY_ACME);
+        assert_eq!(local["entryPoints"], json!(["websecure", MESH_WEBSECURE]));
+        assert!(local.get("tls").is_some());
+        let relay = routers
+            .iter()
+            .find(|(k, _)| k.starts_with("f-") && k.ends_with("-origin-check"))
+            .unwrap()
+            .1;
+        assert!(relay["rule"].as_str().unwrap().contains("api.carol.test"));
+        assert_eq!(relay["service"], "kubeify-acme");
+        assert!(!routers.contains_key("d-b2-origin-check"));
+        // No challenge upstream: no check route either.
+        spec.acme = AcmeTarget::None;
+        let c = edge_routing(&spec, None);
+        assert!(
+            !c["http"]["routers"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.ends_with("-origin-check"))
+        );
     }
 }

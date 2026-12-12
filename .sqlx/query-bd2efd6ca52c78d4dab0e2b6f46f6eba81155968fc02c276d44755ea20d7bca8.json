@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM custom_hostname_full_rules WHERE connection_id = $1\n           RETURNING zone_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostname_full_rules",
+            "name": "zone_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bd2efd6ca52c78d4dab0e2b6f46f6eba81155968fc02c276d44755ea20d7bca8"
+}

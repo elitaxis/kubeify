@@ -46,6 +46,9 @@ pub struct Settings {
     pub tls_verified_at: Option<OffsetDateTime>,
     /// The last such request: `{host, status, at, detail}`.
     pub tls_probe: Option<Value>,
+    /// An instance admin switched it on with an instance connection (an
+    /// explicit delegation that outlives the single-organization rule).
+    pub delegated: bool,
 }
 
 /// Input of [`upsert_settings`].
@@ -65,6 +68,8 @@ pub struct NewSettings<'a> {
     pub origin_hostname: &'a str,
     /// Who.
     pub created_by: Option<UserId>,
+    /// See [`Settings::delegated`].
+    pub delegated: bool,
 }
 
 /// Switches customer domains on (or changes the zone/origin): the setup
@@ -76,10 +81,11 @@ pub async fn upsert_settings(
     Ok(sqlx::query_as!(
         Settings,
         r#"INSERT INTO customer_domain_settings
-               (resource_id, org_id, connection_id, zone_id, zone_name, origin_hostname, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+               (resource_id, org_id, connection_id, zone_id, zone_name, origin_hostname, created_by,
+                delegated)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (resource_id) DO UPDATE SET
-               connection_id = EXCLUDED.connection_id, zone_id = EXCLUDED.zone_id,
+               connection_id = EXCLUDED.connection_id, delegated = EXCLUDED.delegated, zone_id = EXCLUDED.zone_id,
                zone_name = EXCLUDED.zone_name, origin_hostname = EXCLUDED.origin_hostname,
                status = 'action_required', problems = '[]', checked_at = NULL, updated_at = now(),
                -- A new origin (or zone) has not been checked end to end.
@@ -94,7 +100,7 @@ pub async fn upsert_settings(
            RETURNING resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
                      connection_id, zone_id, zone_name, origin_hostname, status, problems,
                      checked_at, created_by AS "created_by: UserId", created_at, updated_at,
-                     tls_verified_at, tls_probe"#,
+                     tls_verified_at, tls_probe, delegated"#,
         s.resource_id as ResourceId,
         s.org_id as OrgId,
         s.connection_id,
@@ -102,6 +108,7 @@ pub async fn upsert_settings(
         s.zone_name,
         s.origin_hostname,
         s.created_by as Option<UserId>,
+        s.delegated,
     )
     .fetch_one(conn)
     .await?)
@@ -117,7 +124,7 @@ pub async fn get_settings<'e>(
         r#"SELECT resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
                   connection_id, zone_id, zone_name, origin_hostname, status, problems,
                   checked_at, created_by AS "created_by: UserId", created_at, updated_at,
-                  tls_verified_at, tls_probe
+                  tls_verified_at, tls_probe, delegated
            FROM customer_domain_settings WHERE resource_id = $1"#,
         resource as ResourceId,
     )
@@ -138,7 +145,7 @@ pub async fn settings_due<'e>(
         r#"SELECT resource_id AS "resource_id: ResourceId", org_id AS "org_id: OrgId",
                   connection_id, zone_id, zone_name, origin_hostname, status, problems,
                   checked_at, created_by AS "created_by: UserId", created_at, updated_at,
-                  tls_verified_at, tls_probe
+                  tls_verified_at, tls_probe, delegated
            FROM customer_domain_settings
            WHERE checked_at IS NULL
               OR (status = 'ready' AND checked_at < $1)
@@ -305,15 +312,6 @@ pub struct SaasZone {
     pub fallback_record_id: Option<String>,
     /// Cloudflare's status of the fallback origin.
     pub fallback_status: Option<String>,
-    /// Kubeify's `ssl: full` rule for the zone's customer domains is wanted
-    /// (a customer domain got `526` under Full (strict)).
-    pub ssl_full_rule: bool,
-    /// The host names the rule covers now.
-    pub ssl_full_hosts: Vec<String>,
-    /// `none`, `ok`, `missing_permission`, `error`.
-    pub ssl_full_state: String,
-    /// Why the last write failed.
-    pub ssl_full_detail: Option<String>,
 }
 
 impl SaasZone {
@@ -328,10 +326,6 @@ impl SaasZone {
             fallback_set: false,
             fallback_record_id: None,
             fallback_status: None,
-            ssl_full_rule: false,
-            ssl_full_hosts: Vec::new(),
-            ssl_full_state: "none".to_owned(),
-            ssl_full_detail: None,
         }
     }
 }
@@ -344,8 +338,7 @@ pub async fn get_zone<'e>(
     Ok(sqlx::query_as!(
         SaasZone,
         r#"SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,
-                  fallback_record_id, fallback_status, ssl_full_rule, ssl_full_hosts,
-                  ssl_full_state, ssl_full_detail
+                  fallback_record_id, fallback_status
            FROM cloudflare_saas_zones WHERE zone_id = $1"#,
         zone_id,
     )
@@ -353,52 +346,58 @@ pub async fn get_zone<'e>(
     .await?)
 }
 
-/// Zones whose `ssl: full` rule is wanted or still at Cloudflare.
-pub async fn ssl_full_zones<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<SaasZone>, DbError> {
+// ------------------------------------------------------ ssl: full rules
+
+/// Kubeify's `ssl: full` rules of one zone written through one connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullRule {
+    /// Zone ID.
+    pub zone_id: String,
+    /// Connection.
+    pub connection_id: Uuid,
+    /// Zone name.
+    pub zone_name: String,
+    /// The host names the rules cover now.
+    pub hosts: Vec<String>,
+    /// `none`, `ok`, `missing_permission`, `error`.
+    pub state: String,
+    /// Why the last write failed.
+    pub detail: Option<String>,
+    /// Last write.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Every zone and connection with `ssl: full` rules (or a failed write).
+pub async fn full_rules<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<FullRule>, DbError> {
     Ok(sqlx::query_as!(
-        SaasZone,
-        r#"SELECT zone_id, connection_id, zone_name, fallback_origin, fallback_set,
-                  fallback_record_id, fallback_status, ssl_full_rule, ssl_full_hosts,
-                  ssl_full_state, ssl_full_detail
-           FROM cloudflare_saas_zones
-           WHERE ssl_full_rule OR cardinality(ssl_full_hosts) > 0 OR ssl_full_state <> 'none'
-           ORDER BY zone_id"#,
+        FullRule,
+        r#"SELECT zone_id, connection_id, zone_name, hosts, state, detail, updated_at
+           FROM custom_hostname_full_rules ORDER BY zone_id, connection_id"#,
     )
     .fetch_all(exec)
     .await?)
 }
 
-/// Asks for (or stops asking for) the zone's `ssl: full` rule.
-pub async fn want_ssl_full<'e>(
+/// Records the outcome of writing a zone's rules through a connection.
+pub async fn record_full_rule<'e>(
     exec: impl PgExecutor<'e>,
     zone_id: &str,
-    on: bool,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query!(
-        r#"UPDATE cloudflare_saas_zones SET ssl_full_rule = $2, updated_at = now()
-           WHERE zone_id = $1 AND ssl_full_rule <> $2"#,
-        zone_id,
-        on,
-    )
-    .execute(exec)
-    .await?
-    .rows_affected()
-        > 0)
-}
-
-/// Records the outcome of writing the zone's `ssl: full` rule.
-pub async fn record_ssl_full<'e>(
-    exec: impl PgExecutor<'e>,
-    zone_id: &str,
+    connection: Uuid,
+    zone_name: &str,
     hosts: &[String],
     state: &str,
     detail: Option<&str>,
 ) -> Result<(), DbError> {
     sqlx::query!(
-        r#"UPDATE cloudflare_saas_zones
-           SET ssl_full_hosts = $2, ssl_full_state = $3, ssl_full_detail = $4, updated_at = now()
-           WHERE zone_id = $1"#,
+        r#"INSERT INTO custom_hostname_full_rules
+               (zone_id, connection_id, zone_name, hosts, state, detail)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (zone_id, connection_id) DO UPDATE SET
+               zone_name = EXCLUDED.zone_name, hosts = EXCLUDED.hosts, state = EXCLUDED.state,
+               detail = EXCLUDED.detail, updated_at = now()"#,
         zone_id,
+        connection,
+        zone_name,
         hosts,
         state,
         detail,
@@ -408,20 +407,243 @@ pub async fn record_ssl_full<'e>(
     Ok(())
 }
 
-/// The customer domains a zone's `ssl: full` rule covers: those at
-/// Cloudflare (Kubeify's), not being removed.
-pub async fn full_rule_hosts<'e>(
+/// Asks for the zone's rules through a connection to be read and written
+/// again at the next pass (a customer domain with the exception still got
+/// Cloudflare's 526: a later rule may decide for it).
+pub async fn full_rule_stale<'e>(
     exec: impl PgExecutor<'e>,
     zone_id: &str,
+    connection: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostname_full_rules SET updated_at = now() - interval '1 day'
+           WHERE zone_id = $1 AND connection_id = $2"#,
+        zone_id,
+        connection,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Forgets a zone's rules through a connection (removed at Cloudflare, or
+/// left there explicitly).
+pub async fn delete_full_rule<'e>(
+    exec: impl PgExecutor<'e>,
+    zone_id: &str,
+    connection: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM custom_hostname_full_rules WHERE zone_id = $1 AND connection_id = $2",
+        zone_id,
+        connection,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// The zones where Kubeify keeps `ssl: full` rules through a connection.
+pub async fn full_rules_of_connection<'e>(
+    exec: impl PgExecutor<'e>,
+    connection: Uuid,
 ) -> Result<Vec<String>, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT hostname FROM custom_hostnames
-           WHERE zone_id = $1 AND cf_id IS NOT NULL AND state NOT IN ('deleting', 'conflict')
-           ORDER BY hostname"#,
-        zone_id,
+        r#"SELECT zone_name FROM custom_hostname_full_rules
+           WHERE connection_id = $1 ORDER BY zone_name"#,
+        connection,
     )
     .fetch_all(exec)
     .await?)
+}
+
+/// Forgets every rule record of a connection (left at Cloudflare).
+pub async fn forget_full_rules_of_connection<'e>(
+    exec: impl PgExecutor<'e>,
+    connection: Uuid,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"DELETE FROM custom_hostname_full_rules WHERE connection_id = $1
+           RETURNING zone_name"#,
+        connection,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// A customer domain with Kubeify's `ssl: full` exception, and what it is
+/// written through: the connection of its resource's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exception {
+    /// Zone ID.
+    pub zone_id: String,
+    /// Zone name.
+    pub zone_name: String,
+    /// The settings' connection.
+    pub connection_id: Uuid,
+    /// The resource.
+    pub resource_id: ResourceId,
+    /// Host name.
+    pub hostname: String,
+}
+
+/// Customer domains whose exception is on: at Cloudflare (Kubeify's), not
+/// being removed, on a resource with customer domains switched on.
+pub async fn exceptions<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Exception>, DbError> {
+    Ok(sqlx::query_as!(
+        Exception,
+        r#"SELECT h.zone_id, s.zone_name, s.connection_id,
+                  h.resource_id AS "resource_id!: ResourceId", h.hostname
+           FROM custom_hostnames h
+           JOIN customer_domain_settings s ON s.resource_id = h.resource_id
+           WHERE h.ssl_exception = 'on' AND h.cf_id IS NOT NULL
+             AND h.state NOT IN ('deleting', 'conflict') AND s.zone_id = h.zone_id
+           ORDER BY h.zone_id, s.connection_id, h.hostname"#,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Sets a customer domain's exception (`none`, `on`, `declined`). Returns
+/// whether it changed.
+pub async fn set_ssl_exception<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    value: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames
+           SET ssl_exception = $2, ssl_exception_at = now(), strict_526_at = NULL,
+               probe_next_at = now(), updated_at = now()
+           WHERE id = $1 AND ssl_exception <> $2"#,
+        id,
+        value,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+// ---------------------------------------------------- end-to-end checks
+
+/// The key of the end-to-end check's answers.
+pub async fn probe_key<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<u8>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT key FROM custom_hostname_probe_key WHERE id")
+            .fetch_one(exec)
+            .await?,
+    )
+}
+
+/// Active customer domains due for an end-to-end check (at most `limit`).
+pub async fn probe_due<'e>(
+    exec: impl PgExecutor<'e>,
+    limit: i64,
+) -> Result<Vec<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"SELECT id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                  next_check_at, last_checked_at, last_error, alerted,
+                  created_by AS "created_by: UserId", created_at, updated_at, activated_at,
+                  create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at
+           FROM custom_hostnames
+           WHERE state = 'active' AND cf_id IS NOT NULL AND resource_id IS NOT NULL
+             AND (probe_next_at IS NULL OR probe_next_at <= now())
+           ORDER BY probe_next_at NULLS FIRST, id LIMIT $1"#,
+        limit,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// What one end-to-end check found.
+#[derive(Debug, Clone)]
+pub struct HostProbe<'a> {
+    /// `reached`, `cloudflare_526`, `edge_error`, `not_through`.
+    pub result: &'a str,
+    /// Detail.
+    pub detail: Option<&'a str>,
+    /// The first Cloudflare 526 of the current run (None: no run).
+    pub strict_526_at: Option<OffsetDateTime>,
+    /// Next check.
+    pub next_at: OffsetDateTime,
+}
+
+/// Records an end-to-end check of a customer domain (a success sets
+/// `tls_verified_at`).
+pub async fn record_host_probe<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    p: &HostProbe<'_>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames
+           SET probe_result = $2, probe_detail = $3, probe_at = now(), strict_526_at = $4,
+               probe_next_at = $5,
+               tls_verified_at = CASE WHEN $2 = 'reached' THEN now() ELSE tls_verified_at END
+           WHERE id = $1"#,
+        id,
+        p.result,
+        p.detail,
+        p.strict_526_at,
+        p.next_at,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// A resource's customer domains' end-to-end checks: `(host, result,
+/// detail, exception)` of active ones whose last check did not reach the
+/// app, and whether any ever did.
+pub async fn probe_summary<'e>(
+    exec: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<ProbeSummary, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT hostname, probe_result, probe_detail, ssl_exception,
+                  tls_verified_at IS NOT NULL AS "verified!"
+           FROM custom_hostnames
+           WHERE resource_id = $1 AND state = 'active' AND cf_id IS NOT NULL
+           ORDER BY hostname"#,
+        resource as ResourceId,
+    )
+    .fetch_all(exec)
+    .await?;
+    let mut out = ProbeSummary::default();
+    for r in rows {
+        out.active += 1;
+        out.verified |= r.verified;
+        if r.ssl_exception == "on" {
+            out.exceptions.push(r.hostname.clone());
+        }
+        match r.probe_result.as_deref() {
+            Some("reached") | None => {}
+            Some(res) => out
+                .failing
+                .push((r.hostname, res.to_owned(), r.probe_detail)),
+        }
+    }
+    Ok(out)
+}
+
+/// See [`probe_summary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeSummary {
+    /// Active customer domains.
+    pub active: i64,
+    /// Some check reached the app.
+    pub verified: bool,
+    /// Customer domains with the `ssl: full` exception.
+    pub exceptions: Vec<String>,
+    /// `(host, result, detail)` of those whose last check did not reach it.
+    pub failing: Vec<(String, String, Option<String>)>,
 }
 
 /// Zones whose setup a connection holds (its fallback origin, its rule).
@@ -655,6 +877,38 @@ pub struct CustomHostname {
     pub create_requested_at: Option<OffsetDateTime>,
     /// The custom origin that request named.
     pub create_origin: Option<String>,
+    /// The lease of the operation running on the row (see [`claim`]).
+    pub op_token: Option<Uuid>,
+    /// When that lease ends.
+    pub op_until: Option<OffsetDateTime>,
+    /// When the last create request answered, failed or timed out (the
+    /// end of the window in which a custom hostname found later can be
+    /// Kubeify's; set to the latest possible moment before the request).
+    pub create_answer_at: Option<OffsetDateTime>,
+    /// `existing` or `unproven` (state `conflict`).
+    pub conflict_reason: Option<String>,
+    /// Cloudflare's ID of the custom hostname found in a conflict.
+    pub conflict_cf_id: Option<String>,
+    /// Removal at Cloudflare failing since.
+    pub cleanup_failing_since: Option<OffsetDateTime>,
+    /// `auth` or `zone_gone`: the removal cannot succeed as things stand.
+    pub cleanup_blocked: Option<String>,
+    /// Next end-to-end check.
+    pub probe_next_at: Option<OffsetDateTime>,
+    /// `reached`, `cloudflare_526`, `edge_error`, `not_through`.
+    pub probe_result: Option<String>,
+    /// Last end-to-end check.
+    pub probe_at: Option<OffsetDateTime>,
+    /// Its detail.
+    pub probe_detail: Option<String>,
+    /// Last end-to-end check that reached the app.
+    pub tls_verified_at: Option<OffsetDateTime>,
+    /// First Cloudflare 526 of the current run.
+    pub strict_526_at: Option<OffsetDateTime>,
+    /// `none`, `on`, `declined`: Kubeify's `ssl: full` exception for it.
+    pub ssl_exception: String,
+    /// When the exception last changed.
+    pub ssl_exception_at: Option<OffsetDateTime>,
 }
 
 /// Input of [`insert`].
@@ -676,12 +930,16 @@ pub struct NewCustomHostname<'a> {
     pub ssl_method: &'a str,
     /// Creator.
     pub created_by: Option<UserId>,
+    /// The lease the inserting request holds (see [`claim`]).
+    pub op_token: Uuid,
+    /// Its length in seconds.
+    pub lease_secs: f64,
 }
 
-/// Inserts a customer domain (state `pending`, not yet at Cloudflare). The
-/// sync job leaves it alone for two minutes, while the request that
-/// inserted it creates it at Cloudflare (it picks it up if that request
-/// died half-way).
+/// Inserts a customer domain (state `pending`, not yet at Cloudflare) with
+/// the inserting request holding its lease, so the sync job leaves it
+/// alone while that request creates it at Cloudflare (and picks it up
+/// once the lease ends, if that request died half-way).
 pub async fn insert(
     conn: &mut PgConnection,
     h: &NewCustomHostname<'_>,
@@ -690,14 +948,18 @@ pub async fn insert(
         CustomHostname,
         r#"INSERT INTO custom_hostnames
                (id, org_id, resource_id, connection_id, zone_id, hostname, ssl_method, created_by,
-                next_check_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '2 minutes')
+                next_check_at, op_token, op_until)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $10), $9,
+                   now() + make_interval(secs => $10))
            RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
                      connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
                      ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                      next_check_at, last_checked_at, last_error, alerted,
                      created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                     create_requested_at, create_origin"#,
+                     create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at"#,
         h.id,
         h.org_id as OrgId,
         h.resource_id as ResourceId,
@@ -706,6 +968,8 @@ pub async fn insert(
         h.hostname,
         h.ssl_method,
         h.created_by as Option<UserId>,
+        h.op_token,
+        h.lease_secs,
     )
     .fetch_one(conn)
     .await?)
@@ -723,7 +987,10 @@ pub async fn get<'e>(
                   ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                   next_check_at, last_checked_at, last_error, alerted,
                   created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                  create_requested_at, create_origin
+                  create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at
            FROM custom_hostnames WHERE id = $1"#,
         id,
     )
@@ -743,7 +1010,10 @@ pub async fn by_hostname<'e>(
                   ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                   next_check_at, last_checked_at, last_error, alerted,
                   created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                  create_requested_at, create_origin
+                  create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at
            FROM custom_hostnames WHERE hostname = $1"#,
         hostname,
     )
@@ -763,7 +1033,10 @@ pub async fn list_for_resource<'e>(
                   ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                   next_check_at, last_checked_at, last_error, alerted,
                   created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                  create_requested_at, create_origin
+                  create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at
            FROM custom_hostnames WHERE resource_id = $1
            ORDER BY created_at DESC, id DESC"#,
         resource as ResourceId,
@@ -803,7 +1076,10 @@ pub async fn due<'e>(
                   ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                   next_check_at, last_checked_at, last_error, alerted,
                   created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                  create_requested_at, create_origin
+                  create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at
            FROM custom_hostnames WHERE next_check_at <= now()
            ORDER BY next_check_at, id LIMIT $1"#,
         limit,
@@ -852,6 +1128,10 @@ pub async fn record_observed<'e>(
                checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,
                activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())
                                    ELSE activated_at END,
+               -- A customer domain turning active is checked end to end now.
+               probe_next_at = CASE WHEN $3 = 'active' AND state <> 'active' THEN now()
+                                    ELSE probe_next_at END,
+               conflict_reason = NULL, conflict_cf_id = NULL,
                updated_at = now()
            WHERE id = $1 AND state <> 'deleting'
            RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
@@ -859,7 +1139,10 @@ pub async fn record_observed<'e>(
                      ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                      next_check_at, last_checked_at, last_error, alerted,
                      created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                     create_requested_at, create_origin"#,
+                     create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at"#,
         id,
         o.cf_id,
         o.state,
@@ -899,25 +1182,115 @@ pub async fn record_failure<'e>(
     Ok(())
 }
 
-/// Records that Kubeify is about to ask Cloudflare to create the custom
-/// hostname (kept from the first attempt). Returns that moment (None: the
-/// row is gone).
-pub async fn mark_create_requested<'e>(
+/// Takes the lease of a customer domain for one operation (create, poll,
+/// removal): `None` while another operation holds it (or the row is
+/// gone). The API and the sync job never talk to Cloudflare about one
+/// customer domain at the same time; an operation never outlives
+/// `lease_secs`, so a crash lets the lease expire.
+pub async fn claim<'e>(
     exec: impl PgExecutor<'e>,
     id: Uuid,
-    origin: &str,
-) -> Result<Option<OffsetDateTime>, DbError> {
-    Ok(sqlx::query_scalar!(
+    token: Uuid,
+    lease_secs: f64,
+) -> Result<Option<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
         r#"UPDATE custom_hostnames
-           SET create_requested_at = COALESCE(create_requested_at, now()),
-               create_origin = COALESCE(create_origin, $2), updated_at = now()
-           WHERE id = $1
-           RETURNING create_requested_at AS "at!""#,
+           SET op_token = $2, op_until = now() + make_interval(secs => $3)
+           WHERE id = $1 AND (op_until IS NULL OR op_until < now())
+           RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                     next_check_at, last_checked_at, last_error, alerted,
+                     created_by AS "created_by: UserId", created_at, updated_at, activated_at,
+                     create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                     conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                     probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                     strict_526_at, ssl_exception, ssl_exception_at"#,
         id,
-        origin,
+        token,
+        lease_secs,
     )
     .fetch_optional(exec)
     .await?)
+}
+
+/// Gives a lease back.
+pub async fn release<'e>(exec: impl PgExecutor<'e>, id: Uuid, token: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE custom_hostnames SET op_token = NULL, op_until = NULL WHERE id = $1 AND op_token = $2",
+        id,
+        token,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Records a create attempt about to be sent under the lease `token`:
+/// `at`, the moment of the pre-check that found no custom hostname of the
+/// name (the window's start), and `latest`, the latest moment the request
+/// can answer (the lease's end; replaced by the real moment through
+/// [`record_create_answer`]). Returns false when the lease was lost.
+pub async fn record_create_attempt<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    token: Uuid,
+    at: OffsetDateTime,
+    latest: OffsetDateTime,
+    origin: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE custom_hostnames
+           SET create_requested_at = $3, create_answer_at = $4, create_origin = $5,
+               updated_at = now()
+           WHERE id = $1 AND op_token = $2 AND cf_id IS NULL"#,
+        id,
+        token,
+        at,
+        latest,
+        origin,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Records when the create request answered (or failed, or timed out).
+pub async fn record_create_answer<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    token: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames SET create_answer_at = now()
+           WHERE id = $1 AND op_token = $2"#,
+        id,
+        token,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Removes a row whose create Cloudflare refused, while holding its lease
+/// (nothing of Kubeify's is at Cloudflare: no ID, and the refused request
+/// was the only one). Returns whether it was removed.
+pub async fn delete_refused<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    token: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM custom_hostnames WHERE id = $1 AND op_token = $2 AND cf_id IS NULL",
+        id,
+        token,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 /// Records Cloudflare's ID of a custom hostname Kubeify created, also on a
@@ -944,23 +1317,31 @@ pub async fn record_conflict<'e>(
     id: Uuid,
     error: &str,
     next_check_at: OffsetDateTime,
+    reason: &str,
+    found: Option<&str>,
 ) -> Result<Option<CustomHostname>, DbError> {
     Ok(sqlx::query_as!(
         CustomHostname,
         r#"UPDATE custom_hostnames SET
                state = 'conflict', cf_status = NULL, ssl_status = NULL, ownership = '{}',
                ssl_records = '[]', errors = ARRAY[$2::text], checks = 0, next_check_at = $3,
-               last_checked_at = now(), last_error = NULL, updated_at = now()
-           WHERE id = $1 AND state <> 'deleting'
+               last_checked_at = now(), last_error = NULL, updated_at = now(),
+               conflict_reason = $4, conflict_cf_id = $5
+           WHERE id = $1 AND state <> 'deleting' AND cf_id IS NULL
            RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
                      connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
                      ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
                      next_check_at, last_checked_at, last_error, alerted,
                      created_by AS "created_by: UserId", created_at, updated_at, activated_at,
-                     create_requested_at, create_origin"#,
+                     create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                  strict_526_at, ssl_exception, ssl_exception_at"#,
         id,
         error,
         next_check_at,
+        reason,
+        found,
     )
     .fetch_optional(exec)
     .await?)
@@ -981,7 +1362,8 @@ pub async fn using_connection<'e>(
 }
 
 /// What an organization still has at Cloudflare through customer domains:
-/// `(customer domains, zones set up through its connections)`.
+/// `(customer domains, zones set up and `ssl: full` rule records through
+/// its connections)`.
 pub async fn left_for_org<'e>(
     exec: impl PgExecutor<'e>,
     org: OrgId,
@@ -990,7 +1372,10 @@ pub async fn left_for_org<'e>(
         r#"SELECT (SELECT count(*) FROM custom_hostnames WHERE org_id = $1) AS "hostnames!",
                   (SELECT count(*) FROM cloudflare_saas_zones z
                    JOIN cloudflare_connections c ON c.id = z.connection_id
-                   WHERE c.org_id = $1) AS "zones!""#,
+                   WHERE c.org_id = $1)
+                  + (SELECT count(*) FROM custom_hostname_full_rules r
+                     JOIN cloudflare_connections c ON c.id = r.connection_id
+                     WHERE c.org_id = $1) AS "zones!""#,
         org as OrgId,
     )
     .fetch_one(exec)
@@ -1134,6 +1519,200 @@ pub async fn retain_alerted<'e>(
     .execute(exec)
     .await?;
     Ok(())
+}
+
+/// The owner's answer to a conflict: the custom hostname found (`cf_id`,
+/// the one shown) is Kubeify's after all. Returns the row (None: not a
+/// conflict any more, or another custom hostname was found since).
+pub async fn adopt_conflict<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    cf_id: &str,
+) -> Result<Option<CustomHostname>, DbError> {
+    Ok(sqlx::query_as!(
+        CustomHostname,
+        r#"UPDATE custom_hostnames SET
+               cf_id = $2, state = 'pending', errors = '{}', conflict_reason = NULL,
+               conflict_cf_id = NULL, next_check_at = now(), checks = 0, updated_at = now()
+           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL AND conflict_cf_id = $2
+           RETURNING id, org_id AS "org_id: OrgId", resource_id AS "resource_id: ResourceId",
+                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,
+                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,
+                     next_check_at, last_checked_at, last_error, alerted,
+                     created_by AS "created_by: UserId", created_at, updated_at, activated_at,
+                     create_requested_at, create_origin, op_token, op_until, create_answer_at,
+                     conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,
+                     probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,
+                     strict_526_at, ssl_exception, ssl_exception_at"#,
+        id,
+        cf_id,
+    )
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// A conflict whose custom hostname is gone at Cloudflare: pending again
+/// (the next poll creates Kubeify's own).
+pub async fn clear_conflict<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames SET
+               state = 'pending', errors = '{}', conflict_reason = NULL, conflict_cf_id = NULL,
+               next_check_at = now(), checks = 0, updated_at = now()
+           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL"#,
+        id,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// The owner's answer to a conflict: the custom hostname found is not
+/// Kubeify's; the row goes and nothing changes at Cloudflare. Returns
+/// whether it went (only a conflict without an ID of Kubeify's).
+pub async fn forget_conflict<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM custom_hostnames WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL",
+        id,
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Records a failed removal at Cloudflare (`blocked`: it cannot succeed
+/// as things stand).
+pub async fn record_cleanup_failure<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    error: &str,
+    blocked: Option<&str>,
+    checks: i32,
+    next_check_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE custom_hostnames SET last_error = $2, cleanup_blocked = $3, checks = $4,
+               next_check_at = $5, cleanup_failing_since = COALESCE(cleanup_failing_since, now()),
+               last_checked_at = now(), updated_at = now()
+           WHERE id = $1"#,
+        id,
+        error,
+        blocked,
+        checks,
+        next_check_at,
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// A customer domain Kubeify still has to remove at Cloudflare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftover {
+    /// ID.
+    pub id: Uuid,
+    /// Host name.
+    pub hostname: String,
+    /// Zone.
+    pub zone_id: String,
+    /// Cloudflare's ID (None: Kubeify's create may or may not have
+    /// reached Cloudflare).
+    pub cf_id: Option<String>,
+    /// The removal cannot succeed as things stand (`auth`, `zone_gone`),
+    /// or has failed for more than a day.
+    pub stuck: bool,
+    /// Why it fails, when it does.
+    pub last_error: Option<String>,
+}
+
+/// Customer domains whose removal at Cloudflare goes through `connection`
+/// (any state), with whether their cleanup is stuck.
+pub async fn leftovers_of_connection<'e>(
+    exec: impl PgExecutor<'e>,
+    connection: Uuid,
+) -> Result<Vec<Leftover>, DbError> {
+    Ok(sqlx::query_as!(
+        Leftover,
+        r#"SELECT id, hostname, zone_id, cf_id,
+                  (cleanup_blocked IS NOT NULL
+                   OR COALESCE(cleanup_failing_since < now() - interval '24 hours', FALSE))
+                      AS "stuck!",
+                  last_error
+           FROM custom_hostnames WHERE connection_id = $1 ORDER BY hostname"#,
+        connection,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// An organization's customer domains still at Cloudflare (any state).
+pub async fn leftovers_of_org<'e>(
+    exec: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<Leftover>, DbError> {
+    Ok(sqlx::query_as!(
+        Leftover,
+        r#"SELECT id, hostname, zone_id, cf_id,
+                  (cleanup_blocked IS NOT NULL
+                   OR COALESCE(cleanup_failing_since < now() - interval '24 hours', FALSE))
+                      AS "stuck!",
+                  last_error
+           FROM custom_hostnames WHERE org_id = $1 ORDER BY hostname"#,
+        org as OrgId,
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Forgets customer domains the owner chose to leave at Cloudflare.
+pub async fn forget_rows<'e>(exec: impl PgExecutor<'e>, ids: &[Uuid]) -> Result<u64, DbError> {
+    Ok(
+        sqlx::query!("DELETE FROM custom_hostnames WHERE id = ANY($1)", ids)
+            .execute(exec)
+            .await?
+            .rows_affected(),
+    )
+}
+
+/// A zone's customer domains setup, or a zone's `ssl: full` rules, kept
+/// through one connection: `(zone id, zone name, connection)`.
+pub type ZoneObject = (String, String, Uuid);
+
+/// The zones set up for customer domains through an organization's
+/// connections.
+pub async fn org_saas_zones<'e>(
+    exec: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<ZoneObject>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT z.zone_id, z.zone_name, z.connection_id FROM cloudflare_saas_zones z
+           JOIN cloudflare_connections c ON c.id = z.connection_id
+           WHERE c.org_id = $1 ORDER BY z.zone_name"#,
+        org as OrgId,
+    )
+    .fetch_all(exec)
+    .await?
+    .into_iter()
+    .map(|r| (r.zone_id, r.zone_name, r.connection_id))
+    .collect())
+}
+
+/// The `ssl: full` rule records of an organization's connections.
+pub async fn org_full_rules<'e>(
+    exec: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<ZoneObject>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT r.zone_id, r.zone_name, r.connection_id FROM custom_hostname_full_rules r
+           JOIN cloudflare_connections c ON c.id = r.connection_id
+           WHERE c.org_id = $1 ORDER BY r.zone_name"#,
+        org as OrgId,
+    )
+    .fetch_all(exec)
+    .await?
+    .into_iter()
+    .map(|r| (r.zone_id, r.zone_name, r.connection_id))
+    .collect())
 }
 
 /// One routed customer domain: `(resource, origin host name, host name)`.

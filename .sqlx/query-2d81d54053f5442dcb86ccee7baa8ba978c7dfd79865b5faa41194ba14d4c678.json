@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE custom_hostnames SET\n               cf_id = COALESCE($2, cf_id), state = $3, cf_status = $4, ssl_status = $5,\n               ownership = $6, ssl_records = $7, errors = $8, ssl_expires_at = $9,\n               checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,\n               activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())\n                                   ELSE activated_at END,\n               updated_at = now()\n           WHERE id = $1 AND state <> 'deleting'\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin",
+  "query": "UPDATE custom_hostnames SET\n               cf_id = $2, state = 'pending', errors = '{}', conflict_reason = NULL,\n               conflict_cf_id = NULL, next_check_at = now(), checks = 0, updated_at = now()\n           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL AND conflict_cf_id = $2\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                     conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                     probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                     strict_526_at, ssl_exception, ssl_exception_at",
   "describe": {
     "columns": [
       {
@@ -288,21 +288,177 @@
             "name": "create_origin"
           }
         }
+      },
+      {
+        "ordinal": 26,
+        "name": "op_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "op_token"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "op_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "op_until"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "create_answer_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_answer_at"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "conflict_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "conflict_cf_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_cf_id"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "cleanup_failing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cleanup_failing_since"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "cleanup_blocked",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cleanup_blocked"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "probe_next_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_next_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "probe_result",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_result"
+          }
+        }
+      },
+      {
+        "ordinal": 35,
+        "name": "probe_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_at"
+          }
+        }
+      },
+      {
+        "ordinal": 36,
+        "name": "probe_detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_detail"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "tls_verified_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "tls_verified_at"
+          }
+        }
+      },
+      {
+        "ordinal": 38,
+        "name": "strict_526_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "strict_526_at"
+          }
+        }
+      },
+      {
+        "ordinal": 39,
+        "name": "ssl_exception",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_exception"
+          }
+        }
+      },
+      {
+        "ordinal": 40,
+        "name": "ssl_exception_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_exception_at"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Jsonb",
-        "Jsonb",
-        "TextArray",
-        "Timestamptz",
-        "Int4",
-        "Timestamptz"
+        "Text"
       ]
     },
     "nullable": [
@@ -331,8 +487,23 @@
       false,
       true,
       true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
       true
     ]
   },
-  "hash": "949fa84d60ab2cd2b2a86535d2202368056af0204416629dbf85874b26233920"
+  "hash": "2d81d54053f5442dcb86ccee7baa8ba978c7dfd79865b5faa41194ba14d4c678"
 }

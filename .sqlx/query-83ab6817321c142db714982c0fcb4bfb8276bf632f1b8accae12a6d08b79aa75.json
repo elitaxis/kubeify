@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT resource_id AS \"resource_id: ResourceId\", org_id AS \"org_id: OrgId\",\n                  connection_id, zone_id, zone_name, origin_hostname, status, problems,\n                  checked_at, created_by AS \"created_by: UserId\", created_at, updated_at,\n                  tls_verified_at, tls_probe\n           FROM customer_domain_settings\n           WHERE checked_at IS NULL\n              OR (status = 'ready' AND checked_at < $1)\n              OR (status <> 'ready' AND checked_at < $2)\n           ORDER BY checked_at NULLS FIRST, resource_id\n           LIMIT $3",
+  "query": "SELECT resource_id AS \"resource_id: ResourceId\", org_id AS \"org_id: OrgId\",\n                  connection_id, zone_id, zone_name, origin_hostname, status, problems,\n                  checked_at, created_by AS \"created_by: UserId\", created_at, updated_at,\n                  tls_verified_at, tls_probe, delegated\n           FROM customer_domain_settings\n           WHERE checked_at IS NULL\n              OR (status = 'ready' AND checked_at < $1)\n              OR (status <> 'ready' AND checked_at < $2)\n           ORDER BY checked_at NULLS FIRST, resource_id\n           LIMIT $3",
   "describe": {
     "columns": [
       {
@@ -156,6 +156,17 @@
             "name": "tls_probe"
           }
         }
+      },
+      {
+        "ordinal": 14,
+        "name": "delegated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "customer_domain_settings",
+            "name": "delegated"
+          }
+        }
       }
     ],
     "parameters": {
@@ -179,8 +190,9 @@
       false,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "c630ad09cb6a8121328cc42c86322963bcf4e1f22c4568e9b6bb01d8ffa9dd63"
+  "hash": "83ab6817321c142db714982c0fcb4bfb8276bf632f1b8accae12a6d08b79aa75"
 }
