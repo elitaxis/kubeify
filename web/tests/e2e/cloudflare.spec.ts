@@ -119,7 +119,12 @@ const dns = {
   fallback_reviews: [],
 }
 
-async function sampleCloudflare(page: Page, deletes: unknown[]) {
+const IN_USE = [
+  { id: "01a2695b-b963-7271-ab90-af0386924e91", name: "storefront" },
+  { id: "01a2695b-b963-7271-ab90-af0386924e92", name: "checkout-api" },
+]
+
+async function sampleCloudflare(page: Page, deletes: unknown[], refusal: "objects" | "in_use" = "objects") {
   await page.route("**/api/v1/instance/cloudflare-connections", (route) =>
     route.request().method() === "GET" ? route.fulfill({ json: connections }) : route.continue(),
   )
@@ -128,6 +133,20 @@ async function sampleCloudflare(page: Page, deletes: unknown[]) {
     if (route.request().method() !== "DELETE") return route.continue()
     const body = route.request().postDataJSON() as { leave_at_cloudflare?: boolean }
     deletes.push(body)
+    if (refusal === "in_use")
+      return route.fulfill({
+        status: 409,
+        contentType: "application/problem+json",
+        json: {
+          type: "about:blank",
+          title: "Conflict",
+          status: 409,
+          code: "conflict",
+          reason: "customer_domains_in_use",
+          detail: "Customer domains use this connection in storefront and checkout-api. Turn customer domains off there first.",
+          resources: IN_USE,
+        },
+      })
     if (body.leave_at_cloudflare) return route.fulfill({ status: 204 })
     return route.fulfill({
       status: 409,
@@ -138,12 +157,14 @@ async function sampleCloudflare(page: Page, deletes: unknown[]) {
         status: 409,
         code: "conflict",
         reason: "cloudflare_objects",
-        detail: "Conflict: Kubeify still keeps DNS records of panel.acme.cloud at Cloudflare through this connection, or delete anyway (leave_at_cloudflare)",
+        detail:
+          "Kubeify still keeps DNS records of panel.acme.cloud; SSL rules or origin-pull certificates in acme.cloud; Origin CA certificates for panel.acme.cloud; zone settings it turned on (tls_client_auth in acme.cloud; turned back off once no name needs them) at Cloudflare through this connection. Wait a minute for Kubeify to clean up (remove the domains first, or turn off DNS management to keep the records as yours), or delete anyway to leave all of it at Cloudflare as it is",
         left_at_cloudflare: {
           dns_records: [{ hostname: "panel.acme.cloud", zone_id: "zone-acme-cloud", record_ids: ["r1"] }],
           released_names: [],
           zones: [{ zone_id: "zone-acme-cloud", zone_name: "acme.cloud", rule_ids: ["rule1"], client_certificate_ids: [] }],
           origin_ca_certificates: [{ name: "panel.acme.cloud", cloudflare_id: "c1" }],
+          zone_settings: [{ zone_id: "zone-acme-cloud", zone_name: "acme.cloud", setting: "tls_client_auth", value_before: "off" }],
           customer_domain_zones: [],
           customer_domain_ssl_rules: [],
           custom_hostnames: [],
@@ -171,13 +192,33 @@ test("a refused disconnect offers Disconnect anyway, listing what stays at Cloud
   await expect(anyway).toContainText("DNS records: panel.acme.cloud")
   await expect(anyway).toContainText("SSL rules or origin-pull certificates in zones: acme.cloud")
   await expect(anyway).toContainText("Origin CA certificates: panel.acme.cloud")
-  // The refusal's API wording stays out of the dialog.
-  await expect(anyway).not.toContainText("leave_at_cloudflare")
-  await expect(anyway).not.toContainText("Conflict")
+  await expect(anyway).toContainText("Zone settings Kubeify changed: Authenticated Origin Pulls in acme.cloud (was off)")
+  // The dialog lists the structured `left_at_cloudflare`, not the refusal's detail text.
+  await expect(anyway).not.toContainText("Wait a minute for Kubeify")
   await anyway.getByRole("textbox").fill(NAME)
   await anyway.getByRole("button", { name: "Disconnect anyway" }).click()
   await expect(anyway).toBeHidden()
   expect(deletes).toEqual([{ confirm: NAME }, { confirm: NAME, leave_at_cloudflare: true }])
+})
+
+test("a disconnect refused while customer domains use the connection links the resources", async ({ page }) => {
+  const deletes: unknown[] = []
+  await sampleCloudflare(page, deletes, "in_use")
+  await page.goto("/settings/instance/cloudflare")
+  await settledPage(page)
+  await page.getByRole("button", { name: `Actions for ${NAME}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Disconnect" }).click()
+  const dialog = page.getByRole("alertdialog", { name: `Disconnect ${NAME}?` })
+  await dialog.getByRole("textbox").fill(NAME)
+  await dialog.getByRole("button", { name: "Disconnect", exact: true }).click()
+
+  // The dialog stays open with the resources, each linked to its Domains tab; no "anyway" step.
+  const alert = dialog.getByRole("alert")
+  await expect(alert).toContainText("Customer domains use this connection. Turn them off in these resources first:")
+  for (const r of IN_USE) await expect(alert.getByRole("link", { name: r.name })).toHaveAttribute("href", new RegExp(`/resources/${r.id}/domains/?$`))
+  await expect(alert).not.toContainText("Turn customer domains off there first")
+  await expect(page.getByRole("alertdialog", { name: `Disconnect ${NAME} anyway?` })).toHaveCount(0)
+  expect(deletes).toEqual([{ confirm: NAME }])
 })
 
 for (const viewport of [

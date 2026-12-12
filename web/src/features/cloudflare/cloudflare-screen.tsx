@@ -18,16 +18,18 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot, type Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { resourceHref } from "@/features/resources/model"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
-import { api } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./cloudflare.module.css"
 import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "./leave-confirm"
+import { resourcesInUse } from "./left-at-cloudflare"
 import { ManagedDns } from "./managed-dns"
 import {
   CAPABILITIES,
@@ -490,6 +492,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
             "DNS records Kubeify created stay at Cloudflare as they are; Kubeify stops updating them.",
             "Wildcard certificates of its zones fail to renew until another connection or DNS provider holds the zone.",
           ]}
+          errorContent={(caught) => (isReason(caught, "customer_domains_in_use") ? <CustomerDomainsInUse caught={caught} /> : null)}
           onConfirm={async () => {
             try {
               await api.delete(connectionPath(c.id), { confirm: c.name })
@@ -527,6 +530,27 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
         />
       ) : null}
     </Section>
+  )
+}
+
+// A refused disconnect while resources use the connection for customer domains: the refusal's `resources`, each
+// linked to its Domains tab, where customer domains are turned off. Falls back to the detail text without them.
+function CustomerDomainsInUse({ caught }: { caught: unknown }) {
+  const resources = caught instanceof ApiError ? resourcesInUse(caught.problem.resources) : []
+  if (!resources.length) return <p className={styles.inUseLead}>{errorMessage(caught)}</p>
+  return (
+    <div className={styles.inUse}>
+      <p className={styles.inUseLead}>Customer domains use this connection. Turn them off in {resources.length === 1 ? "this resource" : "these resources"} first:</p>
+      <ul className={styles.inUseList}>
+        {resources.map((r) => (
+          <li key={r.id}>
+            <Link className="link" href={resourceHref(r.id, "domains")} translate="no">
+              {r.name}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }
 

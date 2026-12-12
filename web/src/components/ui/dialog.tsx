@@ -150,6 +150,9 @@ export interface DestructiveConfirmProps {
   // Defaults to "<actionLabel> <resourceName>?"; for an action whose label doesn't read as a question with the name.
   title?: ReactNode
   consequences: readonly string[]
+  // Shows a failed confirm's error in place of the one-sentence message (e.g. a list of what blocks it); return
+  // nothing to keep the sentence.
+  errorContent?: (error: unknown) => ReactNode
   // Defaults to "Type the <kind> name to confirm"; for an ID or other value that isn't a name.
   confirmLabel?: string
   onConfirm: () => void | Promise<void>
@@ -172,6 +175,7 @@ export function DestructiveConfirm({
   actionLabel,
   title,
   consequences,
+  errorContent,
   confirmLabel,
   onConfirm,
   description = "This can’t be undone. Here’s what happens:",
@@ -254,19 +258,24 @@ export function DestructiveConfirm({
           action={async () => {
             if (armed) await onConfirm()
           }}
-          render={(props, state) => (
-            <>
-              {state.error ? (
-                <p className={styles.error} role="alert">
-                  {errorMessage(state.error)}
-                </p>
-              ) : null}
-              <div className={styles.footer}>
-                <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
-                <button {...props}>{actionLabel}</button>
-              </div>
-            </>
-          )}
+          render={(props, state) => {
+            const custom = state.error ? errorContent?.(state.error) : null
+            return (
+              <>
+                {custom ? (
+                  <div role="alert">{custom}</div>
+                ) : state.error ? (
+                  <p className={styles.error} role="alert">
+                    {errorMessage(state.error)}
+                  </p>
+                ) : null}
+                <div className={styles.footer}>
+                  <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
+                  <button {...props}>{actionLabel}</button>
+                </div>
+              </>
+            )
+          }}
         />
       </AlertDialogContent>
     </AlertDialog>

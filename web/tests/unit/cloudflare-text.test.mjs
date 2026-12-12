@@ -1,7 +1,7 @@
 // Unit tests for the Cloudflare screens' pure helpers (`pnpm test:unit`; Node runs the TypeScript modules directly).
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { groupLine, leavesCustomerDomains, leftAtCloudflare } from "../../src/features/cloudflare/left-at-cloudflare.ts"
+import { groupLine, leavesCustomerDomains, leftAtCloudflare, resourcesInUse } from "../../src/features/cloudflare/left-at-cloudflare.ts"
 import { dnsAdvice, sentenceStart, zoneOf } from "../../src/features/cloudflare/text.ts"
 
 // The problem's `left_at_cloudflare` as the server sends it (Leftovers::audit in crates/server/src/api/cloudflare.rs).
@@ -16,6 +16,7 @@ const left = {
     { zone_id: "z2", zone_name: "acme-labs.io", rule_ids: [], client_certificate_ids: ["c"] },
   ],
   origin_ca_certificates: [{ name: "umbrella.acme.dev", cloudflare_id: "1" }],
+  zone_settings: [{ zone_id: "z1", zone_name: "acme.dev", setting: "tls_client_auth", value_before: "off" }],
   customer_domain_zones: [],
   customer_domain_ssl_rules: [],
   custom_hostnames: [],
@@ -25,11 +26,12 @@ test("the refusal's structured list becomes one line per kind of object, never t
   const groups = leftAtCloudflare(left)
   assert.deepEqual(
     groups.map((g) => g.kind),
-    ["dns_records", "released_names", "zones", "origin_ca_certificates"],
+    ["dns_records", "released_names", "zones", "origin_ca_certificates", "zone_settings"],
   )
   assert.equal(groupLine(groups[0]), "DNS records: umbrella.acme.dev, www.acme-labs.io")
   assert.equal(groupLine(groups[1]), "DNS records Kubeify no longer updates: old.acme.dev")
   assert.equal(groupLine(groups[2]), "SSL rules or origin-pull certificates in zones: acme.dev, acme-labs.io")
+  assert.equal(groupLine(groups[4]), "Zone settings Kubeify changed: Authenticated Origin Pulls in acme.dev (was off)")
   for (const g of groups) assert.doesNotMatch(groupLine(g), /leave_at_cloudflare|Conflict/)
   assert.equal(leavesCustomerDomains(groups), false)
 })
@@ -47,6 +49,36 @@ test("stuck customer domains say why; long lists are shortened", () => {
   assert.deepEqual(hostnames?.names, ["shop.alice.net (Cloudflare refuses the token)", "shop.bob.net (the zone is gone)", "shop.carol.net"])
   assert.equal(leavesCustomerDomains(groups), true)
   assert.match(groupLine(groups[0]), /n5\.acme\.dev and 3 more$/)
+})
+
+test("zone settings: unknown keys as they are, a non-scalar previous value left out", () => {
+  const groups = leftAtCloudflare({
+    zone_settings: [
+      { zone_id: "z9", setting: "some_setting", value_before: { a: 1 } },
+      { zone_name: "acme.dev", setting: "tls_client_auth", value_before: false },
+      { zone_name: "acme.dev" },
+    ],
+  })
+  assert.deepEqual(groups[0]?.names, ["some_setting in z9", "Authenticated Origin Pulls in acme.dev (was false)"])
+})
+
+test("org deletion: released names are listed next to what stays", () => {
+  const groups = leftAtCloudflare({ dns_records: [{ hostname: "a.acme.dev" }], released_names: ["b.acme.dev", "b.acme.dev"] })
+  assert.deepEqual(
+    groups.map((g) => [g.kind, g.names]),
+    [
+      ["dns_records", ["a.acme.dev"]],
+      ["released_names", ["b.acme.dev"]],
+    ],
+  )
+})
+
+test("a customer_domains_in_use refusal names its resources", () => {
+  assert.deepEqual(resourcesInUse([{ id: "r1", name: "storefront" }, { id: "r2" }, { name: "no id" }, null, "x"]), [
+    { id: "r1", name: "storefront" },
+    { id: "r2", name: "r2" },
+  ])
+  assert.deepEqual(resourcesInUse(undefined), [])
 })
 
 test("missing or malformed lists give no groups", () => {

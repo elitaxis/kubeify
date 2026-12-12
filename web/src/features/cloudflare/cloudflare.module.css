@@ -143,3 +143,23 @@ span.wrapStatus {
   gap: 2px;
   overflow-wrap: break-word;
 }
+
+/* A refused disconnect: the resources whose customer domains use the connection, linked. */
+.inUse {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.inUseLead {
+  margin: 0;
+  color: var(--color-bad-text);
+  overflow-wrap: anywhere;
+}
+
+.inUseList {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding-inline-start: var(--space-5);
+  overflow-wrap: anywhere;
+}
