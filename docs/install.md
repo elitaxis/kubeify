@@ -583,7 +583,11 @@ as `kubeify-agent self-check`: an assignment, an address and no error) and
 reports the install as degraded — with the reason — when the mesh is down,
 also after a successful switch, when the agent cannot be asked, or when it
 is not connected through the recorded mesh endpoint; a re-run repairs the
-same conditions. The installer records each route change in
+same conditions. If the agent times out while its mesh endpoint is
+unavailable, the installer restarts it once to retry with the same
+identity. A second timeout stops the install and keeps the identity and
+workload assignments. Only a confirmed removal triggers re-enrollment.
+The installer records each route change in
 the control plane (`kubeify-server agent control-route`), which the API
 reports as `control_endpoint_public` / `control_route`.
 
