@@ -53,17 +53,24 @@ test("org certificates: upload, DNS provider, wildcard order and the certificate
   await expect(table.getByRole("row", { name: /Shop/ })).toContainText("Valid")
   await expect(table.getByRole("row", { name: /Shop/ })).toContainText("Uploaded")
 
-  // A DNS provider: the token is write-only.
+  // A DNS provider: the credentials are write-only. Cloudflare isn't a kind here any more (n76: it is a Cloudflare
+  // connection, in Cloudflare settings); Route 53 is added without contacting AWS.
   await page.getByRole("region", { name: "DNS providers" }).getByRole("button", { name: "Add DNS provider" }).click()
   const add = page.getByRole("dialog", { name: "Add a DNS provider" })
-  await add.getByLabel("Name").fill("Cloudflare")
+  await expect(add.getByRole("link", { name: "Connect it in Cloudflare settings" })).toBeVisible()
+  await add.getByRole("combobox", { name: "Provider" }).click()
+  await expect(page.getByRole("option", { name: "Cloudflare", exact: true })).toHaveCount(0)
+  await page.getByRole("option", { name: "Amazon Route 53" }).click()
+  await add.getByLabel("Name").fill("Route 53")
   await add.getByLabel("Zones").fill(zone)
-  await add.getByLabel("API token").fill("cf-e2e-token-not-real")
+  await add.getByLabel("Access key ID").fill("AKIAE2EKEYNOTREAL0000")
+  await add.getByLabel("Secret access key").fill("r53-e2e-secret-not-real")
   await add.getByRole("button", { name: "Add provider" }).click()
   await expect(add).toBeHidden()
   const ptable = page.getByRole("table", { name: "DNS providers" })
-  await expect(ptable.getByRole("row", { name: /Cloudflare/ })).toContainText("Not tested")
-  await expect(page.getByText("cf-e2e-token-not-real")).toHaveCount(0)
+  await expect(ptable.getByRole("row", { name: /Route 53/ })).toContainText("Amazon Route 53")
+  await expect(ptable.getByRole("row", { name: /Route 53/ })).toContainText("Not tested")
+  await expect(page.getByText("r53-e2e-secret-not-real")).toHaveCount(0)
 
   // Order a wildcard: DNS-01 is chosen for it; the closed test CA makes it fail with a reason.
   await page.getByRole("button", { name: "Order certificate" }).first().click()
