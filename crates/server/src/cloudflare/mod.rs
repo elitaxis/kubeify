@@ -34,6 +34,7 @@
 //!   their sync job.
 
 pub mod aop;
+pub mod audit;
 pub mod check;
 pub mod client;
 pub mod connections;

@@ -703,6 +703,24 @@ async fn setup_reports_manual_steps() {
         "https://dash.cloudflare.com/acc1/example.com/ssl-tls/custom-hostnames"
     );
     assert!(m.inner.lock().unwrap().fallback.is_empty());
+    // Cloudflare answers 403 code 1404 ("No quota has been allocated…"):
+    // said as SaaS not being enabled, never as a missing permission (live
+    // test 2026-12-12, second run).
+    let what = p.to_string();
+    assert!(!what.contains("lacks the permission"), "{what}");
+    let c = expect(
+        &api.get(&format!("/api/v1/cloudflare-connections/{conn_id}"))
+            .await,
+        200,
+    );
+    let cap = &c["zones"][0]["capabilities"]["custom_hostnames"];
+    assert_eq!(cap["grant"], "unavailable", "{c}");
+    let detail = cap["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("Cloudflare for SaaS isn't enabled on this zone"),
+        "{detail}"
+    );
+    assert!(!detail.contains("lacks the permission"), "{detail}");
 
     // Enabled, but the origin has no record yet; a fallback origin exists
     // (set by the owner); SSL mode Flexible.

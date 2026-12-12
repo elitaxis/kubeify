@@ -318,6 +318,21 @@ pub fn effectively_proxied<'a>(records: impl IntoIterator<Item = &'a DnsRecord>)
         .any(|r| managed_type(&r.record_type) && r.proxied == Some(true))
 }
 
+/// Whether a proxied record among `records` already points where Kubeify
+/// would point the name (`desired`): Kubeify's servers are behind it.
+#[must_use]
+pub fn serves(records: &[DnsRecord], desired: &[Desired]) -> bool {
+    records.iter().any(|r| {
+        r.proxied == Some(true)
+            && desired.iter().any(|d| {
+                r.record_type == d.record_type
+                    && r.content
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(d.content.trim_end_matches('.'))
+            })
+    })
+}
+
 /// What is at a name at Cloudflare, from Kubeify's point of view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {

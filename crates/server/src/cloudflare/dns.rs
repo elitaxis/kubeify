@@ -1415,7 +1415,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
         // Rules are retried on their own after a failure (Sol S10), not
         // only when the zone's settings are read again.
         if refresh || rules_differ(&zs, &want_rules) || zs.rules_state == "error" {
-            sync_rules(
+            let writes = sync_rules(
                 &client,
                 &zone,
                 &marker,
@@ -1423,6 +1423,14 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                 &want_rules,
                 &rule_hosts_wanted,
                 &mut zs,
+            )
+            .await;
+            audit_rules(
+                state,
+                &c,
+                &zone,
+                writes,
+                "SSL Full (strict) for exactly the names Kubeify proxies through this connection, after every other rule setting the SSL mode",
             )
             .await;
         }
@@ -1476,6 +1484,14 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                     }
                 }
             },
+        )
+        .await;
+        audit_origin_pull(
+            state,
+            &c,
+            &zone,
+            aop_out.writes.clone(),
+            "Kubeify's own origin-pull client certificate for exactly the names it proxies through this connection",
         )
         .await;
         for h in &aop_out.take_over_done {
@@ -1685,8 +1701,12 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
         };
         let mut z = zs.clone();
         let prefix = plan::ssl_rule_prefix(&marker, zs.connection_id);
-        sync_rules(&client, &zone, &marker, &prefix, &[], &[], &mut z).await;
-        super::aop::sync(
+        let writes = sync_rules(&client, &zone, &marker, &prefix, &[], &[], &mut z).await;
+        let gone_why = "Kubeify no longer has names in this zone through this connection";
+        if let Some(c) = &c {
+            audit_rules(state, c, &zone, writes, gone_why).await;
+        }
+        let out = super::aop::sync(
             &super::aop::Sync {
                 client: &client,
                 zone: &zone,
@@ -1701,6 +1721,9 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
             |_| async {},
         )
         .await;
+        if let Some(c) = &c {
+            audit_origin_pull(state, c, &zone, out.writes, gone_why).await;
+        }
         let clean = z.rules_state != "error"
             && z.rules.as_array().is_none_or(Vec::is_empty)
             && z.aop_certs.as_array().is_none_or(Vec::is_empty);
@@ -2136,7 +2159,8 @@ async fn zone_settings(
 /// at a time, and keeps them after every other rule that sets the SSL
 /// mode (Configuration Rules: a later rule's setting wins; Sol #11). Rules
 /// others created (other installations and connections included) are
-/// never changed.
+/// never changed. Returns the writes made (for the audit), also when a
+/// later one failed.
 async fn sync_rules(
     client: &Client,
     zone: &ZoneEntry,
@@ -2145,11 +2169,12 @@ async fn sync_rules(
     want: &[Rule],
     hosts: &[String],
     zs: &mut ZoneState,
-) {
+) -> Vec<Value> {
+    let mut writes: Vec<Value> = Vec::new();
     if want.is_empty() && zs.rules.as_array().is_none_or(Vec::is_empty) && zs.ruleset_id.is_none() {
         zs.rules_state = "none".into();
         zs.rules_detail = None;
-        return;
+        return writes;
     }
     if !plan::may(zone, Capability::ConfigRules) {
         zs.rules_state = "missing_permission".into();
@@ -2162,7 +2187,7 @@ async fn sync_rules(
         zs.rules_verified_at = None;
         // The rules may still be readable (Config Rules Read): see
         // [`read_overrides`].
-        return;
+        return writes;
     }
     let ours = |rs: &[Rule]| -> Vec<Rule> {
         rs.iter()
@@ -2181,6 +2206,8 @@ async fn sync_rules(
             let rs = client
                 .create_zone_ruleset(&zone.id, "default", CONFIG_PHASE, want)
                 .await?;
+            writes.push(json!({"op": "create_ruleset", "ruleset_id": rs.id,
+                "rules": ours(&rs.rules).iter().map(rule_ref).collect::<Vec<_>>()}));
             zs.ruleset_id = Some(rs.id.clone());
             return Ok(ours(&rs.rules));
         };
@@ -2192,9 +2219,19 @@ async fn sync_rules(
                 Some(r) => {
                     let id = r.id.clone().unwrap_or_default();
                     all = client.update_rule(&zone.id, &entry.id, &id, w).await?.rules;
+                    writes.push(
+                        json!({"op": "update", "ruleset_id": entry.id, "rule_id": id,
+                        "ref": w.reference, "expression": w.expression}),
+                    );
                 }
                 None => {
                     all = client.add_rule(&zone.id, &entry.id, w).await?.rules;
+                    let id = all
+                        .iter()
+                        .find(|r| r.reference == w.reference)
+                        .and_then(|r| r.id.clone());
+                    writes.push(json!({"op": "add", "ruleset_id": entry.id, "rule_id": id,
+                        "ref": w.reference, "expression": w.expression}));
                 }
             }
         }
@@ -2205,6 +2242,11 @@ async fn sync_rules(
             .collect();
         for id in extra {
             client.delete_rule(&zone.id, &entry.id, &id).await?;
+            let gone = all.iter().find(|r| r.id.as_deref() == Some(id.as_str()));
+            writes.push(
+                json!({"op": "delete", "ruleset_id": entry.id, "rule_id": id,
+                "ref": gone.map(|r| r.reference.clone())}),
+            );
             all.retain(|r| r.id.as_deref() != Some(id.as_str()));
         }
         // Another rule that sets the SSL mode after Kubeify's would decide
@@ -2218,6 +2260,7 @@ async fn sync_rules(
         );
         for id in behind {
             all = client.move_rule_last(&zone.id, &entry.id, &id).await?.rules;
+            writes.push(json!({"op": "move_last", "ruleset_id": entry.id, "rule_id": id}));
         }
         zs.ssl_overrides = if plan::others_set_ssl(&all) {
             "some"
@@ -2261,6 +2304,56 @@ async fn sync_rules(
             zs.rules_detail = Some(e.to_string());
         }
     }
+    writes
+}
+
+fn rule_ref(r: &Rule) -> Value {
+    json!({"rule_id": r.id, "ref": r.reference, "expression": r.expression})
+}
+
+/// Audits the SSL rule writes of one pass in a zone (system).
+async fn audit_rules(
+    state: &AppState,
+    c: &Connection,
+    zone: &ZoneEntry,
+    writes: Vec<Value>,
+    why: &str,
+) {
+    super::audit::zone(
+        state,
+        super::audit::ZoneRef {
+            org: c.org_id,
+            connection_id: c.id,
+            zone_id: &zone.id,
+            zone_name: &zone.name,
+        },
+        "cloudflare.ssl_rules.sync",
+        json!({"writes": writes, "reason": why}),
+    )
+    .await;
+}
+
+/// Audits the origin-pull certificate and association writes of one pass
+/// in a zone (system).
+async fn audit_origin_pull(
+    state: &AppState,
+    c: &Connection,
+    zone: &ZoneEntry,
+    writes: Vec<Value>,
+    why: &str,
+) {
+    super::audit::zone(
+        state,
+        super::audit::ZoneRef {
+            org: c.org_id,
+            connection_id: c.id,
+            zone_id: &zone.id,
+            zone_name: &zone.name,
+        },
+        "cloudflare.origin_pull.sync",
+        json!({"writes": writes, "reason": why}),
+    )
+    .await;
 }
 
 /// `ssl_overrides` when the token cannot read the zone's configuration
@@ -2552,6 +2645,23 @@ async fn not_ready(
             "waiting for its certificate to reach the servers".into(),
         )));
     }
+    // Kubeify's own origin-pull association decided (live test
+    // 2026-12-12, second run): until it is active, a name Cloudflare sends
+    // to the servers would rely on Cloudflare's shared certificate, which
+    // turns zone-wide `tls_client_auth` on.
+    if state.config.cloudflare.authenticated_origin_pulls
+        && !want.hostname.starts_with("*.")
+        && plan::may(ctx.zone, Capability::SslCertificates)
+        && super::aop::deploying(
+            zs,
+            &want.hostname,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+    {
+        return Ok(Some(NotReady::Waiting(
+            "waiting for Cloudflare to deploy Kubeify's origin-pull certificate for it".into(),
+        )));
+    }
     Ok(None)
 }
 
@@ -2722,6 +2832,15 @@ async fn sync_name(
     // transition was asked for and is ready (below).
     let orange = plan::effectively_proxied(&sorted.ours);
     let published = !sorted.ours.is_empty();
+    // Kubeify's servers are not behind the name's proxied records yet
+    // (live test 2026-12-12, second run): proxied records just taken over
+    // or adopted, or kept as they were while waiting, that point
+    // elsewhere. Repointing them is the cutover, with the same ordering
+    // as publishing a new name; until then they stay exactly as they are
+    // (orange and pointing elsewhere, so nothing of Kubeify's is exposed).
+    let first_cutover = orange
+        && !plan::serves(&sorted.ours, &adoptable)
+        && (!sorted.acquired.is_empty() || !row.proxied_live || row.state == "conflict");
     // Ordering. Turning the proxy on: the zone is active, Cloudflare
     // validates the origin strictly and a certificate is in place first;
     // until then a name with no record is not published at all (its
@@ -2733,7 +2852,7 @@ async fn sync_name(
     let mut blocked = false;
     let ordered = want.kind != NameKind::Fallback;
     let mut hold: Option<NotReady> = None;
-    if proxied && !orange {
+    if proxied && (!orange || first_cutover) {
         if ctx.paused {
             hold = Some(NotReady::Blocked(format!(
                 "zone paused: Cloudflare does not proxy anything in {} while it is paused. Resume Cloudflare for the zone (Overview → Advanced Actions)",
@@ -2774,6 +2893,30 @@ async fn sync_name(
                         "not published yet (Kubeify creates its record already proxied, so the servers' addresses never appear in DNS): {why}"
                     )),
                     records: &json!([]),
+                    proxied_live: false,
+                    conflicts: &json!([]),
+                    consume_take_over: true,
+                    keep_proxied: keep,
+                    authority: Some(true),
+                    adopted_grey,
+                },
+            )
+            .await?;
+            return Ok(changed);
+        }
+        // Proxied records pointing elsewhere (taken over): left exactly as
+        // they are until the cutover is ready.
+        if orange {
+            audit_changes(state, want, &[], &sorted).await;
+            let changed = db::record_sync(
+                &state.pool,
+                host,
+                &Synced {
+                    state: if is_blocked { "blocked" } else { "waiting" },
+                    detail: Some(&format!(
+                        "its current records stay as they are (proxied by Cloudflare, pointing elsewhere) until Cloudflare can be pointed at the servers: {why}"
+                    )),
+                    records: &plan::stored(&sorted.ours),
                     proxied_live: false,
                     conflicts: &json!([]),
                     consume_take_over: true,

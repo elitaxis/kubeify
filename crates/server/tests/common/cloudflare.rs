@@ -1164,10 +1164,17 @@ async fn dispatch(
                 }
                 // ---- custom hostnames
                 (_, ["custom_hostnames", ..]) if !can(&zone, Perm::Ssl) => denied(),
+                // A zone without Cloudflare for SaaS, as the real API answers
+                // (live test 2026-12-12, second run).
+                (_, ["custom_hostnames", "fallback_origin"]) if !saas => err(
+                    StatusCode::UNAUTHORIZED,
+                    1456,
+                    "Access to configure this resource has not been granted for this zone. This feature is available with SSL for SaaS.",
+                ),
                 (_, ["custom_hostnames", ..]) if !saas => err(
                     StatusCode::FORBIDDEN,
-                    1401,
-                    "This zone is not entitled to use custom hostnames (Cloudflare for SaaS is not enabled)",
+                    1404,
+                    "No quota has been allocated for this zone or for this account. If you're already a paid SSL for SaaS customer, please contact your Customer Success Manager for additional provisioning. If you're not yet enrolled, please fill out this form and someone from our sales team will contact you: https://www.cloudflare.com/plans/enterprise/contact/.",
                 ),
                 ("GET", ["custom_hostnames", "fallback_origin"]) if i.fail_fallback_reads => err(
                     StatusCode::SERVICE_UNAVAILABLE,

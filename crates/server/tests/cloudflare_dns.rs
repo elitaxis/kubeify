@@ -1664,7 +1664,10 @@ async fn round2_proxy_semantics_authority_and_strict() {
         "one orange record proxies the name: {n}"
     );
     // Taken over before any certificate reached the servers: the orange
-    // record never turns grey (the servers' addresses never published).
+    // record never turns grey (the servers' addresses never published),
+    // and it is repointed only once the cutover is ready (its certificate
+    // delivered, the strict rule and its origin-pull association in place;
+    // second live test 2026-12-12).
     expect(
         &api.post(
             &format!("/api/v1/domains/{d_mixed}/cloudflare/take-over"),
@@ -1674,6 +1677,7 @@ async fn round2_proxy_semantics_authority_and_strict() {
         200,
     );
     wait_for("the mixed take-over", || async {
+        deliver(&db).await;
         let r = m.records_named("mixed.kbtest.net");
         assert!(
             r.iter().any(|x| x["proxied"] == true),
@@ -4330,4 +4334,221 @@ async fn org_deletion_lists_released_names() {
         "{audit}"
     );
     s.shutdown().await;
+}
+
+/// Live test (2026-12-12, second run): a foreign *proxied* `A 192.0.2.10`
+/// taken over on a name meant to be proxied was repointed at the server in
+/// the take-over pass, before Kubeify's SSL Full (strict) rule covered the
+/// name and before its own origin-pull association existed (the zone is
+/// Flexible: Cloudflare served it over plain HTTP; zone-wide
+/// `tls_client_auth` went on meanwhile). The taken-over record now stays
+/// exactly as it was until the rule covers the name, its certificate
+/// reached the servers and its own association is active; only then is it
+/// repointed, and `tls_client_auth` is never turned on.
+#[tokio::test]
+async fn taken_over_proxied_record_waits_for_the_cutover_ordering() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    m.set_setting(&zone, "ssl", json!("flexible"));
+    let foreign = m.add_record(&zone, "A", "foreign.kbtest.net", "192.0.2.10");
+    edit_record(&m, &foreign, |r| r["proxied"] = json!(true));
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, "foreign.kbtest.net").await;
+    wait_for("the conflict", || async {
+        deliver(&fx.db).await;
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, "foreign.kbtest.net").await?;
+        (n["state"] == "conflict").then_some(())
+    })
+    .await;
+    assert_eq!(
+        zone_setting_audits(&fx.db, "on").await,
+        0,
+        "before the take-over"
+    );
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/domains/{did}/cloudflare/take-over"),
+                json!({"hostname": "foreign.kbtest.net", "record_ids": [foreign.as_str()]}),
+            )
+            .await,
+        200,
+    );
+    // The take-over pass, with nothing ready yet (no rule, no
+    // certificate delivered, no association): the record stays.
+    dns_pass(&fx.s).await;
+    let n = name_state(&fx.api, &did, "foreign.kbtest.net")
+        .await
+        .unwrap();
+    let recs = fx.m.records_named("foreign.kbtest.net");
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["content"], "192.0.2.10", "not repointed yet: {n}");
+    assert_eq!(recs[0]["proxied"], true);
+    assert_ne!(n["state"], "ok", "{n}");
+    assert!(
+        n["detail"].as_str().unwrap().contains("stay as they are"),
+        "{n}"
+    );
+    let held_passes = std::cell::Cell::new(0_u32);
+    wait_for("the record repointed", || async {
+        fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 minute'")
+            .await;
+        deliver(&fx.db).await;
+        dns_pass(&fx.s).await;
+        assert_eq!(
+            fx.m.setting(&fx.zone, "tls_client_auth"),
+            json!("off"),
+            "zone-wide origin pulls never turned on"
+        );
+        assert_eq!(
+            zone_setting_audits(&fx.db, "on").await,
+            0,
+            "not even for a moment (pass {})",
+            held_passes.get()
+        );
+        let r = fx.m.records_named("foreign.kbtest.net");
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0]["id"], foreign.as_str());
+        assert_eq!(r[0]["proxied"], true, "never grey");
+        if r[0]["content"] == "192.0.2.10" {
+            held_passes.set(held_passes.get() + 1);
+            return None;
+        }
+        // Repointed: everything the cutover needs was in place first.
+        assert_eq!(r[0]["content"], "203.0.113.10");
+        assert!(
+            rule_names_host(&fx.m, &fx.zone, "foreign.kbtest.net"),
+            "the strict rule covers the name before it is repointed"
+        );
+        assert!(aop_cert_of(&fx.m, "foreign.kbtest.net").is_some());
+        let a =
+            fx.m.aop_hosts()
+                .into_iter()
+                .find(|a| a["hostname"] == "foreign.kbtest.net")
+                .unwrap();
+        assert_eq!(a["status"], "active", "own association active first: {a}");
+        let ready: Option<bool> = sqlx::query_scalar(
+            "SELECT bool_or(d.applied_revision >= d.desired_revision)
+               FROM certificates c
+               JOIN cert_distributions d ON c.id = ANY(d.certificate_ids)
+              WHERE c.source = 'origin_ca' AND c.chain_pem IS NOT NULL
+                AND 'foreign.kbtest.net' = ANY(c.domains)",
+        )
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+        let ready = ready.unwrap_or(false);
+        assert!(ready, "its Origin CA certificate reached the servers first");
+        Some(())
+    })
+    .await;
+    assert!(held_passes.get() > 0);
+    let n = wait_for("the name ok", || async {
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, "foreign.kbtest.net").await?;
+        (n["state"] == "ok").then_some(n)
+    })
+    .await;
+    assert_eq!(n["proxied_live"], true, "{n}");
+    assert_eq!(fx.m.setting(&fx.zone, "tls_client_auth"), json!("off"));
+    assert_eq!(zone_setting_audits(&fx.db, "on").await, 0);
+    fx.s.shutdown().await;
+}
+
+async fn audits(db: &TestDatabase, action: &str) -> Vec<Value> {
+    sqlx::query_scalar("SELECT metadata FROM audit_log WHERE action = $1 AND actor_type = 'system'")
+        .bind(action)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// Live test (2026-12-12, second run): Origin CA revocation
+/// (irreversible), SSL rule changes and origin-pull certificate changes
+/// left no audit entry. Every Cloudflare write Kubeify makes on its own is
+/// audited (system), with the zone, Cloudflare's IDs and why.
+#[tokio::test]
+async fn every_cloudflare_write_is_audited() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let fx = r4(m, zone).await;
+    let did = add_domain(&fx.api, &fx.res, "audit.kbtest.net").await;
+    fx.live("audit.kbtest.net").await;
+    let remote: String = sqlx::query_scalar(
+        "SELECT cloudflare_cert_id FROM certificates WHERE source = 'origin_ca' AND name = $1",
+    )
+    .bind("audit.kbtest.net")
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+
+    let issued = audits(&fx.db, "cloudflare.origin_ca.issue").await;
+    assert!(
+        issued.iter().any(|a| a["cloudflare_id"] == remote.as_str()
+            && a["hostnames"] == json!(["audit.kbtest.net"])
+            && a["reason"].is_string()),
+        "{issued:?}"
+    );
+    let rules = audits(&fx.db, "cloudflare.ssl_rules.sync").await;
+    let added = rules
+        .iter()
+        .flat_map(|a| a["writes"].as_array().cloned().unwrap_or_default())
+        .find(|w| {
+            w["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains("audit.kbtest.net"))
+                || w["rules"].to_string().contains("audit.kbtest.net")
+        });
+    assert!(added.is_some(), "{rules:?}");
+    assert!(
+        rules
+            .iter()
+            .all(|a| a["zone_id"] == fx.zone.as_str() && a["reason"].is_string())
+    );
+    let pulls = audits(&fx.db, "cloudflare.origin_pull.sync").await;
+    let ops: Vec<String> = pulls
+        .iter()
+        .flat_map(|a| a["writes"].as_array().cloned().unwrap_or_default())
+        .map(|w| w["op"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ops.contains(&"upload_certificate".to_owned()), "{pulls:?}");
+    assert!(ops.contains(&"associate".to_owned()), "{pulls:?}");
+
+    // The name goes: its rule, association and certificate go, audited.
+    expect(
+        &fx.api.delete(&format!("/api/v1/domains/{did}"), None).await,
+        204,
+    );
+    wait_for("the certificate revoked", || async {
+        deliver(&fx.db).await;
+        fx.drift_pass().await;
+        revoked(&fx.m, &remote).then_some(())
+    })
+    .await;
+    let revocations = audits(&fx.db, "cloudflare.origin_ca.revoke").await;
+    assert!(
+        revocations
+            .iter()
+            .any(|a| a["cloudflare_id"] == remote.as_str() && a["reason"].is_string()),
+        "{revocations:?}"
+    );
+    wait_for("the rule and association removal audited", || async {
+        deliver(&fx.db).await;
+        fx.drift_pass().await;
+        let writes: Vec<Value> = audits(&fx.db, "cloudflare.ssl_rules.sync")
+            .await
+            .into_iter()
+            .chain(audits(&fx.db, "cloudflare.origin_pull.sync").await)
+            .flat_map(|a| a["writes"].as_array().cloned().unwrap_or_default())
+            .collect();
+        let has = |op: &str| writes.iter().any(|w| w["op"] == op);
+        (has("delete") && has("disassociate") && has("delete_certificate")).then_some(())
+    })
+    .await;
+    fx.s.shutdown().await;
 }

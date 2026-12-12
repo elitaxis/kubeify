@@ -30,7 +30,7 @@
 
 use std::time::Duration;
 
-use kubeify_core::{Error as CoreError, ResourceId};
+use kubeify_core::{Error as CoreError, OrgId, ResourceId};
 use kubeify_db::cloudflare::Connection;
 use kubeify_db::custom_hostnames::{
     self as db, CustomHostname as Row, Observed, SaasZone, Settings,
@@ -728,7 +728,19 @@ async fn ensure_fallback(
                 zone.fallback_attempt = Some(name.clone());
                 zone.fallback_attempt_at = Some(OffsetDateTime::now_utc());
                 db::upsert_zone(&state.pool, &zone).await?;
-                match client.set_fallback_origin(&s.zone_id, &name).await {
+                let set = client.set_fallback_origin(&s.zone_id, &name).await;
+                audit_fallback(
+                    state,
+                    c.org_id,
+                    c.id,
+                    &s.zone_id,
+                    &s.zone_name,
+                    "cloudflare.fallback_origin.set",
+                    json!({"origin": name, "ok": set.is_ok(),
+                           "reason": "customer domains in the zone need a fallback origin"}),
+                )
+                .await;
+                match set {
                     Ok(f) => {
                         zone.fallback_attempt = None;
                         zone.fallback_attempt_at = None;
@@ -1169,7 +1181,22 @@ async fn create_step(
     };
     match answered {
         // Cloudflare's answer to Kubeify's own request: the only proof.
-        Ok(h) => Ok(Step::Created(Box::new(h))),
+        Ok(h) => {
+            super::audit::write(
+                state,
+                AuditEntry::new(
+                    "cloudflare.custom_hostname.create",
+                    AuditTarget::org(row.org_id, "custom_hostname", row.id, row.hostname.clone()),
+                )
+                .metadata(
+                    json!({"connection_id": row.connection_id, "zone_id": zone_id,
+                                 "cloudflare_id": h.id, "hostname": row.hostname,
+                                 "origin": origin, "reason": "customer domain added"}),
+                ),
+            )
+            .await;
+            Ok(Step::Created(Box::new(h)))
+        }
         Err(e) if duplicate(&e) => {
             // Someone created it between the pre-check and the request, or
             // a retry of this very request met its own first try: Kubeify
@@ -1760,6 +1787,17 @@ async fn remove(state: &AppState, row: &Row) -> Result<(), CoreError> {
     };
     match client.delete_custom_hostname(&row.zone_id, &cf_id).await {
         Ok(()) => {
+            super::audit::write(
+                state,
+                AuditEntry::new(
+                    "cloudflare.custom_hostname.delete",
+                    AuditTarget::org(row.org_id, "custom_hostname", row.id, row.hostname.clone()),
+                )
+                .metadata(json!({"connection_id": c.id, "zone_id": row.zone_id,
+                                 "cloudflare_id": cf_id, "hostname": row.hostname,
+                                 "reason": "customer domain removed (or its app, org or customer domains setup)"})),
+            )
+            .await;
             db::delete_row(&state.pool, row.id).await?;
             Ok(())
         }
@@ -2440,12 +2478,17 @@ async fn write_full_rules(
             .as_deref()
             .is_some_and(|x| x.starts_with(&prefix))
     };
+    let mut writes: Vec<Value> = Vec::new();
     let result: Result<(), CfError> = async {
         let Some(entry) = client.phase_entrypoint(zone_id, CONFIG_PHASE).await? else {
             if !want.is_empty() {
-                client
+                let rs = client
                     .create_zone_ruleset(zone_id, "default", CONFIG_PHASE, &want)
                     .await?;
+                writes.push(json!({"op": "create_ruleset", "ruleset_id": rs.id,
+                    "rules": rs.rules.iter().filter(|r| ours(r))
+                        .map(|r| json!({"rule_id": r.id, "ref": r.reference, "expression": r.expression}))
+                        .collect::<Vec<_>>()}));
             }
             return Ok(());
         };
@@ -2456,9 +2499,17 @@ async fn write_full_rules(
                 Some(r) => {
                     let id = r.id.clone().unwrap_or_default();
                     all = client.update_rule(zone_id, &entry.id, &id, w).await?.rules;
+                    writes.push(json!({"op": "update", "ruleset_id": entry.id, "rule_id": id,
+                        "ref": w.reference, "expression": w.expression}));
                 }
                 None => {
                     all = client.add_rule(zone_id, &entry.id, w).await?.rules;
+                    let id = all
+                        .iter()
+                        .find(|r| ours(r) && r.reference == w.reference)
+                        .and_then(|r| r.id.clone());
+                    writes.push(json!({"op": "add", "ruleset_id": entry.id, "rule_id": id,
+                        "ref": w.reference, "expression": w.expression}));
                 }
             }
         }
@@ -2469,6 +2520,7 @@ async fn write_full_rules(
             .collect();
         for id in extra {
             client.delete_rule(zone_id, &entry.id, &id).await?;
+            writes.push(json!({"op": "delete", "ruleset_id": entry.id, "rule_id": id}));
             all.retain(|r| r.id.as_deref() != Some(id.as_str()));
         }
         // After every rule of others that sets the SSL mode: otherwise a
@@ -2481,9 +2533,23 @@ async fn write_full_rules(
         // back and forth. The end state: others' rules, then Kubeify's.
         for id in super::plan::to_move_last(&all, ours, |_| false) {
             client.move_rule_last(zone_id, &entry.id, &id).await?;
+            writes.push(json!({"op": "move_last", "ruleset_id": entry.id, "rule_id": id}));
         }
         Ok(())
     }
+    .await;
+    super::audit::zone(
+        state,
+        super::audit::ZoneRef {
+            org: c.org_id,
+            connection_id: c.id,
+            zone_id,
+            zone_name: zone.as_ref().map_or(zone_id, |z| z.name.as_str()),
+        },
+        "cloudflare.ssl_rules.sync",
+        json!({"writes": writes, "hosts": hosts,
+               "reason": "SSL Full for the customer domains Cloudflare refused under Full (strict)"}),
+    )
     .await;
     Ok(match result {
         Ok(()) => (if want.is_empty() { "none" } else { "ok" }, None),
@@ -2906,6 +2972,17 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
                     tracing::warn!(zone = %z.zone_name, error = %e, "cannot remove the fallback origin Kubeify set");
                     continue;
                 }
+                audit_fallback(
+                    state,
+                    c.org_id,
+                    c.id,
+                    &zone_id,
+                    &z.zone_name,
+                    "cloudflare.fallback_origin.delete",
+                    json!({"origin": f.origin,
+                           "reason": "no app uses customer domains in the zone any more"}),
+                )
+                .await;
             }
             Some(f) if f.origin.as_deref() == Some(name.as_str()) => {
                 // Kubeify's record, but not provably the setting Kubeify
@@ -3046,6 +3123,30 @@ pub async fn remove_reviewed_fallback(
     }
     super::dns::changed(state);
     Ok(())
+}
+
+/// Audits a fallback origin change Kubeify made on its own (system).
+async fn audit_fallback(
+    state: &AppState,
+    org: Option<OrgId>,
+    connection_id: Uuid,
+    zone_id: &str,
+    zone_name: &str,
+    action: &'static str,
+    meta: Value,
+) {
+    super::audit::zone(
+        state,
+        super::audit::ZoneRef {
+            org,
+            connection_id,
+            zone_id,
+            zone_name,
+        },
+        action,
+        meta,
+    )
+    .await;
 }
 
 #[cfg(test)]

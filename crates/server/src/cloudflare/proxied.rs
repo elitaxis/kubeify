@@ -343,7 +343,8 @@ impl Proxied {
     /// Authenticated Origin Pulls on (its own per-hostname association is
     /// not active yet, or it carries customer domains, `origins`). Only
     /// there does Kubeify turn `tls_client_auth` on (live test 2026-12-12:
-    /// it was turned on for a name that stayed blocked and unpublished). A
+    /// it was turned on for a name that stayed blocked and unpublished),
+    /// and only for names whose records are Kubeify's (`authority`). A
     /// live wildcard whose names have no association read yet counts too.
     #[must_use]
     pub fn zones_relying_on_shared(
@@ -366,7 +367,12 @@ impl Proxied {
         };
         let mut out = std::collections::BTreeSet::new();
         for r in rows {
-            if !(r.proxied && r.proxied_live)
+            // Only names whose records are Kubeify's (authority): a name
+            // whose foreign proxied records were just taken over still
+            // shows Cloudflare proxying *them* (`proxied_live` from the
+            // conflict), not Kubeify's servers (live test 2026-12-12,
+            // second run: `tls_client_auth` went on in the take-over pass).
+            if !(r.proxied && r.proxied_live && r.authority)
                 || r.kind == "fallback"
                 || matches!(r.state.as_str(), "conflict" | "released")
             {

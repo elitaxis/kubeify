@@ -10,6 +10,7 @@
 
 use base64::Engine as _;
 use kubeify_db::certs::Certificate;
+use serde_json::json;
 use zeroize::Zeroizing;
 
 use super::client::{CfError, NewOriginCertificate};
@@ -102,6 +103,18 @@ pub async fn issue(state: &AppState, cert: &Certificate) -> Result<Issued, Issue
             rate_limited: false,
         });
     }
+    super::audit::origin_certificate(
+        state,
+        conn.org_id,
+        &issued.id,
+        &cert.domains.join(", "),
+        "cloudflare.origin_ca.issue",
+        json!({"connection_id": conn.id, "cloudflare_id": issued.id,
+               "certificate_id": cert.id, "hostnames": cert.domains,
+               "validity_days": state.config.cloudflare.origin_ca_validity_days,
+               "reason": "a name Cloudflare proxies needs an origin certificate Cloudflare trusts (issued or renewed)"}),
+    )
+    .await;
     if let Some(missing) = cert.domains.iter().find(|d| {
         !chain
             .sans
@@ -155,13 +168,19 @@ async fn instance_may_issue(
     Ok(true)
 }
 
-/// Revoke one Origin CA serial. A disconnected connection means its
-/// owner explicitly left the objects at Cloudflare.
+/// Revoke one Origin CA serial (irreversible; audited with `reason`). A
+/// disconnected connection means its owner explicitly left the objects at
+/// Cloudflare.
 ///
 /// # Errors
 ///
 /// Cloudflare's refusal or no answer. The caller keeps the serial to retry.
-pub async fn revoke(state: &AppState, conn_id: uuid::Uuid, id: &str) -> Result<(), String> {
+pub async fn revoke(
+    state: &AppState,
+    conn_id: uuid::Uuid,
+    id: &str,
+    reason: &str,
+) -> Result<(), String> {
     let Some(conn) = kubeify_db::cloudflare::get_connection(&state.pool, conn_id)
         .await
         .map_err(|e| e.to_string())?
@@ -172,7 +191,17 @@ pub async fn revoke(state: &AppState, conn_id: uuid::Uuid, id: &str) -> Result<(
     client
         .revoke_origin_certificate(id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    super::audit::origin_certificate(
+        state,
+        conn.org_id,
+        id,
+        &format!("Origin CA certificate {id}"),
+        "cloudflare.origin_ca.revoke",
+        json!({"connection_id": conn.id, "cloudflare_id": id, "reason": reason}),
+    )
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -484,7 +484,14 @@ async fn retire_origins(state: &AppState) -> Result<(), kubeify_db::DbError> {
         if serving.contains(&id) {
             continue;
         }
-        match crate::cloudflare::origin_ca::revoke(state, connection, &id).await {
+        match crate::cloudflare::origin_ca::revoke(
+            state,
+            connection,
+            &id,
+            "retired (replaced by a renewed certificate, or its certificate went), and no server serves it any more",
+        )
+        .await
+        {
             Ok(()) => db::finish_origin_revocation(&state.pool, &id).await?,
             Err(e) => {
                 tracing::warn!(serial = %id, error = %e, "cannot revoke a retired Origin CA certificate; trying again later")
@@ -531,7 +538,13 @@ async fn origin_step(
             // A failed revocation leaves the row for another pass.
             if let (Some(connection), Some(id)) =
                 (current.dns_provider_id, &current.cloudflare_cert_id)
-                && let Err(e) = crate::cloudflare::origin_ca::revoke(state, connection, id).await
+                && let Err(e) = crate::cloudflare::origin_ca::revoke(
+                    state,
+                    connection,
+                    id,
+                    "no proxied name needs it any more, and no server serves it",
+                )
+                .await
             {
                 tracing::warn!(certificate = %c.id, error = %e, "cannot revoke an unused Origin CA certificate; trying again later");
             } else {

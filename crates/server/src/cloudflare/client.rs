@@ -87,6 +87,18 @@ impl ApiErrors {
 /// missing `Authorization` header.
 const TOKEN_REJECTED_CODES: &[i64] = &[1000, 1001, 6003, 6111, 9106, 9103];
 
+/// Codes Cloudflare answers with 403 when a feature is not provisioned on
+/// the zone (Cloudflare for SaaS; "Custom hostnames" status codes,
+/// verified 2026-12-12): 1404 no quota allocated, 1413 no custom metadata
+/// access, 1414 no custom origin server access. (1405, quota exceeded, is
+/// a limit, not a missing feature.)
+const NOT_ENTITLED_403_CODES: &[i64] = &[1404, 1413, 1414];
+/// Codes that say a feature is not provisioned whatever the status: 1456
+/// "Access to configure this resource has not been granted for this zone.
+/// This feature is available with SSL for SaaS." (401, the fallback
+/// origin; seen on a real zone without SaaS, 2026-12-12, not documented).
+const NOT_ENTITLED_CODES: &[i64] = &[1456];
+
 /// A failed Cloudflare call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CfError {
@@ -97,6 +109,11 @@ pub enum CfError {
     /// The token works but lacks the permission (403).
     #[error("the API token lacks the permission: {0}")]
     Forbidden(ApiErrors),
+    /// The feature is not provisioned on the zone (Cloudflare for SaaS not
+    /// enabled: [`NOT_ENTITLED_403_CODES`], [`NOT_ENTITLED_CODES`]): never a
+    /// permission or token problem.
+    #[error("not available on this zone at Cloudflare: {0}")]
+    NotEntitled(ApiErrors),
     /// No such object (404).
     #[error("not found at Cloudflare: {0}")]
     NotFound(ApiErrors),
@@ -141,7 +158,11 @@ impl CfError {
     #[must_use]
     pub fn errors(&self) -> Option<&ApiErrors> {
         match self {
-            Self::Auth(e) | Self::Forbidden(e) | Self::NotFound(e) | Self::Conflict(e) => Some(e),
+            Self::Auth(e)
+            | Self::Forbidden(e)
+            | Self::NotEntitled(e)
+            | Self::NotFound(e)
+            | Self::Conflict(e) => Some(e),
             Self::Invalid { errors, .. } | Self::Server { errors, .. } => Some(errors),
             _ => None,
         }
@@ -265,6 +286,12 @@ fn backoff(policy: RetryPolicy, attempt: u32) -> Duration {
 #[must_use]
 pub fn classify(status: StatusCode, errors: Vec<ApiMessage>) -> CfError {
     let errors = ApiErrors(errors);
+    if NOT_ENTITLED_CODES.iter().any(|c| errors.has(*c))
+        || (status == StatusCode::FORBIDDEN
+            && NOT_ENTITLED_403_CODES.iter().any(|c| errors.has(*c)))
+    {
+        return CfError::NotEntitled(errors);
+    }
     if TOKEN_REJECTED_CODES.iter().any(|c| errors.has(*c)) || status == StatusCode::UNAUTHORIZED {
         return CfError::Auth(errors);
     }
@@ -1614,6 +1641,52 @@ pub struct IpList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live test (2026-12-12, second run): a zone without Cloudflare for
+    /// SaaS answers custom hostname calls with 403 code 1404 ("No quota has
+    /// been allocated…", with a sales link) and the fallback origin read
+    /// with 401 code 1456. Neither is a permission or token problem; a 404
+    /// with 1404 elsewhere stays "not found".
+    #[test]
+    fn saas_entitlement_codes_are_not_permission_problems() {
+        let m = |code: i64, message: &str| {
+            vec![ApiMessage {
+                code,
+                message: message.into(),
+            }]
+        };
+        let quota = classify(
+            StatusCode::FORBIDDEN,
+            m(
+                1404,
+                "No quota has been allocated for this zone or for this account. If you're not yet enrolled, please fill out this form: https://www.cloudflare.com/plans/enterprise/contact/.",
+            ),
+        );
+        assert!(matches!(quota, CfError::NotEntitled(_)), "{quota:?}");
+        assert!(!quota.to_string().contains("permission"), "{quota}");
+        let fallback = classify(
+            StatusCode::UNAUTHORIZED,
+            m(
+                1456,
+                "Access to configure this resource has not been granted for this zone. This feature is available with SSL for SaaS.",
+            ),
+        );
+        assert!(matches!(fallback, CfError::NotEntitled(_)), "{fallback:?}");
+        for code in [1413, 1414] {
+            assert!(matches!(
+                classify(StatusCode::FORBIDDEN, m(code, "x")),
+                CfError::NotEntitled(_)
+            ));
+        }
+        assert!(matches!(
+            classify(StatusCode::NOT_FOUND, m(1404, "hostname not found")),
+            CfError::NotFound(_)
+        ));
+        assert!(matches!(
+            classify(StatusCode::FORBIDDEN, m(1405, "Quota exceeded")),
+            CfError::Forbidden(_)
+        ));
+    }
 
     #[test]
     fn errors_map_to_variants() {

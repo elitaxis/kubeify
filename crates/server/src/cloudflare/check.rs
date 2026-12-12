@@ -273,17 +273,23 @@ fn access_refused(e: &CfError) -> bool {
     }
 }
 
-/// Whether an error says the feature is not available on the zone.
+/// Whether an error says the feature is not available on the zone: by
+/// Cloudflare's error code ([`CfError::NotEntitled`]); for answers without
+/// one, by what the message says. Never by a word that also appears in
+/// URLs (live test 2026-12-12, second run: "plan" matched only because of
+/// Cloudflare's sales link, `…/plans/enterprise/contact/`).
 fn unavailable(e: &CfError) -> bool {
-    e.errors().is_some_and(|errs| {
-        errs.mentions("not entitled")
-            || errs.mentions("not enabled")
-            || errs.mentions("entitlement")
-            || errs.mentions("upgrade")
-            || errs.mentions("plan")
-            || errs.mentions("subscription")
-    })
+    matches!(e, CfError::NotEntitled(_))
+        || e.errors().is_some_and(|errs| {
+            errs.mentions("not entitled")
+                || errs.mentions("entitlement")
+                || errs.mentions("is not enabled")
+        })
 }
+
+/// What the custom hostnames capability says when Cloudflare for SaaS is
+/// not enabled on the zone.
+pub const SAAS_NOT_ENABLED: &str = "Cloudflare for SaaS isn't enabled on this zone: enable it under SSL/TLS → Custom Hostnames in Cloudflare's dashboard (https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/start/getting-started/)";
 
 /// Verdict of a read probe: `Ok(())` readable, else the verdict to report.
 ///
@@ -293,9 +299,7 @@ fn unavailable(e: &CfError) -> bool {
 pub fn read_verdict(r: &Result<Value, CfError>) -> Result<(), (Grant, String)> {
     match r {
         Ok(_) | Err(CfError::NotFound(_)) => Ok(()),
-        Err(e) if unavailable(e) && !matches!(e, CfError::Auth(_)) => {
-            Err((Grant::Unavailable, e.to_string()))
-        }
+        Err(e) if unavailable(e) => Err((Grant::Unavailable, e.to_string())),
         Err(e) if access_refused(e) => Err((Grant::Denied, e.to_string())),
         Err(e) => Err((Grant::Unknown, e.to_string())),
     }
@@ -468,13 +472,21 @@ pub async fn probe(client: &Client, cap: Capability, z: &ZoneEntry) -> Capabilit
         };
     }
     let p = probes(cap, z);
+    let saas = |grant: Grant, detail: Option<String>| CapabilityResult {
+        detail: if grant == Grant::Unavailable && cap == Capability::CustomHostnames {
+            Some(format!(
+                "{SAAS_NOT_ENABLED}. Cloudflare said: {}",
+                detail.unwrap_or_default()
+            ))
+        } else {
+            detail
+        },
+        grant,
+    };
     if let Some((m, path, q)) = p.read
         && let Err((grant, detail)) = read_verdict(&client.raw(m, &path, &q, None).await)
     {
-        return CapabilityResult {
-            grant,
-            detail: Some(detail),
-        };
+        return saas(grant, Some(detail));
     }
     if let Some((m, path, body)) = p.confirm {
         let r = client.raw(m, &path, &[], Some(&body)).await;
@@ -499,7 +511,7 @@ pub async fn probe(client: &Client, cap: Capability, z: &ZoneEntry) -> Capabilit
         undo(client, cap, &z.id, created).await;
     }
     let (grant, detail) = edit_verdict(&r);
-    CapabilityResult { grant, detail }
+    saas(grant, detail)
 }
 
 /// Detail of a zone a check had no time for.
@@ -684,6 +696,39 @@ mod tests {
             None
         );
         assert_eq!(confirm_verdict(&Ok(json!({}))), None);
+    }
+
+    /// Live test (2026-12-12, second run): Cloudflare for SaaS missing is
+    /// `unavailable` by its code, never because "plan" appears in a URL;
+    /// a permission refusal mentioning a plan stays `denied`.
+    #[test]
+    fn entitlement_by_code_not_by_words_in_urls() {
+        assert_eq!(
+            read_verdict(&Err(CfError::NotEntitled(errs(
+                1404,
+                "No quota has been allocated"
+            ))))
+            .unwrap_err()
+            .0,
+            Grant::Unavailable
+        );
+        assert_eq!(
+            read_verdict(&Err(CfError::Forbidden(errs(
+                10000,
+                "Authentication error; see https://www.cloudflare.com/plans/"
+            ))))
+            .unwrap_err()
+            .0,
+            Grant::Denied
+        );
+        assert_eq!(
+            edit_verdict(&Err(CfError::NotEntitled(errs(
+                1456,
+                "available with SSL for SaaS"
+            ))))
+            .0,
+            Grant::Unavailable
+        );
     }
 
     #[test]
