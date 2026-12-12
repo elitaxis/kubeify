@@ -74,12 +74,15 @@ jobs:
               echo "::error title=CI did not finish::CI for $SHA is still running after 140 minutes."
               exit 1
             fi
-            sleep 60
+            sleep 30
           done
 
   prepare:
     name: Validate tag and signing key
     runs-on: ubuntu-24.04
+    env:
+      # Only builds xtask (never a release artifact).
+      CARGO_PROFILE_DEV_DEBUG: "0"
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
@@ -130,6 +133,8 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          # No cache restore/save in release builds (clean runner policy at top).
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: ${{ env.CARGO_ZIGBUILD }}
@@ -300,6 +305,8 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CHANNEL: ${{ needs.prepare.outputs.channel }}
+      # Only builds xtask (never a release artifact).
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
